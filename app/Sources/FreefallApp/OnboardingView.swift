@@ -51,7 +51,7 @@ struct OnboardingView: View {
             perms.poll()
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
-            if flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
+            if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
             remember(flow.step)
         }
         .onDisappear {
@@ -107,7 +107,7 @@ struct OnboardingView: View {
 
     var modelReady: Bool {
         keyCheck != .checking && !keyDraft.canSave && hasKey
-            && (!state.useChatGPTPlan || state.chatgptSignIn.usable)
+            && (!state.edition.supportsChatGPTPlan || !state.useChatGPTPlan || state.chatgptSignIn.usable)
     }
 
     var primaryEnabled: Bool {
@@ -203,7 +203,9 @@ struct OnboardingView: View {
     var footerNote: String? {
         if flow.step == .agent {
             if keyDraft.canSave { return tr("请先保存或清空密钥", "Save or clear the key first") }
-            if state.useChatGPTPlan && !state.chatgptSignIn.usable { return tr("请先登录 ChatGPT", "Sign in to ChatGPT first") }
+            if state.edition.supportsChatGPTPlan && state.useChatGPTPlan && !state.chatgptSignIn.usable {
+                return tr("请先登录 ChatGPT", "Sign in to ChatGPT first")
+            }
             return hasKey ? nil : tr("请保存密钥，或选择其他模型", "Save a key or choose another model")
         }
         if !modelReady { return tr("请返回检查模型和密钥", "Go back to check your model and key") }

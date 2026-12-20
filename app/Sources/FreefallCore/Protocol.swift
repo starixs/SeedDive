@@ -152,9 +152,13 @@ public enum LiveProviders {
     }
 
     /// `spec` when the app may use it, else the default.
-    public static func forApp(_ spec: String?) -> String {
-        guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
-              appVendors.contains(vendor.lowercased()) else { return appDefault }
+    public static func forApp(_ spec: String?, edition: AppEdition = .openSource) -> String {
+        guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init) else { return appDefault }
+        let lower = vendor.lowercased()
+        let allowed: Set<String> = edition.supportsOpenAI
+            ? appVendors
+            : ["gemini-live", "gemini", "gemini-duplex"]
+        guard allowed.contains(lower) else { return appDefault }
         return s
     }
 }

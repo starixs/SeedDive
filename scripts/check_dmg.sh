@@ -5,7 +5,7 @@
 # app started its bundled brain, picked the Demo model and finished a dry run.
 #
 #   scripts/check_dmg.sh [path/to/SeedDive.dmg]      default: dist/SeedDive.dmg
-#   scripts/check_dmg.sh --require-signed [--expected-team TEAMID] [--allow-unnotarized] [path/to/SeedDive.dmg]
+#   scripts/check_dmg.sh --require-signed [--expected-team TEAMID] [--expected-edition official|opensource] [--allow-unnotarized] [path/to/SeedDive.dmg]
 #
 # Uses only tools every Mac has (hdiutil, codesign, plutil, grep). Writes the
 # self-test output (result.json, brain.log, three onboarding PNGs) to
@@ -20,6 +20,7 @@ DMG=""
 REQUIRE_SIGNED=0
 ALLOW_UNNOTARIZED=0
 EXPECTED_TEAM=""
+EXPECTED_EDITION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --require-signed) REQUIRE_SIGNED=1; shift ;;
@@ -27,6 +28,9 @@ while [ $# -gt 0 ]; do
     --expected-team)
       [ $# -ge 2 ] || { echo "FAIL: --expected-team requires a value" >&2; exit 2; }
       EXPECTED_TEAM="$2"; shift 2 ;;
+    --expected-edition)
+      [ $# -ge 2 ] || { echo "FAIL: --expected-edition requires a value" >&2; exit 2; }
+      EXPECTED_EDITION="$2"; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     -*) echo "FAIL: unknown option: $1" >&2; exit 2 ;;
     *) DMG="$1"; shift ;;
@@ -49,6 +53,11 @@ trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "
 APP="$MNT/SeedDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
+APP_EDITION="$(plutil -extract SeedDiveEdition raw -o - "$APP/Contents/Info.plist" 2>/dev/null || echo opensource)"
+echo "   edition:      $APP_EDITION"
+if [ -n "$EXPECTED_EDITION" ] && [ "$APP_EDITION" != "$EXPECTED_EDITION" ]; then
+  fail "expected SeedDiveEdition=$EXPECTED_EDITION in $APP/Contents/Info.plist, got $APP_EDITION"
+fi
 codesign --verify --strict --deep "$APP" || fail "the app's signature does not verify"
 SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
 echo "   signature ok: $(printf '%s\n' "$SIGN_INFO" | grep -E '^(Authority|Signature)=' | head -1)"

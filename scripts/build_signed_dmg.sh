@@ -39,6 +39,7 @@ DEFAULT_SIGN_ID="Developer ID Application: beijing starixs technology co ltd (${
 DEFAULT_PROFILE="raixis-notary"
 
 export FREEFALL_SIGN_ID="${FREEFALL_SIGN_ID:-${MACOS_SIGN_ID:-$DEFAULT_SIGN_ID}}"
+export SEEDDIVE_EDITION="${SEEDDIVE_EDITION:-official}"
 EXPECTED_TEAM="${FREEFALL_EXPECTED_TEAM_ID:-${APPLE_TEAM_ID:-$DEFAULT_TEAM_ID}}"
 
 if [ "$NO_NOTARIZE" = 1 ]; then
@@ -57,9 +58,9 @@ fi
 "$ROOT/scripts/build_dmg.sh"
 
 if [ "$NO_NOTARIZE" = 1 ]; then
-  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --allow-unnotarized
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition "$SEEDDIVE_EDITION" --allow-unnotarized
 else
-  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM"
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition "$SEEDDIVE_EDITION"
 fi
 
 # Publish-ready naming (`SeedDive-macOS.dmg`) + optional Ed25519 update manifest signing.

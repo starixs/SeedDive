@@ -75,24 +75,39 @@ public enum BrainLaunch {
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
+    /// Providers enabled for `edition`. Open-source builds keep all entries;
+    /// official packages omit ChatGPT plan and OpenAI.
+    public static func providers(for edition: AppEdition) -> [Provider] {
+        providers.filter { edition.allows(provider: $0) }
+    }
+
     /// Every Keychain account the app can store (Settings > Models > API keys).
     public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+
+    /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
+    public static func keyAccounts(for edition: AppEdition) -> [String] {
+        providers(for: edition).compactMap(\.keyAccount)
+    }
 
     /// The accounts handed to the brain the app starts: the selected
     /// provider's key, the Live model's key, and the OpenAI key, which the
     /// brain uses for push-to-talk speech-to-text and the safety checker (it
     /// falls back to an offline checker without one). Other saved keys stay
     /// in the Keychain.
-    public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
-        let selected = provider(named: name)
+    public static func brainKeyAccounts(provider name: String, liveProvider: String,
+                                        edition: AppEdition = .openSource) -> [String] {
+        let selected = provider(named: name, edition: edition)
         if selected.vendor == "bailian" { return [Bailian.key] }
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
-        let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
-                       "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
-                       "openai": "OPENAI_API_KEY"][liveVendor]
+        let liveKeyMap: [String: String] = edition.supportsOpenAI
+            ? ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
+               "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY", "openai": "OPENAI_API_KEY"]
+            : ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY"]
+        let liveKey = liveKeyMap[liveVendor]
+        let extraOpenAI: String? = (edition.supportsOpenAI && selected.vendor != "ark") ? "OPENAI_API_KEY" : nil
         var out: [String] = []
-        for a in [selected.keyAccount, liveKey, selected.vendor == "ark" ? nil : "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
+        for a in [selected.keyAccount, liveKey, extraOpenAI].compactMap({ $0 }) where !out.contains(a) {
             out.append(a)
         }
         return out
@@ -299,9 +314,15 @@ public enum BrainLaunch {
         return out
     }
 
-    public static func provider(named name: String) -> Provider {
-        if name == "Doubao (Ark)" { return provider(named: Doubao.name) }
-        return providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
+    public static func provider(named name: String, edition: AppEdition = .openSource) -> Provider {
+        if name == "Doubao (Ark)" { return provider(named: Doubao.name, edition: edition) }
+        let available = providers(for: edition)
+        if !edition.allows(providerName: name) {
+            return available.first { $0.name.lowercased() == edition.fallbackProvider.lowercased() } ?? available[0]
+        }
+        return available.first { $0.name.lowercased() == name.lowercased() }
+            ?? available.first { $0.name.lowercased() == edition.fallbackProvider.lowercased() }
+            ?? available[0]
     }
 
     /// What to run once before the Local model works: the exact `ollama pull`
@@ -317,8 +338,9 @@ public enum BrainLaunch {
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
-    public static func spec(provider name: String, model: String) -> String {
-        let p = provider(named: name)
+    public static func spec(provider name: String, model: String, edition: AppEdition = .openSource) -> String {
+        let p = provider(named: name, edition: edition)
+        if !edition.allows(providerName: name) { return "\(p.vendor):\(p.defaultModel)" }
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         return "\(p.vendor):\(m.isEmpty ? p.defaultModel : m)"
     }

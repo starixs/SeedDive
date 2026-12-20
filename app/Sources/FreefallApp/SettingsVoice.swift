@@ -93,7 +93,7 @@ extension SettingsView {
             Toggle(tr("朗读回复", "Speak replies"), isOn: $state.voiceOn)
             let local = state.speechSettings.engine == .system
             PreferenceRow(tr("朗读方式", "Voice engine")) {
-                if state.singlePlatform {
+                if state.singlePlatform || !state.edition.supportsOpenAI {
                     StatusTag(text: tr("本机系统语音", "On this Mac"), color: P.accent, symbol: "desktopcomputer")
                 } else {
                     SetupSegments(label: tr("朗读方式", "Voice engine"), options: [(SpeechSettings.Engine.system, tr("本机系统语音", "On this Mac")), (.openai, "OpenAI")],

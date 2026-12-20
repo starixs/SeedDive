@@ -205,14 +205,14 @@ final class AppState: ObservableObject {
     }
     @Published var brainURL: String { didSet { if brainURL != oldValue { cancelLiveStart() }; defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String {
-        willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model)) } }
+        willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition)) } }
         didSet {
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
         }
     }
     @Published var model: String {
-        willSet { if model != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: provider, model: newValue)) } }
+        willSet { if model != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: provider, model: newValue, edition: edition)) } }
         didSet {
             defaults.set(model, forKey: "model")
             if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
@@ -338,13 +338,15 @@ final class AppState: ObservableObject {
     var liveVoice: Bool { voiceOn && !quietSessions }
 
     var speechSettings: SpeechSettings {
-        SpeechSettings(enabled: voiceOn, engine: singlePlatform ? .system : voiceEngine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
+        let engine: SpeechSettings.Engine = (singlePlatform || !edition.supportsOpenAI) ? .system : voiceEngine
+        return SpeechSettings(enabled: voiceOn, engine: engine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
     }
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        let allowOpenAI = edition.supportsOpenAI
+        session?.setSpeech(speechSettings, key: { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
@@ -357,7 +359,8 @@ final class AppState: ObservableObject {
         testVoice?.stop()
         var s = speechSettings
         s.enabled = true
-        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        let allowOpenAI = edition.supportsOpenAI
+        testVoice = Speech.make(s, openAIKey: { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil })
         testVoice?.speak(text)
     }
 
@@ -457,7 +460,7 @@ final class AppState: ObservableObject {
     var usesDoubaoLive: Bool { doubaoLive && LiveProviders.isDoubao(providerSpec) }
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
-        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider)
+        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
     }
     var usesArk: Bool { provider == Doubao.name }
     var singlePlatform: Bool { usesArk || provider == Bailian.name }
@@ -578,6 +581,7 @@ final class AppState: ObservableObject {
     enum DemoState: Equatable { case idle, running, done(planned: Int, said: String), failed(String) }
 
     let defaults: UserDefaults
+    let edition: AppEdition
     let overlay = OverlayController()
     let brain = BrainProcess()
     /// Keychain read for the brain we start; `--self-test` reads nothing.
@@ -656,8 +660,9 @@ final class AppState: ObservableObject {
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer()) {
+         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current) {
         self.defaults = store
+        self.edition = edition
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -679,24 +684,43 @@ final class AppState: ObservableObject {
         brainURL = d.string(forKey: "brainURL") ?? SeedDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
         if let saved = d.string(forKey: "provider") {
-            provider = saved == "Doubao (Ark)" ? Doubao.name : saved
-            model = d.string(forKey: "model") ?? BrainLaunch.provider(named: saved).defaultModel
+            let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
+            if edition.allows(providerName: normalized) {
+                provider = normalized
+                model = d.string(forKey: "model") ?? BrainLaunch.provider(named: normalized, edition: edition).defaultModel
+            } else {
+                let fallback = edition.fallbackProvider
+                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
+                provider = fallback
+                model = fallbackModel
+                d.set(fallback, forKey: "provider")
+                d.set(fallbackModel, forKey: "model")
+            }
         } else if Self.existingInstall(d) {
-            // An install from before the first-model pick saved the provider
-            // only when it changed: its implicit choice was OpenAI. Keep it
-            // (and save it), so the consent it gave names the same company.
-            let kept = d.string(forKey: "model") ?? "gpt-6-luna"
-            provider = "OpenAI"
-            model = kept
-            d.set("OpenAI", forKey: "provider")
-            d.set(kept, forKey: "model")
+            if edition.supportsOpenAI {
+                // An install from before the first-model pick saved the provider
+                // only when it changed: its implicit choice was OpenAI. Keep it
+                // (and save it), so the consent it gave names the same company.
+                let kept = d.string(forKey: "model") ?? "gpt-6-luna"
+                provider = "OpenAI"
+                model = kept
+                d.set("OpenAI", forKey: "provider")
+                d.set(kept, forKey: "model")
+            } else {
+                let fallback = edition.fallbackProvider
+                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
+                provider = fallback
+                model = fallbackModel
+                d.set(fallback, forKey: "provider")
+                d.set(fallbackModel, forKey: "model")
+            }
         } else {
             // Never chosen: the first model that works with what is already on
             // this Mac (saved keys now; the Codex and Ollama checks refine it
             // in pickFirstModel). Nothing is sent before the disclosure names
             // this provider's company.
             let first = ModelChoice.firstWorking(keySaved: { AppState.keyPresence.has($0) }, chatgpt: .unchecked,
-                                                 ollamaModels: [])
+                                                 ollamaModels: [], edition: edition)
             provider = first.provider
             model = first.model
             // didSet does not run in init: save the pick, or the next launch
@@ -721,7 +745,7 @@ final class AppState: ObservableObject {
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
-        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         doubaoLive = d.bool(forKey: "doubaoLive")
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
@@ -730,7 +754,8 @@ final class AppState: ObservableObject {
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
-        voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        let storedEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        voiceEngine = (!edition.supportsOpenAI && storedEngine == .openai) ? .system : storedEngine
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
@@ -766,7 +791,7 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model, edition: edition) }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
@@ -804,7 +829,7 @@ final class AppState: ObservableObject {
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
-                              openAIKey: !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs,
                               baseURL: { self.brainBaseURL(vendor: $0) })
@@ -984,12 +1009,12 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider)
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
     }
 
     /// What to say when the app uses a brain it did not start.
     var externalBrainNote: String {
-        let account = BrainLaunch.provider(named: provider).keyAccount
+        let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         return BrainLaunch.externalBrainNote(brainURL: brainURL, provider: provider,
                                              keySaved: account.map { KeychainStore.has(account: $0) } ?? false)
     }
@@ -1024,7 +1049,7 @@ final class AppState: ObservableObject {
     func recordStatus(_ permissions: InputReadiness.Permissions? = nil) {
         // Until the worker returns, keep the last truthful snapshot.
         guard !startingLocalService else { return }
-        let account = BrainLaunch.provider(named: provider).keyAccount
+        let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         let key = account.map { keyIsSaved($0) ? "saved" : "missing" } ?? "not-needed"
         recordReadiness(InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
                                               permissions: permissions ?? currentPermissions(), provider: provider,
@@ -1033,7 +1058,7 @@ final class AppState: ObservableObject {
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
-        let p = BrainLaunch.provider(named: provider)
+        let p = BrainLaunch.provider(named: provider, edition: edition)
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
@@ -1195,6 +1220,7 @@ final class AppState: ObservableObject {
     /// one; on a first run nothing is connected yet and nothing else happens.
     /// ChatGPT plan restarts through `setUseChatGPTPlan`.
     func chooseModel(_ name: String) {
+        guard edition.allows(providerName: name) else { return }
         providerPickedForMe = false  // the user chose, even the card the app had picked
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
         guard provider != name else { return }
@@ -1203,7 +1229,7 @@ final class AppState: ObservableObject {
         } else {
             provider = name
             if name == Doubao.name && defaults.object(forKey: "doubaoLive") == nil { doubaoLive = true }
-            model = ModelChoice.preselectedModel(provider: name)
+            model = ModelChoice.preselectedModel(provider: name, edition: edition)
         }
         applyBrainSettings()
     }
@@ -1262,7 +1288,8 @@ final class AppState: ObservableObject {
         cfg.speakLive = liveVoice
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
-        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
+        let allowOpenAI = edition.supportsOpenAI
+        cfg.speechKey = { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil }
         // Push to talk's last path: Apple's speech, on this Mac only.
         cfg.onDeviceSpeech = AppleOnDeviceSpeech()
         cfg.speechLocale = SpeechFallback.locale(voiceLanguage: voiceLanguage)

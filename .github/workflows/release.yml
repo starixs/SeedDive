@@ -165,6 +165,7 @@ jobs:
         # FREEFALL_SIGN_ID comes from the keychain step, which runs only with the
         # signing secrets; without it build_dmg.sh signs ad hoc.
         env:
+          SEEDDIVE_EDITION: official
           FREEFALL_NOTARY_KEY_ID: ${{ env.HAS_NOTARY == 'true' && (secrets.NOTARY_KEY_ID || secrets.APPLE_API_KEY_ID) || '' }}
           FREEFALL_NOTARY_ISSUER: ${{ env.HAS_NOTARY == 'true' && (secrets.NOTARY_ISSUER || secrets.APPLE_API_ISSUER) || '' }}
         run: scripts/build_dmg.sh
@@ -175,12 +176,12 @@ jobs:
         run: |
           if [ "$HAS_SIGNING" = true ] && [ "$HAS_NOTARY" = true ]; then
             if [ -n "$EXPECTED_TEAM" ]; then
-              scripts/check_dmg.sh --require-signed --expected-team "$EXPECTED_TEAM"
+              scripts/check_dmg.sh --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition official
             else
-              scripts/check_dmg.sh --require-signed
+              scripts/check_dmg.sh --require-signed --expected-edition official
             fi
           else
-            scripts/check_dmg.sh
+            scripts/check_dmg.sh --expected-edition official
           fi
       - name: Release name
         if: steps.has.outputs.dmg == 'true'

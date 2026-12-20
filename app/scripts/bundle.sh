@@ -20,6 +20,12 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
+#   SEEDDIVE_EDITION=opensource|official
+#                                      opensource (default): keep all upstream providers,
+#                                      ChatGPT plan (Codex CLI) and local CLI account checks.
+#                                      official: stamp SeedDiveEdition=official into the
+#                                      signed Info.plist to hide ChatGPT/OpenAI entries and
+#                                      third-party CLI probing in official release packages.
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -28,6 +34,11 @@ cd "$(dirname "$0")/.."
 
 CONFIG="${FREEFALL_CONFIG:-release}"
 SIGN_ID="${FREEFALL_SIGN_ID:-}"
+EDITION="${SEEDDIVE_EDITION:-opensource}"
+case "$EDITION" in
+  opensource|official) ;;
+  *) echo "error: SEEDDIVE_EDITION must be opensource or official, not $EDITION" >&2; exit 2 ;;
+esac
 OUT="build"
 # A secure timestamp needs a certificate Apple's timestamp server accepts; a local one has none.
 TIMESTAMP="--timestamp"
@@ -115,6 +126,9 @@ make_app() {
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
   if [ "$name" = SeedDive ]; then
+    if [ "$EDITION" = official ]; then
+      plutil -replace SeedDiveEdition -string official "$app/Contents/Info.plist"
+    fi
     # The benchmark's model picks (best overall, best value, best local per
     # provider), read by the app for its defaults and the Models page.
     ditto Resources/SeedDive "$app/Contents/Resources/SeedDive"
@@ -147,7 +161,7 @@ else
 fi
 
 plutil -lint "$OUT/SeedDive.app/Contents/Info.plist" "$OUT/FixtureApp.app/Contents/Info.plist" >/dev/null
-echo "==> done: $OUT/SeedDive.app $OUT/FixtureApp.app $OUT/seeddive-client"
+echo "==> done: $OUT/SeedDive.app $OUT/FixtureApp.app $OUT/seeddive-client (edition=$EDITION)"
 if [ -z "$SIGN_ID" ]; then
   echo "    signing: ad hoc. Each rebuild drops macOS permissions (Screen Recording, Accessibility, Microphone)."
   echo "    make app signs with a stable identity so they stay; FREEFALL_SIGN_ID signs with a Developer ID (docs/app.md)."

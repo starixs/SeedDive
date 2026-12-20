@@ -20,22 +20,24 @@ extension AppState {
     /// or to one no check could beat.
     func pickFirstModel(then done: @escaping () -> Void) {
         guard providerPickedForMe else { done(); return }
-        let fromKeys = ModelChoice.firstWorking(keySaved: keyIsSaved, chatgpt: .unchecked, ollamaModels: [])
+        let fromKeys = ModelChoice.firstWorking(keySaved: keyIsSaved, chatgpt: .unchecked, ollamaModels: [], edition: edition)
         applyFirstModel(fromKeys)
-        guard ModelChoice.mayImprove(provider: provider) else { done(); return }
-        // Both checks call back on the main queue; the pick runs after the second.
-        var remaining = 2
+        guard ModelChoice.mayImprove(provider: provider, edition: edition) else { done(); return }
+        let checkChatGPT = edition.supportsChatGPTPlan
+        // Slow checks call back on the main queue; the pick runs after the last one.
+        var remaining = checkChatGPT ? 2 : 1
         var pulled: [String] = []
         let finish = { [weak self] in
             remaining -= 1
             guard remaining == 0, let self else { return }
             if self.providerPickedForMe {  // the user may have chosen meanwhile
-                self.applyFirstModel(ModelChoice.firstWorking(keySaved: self.keyIsSaved, chatgpt: self.chatgptSignIn,
-                                                              ollamaModels: pulled))
+                let chatgpt: ChatGPTPlan.SignIn = checkChatGPT ? self.chatgptSignIn : .unchecked
+                self.applyFirstModel(ModelChoice.firstWorking(keySaved: self.keyIsSaved, chatgpt: chatgpt,
+                                                              ollamaModels: pulled, edition: self.edition))
             }
             done()
         }
-        checkCodexSignIn { finish() }
+        if checkChatGPT { checkCodexSignIn { finish() } }
         listOllamaModels { models in
             pulled = models
             finish()

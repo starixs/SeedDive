@@ -15,7 +15,11 @@ extension OnboardingView {
         ("OpenRouter", "OpenRouter"), ("Doubao", tr("锐识 Dive 模型", "Raixis Dive")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
     ]
 
-    var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
+    var availableManualProviders: [(value: String, title: String)] {
+        Self.manualProviders.filter { state.edition.allows(providerName: $0.value) }
+    }
+
+    var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider, edition: state.edition) }
     var hasKey: Bool { chosen.keyAccount.map { state.keyIsSaved($0) } ?? true }
 
     var checkingAccounts: Bool { state.agentAccounts.isEmpty || state.agentAccounts.values.contains(.checking) }
@@ -23,16 +27,16 @@ extension OnboardingView {
 
     /// A selected provider must always expose its missing credential.
     var showManual: Bool {
-        let manual = Self.manualProviders.contains { $0.value == state.provider }
+        let manual = availableManualProviders.contains { $0.value == state.provider }
         return manualOpen ?? (manual && !state.usesArk)
     }
 
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
     func dataLine(_ provider: String) -> String {
-        let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider)
+        let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider, edition: state.edition)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
-                                      openAIKey: ![Doubao.name, Bailian.name].contains(provider) && state.keyIsSaved("OPENAI_API_KEY"),
+                                      openAIKey: state.edition.supportsOpenAI && ![Doubao.name, Bailian.name].contains(provider) && state.keyIsSaved("OPENAI_API_KEY"),
                                       localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
         return r.isEmpty ? tr("仅在本机处理","Data stays on this Mac") : tr("接收方为\(r.map(AppState.recipientLabel).joined(separator: "、"))","Data goes to \(Disclosure.list(r))")
     }
@@ -41,7 +45,7 @@ extension OnboardingView {
         let before = state.provider
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before {
-            manualOpen = Self.manualProviders.contains { $0.value == name } && name != Doubao.name
+            manualOpen = availableManualProviders.contains { $0.value == name } && name != Doubao.name
             keyDraft = KeychainDraft()
             keyCheck = .idle
         }
@@ -81,7 +85,8 @@ extension OnboardingView {
                 }
             }
             Divider()
-            if !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+            if state.edition.supportsLocalAgentAccounts,
+               !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
                 if state.usesArk && state.chatgptSigningIn == .idle {
                     DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
                         signedInSection.padding(.top, 8)
@@ -100,7 +105,11 @@ extension OnboardingView {
                                hint: tr("使用本机示例，无需密钥。", Self.demoLine))
             }
         }
-        .onAppear { if state.agentAccounts.isEmpty && !isStatic { state.checkAgentAccounts() } }
+        .onAppear {
+            if state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
+                state.checkAgentAccounts()
+            }
+        }
     }
 
     @ViewBuilder var signedInSection: some View {
@@ -191,7 +200,7 @@ extension OnboardingView {
 
     @ViewBuilder var manualSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            let providers = Self.manualProviders.filter { $0.value != Doubao.name }
+            let providers = availableManualProviders.filter { $0.value != Doubao.name }
             let selected = providers.first { $0.value == state.provider }
             let title = tr("其他模型", "Configure manually")
             let value = selected?.title ?? tr("选择服务商", "Choose provider")
@@ -227,7 +236,7 @@ extension OnboardingView {
                         } else { keyRow }
                         modelRow
                     }
-                    if !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
+                    if state.edition.supportsChatGPTPlan, !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
                         Label(tr("ChatGPT：\(state.chatgptSignIn.displaySummary)", "ChatGPT: \(state.chatgptSignIn.displaySummary)"), systemImage: "info.circle")
                             .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                     }
