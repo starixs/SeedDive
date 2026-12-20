@@ -71,6 +71,7 @@ struct TaskRecord: Identifiable, Codable, Equatable {
 struct PendingText: Equatable, ExpressibleByStringLiteral {
     var text: String
     var replay = false
+    var originalDraft: String?
     init(text: String, replay: Bool = false) {
         self.text = text
         self.replay = replay
@@ -428,7 +429,13 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = [] {
         didSet { if awaitingLiveStart && current != nil { cancelLiveStart() } }
     }
-    @Published var draft = "" { didSet { if !draft.isEmpty { cancelLiveStart() } } }
+    private var editedWhilePending = false
+    @Published var draft = "" {
+        didSet {
+            if !draft.isEmpty { cancelLiveStart() }
+            if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
+        }
+    }
     @Published var listening = false
     @Published var turnProgress: TurnProgress = .idle
     var progressTimer: DispatchWorkItem?
@@ -531,11 +538,18 @@ final class AppState: ObservableObject {
         brainSession = nil
     }
 
+    private var canRestoreDraft: Bool {
+        // An empty binding can also mean the user cleared the field or is composing text.
+        draft.isEmpty && !editedWhilePending && (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
     /// A pending request belongs to one sharing scope. An invisible or stalled
     /// window must never cause it to run much later when that window returns.
     func expirePending(_ ticket: UUID) {
         guard pendingTicket == ticket, !pendingText.isEmpty, usesArk, !firstLook else { return }
-        if draft.isEmpty { draft = pendingText.first?.text ?? "" }
+        if canRestoreDraft, let first = pendingText.first, !first.replay {
+            draft = first.originalDraft ?? first.text
+        }
         pendingText.removeAll()
         arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
     }
@@ -628,7 +642,10 @@ final class AppState: ObservableObject {
     private(set) var pendingTicket = UUID()
     @Published var pendingText: [PendingText] = [] {
         didSet {
-            if pendingText.isEmpty { pendingTicket = UUID() } else { cancelLiveStart() }
+            if pendingText.isEmpty {
+                pendingTicket = UUID()
+                editedWhilePending = false
+            } else { cancelLiveStart() }
         }
     }
     var forcedMode: InputMode?
@@ -1236,6 +1253,7 @@ final class AppState: ObservableObject {
 
     func failPending(_ why: String) {
         let unsent = pendingText.filter { !$0.replay }
+        let restore = canRestoreDraft
         pendingText.removeAll()
         if firstLook {
             firstLookState = .failed(why)
@@ -1246,7 +1264,7 @@ final class AppState: ObservableObject {
             demo = .failed(why)
             forcedMode = nil  // the next session uses the mode the user picked
         } else if !unsent.isEmpty {
-            if draft.isEmpty { draft = unsent.map(\.text).joined(separator: "\n") }
+            if restore { draft = unsent.map { $0.originalDraft ?? $0.text }.joined(separator: "\n") }
             showProblem(tr("指令未发送。", "Request not sent. ") + why)
         }
     }
@@ -1547,8 +1565,13 @@ final class AppState: ObservableObject {
             }
             // Connection may fail synchronously. Clear before connecting so
             // failPending can restore an unsent request without losing new edits.
-            if !replay { draft = "" }
-            pendingText.append(PendingText(text: t, replay: replay))
+            var request = PendingText(text: t, replay: replay)
+            if !replay {
+                if text == draft && text != t { request.originalDraft = text }
+                draft = ""
+                editedWhilePending = false
+            }
+            pendingText.append(request)
             if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
         }
     }

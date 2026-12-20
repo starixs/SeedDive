@@ -296,6 +296,41 @@ private final class TestIslandInput: IslandInputSource {
 }
 
 @MainActor
+@Test(arguments: [false, true])
+func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
+    let state = onboardingState()
+    state.quietSessions = true
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
+    state.recordReadiness = { _ in }
+    if timeout { state.provider = Doubao.name }
+    state.status = .connecting
+    func fail() {
+        if timeout { state.expirePending(state.pendingTicket) }
+        else { state.failPending("unavailable") }
+    }
+
+    state.draft = "first"
+    state.ask(state.draft)
+    #expect(state.pendingText == ["first"])
+    state.draft = "another request"
+    state.draft = ""
+    fail()
+    #expect(state.draft.isEmpty && state.pendingText.isEmpty)
+
+    let original = "  新请求\n"
+    state.draft = original
+    state.ask(state.draft)
+    #expect(state.pendingText.first?.text == "新请求")
+    fail()
+    #expect(state.draft == original && state.pendingText.isEmpty)
+
+    state.draft = ""
+    state.ask("history title", replay: true)
+    fail()
+    #expect(state.draft.isEmpty && state.pendingText.isEmpty)
+}
+
+@MainActor
 @Test func refusedConnectionRestoresTheDraftEvenWhenFailureIsSynchronous() {
     let state = onboardingState()
     state.onboarded = true
