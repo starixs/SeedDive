@@ -171,7 +171,7 @@
       <TextBlock Style="{StaticResource Note}" Text="危险操作需要你在小岛中明确批准。超时自动拒绝。已执行的动作无法自动撤销。"/>
      </StackPanel>
      <StackPanel Name="AboutPage">
-      <Border Style="{StaticResource Heading}"><TextBlock Text="StarDive  ·  Windows 0.0.5.0" Style="{StaticResource Label}"/></Border>
+      <Border Style="{StaticResource Heading}"><TextBlock Text="StarDive  ·  Windows 0.0.6.0" Style="{StaticResource Label}"/></Border>
       <TextBlock Style="{StaticResource Note}" Text="可在“通用与快捷键”的“启动与更新”中开启每日检查。"/>
       <StackPanel Orientation="Horizontal" Margin="0,16"><Button Name="Rerun" Style="{StaticResource Tab}" Content="重新进行首次设置"/><Button Name="Folder" Style="{StaticResource Tab}" Content="打开安装目录"/><Button Name="Quit" Content="退出助手" Foreground="#B62D40"/></StackPanel>
       <Border Style="{StaticResource Heading}"><TextBlock Text="最近一次运行" Style="{StaticResource Label}"/></Border>

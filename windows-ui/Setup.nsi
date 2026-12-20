@@ -15,13 +15,13 @@ SetCompressor /SOLID lzma
 Name "${APP}"
 Caption "安装 StarDive 智能助手"
 UninstallCaption "卸载 StarDive 智能助手"
-BrandingText "StarDive   ·   中文桌面版   0.0.5.0"
+BrandingText "StarDive   ·   中文桌面版   0.0.6.0"
 OutFile "..\dist\StarDive-windows-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\StarDiveIsland"
-VIProductVersion "0.0.5.0"
+VIProductVersion "0.0.6.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP}"
 VIAddVersionKey /LANG=2052 "FileDescription" "StarDive 中文桌面版安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.0.5.0"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.0.6.0"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "StarDive · 原项目版权归原作者所有"
 !define MUI_ABORTWARNING
 !define MUI_PAGE_HEADER_TEXT "选择安装目录"
@@ -52,7 +52,7 @@ Function .onInit
  StrCpy $Previous "$0"
  StrCpy $INSTDIR "$0"
  ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
- ${VersionCompare} "$1" "0.0.5.0" $2
+ ${VersionCompare} "$1" "0.0.6.0" $2
  StrCmp $2 1 0 done
  MessageBox MB_ICONSTOP "电脑上已安装更高版本，已取消本次安装。" /SD IDOK
  Abort
@@ -139,7 +139,7 @@ Section
  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\StarDiveDesktop.exe"
  WriteRegStr HKCU "${REG}" "DisplayName" "${APP}"
  WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\StarDiveDesktop.exe"
- WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.5.0"
+ WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.6.0"
  WriteRegStr HKCU "${REG}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "${REG}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
  WriteRegDWORD HKCU "${REG}" "NoModify" 1

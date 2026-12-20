@@ -15,7 +15,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 [assembly: AssemblyTitle("StarDive 智能助手")]
-[assembly: AssemblyVersion("0.0.5.0")]
+[assembly: AssemblyVersion("0.0.6.0")]
 
 public sealed partial class Desktop {
     static readonly string Root = Path.GetDirectoryName(typeof(Desktop).Assembly.Location);
