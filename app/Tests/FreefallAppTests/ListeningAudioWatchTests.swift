@@ -968,3 +968,121 @@ func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLiv
     island.send(.edit)
     #expect(island.phase == .typing)
 }
+
+@MainActor @Test
+func seedRealtimeNameInPlannerFieldExplainsTheMismatchBeforeRecording() {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    state.keyIsSaved = { _ in true }
+    for name in ["SeedRealtime", " seed-realtime ", LiveProviders.seedRealtime] {
+        state.model = name
+        island.send(.tapSpeech)
+        #expect(mic.starts == 0 && !state.listening && !state.live)
+        #expect(state.answerIsProblem && state.answer?.contains("Seed-Realtime") == true)
+        #expect(state.seedPlannerIssue != nil)
+        if state.listening { state.discardListening() }
+    }
+    state.model = "ep-custom"
+    #expect(state.seedPlannerIssue == nil)
+    #expect(!state.seedRealtime && state.usesDoubaoLive)
+    state.model = "SeedRealtime"
+    let consent = state.consent
+    var configured: [String] = []
+    state.applyBrainSettings = { [weak state] in configured = state?.keyAccountsForBrain ?? [] }
+    state.restoreSeedPlannerForLive()
+    #expect(state.providerSpec == LiveProviders.doubao && state.selectedLiveProvider == LiveProviders.seedRealtime)
+    #expect(configured == [Doubao.key, Doubao.realtimeKey])
+    #expect(state.consent == consent && !state.live && mic.starts == 0)
+    state.session?.events.connected(SessionCreated(session: "restored", provider: LiveProviders.doubao,
+                                                   decider: "local", stt: LiveProviders.doubao, voice_local: false))
+    island.send(.invoke)
+    #expect(state.needsDisclosure && !state.disclosureAccepted && mic.starts == 0)
+}
+
+@MainActor @Test
+func seedRealtimeChecksItsOwnKeyBeforeOpeningTheMic() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.seedRealtime = true
+    state.brainIsRunning = { true }
+    state.keyIsSaved = { $0 == Doubao.key }
+    state.consent.accept(state.recipients(includeLive: true))
+    client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,
+                                           decider: "local", stt: LiveProviders.doubao, voice_local: false))
+    island.send(.invoke)
+    defer { state.setLive(false) }
+    #expect(!state.live && mic.starts == 0)
+    #expect(state.answerIsProblem && state.answer?.contains("Seed-Realtime") == true)
+    #expect(state.missingSeedVoiceKey && state.seedPlannerIssue == nil)
+    state.keyIsSaved = { _ in true }
+    #expect(!state.missingSeedVoiceKey)
+    island.send(.invoke)
+    #expect(state.live && !state.listening && mic.starts == 1)
+}
+
+@MainActor @Test
+func seedRealtimeNeedsSeparateConsentAndMatchingState() async throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.seedRealtime = true
+    state.showDisclosure = {}
+    #expect(state.keyAccountsForBrain == ["ARK_API_KEY", "SEED_REALTIME_API_KEY"])
+    #expect(state.doubaoLiveRefusal != nil) // unknown planner
+    client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,
+                                           decider: "local", stt: "off", voice_local: false))
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    island.send(.invoke)
+    #expect(state.needsDisclosure && !state.disclosureAccepted && mic.starts == 0)
+    #expect(state.shownRecipients == ["Volcengine Ark (Doubao)", "Doubao Voice (Seed-Realtime)"])
+    #expect(state.disclosureText.contains(state.seedRealtimeNote))
+    state.consent.accept(state.shownRecipients)
+    state.needsDisclosure = false
+    island.send(.invoke)
+    defer { state.setLive(false) }
+    try #require(state.live && mic.starts == 1)
+    #expect(sent.first?.data["provider"]?.string == "seed-realtime:1.3.0.0")
+    func ready(_ provider: String) {
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+    }
+    func drain() async {
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    }
+    ready(LiveProviders.doubao)
+    #expect(!state.liveReady)
+    mic.emit()
+    ready(LiveProviders.seedRealtime)
+    await drain()
+    #expect(state.liveReady && client.connection.sentFrames == 0)
+    state.label = .thinking
+    island.refresh()
+    #expect(island.phase == .processing)
+    client.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": true]))
+    mic.emit()
+    await drain()
+    #expect(state.live && state.liveReady && client.connection.sentFrames == 1 && mic.stops == 0)
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: ["role": "agent", "text": "先打开", "final": false]))
+    #expect(state.answer == "先打开")
+    client.handle(Envelope(type: EventType.liveActivity, ts: 3, data: ["who": "agent", "active": false, "interrupted": true]))
+    #expect(state.answer == nil)
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: ["role": "agent", "text": "旧回复", "final": true]))
+    #expect(state.answer == nil)
+    client.handle(Envelope(type: EventType.liveActivity, ts: 4, data: ["who": "agent", "active": true]))
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 4, data: ["role": "agent", "text": "已停下", "final": true]))
+    #expect(state.answer == "已停下")
+    mic.emit()
+    mic.emit()
+    await drain()
+    #expect(client.connection.sentFrames == 3)
+    mic.emit()
+    state.seedRealtime = false
+    await drain()
+    #expect(!state.live && mic.stops == 1 && client.connection.sentFrames == 3)
+    #expect(sent.last?.type == EventType.liveStop)
+    #expect(state.keyAccountsForBrain == ["ARK_API_KEY"])
+}

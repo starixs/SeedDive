@@ -59,6 +59,7 @@ extension SettingsView {
         }
         if LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo") {
             let clips = state.usesSeedModel
+            let ark = state.usesArk
             let stream = state.selectedLiveProvider
             PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis || RaixisAccount.officialRaixisOnly {
@@ -68,8 +69,24 @@ extension SettingsView {
                     PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点停止或连按两次 Esc 关麦，回复由本机朗读。",
                                       "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Stop or press Esc twice to mute. Replies use the system voice."))
                 } else {
+                    if ark {
+                        PreferenceRow(tr("传输方式", "Delivery")) {
+                            SetupSegments(label: tr("传输方式", "Delivery"),
+                                          options: [(false, tr("方舟按句", "Ark clips")), (true, tr("豆包实时音视频", "Doubao Live A/V"))],
+                                          selection: Binding(get: { state.seedRealtime }, set: { enabled in
+                                              state.seedRealtime = enabled
+                                              state.brainSettingsChanged()
+                                          })).frame(width: 278)
+                        }
+                        .disabled(state.listening || state.current != nil || state.status == .connecting)
+                        if state.seedRealtime {
+                            PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
+                                              "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
+                        }
+                    }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
-                                     clips ? tr("停顿后按句发给火山方舟。点停止或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Stop or press Esc twice to mute.")
+                                     ark && state.seedRealtime ? state.seedRealtimeNote
+                                      : clips ? tr("停顿后按句发给火山方舟。点停止或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Stop or press Esc twice to mute.")
                                       : tr("向 \(stream) 实时传输声音。点停止或连按两次 Esc 关麦。", "Streams audio to \(stream). Stop or press Esc twice to mute."),
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
                                          if clips {
@@ -97,6 +114,10 @@ extension SettingsView {
     }
 
     var cloudSpeechNote: String {
+        if state.usesSeedRealtime {
+            return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",
+                      "Live sessions play audio from Doubao Voice. The settings below apply to other replies.")
+        }
         if state.usesDoubaoLive {
             return tr("豆包连续语音由本机朗读，不会把回复发给 OpenAI。",
                       "Doubao Live uses On this Mac for spoken replies and never sends them to OpenAI.")
@@ -112,6 +133,7 @@ extension SettingsView {
                 PreferenceHint(tr("切换朗读会关闭连续语音。需要继续时请重新开启麦克风。",
                                   "Changing spoken replies stops Live. Turn the microphone back on to continue."))
             }
+            if state.usesSeedRealtime { PreferenceHint(cloudSpeechNote) }
             let local = state.speechSettings.engine == .system
             PreferenceRow(tr("朗读方式", "Voice engine")) {
                 if state.singlePlatform || !state.edition.supportsOpenAI {

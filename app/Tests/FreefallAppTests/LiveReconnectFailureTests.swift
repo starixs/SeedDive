@@ -119,8 +119,8 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     var starts = 0
     state.ensureBrain = { _, _ in starts += 1 }
     let section = SpeechRecognitionSection(state: state)
-    for (model, local, brain) in [("whisper:small", false, false), ("", true, false),
-                                  ("parakeet:v3", true, false), ("", false, true)] {
+    for (model, local, brain) in [("sensevoice:small", false, false), ("", true, false),
+                                  ("qwen3-asr:1.7b", true, false), ("", false, true)] {
         state.speechModel = model
         state.voiceLocal = local
         state.brainReportsVoiceLocal = brain
@@ -148,7 +148,7 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
 @MainActor
 @Test func doubaoLocalSpeechNoteFollowsTheLiveChoice() {
     let state = doubaoLiveState(enabled: false)
-    state.speechModel = "whisper:small"
+    state.speechModel = "sensevoice:small"
     state.captureMode = .screen
     let section = SpeechRecognitionSection(state: state)
     let settings = SettingsView(state: state)

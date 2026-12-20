@@ -204,7 +204,7 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var brainURL: String { didSet { if brainURL != oldValue { cancelLiveStart() }; defaults.set(brainURL, forKey: "brainURL") } }
+    @Published var brainURL: String { didSet { if brainURL != oldValue { endDoubaoLive() }; defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String {
         willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition)) } }
         didSet {
@@ -268,17 +268,27 @@ final class AppState: ObservableObject {
     @Published var cursorSpeed: Theme.Buddy.Speed {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
-    @Published var onboarded: Bool { didSet { if onboarded != oldValue { cancelLiveStart() }; defaults.set(onboarded, forKey: "onboarded") } }
+    @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
     @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    // Quartz display IDs can change across restarts.
+    @Published var sharedDisplayID: UInt32? {
+        didSet { captureChanged(oldValue != sharedDisplayID && captureMode == .screen) }
+    }
     /// The companies the user accepted in the disclosure (what StarDive
     /// sends, and to whom). Stored as a set, so turning Live on or switching
     /// the model to a company not in it asks again before any frame or audio
     /// goes there.
     @Published var consent: Disclosure.Consent {
-        didSet { if consent != oldValue { cancelLiveStart() }; defaults.set(consent.stored, forKey: "disclosureRecipients") }
+        didSet {
+            if consent != oldValue {
+                cancelLiveStart()
+                if live && usesSeedRealtime && !disclosureAccepted { endLive(notify: true) }
+            }
+            defaults.set(consent.stored, forKey: "disclosureRecipients")
+        }
     }
     /// Live was asked for, but its company is not accepted yet: the
     /// disclosure names it, and accepting turns Live on.
@@ -291,6 +301,7 @@ final class AppState: ObservableObject {
     static func recipientLabel(_ name: String) -> String {
         guard SeedLanguage.chinese else { return name }
         if name == "Raixis (Doubao Seed)" { return "星图锐识（豆包 Seed）" }
+        if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
         return name
@@ -306,7 +317,7 @@ final class AppState: ObservableObject {
     /// Shows the disclosure window (set by the app delegate).
     var showDisclosure: () -> Void = {}
 
-    @Published var autoStartBrain: Bool { didSet { if autoStartBrain != oldValue { cancelLiveStart() }; defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
+    @Published var autoStartBrain: Bool { didSet { if autoStartBrain != oldValue { endDoubaoLive() }; defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
     /// Off by default: until it is on, or the user clicks "Check for Updates...",
     /// StarDive makes no update request. It only tells; it never downloads by itself.
@@ -318,7 +329,7 @@ final class AppState: ObservableObject {
     /// The popover's "Download…" on the update note (set by the app delegate).
     var openUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
-    @Published var voiceLocal: Bool { didSet { if voiceLocal != oldValue { cancelLiveStart() }; defaults.set(voiceLocal, forKey: "voiceLocal") } }
+    @Published var voiceLocal: Bool { didSet { if voiceLocal != oldValue { endDoubaoLive() }; defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
@@ -394,7 +405,7 @@ final class AppState: ObservableObject {
     /// Shortcuts, microphone and memory (one JSON value in UserDefaults).
     @Published var companion: CompanionSettings {
         didSet {
-            if companion.microphoneUID != oldValue.microphoneUID { cancelLiveStart() }
+            if companion.microphoneUID != oldValue.microphoneUID { endDoubaoLive() }
             companion.save(to: defaults)
             if companion.talk != oldValue.talk || companion.stop != oldValue.stop || companion.open != oldValue.open {
                 shortcutsChanged?()
@@ -486,11 +497,51 @@ final class AppState: ObservableObject {
         }
     }
     /// Keep the previous realtime choice when leaving the Doubao planner.
-    @Published var doubaoLive: Bool { didSet { if doubaoLive != oldValue { cancelLiveStart() }; defaults.set(doubaoLive, forKey: "doubaoLive") } }
+    @Published var doubaoLive: Bool {
+        willSet { if newValue != doubaoLive { endDoubaoLive(next: providerSpec) } }
+        didSet { defaults.set(doubaoLive, forKey: "doubaoLive") }
+    }
+    @Published var seedRealtime: Bool {
+        willSet { if newValue != seedRealtime { endDoubaoLive() } }
+        didSet { defaults.set(seedRealtime, forKey: "seedRealtime") }
+    }
+    var usesSeedRealtime: Bool { usesArk && usesDoubaoLive && seedRealtime }
     var usesDoubaoLive: Bool { (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
+    /// A pasted Live name in the desktop field disables Ark speech. Keep
+    /// custom endpoints intact and require an explicit switch to streaming.
+    var seedPlannerIssue: CompanionNotice? {
+        guard usesArk else { return nil }
+        let id = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ["seedrealtime", "seed-realtime", "seed realtime", LiveProviders.seedRealtime].contains(id) else { return nil }
+        return CompanionNotice(short: tr("Seed-Realtime 应在语音中选择", "Choose Seed-Realtime under Voice"),
+            full: tr("Seed-Realtime 用于实时音视频。请在「模型与语音」恢复默认桌面模型，再选择「豆包实时音视频」。",
+                     "Seed-Realtime is a voice service. In Models & Voice, restore the default desktop model and choose Doubao Live A/V."))
+    }
+
+    var missingSeedVoiceKey: Bool {
+        // An external service owns its credentials. A local service may
+        // still be waiting on the Keychain lock while it starts.
+        usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
+            && !startingLocalService && !keyIsSaved(Doubao.realtimeKey)
+    }
+
+    func restoreSeedPlannerForLive() {
+        guard let issue = seedPlannerIssue else { return }
+        if answerIsProblem, answer == issue.full { answer = nil; answerIsProblem = false }
+        model = Doubao.model
+        seedRealtime = true
+        doubaoLive = true
+        if session == nil && !brainIsRunning() && onboarded {
+            connect()
+        } else {
+            applyBrainSettings()
+        }
+    }
+
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
         if usesRaixis { return providerSpec }
+        if usesSeedRealtime { return LiveProviders.seedRealtime }
         return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
     }
     var usesRaixis: Bool { provider == RaixisAccount.providerName }
@@ -594,7 +645,7 @@ final class AppState: ObservableObject {
         if let decision = pendingDecision { decline(decision) }
         pendingText.removeAll()
         wantsLive = false
-        if live { endLive(notify: false) }
+        if live { endLive(notify: usesSeedRealtime) }
         if listening {
             listening = false
             mic.stop()
@@ -825,6 +876,7 @@ final class AppState: ObservableObject {
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
+        seedRealtime = d.bool(forKey: "seedRealtime")
         doubaoLive = RaixisAccount.officialRaixisOnly
             ? (d.object(forKey: "doubaoLive") as? Bool ?? true)
             : d.bool(forKey: "doubaoLive")
@@ -966,6 +1018,13 @@ final class AppState: ObservableObject {
     }
 
     var disclosureText: String {
+        if usesSeedRealtime && !voiceStaysLocal && shownRecipients.contains(Disclosure.seedRealtimeRecipient) {
+            let tasks = tr("火山方舟接收桌面任务所需的画面、控件文字和指令。豆包语音按需接收控件名称、位置和操作结果。",
+                           "Ark receives screen content, control text and task instructions. Doubao Voice can request control names, positions and action results.")
+            let memory = companion.memoryEnabled
+                ? tr("近期任务和偏好摘要会随规划请求发送。", "Planning requests include recent tasks and preferences.") : ""
+            return [seedRealtimeNote, tasks, memory].filter { !$0.isEmpty }.joined(separator: SeedLanguage.chinese ? "" : " ")
+        }
         if SeedLanguage.chinese {
             if shownRecipients.isEmpty {
                 return "StarDive 仅在这台 Mac 上处理屏幕、语音和应用文字。"
@@ -973,6 +1032,7 @@ final class AppState: ObservableObject {
             }
             let services = recipientNames
             let audio = voiceStaysLocal ? "语音留在本机，转写文字会随指令发送。"
+                : usesSeedRealtime ? "按住说话会发送录音。实时音视频单独授权。"
                 : usesDoubaoLive ? (usesRaixis ? "唤起小岛即开始倾听，停顿后按句发给星图锐识。" : "唤起小岛即开始倾听，停顿后按句发给火山方舟。")
                 : "使用云端语音时也会发送录音。"
             return "StarDive 会把所选画面、控件文字和指令发给\(services)。\(audio)"
@@ -1017,7 +1077,7 @@ final class AppState: ObservableObject {
     var sendingText: String {
         if SeedLanguage.chinese {
             if needsTarget { return "请选择要共享的应用" }
-            let scope = captureMode == .screen ? "整个屏幕" : "仅共享「\(sharedApp ?? "")」"
+            let scope = captureMode == .screen ? (sharedDisplayID.map { "显示器 \($0)" } ?? "整个屏幕") : "仅共享「\(sharedApp ?? "")」"
             let recipients = recipients(includeLive: live)
             if recipients.isEmpty { return "\(scope)，仅在本机处理" }
             let target = recipients.map(Self.recipientLabel).joined(separator: "、")
@@ -1089,7 +1149,8 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
+        if usesArk && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
+        return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -1152,6 +1213,7 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
@@ -1167,6 +1229,13 @@ final class AppState: ObservableObject {
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
         brainReportsDecider = nil
+        if !firstLook, let issue = seedPlannerIssue {
+            status = .unreachable(issue.full)
+            brainNote = issue.full
+            failPending(issue.full)
+            endLiveWithoutSession()
+            return
+        }
         // Nothing is captured or sent before the user accepted the disclosure.
         // The first look is the one exception: it captures nothing, its brain
         // runs the Demo model with no keys on this Mac (OnboardingFlow.firstLookAllowed).
@@ -1252,7 +1321,7 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
-        cancelLiveStart()
+        endDoubaoLive()
         // Before the consent (a brain left from the first look), never connect:
         // connect() would ask for the disclosure, and accepting it would start
         // a capturing session before the permissions page. Stop the brain; the
@@ -1357,6 +1426,7 @@ final class AppState: ObservableObject {
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
+        cfg.sharedDisplayID = sharedDisplayID
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = confirmationWait
@@ -1480,13 +1550,16 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveReady = l.on && self.live
+            let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
+            self.liveReady = matched
             if self.live && self.usesDoubaoLive {
                 self.audioWatchLock.lock()
-                self.doubaoAudioSession = l.on && LiveProviders.isDoubao(l.provider) ? s : nil
+                self.doubaoAudioSession = matched ? s : nil
                 self.audioWatchLock.unlock()
             }
-            if l.on && LiveProviders.isDoubao(l.provider) {
+            if matched && self.usesSeedRealtime {
+                self.liveDetail = tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
+            } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
@@ -1494,7 +1567,7 @@ final class AppState: ObservableObject {
             if !l.on && self.live {
                 self.endLive(notify: false)
                 // endLive clears the overlay. Keep Doubao's refusal visible.
-                if self.usesDoubaoLive, LiveProviders.isDoubao(l.provider), let reason = l.error, !reason.isEmpty {
+                if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
                     self.notify(CompanionNotice(short: "Doubao Live is off", full: reason), state: .error)
                 }
             }
@@ -1520,8 +1593,25 @@ final class AppState: ObservableObject {
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
         }
+        // Live text is cumulative. Keep it visible on the island even when
+        // playback is disabled, without starting a second system voice.
+        var partialReply: String?
+        s.events.liveTranscript = { [weak self, weak s] line in
+            guard let self, let s, self.session === s, self.live, self.liveReady, self.usesSeedRealtime,
+                  line.role == "agent", !self.answerIsProblem else { return }
+            self.showAnswer(line.text)
+            partialReply = line.final == true ? nil : self.answer
+        }
         s.events.liveActivity = { [weak self, weak s] activity in
-            guard let self, let s, self.session === s, self.live, self.usesSeedModel, activity.who == "user" else { return }
+            guard let self, let s, self.session === s, self.live, self.usesSeedModel else { return }
+            if self.usesSeedRealtime && activity.who == "agent" {
+                if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
+                    self.answer = nil
+                }
+                partialReply = nil
+                return
+            }
+            guard activity.who == "user" else { return }
             if activity.active { self.answer = nil; self.progress(.idle) }
             self.barDetail = activity.active ? "正在听你说…" : "正在理解语音和当前画面…"
         }
@@ -1924,8 +2014,14 @@ final class AppState: ObservableObject {
 
     // MARK: - Live
 
+    var seedRealtimeNote: String {
+        tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止」或连按两次 Esc 结束传输。",
+           "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Click Stop or press Esc twice to end streaming.")
+    }
+
     var liveAudioNote: String {
-        usesDoubaoLive
+        if usesSeedRealtime { return seedRealtimeNote }
+        return usesDoubaoLive
             ? (usesRaixis
                ? tr("豆包连续语音会在停顿后向星图锐识发送录音片段。", "Doubao Live would send a voice clip to Raixis after you pause.")
                : tr("豆包连续语音会在停顿后向火山方舟发送录音片段。", "Doubao Live would send a voice clip to Volcengine Ark after you pause."))
@@ -1935,6 +2031,13 @@ final class AppState: ObservableObject {
     /// Check the connected brain too. It may use a different Ark endpoint
     /// or keep speech local even when both app settings are off.
     var doubaoLiveRefusal: CompanionNotice? {
+        if let issue = seedPlannerIssue { return issue }
+        if usesArk && doubaoLive && seedRealtime,
+           !LiveProviders.isDoubao(providerSpec) || (status == .connected && reportedPlanner != providerSpec) {
+            return CompanionNotice(short: tr("豆包实时音视频已关闭", "Doubao Live is off"),
+                full: tr("豆包实时音视频需要服务确认使用所选方舟桌面模型。",
+                         "Doubao Voice requires the service to confirm the selected Ark planner."))
+        }
         guard usesDoubaoLive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             if usesRaixis {
@@ -1945,6 +2048,11 @@ final class AppState: ObservableObject {
             return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
                                    full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一锐识 Dive 模型或方舟接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
                                             "The connected service uses another model. Doubao Live needs the same Raixis Dive model or Ark endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
+        }
+        if status == .connected, usesSeedRealtime, brainIsRunning(), missingSeedVoiceKey {
+            return CompanionNotice(short: tr("缺少 Seed-Realtime 密钥", "Missing Seed-Realtime key"),
+                full: tr("请在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」并保存语音密钥。方舟密钥用于桌面规划。",
+                         "In Models → API keys → Key for, choose Doubao Voice (Seed-Realtime) and save the voice key. The Ark key is for desktop planning."))
         }
         guard voiceKeptLocal || voiceStaysLocal else { return nil }
         let short: String
@@ -2157,6 +2265,7 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         session?.stopSpeaking()  // the talk shortcut silences StarDive at once
         guard !listening, !live else { return }
+        if let issue = seedPlannerIssue { notify(issue, state: .error); return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
         if let problem = checkReadiness(for: .spoken) {

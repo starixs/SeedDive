@@ -133,6 +133,7 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.allowed_deciders = []
         if vendor == "ark":
             cfg.key_envs["ark"] = ["ARK_API_KEY"]
+            cfg.key_envs["seed-realtime"] = ["SEED_REALTIME_API_KEY"]
         elif vendor == "bailian":
             cfg.key_envs["bailian"] = cfg.key_envs["dashscope"] = ["DASHSCOPE_API_KEY"]
     if app or "decider" not in cfg.named:
@@ -176,9 +177,8 @@ def _key_vendor(spec: str) -> str | None:
         "chatgpt",
         "codex",
         "raixis",
-        "parakeet",
-        "canary",
-        "whisper",
+        "sensevoice",
+        "qwen3-asr",
     }:
         return None
     if vendor == "structured":
@@ -785,7 +785,7 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     if vendor == "off":
         # Not a problem to fix: typing works, and no audio goes anywhere.
         return (
-            "off (your model runs on this computer; pick a speech model here with --stt parakeet:v3 "
+            "off (your model runs on this computer; pick a speech model here with --stt sensevoice:small "
             "or Settings > Voice, or set stt to choose a hosted one)",
             None,
         )
@@ -1266,7 +1266,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         # public #1220: refuse before recording anything.
         raise SystemExit(
             f"speech-to-text: your model {cfg.provider} runs on this computer, so voice is not sent to a hosted "
-            "service. Pass --stt with a speech model on this computer (parakeet:v3) or the hosted one you want."
+            "service. Pass --stt with a speech model on this computer (sensevoice:small) or the hosted one you want."
         )
     try:
         stt = make_stt(cfg.stt, cfg)
@@ -1616,7 +1616,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
+        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or sensevoice:small or "
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
@@ -1710,8 +1710,8 @@ def build_parser() -> argparse.ArgumentParser:
     speech.add_argument(
         "model",
         nargs="?",
-        default="parakeet:v3",
-        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+        default="sensevoice:small",
+        choices=["sensevoice:small", "qwen3-asr:1.7b"],
     )
     speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -2117,9 +2117,9 @@ def cmd_serve(args):
 def cmd_speech_model(args):
     """Short lines StarDive.app reads. status: "unavailable" (wrong Python), or
     "needs-runtime" if the local-stt extra is missing, then "<spec>
-    ready|missing" per model. install: "progress 0.42" lines, then "ready"
-    or "error <why>". The local-stt extra ships with the brain; nothing here
-    installs Python packages."""
+    bundled|ready|missing|unsupported" per model. install: "progress 0.42"
+    lines, then "ready" or "error <why>". The local-stt extra ships with the
+    brain; nothing here installs Python packages."""
     import signal
     import threading
 
@@ -2131,18 +2131,29 @@ def cmd_speech_model(args):
         except local_speech.LocalSpeechError as exc:
             print(f"error {exc}", flush=True)
             return 1
-        print("missing", flush=True)
+        print("bundled" if local_speech.is_bundled(args.model) else "missing", flush=True)
         return 0
-    runtime = local_speech.runtime_available()
     if args.action == "status":
         if not local_speech.python_supported():
             print("unavailable", flush=True)
             print(local_speech.UNSUPPORTED, file=sys.stderr)
             return 0
-        if not runtime:
+        base_runtime = local_speech.runtime_available()
+        if not base_runtime:
             print("needs-runtime", flush=True)
         for spec in local_speech.MODELS:
-            print(spec, "ready" if runtime and local_speech.installed(spec) else "missing", flush=True)
+            if not local_speech.platform_supported(spec):
+                print(spec, "unsupported", flush=True)
+                continue
+            spec_runtime = local_speech.runtime_available(spec) if base_runtime else False
+            if not spec_runtime:
+                print(spec, "missing", flush=True)
+            elif local_speech.user_installed(spec):
+                print(spec, "ready", flush=True)
+            elif local_speech.is_bundled(spec):
+                print(spec, "bundled", flush=True)
+            else:
+                print(spec, "missing", flush=True)
         return 0
     # Cancel in the app is a SIGTERM: exit through the cleanup, which deletes
     # the partial file.
@@ -2159,7 +2170,9 @@ def cmd_speech_model(args):
     try:
         if not local_speech.python_supported():
             raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
-        if not runtime:
+        if not local_speech.platform_supported(args.model):
+            raise local_speech.LocalSpeechError(f"The speech model {args.model} requires Apple Silicon (arm64).")
+        if not local_speech.runtime_available(args.model):
             raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
         local_speech.install(args.model, progress)
     except local_speech.LocalSpeechError as exc:

@@ -10,7 +10,7 @@
   raixis:<model>          Doubao Seed via Raixis Responses gateway, with an inline WAV clip
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
-  parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
+  sensevoice:small, qwen3-asr:1.7b
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
 

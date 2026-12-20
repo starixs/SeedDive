@@ -58,6 +58,12 @@ extension SettingsView {
     }
 
     var captureNote: String {
+        if state.usesSeedRealtime {
+            let scope = state.captureMode == .app
+                ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
+                : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
+            return state.seedRealtimeNote + " " + scope
+        }
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
                       "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")

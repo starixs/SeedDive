@@ -20,11 +20,12 @@ import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
+SEED_REALTIME = "seed-realtime:1.3.0.0"
 
 
 def is_ark_live_spec(spec: str) -> bool:
@@ -49,6 +50,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
     "ark": ["ARK_API_KEY"],
+    "seed-realtime": ["SEED_REALTIME_API_KEY"],
     "bailian": ["DASHSCOPE_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
@@ -170,7 +172,7 @@ def _is_loopback(host: str | None) -> bool:
     return ip.is_loopback
 
 
-def ws_proxy(url: str) -> bool | None:
+def ws_proxy(url: str) -> Literal[True] | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
     httpx clients and dexter do); True (the system proxy) otherwise."""

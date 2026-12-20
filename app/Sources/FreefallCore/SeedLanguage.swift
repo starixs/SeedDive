@@ -47,10 +47,8 @@ extension LocalSpeechModel {
     public var displayNote: String {
         guard SeedLanguage.chinese else { return note }
         switch id {
-        case "parakeet:v3": return "适合 25 种欧洲语言。"
-        case "canary:180m-flash": return "英语、法语、德语和西班牙语。"
-        case "whisper:small": return "包体较小，支持中文等 99 种语言。"
-        case "whisper:turbo": return "支持中文等 99 种语言，最多使用 4 GB 内存。"
+        case "sensevoice:small": return "默认内置，CPU 极速转写，支持中、英、日、韩、粤语。"
+        case "qwen3-asr:1.7b": return "Apple 芯片高精度模型（MLX），支持中英混说等 30 种语言。"
         default: return note
         }
     }

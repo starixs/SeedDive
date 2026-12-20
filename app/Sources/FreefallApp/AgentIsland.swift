@@ -362,9 +362,15 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
             }
             if state.live && phase != .listening {
-                Image(systemName: "mic.fill").font(T.caption)
-                    .foregroundStyle(isCompactPill ? P.signal : P.success)
-                    .accessibilityLabel(tr("麦克风开", "Microphone on"))
+                if (phase == .processing || phase == .working) && state.liveReady &&
+                    state.micBars != nil && state.menuBarMicWarning == nil && !state.waitingForDecision {
+                    Label(tr("仍在听", "Listening"), systemImage: "mic.fill")
+                        .font(T.caption).foregroundStyle(P.signal).fixedSize()
+                } else {
+                    Image(systemName: "mic.fill").font(T.caption)
+                        .foregroundStyle(isCompactPill ? P.signal : P.success)
+                        .accessibilityLabel(tr("麦克风开", "Microphone on"))
+                }
             }
             if state.canStop || phase == .processing || phase == .working {
                 StopControl { session.send(.stop) }

@@ -156,12 +156,16 @@ def selection(session):
 
 async def transcribe(model, pcm):
     """An opt-in one-shot pipe, separate from screen/task sessions."""
+    from ..audio.local_speech import LocalTranscription, is_local
     from ..audio.stt import ArkTranscription
     from ..config import Config
 
     if not 0 < len(pcm) <= 24000 * 2 * 30 or len(pcm) % 2:
         raise ValueError("invalid PCM length")
-    engine = ArkTranscription(model, Config(), "zh")
+    if is_local(model):
+        engine = LocalTranscription(model)
+    else:
+        engine = ArkTranscription(model, Config(), "zh")
     async with asyncio.timeout(35):
         return await engine.transcribe(pcm, 24000)
 

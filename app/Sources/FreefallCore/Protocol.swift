@@ -142,6 +142,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
 
@@ -175,20 +176,16 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
     public let note: String
 
     public static let all: [LocalSpeechModel] = [
-        .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
-              note: "Recommended. Accurate and quick, 25 European languages."),
-        .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
-              note: "Fastest, but misses more words. English, French, German or Spanish. Uses your Mac's language by default."),
-        .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
-              note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
-        .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
-              note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
+        .init(id: "sensevoice:small", name: "SenseVoice Small", size: "228 MB",
+              note: "Built-in default. Very fast on CPU; supports Chinese, English, Japanese, Korean, and Cantonese."),
+        .init(id: "qwen3-asr:1.7b", name: "Qwen3-ASR 1.7B", size: "2.5 GB",
+              note: "High accuracy on Apple Silicon (MLX), 30 languages including Chinese-English code-switching."),
     ]
 
     /// The saved choice, or nil (cloud) when it names no model here.
     public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
 
-    /// `speech-model status` lines: "<spec> ready" or "<spec> missing".
+    /// `speech-model status` lines: "<spec> bundled|ready|missing|unsupported".
     public static func status(line: String) -> (id: String, state: SpeechModelState)? {
         let parts = line.split(separator: " ").map(String.init)
         guard parts.count == 2, named(parts[0]) != nil, let s = SpeechModelState(line: parts[1]) else { return nil }
@@ -198,15 +195,20 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
 
 /// One line of `stardive speech-model install` output.
 public enum SpeechModelState: Equatable, Sendable {
-    case checking, unavailable, missing, ready
+    case checking, unavailable, unsupported, missing, bundled, ready
     case downloading(Double)
     case failed(String)
+
+    /// Ready to transcribe on this Mac (either shipped in the app bundle or downloaded).
+    public var isReady: Bool { self == .ready || self == .bundled }
 
     public init?(line: String) {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         switch parts.first {
         case "unavailable": self = .unavailable
+        case "unsupported": self = .unsupported
         case "missing": self = .missing
+        case "bundled": self = .bundled
         case "ready": self = .ready
         case "progress":
             guard parts.count == 2, let p = Double(parts[1]) else { return nil }
@@ -258,6 +260,8 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var who: String  // user | agent
     public var active: Bool
     public var interrupted: Bool?
+    public var cancel_actions: Bool?
+    public var manual_input: Bool?
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {

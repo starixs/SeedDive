@@ -144,7 +144,7 @@ def test_voice_requires_an_explicit_matching_seed_route(session, monkeypatch, ca
     if case == "other_model":
         spec = s.cfg.provider = s.cfg.live_provider = "ark:doubao-pro-32k"
     if case.startswith("local"):
-        s.cfg.stt = "whisper-local" if case == "local" else "parakeet:v3"
+        s.cfg.stt = "whisper-local" if case == "local" else "sensevoice:small"
     reason = "matching Doubao Seed model"
     if case == "missing":
         reason = "ARK_API_KEY"
@@ -155,7 +155,7 @@ def test_voice_requires_an_explicit_matching_seed_route(session, monkeypatch, ca
     assert not s.live and events(s, "live.state")[-1]["on"] is False
 
 
-@pytest.mark.parametrize("stt", ["whisper-local", "parakeet:v3"])
+@pytest.mark.parametrize("stt", ["whisper-local", "sensevoice:small"])
 def test_local_speech_explains_clips_once_on_a_doubao_live_request(session, stt):
     session.cfg.stt = stt
     # No provider override. The brain must describe the selected Live route.

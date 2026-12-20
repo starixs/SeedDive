@@ -88,3 +88,14 @@ def test_transcription_uses_ark_24khz(monkeypatch):
 
     monkeypatch.setattr(ArkTranscription, "transcribe", check)
     assert asyncio.run(ui.transcribe("doubao-seed-2-2-turbo-261215", bytes(48000))) == "ok"
+
+
+def test_transcription_supports_local_sensevoice_offline(monkeypatch):
+    from freefall.audio.local_speech import LocalTranscription
+
+    async def check(self, pcm, rate):
+        assert self.name == "sensevoice:small" and len(pcm) == 48000 and rate == 24000
+        return "本地识别成功"
+
+    monkeypatch.setattr(LocalTranscription, "transcribe", check)
+    assert asyncio.run(ui.transcribe("sensevoice:small", bytes(48000))) == "本地识别成功"

@@ -79,8 +79,9 @@ class RunResult:
     frames_to_model: int = 0
     active_s: float = 0.0
     frames_per_min: float = 0.0
-    cost_usd: float = 0.0
-    cost_per_min: float = 0.0
+    cost_usd: float | None = 0.0
+    cost_per_min: float | None = 0.0
+    seed_realtime: dict | None = None
     model_calls: int = 0
     decisions: int = 0
     grounder_calls: int = 0
@@ -398,7 +399,8 @@ class Bench:
                 g = agent.resolver.grounder
                 r.grounder_calls = g.calls if g else 0
                 r.cost_usd = summ["cost_usd"]
-                if g and g.calls:
+                r.seed_realtime = summ.get("seed_realtime")
+                if g and g.calls and r.cost_usd is not None:
                     from .live.base import PRICES
 
                     gm = PRICES.get(g.spec.split(":", 1)[-1], PRICES["gemini-3.5-flash-lite"])
@@ -433,9 +435,12 @@ class Bench:
                     r.notes.append(f"error {s.last_error}")
             r.decisions = counter["calls"]
             paid_decider = self.cfg.decider.split(":", 1)[0] in {"openai", "openai-decisions", "decisions"}
-            r.cost_usd = round(r.cost_usd + (decision_cost(counter) if paid_decider else 0.0), 5)
             r.frames_per_min = round(r.frames_to_model / mins, 1)
-            r.cost_per_min = round(r.cost_usd / mins, 4)
+            if r.cost_usd is None:
+                r.cost_per_min = None
+            else:
+                r.cost_usd = round(r.cost_usd + (decision_cost(counter) if paid_decider else 0.0), 5)
+                r.cost_per_min = round(r.cost_usd / mins, 4)
             if r.first_action is not None:
                 r.end_to_first_ms = round((r.first_action - r.speech_end) * 1000)
                 r.start_to_first_ms = round((r.first_action - r.speech_start) * 1000)
@@ -582,11 +587,12 @@ def _progress(r: RunResult, i: int) -> str:
     """One line per run. The mode and client come first in a column of their
     own, padded by the columns a terminal draws rather than by characters, so
     the numbers stay in line whatever the name is."""
+    cost = f"${r.cost_usd:.4f}" if r.cost_usd is not None else "unpriced"
     return (
         f"{pad(_col(r), 18)} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
         f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
         f"frame->decided {_fmt(r.frame_to_decided_ms)} ms, decided->posted {_fmt(r.decided_to_posted_ms)} ms, "
-        f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
+        f"frames/min {r.frames_per_min}, {cost}, guard held {r.guard_held} "
         f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}"
     )
 
