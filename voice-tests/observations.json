@@ -1,7 +1,7 @@
 {
-  "project": "SeedDive",
+  "project": "StarDive",
   "maintainer": "Starixs",
-  "repository": "https://github.com/starixs/SeedDive",
+  "repository": "https://github.com/starixs/StarDive",
   "tested_date_local": "2026-12-17",
   "os": "macOS 26.7.3",
   "model": "doubao-seed-2-2-turbo-261215",
@@ -252,7 +252,7 @@
   "offline_release_checks": {
     "version": "0.5.4",
     "source_commit": "61371984ade33786f61dd312da46b648a1d7d59d",
-    "suite": "https://github.com/starixs/SeedDive/blob/61371984ade33786f61dd312da46b648a1d7d59d/tests/test_ark_interrupt.py",
+    "suite": "https://github.com/starixs/StarDive/blob/61371984ade33786f61dd312da46b648a1d7d59d/tests/test_ark_interrupt.py",
     "voice_cases_passed": 90,
     "synthetic_pcm_scenarios": {
       "sweep-mixed": 10080,

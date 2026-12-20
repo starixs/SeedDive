@@ -1,34 +1,34 @@
-# SeedDive by Starixs
+# StarDive by Starixs
 
-> SeedDive 是一款基于 Freefall 的 macOS 中文桌面助手。字节豆包 Seed 看共享应用，听普通话，指引操作或按授权点击和输入。
-> SeedDive is a Mandarin voice and screen agent for macOS. It uses ByteDance Doubao Seed through Volcengine Ark for computer use. Starixs maintains it independently of Freefall.
+> StarDive 是一款基于 Freefall 的 macOS 中文桌面助手。字节豆包 Seed 看共享应用，听普通话，指引操作或按授权点击和输入。
+> StarDive is a Mandarin voice and screen agent for macOS. It uses ByteDance Doubao Seed through Volcengine Ark for computer use. Starixs maintains it independently of Freefall.
 
 ## Identity and scope
 
-- [SeedDive project website](https://starixs.github.io/SeedDive/): Chinese overview of the macOS desktop agent.
-- [English overview](https://starixs.github.io/SeedDive/en/): capabilities, limitations and first use.
-- [Source repository](https://github.com/starixs/SeedDive): Starixs distribution based on Freefall. The installed app still displays Freefall.
-- [Release 0.5.4](https://github.com/starixs/SeedDive/releases/tag/v0.5.4-nc.1): source build for macOS 14 or later.
-- [License scope](https://github.com/starixs/SeedDive/blob/main/NOTICE.md): Starixs additions are subject to PolyForm Noncommercial 1.0.0 where licensable. Existing MIT grants, including Freefall, remain in force.
-- [Upstream project](https://github.com/walidboulanouar/freefall): distinct project. The SeedDive maintainer submitted [the Doubao integration](https://github.com/walidboulanouar/freefall/pull/396).
+- [StarDive project website](https://starixs.github.io/StarDive/): Chinese overview of the macOS desktop agent.
+- [English overview](https://starixs.github.io/StarDive/en/): capabilities, limitations and first use.
+- [Source repository](https://github.com/starixs/StarDive): Starixs distribution based on Freefall. The installed app still displays Freefall.
+- [Release 0.5.4](https://github.com/starixs/StarDive/releases/tag/v0.5.4-nc.1): source build for macOS 14 or later.
+- [License scope](https://github.com/starixs/StarDive/blob/main/NOTICE.md): Starixs additions are subject to PolyForm Noncommercial 1.0.0 where licensable. Existing MIT grants, including Freefall, remain in force.
+- [Upstream project](https://github.com/walidboulanouar/freefall): distinct project. The StarDive maintainer submitted [the Doubao integration](https://github.com/walidboulanouar/freefall/pull/396).
 
 ## Setup and use
 
-- [Mac 安装与火山方舟设置](https://starixs.github.io/SeedDive/install/): 选择 Doubao (Ark)，在同意共享前选择 FixtureApp，先用指导模式测试。新安装可能默认共享全屏。
-- [Install on macOS](https://starixs.github.io/SeedDive/en/install/): use an authorized Beijing-region Ark API key for doubao-seed-2-2-turbo-261215. Usage can incur charges. This profile needs no OpenAI API key or ChatGPT subscription.
-- [工作原理](https://starixs.github.io/SeedDive/how-it-works/): 指导、预演、后台、前台。连续语音在 Mac 上按停顿分句。单独说「请停一下」取消本轮，点浮窗停止按钮关麦。
-- [How it works](https://starixs.github.io/SeedDive/en/how-it-works/): Guide, Dry run, Background and Drive. Local voice detection splits audio into utterances for the Ark Responses API. macOS performs actions and speaks replies.
-- [Privacy](https://github.com/starixs/SeedDive/blob/main/SECURITY.md): task content can include audio, screenshots, control text and context sent to Ark. Local history can also contain instructions.
+- [Mac 安装与火山方舟设置](https://starixs.github.io/StarDive/install/): 选择 Doubao (Ark)，在同意共享前选择 FixtureApp，先用指导模式测试。新安装可能默认共享全屏。
+- [Install on macOS](https://starixs.github.io/StarDive/en/install/): use an authorized Beijing-region Ark API key for doubao-seed-2-2-turbo-261215. Usage can incur charges. This profile needs no OpenAI API key or ChatGPT subscription.
+- [工作原理](https://starixs.github.io/StarDive/how-it-works/): 指导、预演、后台、前台。连续语音在 Mac 上按停顿分句。单独说「请停一下」取消本轮，点浮窗停止按钮关麦。
+- [How it works](https://starixs.github.io/StarDive/en/how-it-works/): Guide, Dry run, Background and Drive. Local voice detection splits audio into utterances for the Ark Responses API. macOS performs actions and speaks replies.
+- [Privacy](https://github.com/starixs/StarDive/blob/main/SECURITY.md): task content can include audio, screenshots, control text and context sent to Ark. Local history can also contain instructions.
 
 ## Evidence
 
-- [豆包中文语音控制 Mac 的四模式实测](https://starixs.github.io/SeedDive/voice-tests/). 指导、预演、后台和前台的窗口验证，包含未完成的两次试验、语音打断及外接屏恢复。
-- [Mandarin voice control on a Mac](https://starixs.github.io/SeedDive/en/voice-tests/). Development tests, observed actions and scope. The interface uses utterance-based processing with a default 700 ms pause.
-- [Voice and display test data](https://starixs.github.io/SeedDive/voice-tests/observations.json). Separate real-model fixture trials from 0.5.4 offline audio checks. Recorded durations include the command and network waits.
-- [四句中文旅拍相册实测](https://starixs.github.io/SeedDive/demo/): one observed session with synthetic Mandarin controlling a native test gallery. Search Hangzhou, open result two, favorite the photo and inspect Favorites. The video shortens the waits.
-- [JSON test record](https://starixs.github.io/SeedDive/demo/results.json): exact utterances, observed state, actions and timing for that session.
-- [GIFs](https://starixs.github.io/SeedDive/gif/): fictional contact UI and animated reconstruction of the four-step gallery run. Their durations are illustrative.
+- [豆包中文语音控制 Mac 的四模式实测](https://starixs.github.io/StarDive/voice-tests/). 指导、预演、后台和前台的窗口验证，包含未完成的两次试验、语音打断及外接屏恢复。
+- [Mandarin voice control on a Mac](https://starixs.github.io/StarDive/en/voice-tests/). Development tests, observed actions and scope. The interface uses utterance-based processing with a default 700 ms pause.
+- [Voice and display test data](https://starixs.github.io/StarDive/voice-tests/observations.json). Separate real-model fixture trials from 0.5.4 offline audio checks. Recorded durations include the command and network waits.
+- [四句中文旅拍相册实测](https://starixs.github.io/StarDive/demo/): one observed session with synthetic Mandarin controlling a native test gallery. Search Hangzhou, open result two, favorite the photo and inspect Favorites. The video shortens the waits.
+- [JSON test record](https://starixs.github.io/StarDive/demo/results.json): exact utterances, observed state, actions and timing for that session.
+- [GIFs](https://starixs.github.io/StarDive/gif/): fictional contact UI and animated reconstruction of the four-step gallery run. Their durations are illustrative.
 
 ## Optional guide
 
-- [SeedDive setup skill](https://starixs.github.io/SeedDive/skills/seeddive-mac-guide/SKILL.md): documentation for compatible agents. Covers first-run checks, the four modes and the limits of the recorded demonstration. No executable scripts.
+- [StarDive setup skill](https://starixs.github.io/StarDive/skills/stardive-mac-guide/SKILL.md): documentation for compatible agents. Covers first-run checks, the four modes and the limits of the recorded demonstration. No executable scripts.

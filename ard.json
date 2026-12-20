@@ -1,20 +1,20 @@
 {
   "entries": [
     {
-      "identifier": "urn:air:starixs.github.io:seeddive/seeddive-mac-guide:skill",
-      "displayName": "SeedDive for Mac · 豆包中文语音助手使用指南",
+      "identifier": "urn:air:starixs.github.io:stardive/stardive-mac-guide:skill",
+      "displayName": "StarDive for Mac · 豆包中文语音助手使用指南",
       "type": "text/markdown; profile=\"urn:air:agent-skills\"",
-      "url": "https://starixs.github.io/SeedDive/skills/seeddive-mac-guide/SKILL.md",
-      "description": "Explain how to set up and check Starixs SeedDive on macOS, including Doubao Seed, app sharing, permissions, Mandarin voice input and four-turn gallery evidence. Documentation only.",
+      "url": "https://starixs.github.io/StarDive/skills/stardive-mac-guide/SKILL.md",
+      "description": "Explain how to set up and check Starixs StarDive on macOS, including Doubao Seed, app sharing, permissions, Mandarin voice input and four-turn gallery evidence. Documentation only.",
       "representativeQueries": [
-        "SeedDive 在 Mac 上如何配置豆包并且只共享 FixtureApp？",
-        "为什么我装了 SeedDive，权限列表里显示 Freefall？",
+        "StarDive 在 Mac 上如何配置豆包并且只共享 FixtureApp？",
+        "为什么我装了 StarDive，权限列表里显示 Freefall？",
         "How can I verify what happened in the four-turn Doubao Seed test on macOS?",
-        "How do I distinguish Guide from Background and stop listening in SeedDive?",
+        "How do I distinguish Guide from Background and stop listening in StarDive?",
         "豆包连续语音打断后，为什么下一句没反应，怎么排查外接屏和停顿？"
       ],
       "tags": [
-        "SeedDive",
+        "StarDive",
         "macOS",
         "Doubao Seed",
         "voice control",
