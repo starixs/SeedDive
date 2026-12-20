@@ -78,6 +78,24 @@ public final class BuddyModel: ObservableObject {
         public var start: Double
         public var pausedFor: Double = 0
         public var hoverStart: Double?
+        /// Keep the spoken deadline in step with both visible timers, including a hover pause.
+        public static func spokenCountdown(remaining: Double, paused: Bool) -> String {
+            guard remaining > 0 else { return tr("SeedDive 确认已超时。", "SeedDive confirmation timed out.") }
+            let seconds = Int(remaining.rounded(.up))
+            let time = seconds == 1 ? "1 second" : "\(seconds) seconds"
+            return paused
+                ? tr("倒计时已暂停，恢复后 \(seconds) 秒将自动拒绝。", "Timer paused with \(time) until automatic decline.")
+                : tr("\(seconds) 秒后自动拒绝。", "Automatically declines in \(time).")
+        }
+
+        static func spokenPrompt(_ summary: String, remaining: Double, paused: Bool = false) -> String {
+            let note = spokenCountdown(remaining: remaining, paused: paused)
+            guard remaining > 0 else { return note }
+            let action = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stop = action.last.map { ".?!。？！".contains($0) } == true ? "" : tr("。", ".")
+            return tr("SeedDive 请求确认。\(action)\(stop) \(note)", "SeedDive asks permission. \(action)\(stop) \(note)")
+        }
+
         public func remaining(at time: Double) -> Double {
             let paused = pausedFor + (hoverStart.map { time - $0 } ?? 0)
             return max(0, total - (time - start - paused))
@@ -241,10 +259,10 @@ public final class BuddyModel: ObservableObject {
 
     public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false) {
         onNeedsDisplay?()
-        confirm = Confirm(id: id, summary: summary, voice: voice, total: max(1, countdown), start: clock())
+        let total = max(1, countdown)
+        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock())
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce(tr("SeedDive 请求确认。\(summary)。\(Int(countdown)) 秒后自动拒绝。",
-                                    "SeedDive asks permission. \(summary). Declines in \(Int(countdown)) seconds."), high: true)
+        Announcer.shared.announce(Confirm.spokenPrompt(summary, remaining: total), high: true)
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the

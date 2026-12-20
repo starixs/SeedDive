@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import FreefallClient
@@ -27,6 +28,48 @@ import FreefallCore
         m.onLog = { b.log.append($0) }
         m.requestConfirm(id: "c1", summary: "Press Send", countdown: 10)
         return (m, b)
+    }
+
+    @Test func spokenCountdownRoundsUpAndKeepsTheAction() {
+        let prompt = BuddyModel.Confirm.spokenPrompt
+        #expect(prompt("保存 MIDI？\n", 0.4, false) == tr("SeedDive 请求确认。保存 MIDI？ 1 秒后自动拒绝。",
+                                                        "SeedDive asks permission. 保存 MIDI？ Automatically declines in 1 second."))
+        #expect(prompt("Send", 1.2, false) == tr("SeedDive 请求确认。Send。 2 秒后自动拒绝。",
+                                               "SeedDive asks permission. Send. Automatically declines in 2 seconds."))
+        #expect(prompt("Send", -0.5, true) == tr("SeedDive 确认已超时。", "SeedDive confirmation timed out."))
+    }
+
+    @MainActor @Test func decisionBarDescribesTheRealDeadline() {
+        // No panel, system announcement or action. Inspect just this synthetic view.
+        func bar(_ remaining: Double, paused: Bool) -> some View {
+            DecisionBar(summary: "Save MIDI?  ", remaining: remaining, total: 4, hovering: paused,
+                        onApprove: { _ in Issue.record("Unexpected approval") },
+                        onCancel: { Issue.record("Unexpected decline") })
+                .environment(\.accessibilityEnabled, true)
+                .frame(width: 620, height: 120)
+        }
+        let host = NSHostingView(rootView: bar(2.1, paused: false))
+        host.frame = CGRect(x: 0, y: 0, width: 620, height: 120)
+        func labels() -> [String] {
+            host.layoutSubtreeIfNeeded()
+            var out: [String] = []
+            func visit(_ node: AnyObject) {
+                if let label = node.accessibilityLabel?(), !label.isEmpty { out.append(label) }
+                for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
+            }
+            visit(host)
+            return out
+        }
+        #expect(labels().contains(tr("SeedDive 请求确认。Save MIDI? 3 秒后自动拒绝。",
+                                     "SeedDive asks permission. Save MIDI? Automatically declines in 3 seconds.")))
+        host.rootView = bar(0.1, paused: true)
+        let paused = labels()
+        #expect(paused.contains(tr("SeedDive 请求确认。Save MIDI? 倒计时已暂停，恢复后 1 秒将自动拒绝。",
+                                   "SeedDive asks permission. Save MIDI? Timer paused with 1 second until automatic decline.")))
+        #expect(paused.contains(tr("拒绝", "Decline")))
+        #expect(paused.contains(tr("允许本次", "Allow once")))
+        host.rootView = bar(0, paused: false)
+        #expect(labels().contains(tr("SeedDive 确认已超时。", "SeedDive confirmation timed out.")))
     }
 
     @Test func nowIgnoresTheFirstHalfSecond() {
