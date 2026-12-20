@@ -435,10 +435,16 @@ impl WinCapture {
     }
 
     fn window_image(&mut self, hwnd: isize, live: &[isize]) -> Result<&Bgra, String> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem = unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }
-                .map_err(|e| winlist::window_item_error(live, hwnd, e))?;
+            let item: GraphicsCaptureItem =
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|e| {
+                    // SAFETY: read-only snapshot after the failure. The foreground can change or be null.
+                    let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+                    winlist::window_item_error(live, hwnd, foreground, e)
+                })?;
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;

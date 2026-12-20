@@ -112,6 +112,9 @@ after the display layout settles.
 A `window item` error means Windows could not create a capture item for
 one of the target's windows. The number counts the windows selected for
 that frame from back to front. Overlapping regions count once per window.
+`foreground just after failure` reports whether that exact window was in
+front when checked immediately afterward (`yes`, `no` or `unknown`).
+Focus can change between the failure and the check.
 With `--text`, an `initial capture` error means the request was never sent.
 A `capture refresh` error means it was sent. Check the app before retrying.
 With `--stay`, the client labels both stages separately and sends no task text of its own.
