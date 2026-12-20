@@ -957,7 +957,7 @@ func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLiv
     } else {
         island.send(.beginSpeech)
     }
-    let expected = tr("未检测到麦克风，可直接打字。", "No microphone found. Type your request instead.")
+    let expected = tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
     #expect(island.phase == .problem)
     #expect(!state.live && !state.listening)
     #expect(state.overlay.model.state == .error)
