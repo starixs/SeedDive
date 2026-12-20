@@ -5,6 +5,7 @@ import math
 import os
 import unicodedata
 import uuid
+from asyncio import CancelledError, current_task
 from contextlib import contextmanager, suppress
 from io import BytesIO
 
@@ -797,7 +798,13 @@ class SessionBrain(Brain):
             finally:
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
+                task = current_task()
+                before = task.cancelling() if task is not None else 0
                 await self._let_go_bounded("direct commands ended")
+            # Cleanup catches cancellation to finish releasing input. Only a
+            # new cancellation during cleanup should turn success into Stop.
+            if task is not None and task.cancelling() > before:
+                raise CancelledError
         return self.confirmed
 
     async def _release_after_stalled_move(self):
