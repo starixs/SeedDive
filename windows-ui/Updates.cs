@@ -16,8 +16,8 @@ public sealed partial class Desktop {
     bool checking;
 
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
-    const string RunName="SeedDiveIsland";
-    static string LoginCommand {get{return Quote(Path.Combine(Root,"SeedDiveDesktop.exe"));}}
+    const string RunName="StarDiveIsland";
+    static string LoginCommand {get{return Quote(Path.Combine(Root,"StarDiveDesktop.exe"));}}
     static bool StartsAtLogin(){
         try{
             using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
@@ -37,7 +37,7 @@ public sealed partial class Desktop {
                 MessageBox.Show(View,"无法更改登录启动设置。","启动与更新");
             }
         };
-        Label("UpdateVersion").Text="SeedDive  ·  Windows "+CurrentVersion;
+        Label("UpdateVersion").Text="StarDive  ·  Windows "+CurrentVersion;
         Button("ManualUpdate").Click+=delegate{CheckUpdates(true);};
         Button("CheckUpdate").Click+=delegate{CheckUpdates(true);};
         Button("WizardUpdate").Click+=delegate{CheckUpdates(true);};
@@ -87,7 +87,7 @@ public sealed partial class Desktop {
                 if(actual!=sha256)throw new InvalidDataException();
             }
             const string script=@"$ErrorActionPreference='Stop'
-$s=Get-AuthenticodeSignature -LiteralPath $env:SEEDDIVE_INSTALLER
+$s=Get-AuthenticodeSignature -LiteralPath $env:STARDIVE_INSTALLER
 if($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or
    $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Beijing Starixs Technology Co., Ltd'){exit 1}
 exit 0";
@@ -95,7 +95,7 @@ exit 0";
                 "-NoLogo -NoProfile -NonInteractive -Command "+Quote(script)){
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Environment.SystemDirectory
             };
-            start.EnvironmentVariables["SEEDDIVE_INSTALLER"]=file;
+            start.EnvironmentVariables["STARDIVE_INSTALLER"]=file;
             using(var p=Process.Start(start)){
                 if(!p.WaitForExit(60000)){End(p);throw new TimeoutException();}
                 if(p.ExitCode!=0)throw new InvalidDataException();
@@ -106,7 +106,7 @@ exit 0";
     }
     void UpdateText(string text){
         Button("ManualUpdate").Content=text.StartsWith("有新版本")||text=="检查更新"?"检查更新…":text;
-        Label("UpdateVersion").Text="SeedDive  ·  Windows "+CurrentVersion+(text.StartsWith("有新版本")?"    "+text:"");
+        Label("UpdateVersion").Text="StarDive  ·  Windows "+CurrentVersion+(text.StartsWith("有新版本")?"    "+text:"");
         Button("CheckUpdate").Content=text;
         Button("WizardUpdate").Content=text;
     }
@@ -133,7 +133,7 @@ exit 0";
             if((string)result["status"]!="available"||new Version(version)<=new Version(CurrentVersion))throw new InvalidDataException();
             next="有新版本 "+version;
             if(!manual){
-                if(tray!=null)tray.ShowBalloonTip(6000,"SeedDive 有新版本 "+version,"打开设置，点击“有新版本”即可更新。",System.Windows.Forms.ToolTipIcon.Info);
+                if(tray!=null)tray.ShowBalloonTip(6000,"StarDive 有新版本 "+version,"打开设置，点击“有新版本”即可更新。",System.Windows.Forms.ToolTipIcon.Info);
                 return;
             }
             if(busy||listening||finishing){MessageBox.Show(View,"发现新版本 "+version+"。请先结束任务和语音，再检查更新。","检查更新");return;}
@@ -141,7 +141,7 @@ exit 0";
                 "检查更新",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
             UpdateText("正在下载并验证…");
             string dir=Path.Combine(Home,"Updates",Guid.NewGuid().ToString("N"));
-            string file=Path.Combine(dir,"SeedDive-windows-x64.exe");
+            string file=Path.Combine(dir,"StarDive-windows-x64.exe");
             var downloaded=await Task.Run(()=>QueryUpdate(version,dir));
             if((string)downloaded["status"]!="downloaded"||(string)downloaded["version"]!=version)throw new InvalidDataException();
             using(await Task.Run(()=>VerifyInstaller(file,(string)downloaded["sha256"],version))){

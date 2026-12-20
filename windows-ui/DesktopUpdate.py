@@ -7,7 +7,7 @@ import sys
 from freefall import update
 
 FEED = update.Feed.starixs_mirror(update.OFFICIAL_MIRROR_BASE + "/windows")
-NAME = "SeedDive-windows-x64.exe"
+NAME = "StarDive-windows-x64.exe"
 PUBLISHER = "Beijing Starixs Technology Co., Ltd"
 
 
