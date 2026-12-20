@@ -2053,9 +2053,9 @@ def test_cli_desktop_profile_and_key_checks_for_raixis(monkeypatch):
 
     # Local voice is preserved even in app mode.
     monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
-    local_cfg = Config(provider=RAIXIS_SEED, stt="parakeet:v3", named=frozenset({"stt"}))
+    local_cfg = Config(provider=RAIXIS_SEED, stt="sensevoice:small", named=frozenset({"stt"}))
     cli._desktop_profile(local_cfg, {"stt": None}, RAIXIS_SEED)
-    assert local_cfg.stt == "parakeet:v3"
+    assert local_cfg.stt == "sensevoice:small"
 
     # 2. _key_vendor returns None for raixis and structured:raixis.
     assert cli._key_vendor(RAIXIS_SEED) is None
@@ -2285,7 +2285,7 @@ def test_session_live_start_routes_raixis_to_ark_conversation_and_discloses_loca
 
         # 3. Local voice refusal names Raixis (never hardcodes Volcengine Ark).
         monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
-        for local_stt in ("whisper-local", "parakeet:v3"):
+        for local_stt in ("whisper-local", "sensevoice:small"):
             s_local, emitted_local = make_session(stt=local_stt)
             try:
                 with pytest.raises(LiveStartError, match="voice stays on this Mac"):
