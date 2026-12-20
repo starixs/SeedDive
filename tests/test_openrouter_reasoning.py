@@ -54,6 +54,78 @@ def provider(model="google/gemini-3.8-flash"):
     return OpenRouterProvider(model, "sk-or-test", "https://openrouter.ai/api/v1")
 
 
+@pytest.mark.parametrize("change", ["session", "model", "endpoint", "key"])
+def test_next_task_skips_a_known_reasoning_refusal_in_this_session(monkeypatch, change):
+    from freefall.config import Config
+    from freefall.providers.base import Frame
+    from freefall.server.session import Session
+
+    cfg = Config(provider="openrouter:example", decider="fake", app_notes=False)
+    monkeypatch.setattr(cfg, "api_key", lambda _: "test")
+    monkeypatch.setattr(cfg, "base_url", lambda _: "https://model.invalid/v1")
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((body["reasoning"], body["max_tokens"]))
+        if body["reasoning"].get("enabled") is False:
+            return httpx.Response(400, json=MANDATORY)
+        return sse('done "ok"')
+
+    async def task(session):
+        session.ring.push(Frame(b"fixture", 80, 60, session.clock.now()))
+        item = await session.start("Describe the picture")
+        await session.job
+        assert session.describe(session.tasks.get(item["task_id"]))["state"] == "done"
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+            monkeypatch.setattr("freefall.providers._http.client", lambda *_: client)
+            session = Session(cfg)
+            try:
+                await task(session)
+                cfg.max_tokens = 400
+                await task(session)
+                if change == "session":
+                    await session.close()
+                    session = Session(cfg)
+                elif change == "model":
+                    cfg.provider = "openrouter:other"
+                elif change == "endpoint":
+                    monkeypatch.setattr(cfg, "base_url", lambda _: "https://other.invalid/v1")
+                else:
+                    monkeypatch.setattr(cfg, "api_key", lambda _: "other")
+                await task(session)
+            finally:
+                await session.close()
+
+    asyncio.run(exercise())
+    off = {"enabled": False}
+    low = {"effort": "low", "exclude": True}
+    assert requests == [
+        (off, 600),
+        (low, 600 + REASONING_HEADROOM),
+        (low, 400 + REASONING_HEADROOM),
+        (off, 400),
+        (low, 400 + REASONING_HEADROOM),
+    ]
+
+
+def test_a_failed_retry_does_not_change_the_next_planner():
+    from freefall.providers.openrouter import ReasoningHint
+
+    hint = ReasoningHint()
+    first = provider()
+    first.use_session_hint(hint)
+    with pytest.raises(ProviderError):
+        run(first, [httpx.Response(400, json=MANDATORY), httpx.Response(400, json=MANDATORY)])
+
+    second = provider()
+    second.use_session_hint(hint)
+    _, (request,) = run(second, [sse("done ok")])
+    assert request["reasoning"] == {"enabled": False}
+
+
 def test_reasoning_off_by_default():
     text, (body,) = run(provider("google/gemini-3.1-flash-lite"), [sse("click 1 2")])
     assert text == "click 1 2"
