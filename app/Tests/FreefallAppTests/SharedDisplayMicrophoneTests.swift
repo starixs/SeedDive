@@ -58,7 +58,9 @@ import FreefallCore
     #expect(state.voiceKeptLocal && state.brainArguments.contains("--stt"))
     #expect(state.recipients(includeLive: true) == ["Volcengine Ark (Doubao)"])
     #expect(BrainLaunch.provider(named: "Doubao (Ark)").vendor == "ark")
-    #expect(InputMode.allCases.map(\.arkTitle) == ["预演", "后台", "前台", "指导"])
+    #expect(InputMode.allCases.map(\.arkTitle) == [
+        tr("预演", "Dry run"), tr("后台", "Background"), tr("前台", "Drive"), tr("指导", "Guide")
+    ])
     for mode in InputMode.allCases {
         #expect(!mode.arkHint.isEmpty)
         #expect(BrainLaunch.effectiveMode(requested: mode, provider: Doubao.name, driveConsent: true) == mode)
