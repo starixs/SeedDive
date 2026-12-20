@@ -803,12 +803,17 @@ class LiveAgent:
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
             return {"ok": False, "error": "no lines"}
+        # Iterating a JSON object would treat its keys as commands.
+        if not isinstance(lines, (list, tuple)):
+            return {"ok": False, "done": [], "error": "act expects a list of strings or multiline text. No lines ran."}
         # Refuse an oversized batch before taking the turn or sending a line.
         # Running only its first lines and reporting success would make the
         # model retry the whole batch and repeat the part that already ran.
         if len(lines) > ACT_LINE_LIMIT:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
+        if not all(isinstance(line, str) for line in batch):
+            return {"ok": False, "done": [], "error": "Each act line must be a string. No lines ran."}
         done: list[str] = []
         denials = self.denials
         async with self.act_lock:

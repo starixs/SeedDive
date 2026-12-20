@@ -70,6 +70,17 @@ def test_a_batch_at_the_limit_runs_every_line(multiline):
     assert turns == ["taken"]
 
 
+@pytest.mark.parametrize("lines", [["press tab", None], ["press tab", 5], {"press tab": None}, 5])
+def test_invalid_act_batch_is_refused_before_any_line_is_sent(lines):
+    agent, act, turns, resolve = recording_agent()
+    result = asyncio.run(agent.tool_act(lines))
+    assert result["ok"] is False and result["done"] == []
+    assert "No lines ran" in result["error"]
+    assert turns == []
+    resolve.assert_not_awaited()
+    act.assert_not_awaited()
+
+
 def test_redelivered_oversized_call_never_runs_a_prefix():
     async def run():
         agent, act, turns, _resolve = recording_agent()
