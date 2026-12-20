@@ -2,11 +2,15 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable app-adhoc forget-signing brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
+.PHONY: app app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain doctor demo dmg dmg-signed dmg-check test test-python test-swift clean help
+
+STARIXS_TEAM_ID := 2AR7MGAGB6
+STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
 
 help:
 	@echo "make app         Python brain + SeedDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
+	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
 	@echo "make app-debug   same, with a faster debug build of the app"
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
 	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
@@ -15,6 +19,7 @@ help:
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/SeedDive.dmg with the brain inside (scripts/build_dmg.sh)"
+	@echo "make dmg-signed  Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
 	@echo "make bench-click   check first clicks on paired synthetic screens, offline (scripts/bench_click.py)"
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
@@ -39,6 +44,9 @@ app-stable: app
 
 app-adhoc:
 	FREEFALL_SIGNING=adhoc scripts/install.sh
+
+app-signed:
+	FREEFALL_SIGN_ID="$(STARIXS_SIGN_ID)" scripts/install.sh
 
 # Removes only what app/scripts/local-identity.sh made. macOS then asks for
 # the permissions again after the next build.
@@ -67,6 +75,9 @@ demo: $(PY)
 
 dmg:
 	scripts/build_dmg.sh
+
+dmg-signed:
+	scripts/build_signed_dmg.sh
 
 dmg-check:
 	scripts/check_dmg.sh

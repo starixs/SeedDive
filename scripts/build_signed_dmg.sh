@@ -1,0 +1,63 @@
+#!/bin/sh
+# Build, Developer ID sign, notarize, staple and verify dist/SeedDive.dmg using
+# Starixs's Apple Developer ID Application certificate (Team 2AR7MGAGB6).
+#
+#   scripts/build_signed_dmg.sh                sign + notarize + Gatekeeper verify
+#   scripts/build_signed_dmg.sh --no-notarize  Developer ID sign only (local smoke)
+#
+# Defaults match raixis-desktop's macOS packaging convention (no secrets in repo):
+#   FREEFALL_SIGN_ID          Developer ID Application: beijing starixs technology co ltd (2AR7MGAGB6)
+#   FREEFALL_EXPECTED_TEAM_ID 2AR7MGAGB6
+#   FREEFALL_NOTARY_PROFILE   raixis-notary (unless FREEFALL_NOTARY_* or APPLE_API_* is set)
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+NO_NOTARIZE=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-notarize) NO_NOTARIZE=1 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+pick_python() {
+  for p in "$ROOT/.venv/bin/python" "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" \
+           "$(command -v python3.11 || true)" "$(command -v python3 || true)"; do
+    [ -n "$p" ] && [ -x "$p" ] || continue
+    if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      echo "$p"; return 0
+    fi
+  done
+  return 1
+}
+
+HOST_PY="$(pick_python)" || { echo "error: Python 3.11+ is required" >&2; exit 1; }
+
+DEFAULT_TEAM_ID="2AR7MGAGB6"
+DEFAULT_SIGN_ID="Developer ID Application: beijing starixs technology co ltd (${DEFAULT_TEAM_ID})"
+DEFAULT_PROFILE="raixis-notary"
+
+export FREEFALL_SIGN_ID="${FREEFALL_SIGN_ID:-${MACOS_SIGN_ID:-$DEFAULT_SIGN_ID}}"
+EXPECTED_TEAM="${FREEFALL_EXPECTED_TEAM_ID:-${APPLE_TEAM_ID:-$DEFAULT_TEAM_ID}}"
+
+if [ "$NO_NOTARIZE" = 1 ]; then
+  unset FREEFALL_NOTARY_PROFILE APPLE_KEYCHAIN_PROFILE FREEFALL_NOTARY_KEY FREEFALL_NOTARY_KEY_ID FREEFALL_NOTARY_ISSUER APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
+  echo "==> Preflight (Developer ID signature only, team $EXPECTED_TEAM)"
+  "$HOST_PY" "$ROOT/scripts/dmg_brain.py" preflight --expected-team "$EXPECTED_TEAM" --skip-notary
+else
+  if [ -z "${FREEFALL_NOTARY_PROFILE:-}" ] && [ -z "${APPLE_KEYCHAIN_PROFILE:-}" ] \
+     && [ -z "${FREEFALL_NOTARY_KEY:-}" ] && [ -z "${APPLE_API_KEY:-}" ]; then
+    export FREEFALL_NOTARY_PROFILE="$DEFAULT_PROFILE"
+  fi
+  echo "==> Preflight (Developer ID signature + Apple notarization, team $EXPECTED_TEAM)"
+  "$HOST_PY" "$ROOT/scripts/dmg_brain.py" preflight --expected-team "$EXPECTED_TEAM"
+fi
+
+"$ROOT/scripts/build_dmg.sh"
+
+if [ "$NO_NOTARIZE" = 1 ]; then
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --allow-unnotarized
+else
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM"
+fi

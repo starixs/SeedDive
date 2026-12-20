@@ -5,6 +5,7 @@
 # app started its bundled brain, picked the Demo model and finished a dry run.
 #
 #   scripts/check_dmg.sh [path/to/SeedDive.dmg]      default: dist/SeedDive.dmg
+#   scripts/check_dmg.sh --require-signed [--expected-team TEAMID] [--allow-unnotarized] [path/to/SeedDive.dmg]
 #
 # Uses only tools every Mac has (hdiutil, codesign, plutil, grep). Writes the
 # self-test output (result.json, brain.log, three onboarding PNGs) to
@@ -15,7 +16,23 @@ set -eu
 # Resolved (pwd -P), as dmg_brain.py resolves the paths it builds from, so a
 # checkout reached through a symlink is still found by the leak check below.
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-DMG="${1:-$ROOT/dist/SeedDive.dmg}"
+DMG=""
+REQUIRE_SIGNED=0
+ALLOW_UNNOTARIZED=0
+EXPECTED_TEAM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --require-signed) REQUIRE_SIGNED=1; shift ;;
+    --allow-unnotarized) ALLOW_UNNOTARIZED=1; shift ;;
+    --expected-team)
+      [ $# -ge 2 ] || { echo "FAIL: --expected-team requires a value" >&2; exit 2; }
+      EXPECTED_TEAM="$2"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -*) echo "FAIL: unknown option: $1" >&2; exit 2 ;;
+    *) DMG="$1"; shift ;;
+  esac
+done
+DMG="${DMG:-$ROOT/dist/SeedDive.dmg}"
 OUTPUT_ROOT="${FREEFALL_CHECK_OUT:-$ROOT/build/dmg/check}"
 MNT="$ROOT/build/dmg/mnt"
 CLEAN_PATH=/bin:/sbin
@@ -33,12 +50,30 @@ APP="$MNT/SeedDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
 codesign --verify --strict --deep "$APP" || fail "the app's signature does not verify"
-echo "   signature ok: $(codesign -dv "$APP" 2>&1 | grep -E '^(Authority|Signature)=' | head -1)"
-echo "   runtime flags: $(codesign -dv "$APP" 2>&1 | grep -o 'flags=[^ ]*' | head -1)"
+SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
+echo "   signature ok: $(printf '%s\n' "$SIGN_INFO" | grep -E '^(Authority|Signature)=' | head -1)"
+echo "   team id:      $(printf '%s\n' "$SIGN_INFO" | grep -E '^TeamIdentifier=' | head -1)"
+echo "   runtime flags: $(printf '%s\n' "$SIGN_INFO" | grep -o 'flags=[^ ]*' | head -1)"
+if [ "$REQUIRE_SIGNED" = 1 ]; then
+  printf '%s\n' "$SIGN_INFO" | grep -q '^Authority=Developer ID Application:' \
+    || fail "expected a Developer ID Application signature on $APP"
+  if [ -n "$EXPECTED_TEAM" ]; then
+    printf '%s\n' "$SIGN_INFO" | grep -q "^TeamIdentifier=${EXPECTED_TEAM}\$" \
+      || fail "expected TeamIdentifier=$EXPECTED_TEAM on $APP"
+  fi
+fi
 if spctl --assess --type execute "$APP" 2>/dev/null; then
   echo "   Gatekeeper: accepted"
 else
+  if [ "$REQUIRE_SIGNED" = 1 ] && [ "$ALLOW_UNNOTARIZED" = 0 ]; then
+    fail "Gatekeeper rejected $APP (is it Developer ID signed and notarized?)"
+  fi
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
+fi
+if [ "$REQUIRE_SIGNED" = 1 ] && [ "$ALLOW_UNNOTARIZED" = 0 ]; then
+  xcrun stapler validate "$APP" >/dev/null || fail "notarization ticket is not stapled to $APP"
+  xcrun stapler validate "$DMG" >/dev/null || fail "notarization ticket is not stapled to $DMG"
+  echo "   stapler:    app and DMG notarization tickets valid"
 fi
 
 echo "== no build paths inside the app (the build root anywhere, the home folder in our files)"

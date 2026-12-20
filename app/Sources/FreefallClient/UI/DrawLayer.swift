@@ -334,12 +334,8 @@ enum DrawRenderer {
     static func mark(at p: CGPoint, disc: Color, ink: Color, in c: inout GraphicsContext) {
         let d = DrawMetrics.mark
         let frame = CGRect(x: p.x - d/2, y: p.y - d/2, width: d, height: d)
-        c.fill(Path(roundedRect: frame, cornerRadius: 5), with: .color(Theme.Palette.brand))
-        let arc = SeedOrbit().path(in: frame.insetBy(dx: 1, dy: 1))
-        c.fill(arc, with: .color(ink))
-        let turn = CGAffineTransform(translationX: 2 * p.x, y: 2 * p.y).scaledBy(x: -1, y: -1)
-        c.fill(arc.applying(turn), with: .color(ink))
-        c.fill(Path(ellipseIn: frame.insetBy(dx: 6, dy: 6)), with: .color(ink))
+        c.fill(Path(roundedRect: frame, cornerRadius: 5), with: .color(Color(nsColor: NSColor(hex: 0x15161C))))
+        c.fill(SeedMark.emblemPath(in: frame.insetBy(dx: 2.2, dy: 2.2)), with: .color(ink))
         c.stroke(Path(roundedRect: frame, cornerRadius: 5), with: .color(disc), lineWidth: 1.2)
     }
 

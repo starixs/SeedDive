@@ -684,18 +684,38 @@ def sign(app: Path, identity: str | None, work: Path) -> None:
     )
 
 
-# ---------------------------------------------------------------- plan
+# ---------------------------------------------------------------- plan & preflight
+STARIXS_TEAM_ID = "2AR7MGAGB6"
+STARIXS_SIGN_ID = f"Developer ID Application: beijing starixs technology co ltd ({STARIXS_TEAM_ID})"
+DEFAULT_NOTARY_PROFILE = "raixis-notary"
+
+
+def _first_env(env: dict[str, str], *names: str) -> str:
+    for name in names:
+        val = env.get(name, "").strip()
+        if val:
+            return val
+    return ""
+
+
 def plan(env: dict[str, str]) -> dict:
     """What build_dmg.sh can do with this environment. Never prints values.
 
-    FREEFALL_SIGN_ID              "Developer ID Application: Name (TEAMID)" in the login keychain
-    FREEFALL_NOTARY_PROFILE       a notarytool keychain profile (xcrun notarytool store-credentials NAME)
+    FREEFALL_SIGN_ID (or MACOS_SIGN_ID)
+        "Developer ID Application: Name (TEAMID)" in the login keychain
+    FREEFALL_NOTARY_PROFILE (or APPLE_KEYCHAIN_PROFILE)
+        a notarytool keychain profile (xcrun notarytool store-credentials NAME)
     or FREEFALL_NOTARY_KEY, FREEFALL_NOTARY_KEY_ID, FREEFALL_NOTARY_ISSUER
-                             an App Store Connect API key file (.p8), its key id and issuer id
+        (or APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER)
+        an App Store Connect API key file (.p8), its key id and issuer id
     """
-    identity = env.get("FREEFALL_SIGN_ID", "").strip()
-    profile = env.get("FREEFALL_NOTARY_PROFILE", "").strip()
-    key = [env.get(k, "").strip() for k in ("FREEFALL_NOTARY_KEY", "FREEFALL_NOTARY_KEY_ID", "FREEFALL_NOTARY_ISSUER")]
+    identity = _first_env(env, "FREEFALL_SIGN_ID", "MACOS_SIGN_ID")
+    profile = _first_env(env, "FREEFALL_NOTARY_PROFILE", "APPLE_KEYCHAIN_PROFILE")
+    key = [
+        _first_env(env, "FREEFALL_NOTARY_KEY", "APPLE_API_KEY"),
+        _first_env(env, "FREEFALL_NOTARY_KEY_ID", "APPLE_API_KEY_ID"),
+        _first_env(env, "FREEFALL_NOTARY_ISSUER", "APPLE_API_ISSUER"),
+    ]
     notary: list[str] = []
     missing: list[str] = []
     if profile:
@@ -706,7 +726,10 @@ def plan(env: dict[str, str]) -> dict:
         names = ("FREEFALL_NOTARY_KEY", "FREEFALL_NOTARY_KEY_ID", "FREEFALL_NOTARY_ISSUER")
         missing = [n for n, v in zip(names, key) if not v]
     else:
-        missing = ["FREEFALL_NOTARY_PROFILE (or FREEFALL_NOTARY_KEY, FREEFALL_NOTARY_KEY_ID, FREEFALL_NOTARY_ISSUER)"]
+        missing = [
+            "FREEFALL_NOTARY_PROFILE (or APPLE_KEYCHAIN_PROFILE / FREEFALL_NOTARY_KEY, "
+            "FREEFALL_NOTARY_KEY_ID, FREEFALL_NOTARY_ISSUER)"
+        ]
     if not identity:
         return {
             "mode": "adhoc",
@@ -735,6 +758,85 @@ def plan(env: dict[str, str]) -> dict:
     return {"mode": "notarize", "identity": identity, "notary": notary, "why": "Developer ID, notarize and staple"}
 
 
+def preflight(
+    env: dict[str, str],
+    *,
+    expected_team: str = "",
+    require_notary: bool = True,
+    timeout_s: float = 30.0,
+) -> dict:
+    """Verify signing identity and notarization credentials before building.
+
+    Never prints credential values. Raises SystemExit with actionable diagnostics
+    if a required certificate or notary credential is missing or invalid.
+    """
+    pl = plan(env)
+    identity = pl["identity"]
+    if pl["mode"] == "error":
+        raise SystemExit(f"error: signing preflight failed: {pl['why']}")
+    if not identity:
+        raise SystemExit(
+            f"error: signing preflight failed: FREEFALL_SIGN_ID is not set (expected e.g. {STARIXS_SIGN_ID!r})"
+        )
+    if expected_team and f"({expected_team})" not in identity:
+        raise SystemExit(
+            f"error: signing preflight failed: identity {identity!r} does not match expected team ({expected_team})"
+        )
+    if require_notary and pl["mode"] != "notarize":
+        raise SystemExit(f"error: signing preflight failed: notarization required ({pl['why']})")
+
+    ident_out = subprocess.run(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if ident_out.returncode != 0:
+        raise SystemExit(f"error: security find-identity failed: {ident_out.stderr.strip()}")
+    if f'"{identity}"' not in ident_out.stdout:
+        raise SystemExit(
+            f"error: signing identity not found in keychain: {identity!r}\n"
+            "Import the Developer ID Application .p12 into the login keychain and check "
+            "`security find-identity -v -p codesigning`."
+        )
+
+    notary_ok = False
+    if require_notary:
+        notary_args = pl["notary"]
+        if len(notary_args) >= 2 and notary_args[0] == "--key":
+            key_path = Path(notary_args[1])
+            if not key_path.is_file():
+                raise SystemExit(f"error: notary API key file not found: {key_path}")
+            if "BEGIN PRIVATE KEY" not in key_path.read_text(encoding="utf-8", errors="ignore"):
+                raise SystemExit(f"error: notary API key file is not a valid .p8 PEM private key: {key_path}")
+        try:
+            notary_out = subprocess.run(
+                ["xcrun", "notarytool", "history", *notary_args],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"error: notarytool credential check timed out after {int(timeout_s)}s") from None
+        if notary_out.returncode != 0:
+            detail = (notary_out.stderr or notary_out.stdout).strip().splitlines()[:3]
+            raise SystemExit(
+                "error: notarytool preflight failed: "
+                + (" | ".join(detail) if detail else f"exit {notary_out.returncode}")
+                + f"\nConfigure with: xcrun notarytool store-credentials {DEFAULT_NOTARY_PROFILE} "
+                "--key /path/to/AuthKey_<KeyID>.p8 --key-id <KeyID> --issuer <IssuerID>"
+            )
+        notary_ok = True
+
+    return {
+        "ok": True,
+        "mode": pl["mode"],
+        "identity": identity,
+        "expected_team": expected_team or None,
+        "notary_checked": notary_ok,
+    }
+
+
 # ---------------------------------------------------------------- main
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -750,6 +852,10 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--work", type=Path, required=True)
     p = sub.add_parser("plan")
     p.add_argument("--field", choices=["mode", "identity", "notary", "why"])
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--expected-team", default="")
+    pf.add_argument("--skip-notary", action="store_true")
+    pf.add_argument("--timeout", type=float, default=30.0)
     sub.add_parser("lock")
     c = sub.add_parser("check-lock")
     c.add_argument("--target", choices=sorted(TARGETS), required=True)
@@ -785,6 +891,14 @@ def main(argv: list[str] | None = None) -> int:
                 + "\n  ".join(found[:20])
             )
         log("no build paths inside the app (build root in every file, home folder in ours; as given and resolved)")
+    elif a.cmd == "preflight":
+        res = preflight(
+            dict(os.environ),
+            expected_team=a.expected_team,
+            require_notary=not a.skip_notary,
+            timeout_s=a.timeout,
+        )
+        print(json.dumps(res))
     else:
         pl = plan(dict(os.environ))
         if a.field == "notary":
