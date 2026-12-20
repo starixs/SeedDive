@@ -76,6 +76,8 @@ struct SettingsView: View {
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
     @ViewState var memoryContents = MemoryStore.Contents()
+    @ViewState var memoryPreferenceDraft = ""
+    @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []

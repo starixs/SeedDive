@@ -202,6 +202,7 @@ final class IslandSession: ObservableObject {
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
+    var isTimeoutSuppressed: Bool { timeoutSuppressed }
     private var panelSize: CGSize = .zero
     private var adapter: IslandInputSource?
     private var generation = UUID()
@@ -509,9 +510,13 @@ final class IslandSession: ObservableObject {
         if inside { timer?.cancel() } else { armTimeout() }
     }
 
+    private var shouldSuppressTimeout: Bool {
+        state.canStop || (phase == .reply && state.turnProgress == .question)
+    }
+
     private func armTimeout() {
         timer?.cancel()
-        timeoutSuppressed = state.canStop
+        timeoutSuppressed = shouldSuppressTimeout
         guard !hovering, !dragging, let delay = phase.timeout, !timeoutSuppressed else { return }
         let timeout = DispatchWorkItem { [weak self] in self?.send(.dismiss) }
         timer = timeout
@@ -532,7 +537,7 @@ final class IslandSession: ObservableObject {
         let replaced = content != payload
         guard changed || replaced else {
             if next == .ready && panelSize != size { panelSize = size; didChange(next) }
-            if timeoutSuppressed != state.canStop { armTimeout() }
+            if timeoutSuppressed != shouldSuppressTimeout { armTimeout() }
             return
         }
         let oldSize = size

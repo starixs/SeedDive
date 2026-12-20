@@ -329,6 +329,10 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
                 if phase == .reply {
                     if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1) }
+                    if state.turnProgress == .question {
+                        Button(tr("回答", "Answer")) { session.send(.edit) }
+                            .buttonStyle(SeedActionLink())
+                    }
                     Button {
                         copiedReply = state.copyAnswer()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copiedReply = false }
@@ -442,8 +446,14 @@ struct AgentIsland: View {
                 }
                 Spacer(minLength: 0)
             } else {
-                if state.status == .off || retry {
+                if state.needsTarget {
+                    Button(tr("选择应用…", "Choose app…")) { state.showSettings(.privacy) }
+                        .buttonStyle(SeedPrimaryButton())
+                } else if state.status == .off || retry {
                     Button(tr("重新连接", "Reconnect")) { state.retryArkAccess() }
+                        .buttonStyle(SeedPrimaryButton())
+                } else if state.canRetryLastRequest {
+                    Button(tr("重试上次指令", "Retry request")) { state.retryLastFailedRequest() }
                         .buttonStyle(SeedPrimaryButton())
                 }
                 Button(tr("查看设置", "Settings")) {

@@ -191,6 +191,8 @@ final class AppState: ObservableObject {
             if mode != oldValue {
                 if singlePlatform { cancelCaptureInput() }
                 endDoubaoLive()
+                clearAwaitingTarget()
+                lastFailedRequest = nil
             }
             if mode != oldValue, let active = session {
                 retireCurrentSession()
@@ -271,8 +273,31 @@ final class AppState: ObservableObject {
     @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
-    @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
-    @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    @Published var captureMode: CaptureMode {
+        didSet {
+            defaults.set(captureMode.rawValue, forKey: "captureMode")
+            if oldValue != captureMode {
+                clearAwaitingTarget(restoreDraft: true)
+                lastFailedRequest = nil
+            }
+            captureChanged(oldValue != captureMode)
+        }
+    }
+    @Published var privateApp: String {
+        didSet {
+            defaults.set(privateApp, forKey: "privateApp")
+            let changed = oldValue != privateApp && captureMode == .app
+            let resumable = changed ? awaitingTargetRequest : nil
+            if changed {
+                clearAwaitingTarget()
+                lastFailedRequest = nil
+            }
+            captureChanged(changed)
+            if changed, !needsTarget, let request = resumable {
+                resumeAwaitingTarget(request)
+            }
+        }
+    }
     // Quartz display IDs can change across restarts.
     @Published var sharedDisplayID: UInt32? {
         didSet { captureChanged(oldValue != sharedDisplayID && captureMode == .screen) }
@@ -644,12 +669,68 @@ final class AppState: ObservableObject {
         draft.isEmpty && !editedWhilePending && (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
     }
 
+    /// A request paused while the user picks a target app in Private mode;
+    /// automatically resumed once `privateApp` is chosen (expires after 60 s).
+    @Published var awaitingTargetRequest: PendingText?
+    private var awaitingTargetTicket = UUID()
+    /// Most recent failed or unsent user request in the current scope, for one-click retry.
+    @Published var lastFailedRequest: String?
+    private var userInitiatedStop = false
+
+    var canRetryLastRequest: Bool {
+        guard let req = lastFailedRequest, !req.isEmpty else { return false }
+        return status == .connected && !needsTarget && !needsRaixisSignIn && !canStop
+    }
+
+    func retryLastFailedRequest() {
+        guard let req = lastFailedRequest, !req.isEmpty else { return }
+        lastFailedRequest = nil
+        ask(req)
+    }
+
+    func clearAwaitingTarget(restoreDraft: Bool = false) {
+        guard let pending = awaitingTargetRequest else { return }
+        awaitingTargetTicket = UUID()
+        awaitingTargetRequest = nil
+        if restoreDraft, canRestoreDraft, !pending.replay {
+            draft = pending.originalDraft ?? pending.text
+        }
+    }
+
+    func expireAwaitingTarget(_ ticket: UUID) {
+        guard awaitingTargetTicket == ticket, awaitingTargetRequest != nil else { return }
+        clearAwaitingTarget(restoreDraft: true)
+        showProblem(tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored."), pane: .privacy)
+    }
+
+    private func resumeAwaitingTarget(_ request: PendingText) {
+        if answerIsProblem && problemPane == .privacy {
+            answer = nil
+            answerIsProblem = false
+            problemPane = nil
+        }
+        barDetail = ""
+        if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
+            _ = session.sendText(request.text, replay: request.replay)
+            return
+        }
+        if usesSeedModel && !quietSessions && !firstLook {
+            let ticket = pendingTicket
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.expirePending(ticket) }
+        }
+        pendingText.append(request)
+        if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
+    }
+
     /// A pending request belongs to one sharing scope. An invisible or stalled
     /// window must never cause it to run much later when that window returns.
     func expirePending(_ ticket: UUID) {
         guard pendingTicket == ticket, !pendingText.isEmpty, usesSeedModel, !firstLook else { return }
-        if canRestoreDraft, let first = pendingText.first, !first.replay {
-            draft = first.originalDraft ?? first.text
+        if let first = pendingText.first, !first.replay {
+            lastFailedRequest = first.text
+            if canRestoreDraft {
+                draft = first.originalDraft ?? first.text
+            }
         }
         pendingText.removeAll()
         arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
@@ -1395,6 +1476,7 @@ final class AppState: ObservableObject {
             demo = .failed(why)
             forcedMode = nil  // the next session uses the mode the user picked
         } else if !unsent.isEmpty {
+            lastFailedRequest = unsent.last?.text
             if restore { draft = unsent.map { $0.originalDraft ?? $0.text }.joined(separator: "\n") }
             showProblem(tr("指令未发送。", "Request not sent. ") + why)
         }
@@ -1709,15 +1791,36 @@ final class AppState: ObservableObject {
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, references: GuidePoints? = nil) {
         cancelLiveStart()
+        userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        lastFailedRequest = nil
+        clearAwaitingTarget()
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
+        if needsTarget {
+            guard references == nil else { showProblem(Self.pointingExpired); return }
+            var request = PendingText(text: t, replay: replay)
+            if !replay {
+                if text == draft && text != t { request.originalDraft = text }
+                draft = ""
+                editedWhilePending = false
+            }
+            let ticket = UUID()
+            awaitingTargetTicket = ticket
+            awaitingTargetRequest = request
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.expireAwaitingTarget(ticket) }
+            showProblem(
+                tr("请先选择要共享的应用，选定后将自动继续当前指令。", "Choose an app to share first. Your request will continue automatically once selected."),
+                pane: .privacy
+            )
+            showSettings(.privacy)
+            return
+        }
         if usesSeedModel {
-            guard !needsTarget else { showSettings(.privacy); return }
             barDetail = ""
             releaseCommandFocus()
         }
@@ -1878,6 +1981,9 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        userInitiatedStop = true
+        clearAwaitingTarget()
+        lastFailedRequest = nil
         cancelCaptureInput()
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
@@ -2469,16 +2575,42 @@ final class AppState: ObservableObject {
         objectWillChange.send()
     }
 
+    @discardableResult
+    func addMemoryPreference(_ text: String) -> Bool {
+        guard memory.addPreference(text) else { return false }
+        sendMemory()
+        objectWillChange.send()
+        return true
+    }
+
+    func removeMemoryPreference(id: String) {
+        guard memory.removePreference(id: id) else { return }
+        sendMemory()
+        objectWillChange.send()
+    }
+
+    func removeMemoryTask(id: String) {
+        guard memory.removeTask(id: id) else { return }
+        sendMemory()
+        objectWillChange.send()
+    }
+
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
+            userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {
+            lastFailedRequest = nil
             progress(t.needs_input == true ? .question : .done)
         } else if t.state == "stopped" && wasCurrent {
+            if !userInitiatedStop && t.startedByUser && !t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lastFailedRequest = t.title
+            }
+            userInitiatedStop = false
             progress(.idle)
         } else if t.state == "queued" && current == nil {
             progress(.waiting)

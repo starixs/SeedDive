@@ -263,18 +263,59 @@ extension SettingsView {
                                 "Stored in ~/.stardive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
             if memoryContents.isEmpty { PreferenceHint(tr("还没有保存的记忆。", "Nothing remembered yet.")) }
             ForEach(memoryContents.preferences) { entry in
-                PreferenceRow(tr("偏好", "Preference")) { Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
+                PreferenceRow(tr("偏好", "Preference")) {
+                    Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryPreference(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条偏好", "Remove preference"))
+                    .help(tr("删除这条偏好", "Remove preference"))
+                }
             }
             ForEach(memoryContents.tasks) { entry in
                 PreferenceRow(tr("任务", "Task")) {
                     Text(entry.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryTask(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条任务记录", "Remove task memory"))
+                    .help(tr("删除这条任务记录", "Remove task memory"))
                 }
             }
+            HStack(spacing: 8) {
+                TextField(tr("添加一条偏好，例如：默认用中文回复", "Add a preference, e.g. Always reply concisely"), text: $memoryPreferenceDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { saveMemoryPreference() }
+                Button(tr("添加", "Add")) { saveMemoryPreference() }
+                    .disabled(memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let memoryDraftError { PreferenceHint(memoryDraftError, color: P.danger) }
             Button(tr("清空记忆", "Clear memory")) {
                 state.clearMemory()
                 memoryContents = state.memory.load()
+                memoryDraftError = nil
             }.disabled(memoryContents.isEmpty)
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
+    }
+
+    private func saveMemoryPreference() {
+        let trimmed = memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if state.addMemoryPreference(trimmed) {
+            memoryPreferenceDraft = ""
+            memoryDraftError = nil
+            memoryContents = state.memory.load()
+        } else {
+            memoryDraftError = tr("包含疑似密钥或密码，未保存。", "Looks like a secret or password; not saved.")
+        }
     }
 
     var appNotesSection: some View {

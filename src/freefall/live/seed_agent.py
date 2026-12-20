@@ -302,6 +302,9 @@ class SeedRealtimeAgent(LiveAgent):
             )
         if self._multi_display():
             instructions += "\nREAD ONLY 是其他共享屏的只读上下文，只能操作带 CLICK AREA 的主画面。"
+        live_context = getattr(self.s, "live_context", None)
+        if callable(live_context) and (extra := live_context()):
+            instructions += "\n\n" + extra
         await self.backend.connect(instructions, tools)
         if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
             raise ValueError("Desktop session changed while starting Seed-Realtime")

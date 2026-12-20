@@ -48,7 +48,43 @@ ROLE_WORDS: dict[str, set[str]] = {
     "checkbox": {"AXCheckBox"},
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    # Chinese role words for zero-latency local AX resolution
+    "输入框": TEXT_ROLES,
+    "文本框": TEXT_ROLES,
+    "输入栏": TEXT_ROLES,
+    "编辑框": TEXT_ROLES,
+    "下拉框": {"AXComboBox", "AXPopUpButton"},
+    "按钮": BUTTON_ROLES,
+    "按键": BUTTON_ROLES,
+    "链接": {"AXLink"},
+    "复选框": {"AXCheckBox"},
+    "勾选框": {"AXCheckBox"},
+    "单选框": {"AXRadioButton"},
+    "标签页": {"AXTab", "AXRadioButton"},
+    "标签": {"AXTab", "AXRadioButton"},
+    "菜单项": {"AXMenuItem"},
+    "菜单": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
 }
+# Chinese suffix-only role words that split off a preceding label ("搜索框" -> "搜索" + TEXT_ROLES).
+_ZH_ROLE_SUFFIXES: tuple[tuple[str, set[str]], ...] = (
+    ("输入框", TEXT_ROLES),
+    ("文本框", TEXT_ROLES),
+    ("输入栏", TEXT_ROLES),
+    ("编辑框", TEXT_ROLES),
+    ("下拉框", {"AXComboBox", "AXPopUpButton"}),
+    ("复选框", {"AXCheckBox"}),
+    ("勾选框", {"AXCheckBox"}),
+    ("单选框", {"AXRadioButton"}),
+    ("标签页", {"AXTab", "AXRadioButton"}),
+    ("菜单项", {"AXMenuItem"}),
+    ("按钮", BUTTON_ROLES),
+    ("按键", BUTTON_ROLES),
+    ("链接", {"AXLink"}),
+    ("标签", {"AXTab", "AXRadioButton"}),
+    ("菜单", {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"}),
+    ("框", TEXT_ROLES),
+    ("栏", TEXT_ROLES),
+)
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -67,7 +103,52 @@ ORDINALS = {
     "ninth": 9,
     "tenth": 10,
     "last": -1,
+    # Chinese ordinals
+    "第一": 1,
+    "首个": 1,
+    "头一个": 1,
+    "第二": 2,
+    "第三": 3,
+    "第四": 4,
+    "第五": 5,
+    "第六": 6,
+    "第七": 7,
+    "第八": 8,
+    "第九": 9,
+    "第十": 10,
+    "最后": -1,
 }
+_ZH_ORDINAL_RE = re.compile(
+    r"(第[一二三四五六七八九十]|第(?:10|[1-9])|首个|头一个|最后一个|最后)(?:个|条|项|行)?"
+)
+_ZH_ORDINAL_MAP = {
+    "第一": 1,
+    "第1": 1,
+    "首个": 1,
+    "头一个": 1,
+    "第二": 2,
+    "第2": 2,
+    "第三": 3,
+    "第3": 3,
+    "第四": 4,
+    "第4": 4,
+    "第五": 5,
+    "第5": 5,
+    "第六": 6,
+    "第6": 6,
+    "第七": 7,
+    "第7": 7,
+    "第八": 8,
+    "第8": 8,
+    "第九": 9,
+    "第9": 9,
+    "第十": 10,
+    "第10": 10,
+    "最后一个": -1,
+    "最后": -1,
+}
+_ZH_STOP_PREFIX = re.compile(r"^(?:请|帮我|麻烦)?(?:点击|点一下|按一下|按下|点|按|打开|选择|选中)?(?:这个|那个)?")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 STOP = {
     "the",
     "a",
@@ -109,11 +190,60 @@ INTERACTIVE = (
 )
 
 
+def _is_cjk(token: str) -> bool:
+    return bool(token) and all("\u4e00" <= ch <= "\u9fff" for ch in token)
+
+
 def words(text: str) -> list[str]:
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    for w in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", text.lower()):
+        if _is_cjk(w):
+            out.append(w)
+        else:
+            out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
     return out
+
+
+def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str]]:
+    """Extract (tokens, ordinal, roles, content) supporting both English and Chinese targets."""
+    toks = words(target)
+    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+    roles: set[str] | None = None
+    content: list[str] = []
+    for t in toks:
+        if t in ROLE_WORDS:
+            roles = (roles or set()) | ROLE_WORDS[t] | ({t} if not _is_cjk(t) else set())
+            continue
+        if _is_cjk(t):
+            rest = _ZH_STOP_PREFIX.sub("", t)
+            if ordinal is None:
+                m_ord = _ZH_ORDINAL_RE.search(rest)
+                if m_ord:
+                    ordinal = _ZH_ORDINAL_MAP.get(m_ord.group(1))
+                    rest = (rest[: m_ord.start()] + rest[m_ord.end() :]).strip()
+            for suffix, role_set in _ZH_ROLE_SUFFIXES:
+                if rest == suffix:
+                    roles = (roles or set()) | role_set
+                    rest = ""
+                    break
+                if rest.endswith(suffix) and len(rest) > len(suffix):
+                    roles = (roles or set()) | role_set
+                    rest = rest[: -len(suffix)]
+                    break
+            rest = rest.strip("的")
+            if rest and rest not in {"个", "条", "项", "行", "结果", "按钮", "页面", "窗口", "列表"}:
+                content.append(rest)
+            continue
+        if t not in STOP and t not in ORDINALS:
+            content.append(t)
+    # Also detect mixed ASCII+Chinese ordinals like "第2个按钮" where tokens split into "第", "2", "个按钮".
+    if ordinal is None:
+        m_ord = _ZH_ORDINAL_RE.search(target)
+        if m_ord:
+            ordinal = _ZH_ORDINAL_MAP.get(m_ord.group(1))
+            if ordinal is not None:
+                content = [c for c in content if c not in {"第", str(ordinal)}]
+    return toks, ordinal, roles, content
 
 
 @dataclass(frozen=True)
@@ -185,13 +315,23 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
+        hit = 0.0
+        for w in target_words:
+            if w in cw:
+                hit += 1.0
+            elif _is_cjk(w):
+                if any(w in x for x in cw if _is_cjk(x)) or (len(w) >= 2 and any(x in w for x in cw if _is_cjk(x) and len(x) >= 2)):
+                    # Partial CJK match scores strictly below exact match even after role bonus (+0.3).
+                    hit += 0.65
+            elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2 and not _is_cjk(x)):
+                hit += 1.0
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
-        s = s + 0.3 if role in roles else s * 0.5
+        if s > 0 or not target_words:
+            s = s + 0.3 if role in roles else s * 0.5
+        else:
+            s = 0.0
     if role == "AXStaticText":
         s *= 0.8
     elif role not in INTERACTIVE:
@@ -216,11 +356,14 @@ def _direct_ax(
     result = _match_ax(target, candidates, threshold, allow_rows=allow_rows)
     if not isinstance(result, tuple) or result[0].get("enabled") is False:
         return result
-    text = " ".join(target.casefold().split()).rstrip(".!?")
-    named = re.fullmatch(r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)", text)
+    text = " ".join(target.casefold().split()).rstrip(".!?。！？")
+    named = re.fullmatch(r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|(?:(?:点击|点一下|按一下|点|按))?(.+?)(?:的)?按钮", text)
     if not named:
         return result
-    requested = " ".join(p.strip("\"'“”‘’「」『』") for p in (named[1] or named[2]).split()).rstrip(" .…")
+    raw_name = named[1] or named[2] or named[3]
+    requested = " ".join(p.strip("\"'“”‘’「」『』") for p in raw_name.split()).rstrip(" .…")
+    if _ZH_ORDINAL_RE.search(requested):
+        return result
     terms = set(words(requested))
     if terms.intersection(ORDINALS) or not terms.difference({"a", "an", "the", "click", "press", "tap", "please"}):
         return result
@@ -240,7 +383,7 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
         name,
         maxsplit=1,
     )[0]
-    label = " ".join(label.split()).removesuffix(" button").rstrip(" .…")
+    label = " ".join(label.split()).removesuffix(" button").removesuffix("按钮").rstrip(" .…")
     icon, _, rest = label.partition(" ")
     if rest and not any(ch.isalnum() for ch in icon):
         label = rest
@@ -257,21 +400,14 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
     if prefix and not rest and set(prefix.split()) <= BUTTON_PREFIXES:
         return True
     short = requested.removeprefix("the ")
-    return short.isalpha() and label.isalpha() and label.startswith(short)
+    return short.isascii() and label.isascii() and short.isalpha() and label.isalpha() and label.startswith(short)
 
 
 def _match_ax(
     target: str, candidates: list[dict], threshold: float = 0.5, *, allow_rows: bool = False
 ) -> tuple[dict, float] | Ambiguous | None:
     """Keep a tie distinct from a miss so later tiers cannot guess a point."""
-    toks = words(target)
-    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
-    roles: set[str] | None = None
-    for t in toks:
-        if t in ROLE_WORDS:
-            # Rust clients use short role names such as "button".
-            roles = (roles or set()) | ROLE_WORDS[t] | {t}
-    content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
+    toks, ordinal, roles, content = _parse_query(target)
     scored = [(score_candidate(content, roles, c), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
