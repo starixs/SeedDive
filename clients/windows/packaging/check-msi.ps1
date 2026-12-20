@@ -1,23 +1,23 @@
 <#
 .SYNOPSIS
-  Install the built SeedDive MSI, check what a user sees, then remove it.
+  Install the built StarDive MSI, check what a user sees, then remove it.
 
 .DESCRIPTION
   For a throwaway Windows machine (the msi CI job), run as administrator. It
   installs the MSI silently and checks:
-  - Apps and features lists SeedDive (an uninstall entry named SeedDive, with
+  - Apps and features lists StarDive (an uninstall entry named StarDive, with
     its version and the uninstall command);
-  - the Start menu entry "SeedDive" points at seeddive.cmd in the install folder;
+  - the Start menu entry "StarDive" points at stardive.cmd in the install folder;
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
-  - bin\ is on the machine PATH, and seeddive-brain.cmd and seeddive-windows.exe
+  - bin\ is on the machine PATH, and stardive-brain.cmd and stardive-windows.exe
     found by name there are the installed ones;
   - removing it takes away the entry, the Start menu entry, the folder and the
     PATH entry.
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/SeedDive-0.0.2-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/StarDive-0.0.2-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -30,12 +30,12 @@ Set-StrictMode -Version Latest
 
 $Msi = (Resolve-Path -LiteralPath $Msi).Path
 if (-not $Version) {
-  if ((Split-Path -Leaf $Msi) -notmatch '^SeedDive-(\d+\.\d+\.\d+)-x64\.msi$') { throw "pass -Version: no version in the file name $Msi" }
+  if ((Split-Path -Leaf $Msi) -notmatch '^StarDive-(\d+\.\d+\.\d+)-x64\.msi$') { throw "pass -Version: no version in the file name $Msi" }
   $Version = $Matches[1]
 }
 $Logs = Split-Path -Parent $Msi
-$InstallDir = Join-Path $env:ProgramFiles "SeedDive"
-$Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\SeedDive.lnk"
+$InstallDir = Join-Path $env:ProgramFiles "StarDive"
+$Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\StarDive.lnk"
 $UninstallKeys = @(
   "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
@@ -43,7 +43,7 @@ $UninstallKeys = @(
 
 function Get-AppsEntry {
   @(Get-ItemProperty -Path $UninstallKeys -ErrorAction SilentlyContinue |
-    Where-Object { $_.PSObject.Properties["DisplayName"] -and $_.DisplayName -ceq "SeedDive" })
+    Where-Object { $_.PSObject.Properties["DisplayName"] -and $_.DisplayName -ceq "StarDive" })
 }
 
 function Invoke-Msiexec([string[]] $Arguments) {
@@ -52,25 +52,25 @@ function Invoke-Msiexec([string[]] $Arguments) {
   if ($p.ExitCode -notin @(0, 3010, 1641)) { throw "msiexec $($Arguments -join ' ') exited with $($p.ExitCode)" }
 }
 
-if (Get-AppsEntry) { throw "SeedDive is already installed on this machine; this check needs a clean one" }
+if (Get-AppsEntry) { throw "StarDive is already installed on this machine; this check needs a clean one" }
 
 Write-Host "install"
 Invoke-Msiexec @("/i", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'install.log')`"")
 
 $Entry = @(Get-AppsEntry)
-if ($Entry.Count -ne 1) { throw "Apps and features: expected one SeedDive entry, found $($Entry.Count)" }
+if ($Entry.Count -ne 1) { throw "Apps and features: expected one StarDive entry, found $($Entry.Count)" }
 $Entry = $Entry[0]
 if ($Entry.DisplayVersion -ne $Version) { throw "Apps and features: version $($Entry.DisplayVersion), expected $Version" }
 if ($Entry.Publisher -ne "Starixs") { throw "Apps and features: publisher '$($Entry.Publisher)'" }
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("seeddive.cmd", "seeddive-brain.cmd", "bin\seeddive-brain.cmd", "bin\seeddive-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+foreach ($f in @("stardive.cmd", "stardive-brain.cmd", "bin\stardive-brain.cmd", "bin\stardive-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
 }
 
 # What a user types in a new CMD window finds both commands on PATH (public
-# #1105: seeddive-brain.cmd was only in the install folder, not on PATH). A new
+# #1105: stardive-brain.cmd was only in the install folder, not on PATH). A new
 # terminal reads PATH from the registry; this process still has the old one.
 # The installer adds bin\ to the machine PATH (System="yes"), and the
 # uninstall takes it away again (public #1131).
@@ -86,7 +86,7 @@ Push-Location -LiteralPath $env:TEMP
 $OldPath = $env:Path
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
 try {
-  foreach ($Name in @("seeddive-brain.cmd", "seeddive-windows.exe")) {
+  foreach ($Name in @("stardive-brain.cmd", "stardive-windows.exe")) {
     $Found = @(& where.exe $Name 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
     $Want = Join-Path $BinDir $Name
@@ -94,22 +94,22 @@ try {
     Write-Host "on PATH: $Name -> $($Found[0])"
   }
   # By name, through the bin\ launcher, to the brain: it answers --help.
-  $Help = & cmd.exe /d /c "seeddive-brain.cmd --help" | Out-String
-  if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "seeddive-brain.cmd --help by name failed: $Help" }
-  Write-Host "seeddive-brain.cmd by name: starts the brain"
+  $Help = & cmd.exe /d /c "stardive-brain.cmd --help" | Out-String
+  if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "stardive-brain.cmd --help by name failed: $Help" }
+  Write-Host "stardive-brain.cmd by name: starts the brain"
 } finally {
   $env:Path = $OldPath
   Pop-Location
 }
 # The launchers keep CRLF line ends (cmd can miss a goto label in LF-only files).
-$Launcher = [IO.File]::ReadAllText((Join-Path $InstallDir "seeddive.cmd"))
-if ($Launcher -match "[^\r]`n") { throw "seeddive.cmd was installed with LF-only line ends" }
+$Launcher = [IO.File]::ReadAllText((Join-Path $InstallDir "stardive.cmd"))
+if ($Launcher -match "[^\r]`n") { throw "stardive.cmd was installed with LF-only line ends" }
 
 if (-not (Test-Path -LiteralPath $Shortcut)) { throw "no Start menu entry at $Shortcut" }
 $Link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
-$Want = Join-Path $InstallDir "seeddive.cmd"
+$Want = Join-Path $InstallDir "stardive.cmd"
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
-Write-Host "Start menu: SeedDive -> $($Link.TargetPath)"
+Write-Host "Start menu: StarDive -> $($Link.TargetPath)"
 
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
@@ -117,7 +117,7 @@ if ($LASTEXITCODE -ne 0) { throw "the installed brain does not import" }
 
 Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
-if (Get-AppsEntry) { throw "Apps and features still lists SeedDive after uninstall" }
+if (Get-AppsEntry) { throw "Apps and features still lists StarDive after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }

@@ -1,4 +1,4 @@
-"""`seeddive mcp --http HOST:PORT` reports a bad address as an argument error.
+"""`stardive mcp --http HOST:PORT` reports a bad address as an argument error.
 
 mcp.run() checks the host itself and lets bind() find a port it cannot use,
 but both checks run after the CLI has handed over, so the user saw a

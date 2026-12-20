@@ -1,4 +1,4 @@
-"""Keep SeedDive's bilingual source documentation distinct from upstream releases."""
+"""Keep StarDive's bilingual source documentation distinct from upstream releases."""
 
 import re
 import tomllib
@@ -24,9 +24,9 @@ def test_bilingual_guides_identify_the_source_product_and_document_the_profile()
     version = tomllib.loads(read("pyproject.toml"))["project"]["version"]
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         page = read(name)
-        assert "SeedDive" in page and version in page, name
+        assert "StarDive" in page and version in page, name
         assert "coze-2-2-turbo-261215" in page, name
-        assert "starixs/SeedDive" in page, name
+        assert "starixs/StarDive" in page, name
 
 
 def test_published_source_links_resolve():

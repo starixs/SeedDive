@@ -165,6 +165,7 @@ mod tests {
 
     /// Python's `starts_freefall_agent` answers "deny" for these.
     const DENY: &[&str] = &[
+        "stardive run --live --yes-live --text hi",
         "seeddive run --live --yes-live --text hi",
         "freefall run --live --yes-live --text hi",
         r#"freefall run --live --yes-live --max-turns 3 --text "open Notepad and type: hello""#,

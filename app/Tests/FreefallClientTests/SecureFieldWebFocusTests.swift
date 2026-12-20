@@ -429,7 +429,7 @@ import FreefallCore
         t.role[3] = .value("AXWebArea")
         t.children[3] = .value(0)
         #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .hiddenPage)
-        // Its own hold, which says SeedDive cannot see the page, not "click into the app".
+        // Its own hold, which says StarDive cannot see the page, not "click into the app".
         let (m, _) = mask()
         m.focused = { _ in .hiddenPage }
         #expect(m.verdict(.app(42)) == .hold(.webPageHidden))

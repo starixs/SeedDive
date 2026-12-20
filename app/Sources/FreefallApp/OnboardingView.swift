@@ -212,7 +212,7 @@ struct OnboardingView: View {
             if let key = state.workingOpenShortcut {
                 return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
             }
-            return tr("点菜单栏的 SeedDive 即可开始说话。", "Click SeedDive in the menu bar to start talking.")
+            return tr("点菜单栏的 StarDive 即可开始说话。", "Click StarDive in the menu bar to start talking.")
         }
         if showPointingExample { return nil }
         if let issue = state.shortcutNote { return issue }
@@ -307,7 +307,7 @@ struct OnboardingView: View {
             }
         }
         if !axGranted || !screenGranted {
-            Text(tr("看屏需要辅助功能和屏幕录制权限，可稍后在设置中开启。", "SeedDive needs Accessibility and Screen Recording to see your screen. You can allow both later in Settings."))
+            Text(tr("看屏需要辅助功能和屏幕录制权限，可稍后在设置中开启。", "StarDive needs Accessibility and Screen Recording to see your screen. You can allow both later in Settings."))
                 .font(.callout).foregroundStyle(P.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -357,14 +357,14 @@ struct OnboardingView: View {
             .buttonStyle(SeedSecondaryButton())
             .disabled(isMic && mic.requesting)
             .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
-                       hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 SeedDive。", "Opens Privacy & Security > \(p.name). Turn on SeedDive there."))
+                       hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
         }
         .padding(.vertical, 6)
     }
 
     var micNote: String? {
         switch mic.status {
-        case .denied: return tr("请在系统设置的「隐私与安全性 → 麦克风」中允许 SeedDive。", "Turn on SeedDive in Privacy & Security > Microphone.")
+        case .denied: return tr("请在系统设置的「隐私与安全性 → 麦克风」中允许 StarDive。", "Turn on StarDive in Privacy & Security > Microphone.")
         case .restricted: return tr("这台 Mac 限制了麦克风访问。", "Your Mac restricts microphone access.")
         default: return nil
         }

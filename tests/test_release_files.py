@@ -27,26 +27,26 @@ def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Pa
 
 
 RELEASE = [
-    "SeedDive-macOS.dmg",
-    "SeedDive-linux-x86_64.AppImage",
-    "SeedDive-windows-x64.msi",
-    "seeddive-sbom.spdx.json",
+    "StarDive-macOS.dmg",
+    "StarDive-linux-x86_64.AppImage",
+    "StarDive-windows-x64.msi",
+    "stardive-sbom.spdx.json",
 ]
 
 
 def test_the_expected_release_passes(tmp_path, capsys):
-    dist = make(tmp_path / "dist", RELEASE + ["seeddive.rb"])
+    dist = make(tmp_path / "dist", RELEASE + ["stardive.rb"])
     assert release_files.problems(dist) == []
     assert release_files.main(["x", str(dist)]) == 0
     assert "release files: ok" in capsys.readouterr().out
 
 
 def test_one_installer_is_enough(tmp_path):
-    assert release_files.problems(make(tmp_path / "dist", ["SeedDive-macOS.dmg"])) == []
+    assert release_files.problems(make(tmp_path / "dist", ["StarDive-macOS.dmg"])) == []
 
 
 @pytest.mark.parametrize(
-    "extra", ["freefall-logo-light.png", "freefall-hook-talk-small.gif", "build.log", "SeedDive.dmg"]
+    "extra", ["freefall-logo-light.png", "freefall-hook-talk-small.gif", "build.log", "StarDive.dmg"]
 )
 def test_any_other_file_fails(tmp_path, extra):
     dist = make(tmp_path / "dist", RELEASE + [extra])
@@ -61,22 +61,22 @@ def test_a_subfolder_fails(tmp_path):
 
 
 def test_no_installer_fails(tmp_path):
-    assert "no installer in the release" in release_files.problems(make(tmp_path / "dist", ["seeddive-sbom.spdx.json"]))
+    assert "no installer in the release" in release_files.problems(make(tmp_path / "dist", ["stardive-sbom.spdx.json"]))
 
 
 def test_sha256sums_must_match_the_files_exactly(tmp_path):
     good = {n: hashlib.sha256(n.encode()).hexdigest() for n in RELEASE}
     missing = dict(good)
-    del missing["SeedDive-windows-x64.msi"]
-    assert "SHA256SUMS does not list SeedDive-windows-x64.msi" in release_files.problems(
+    del missing["StarDive-windows-x64.msi"]
+    assert "SHA256SUMS does not list StarDive-windows-x64.msi" in release_files.problems(
         make(tmp_path / "a", RELEASE, missing)
     )
-    wrong = dict(good, **{"SeedDive-macOS.dmg": "0" * 64})
-    assert "SHA256SUMS has the wrong SHA-256 for SeedDive-macOS.dmg" in release_files.problems(
+    wrong = dict(good, **{"StarDive-macOS.dmg": "0" * 64})
+    assert "SHA256SUMS has the wrong SHA-256 for StarDive-macOS.dmg" in release_files.problems(
         make(tmp_path / "b", RELEASE, wrong)
     )
-    ghost = dict(good, **{"seeddive.rb": "0" * 64})
-    assert "SHA256SUMS lists seeddive.rb, which is not in the release" in release_files.problems(
+    ghost = dict(good, **{"stardive.rb": "0" * 64})
+    assert "SHA256SUMS lists stardive.rb, which is not in the release" in release_files.problems(
         make(tmp_path / "c", RELEASE, ghost)
     )
     dist = make(tmp_path / "d", RELEASE)

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The brain's stderr goes to ~/Library/Logs/SeedDive/brain.log. Each start
+/// The brain's stderr goes to ~/Library/Logs/StarDive/brain.log. Each start
 /// used to replace that file, including the automatic restart after the
 /// brain stopped, so the error that stopped it was gone before anyone could
 /// read or send it. Now each start moves the old log aside first:

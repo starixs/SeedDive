@@ -107,7 +107,7 @@ enum OnboardingRender {
     }
 
     static func run(to dir: String) -> Bool {
-        KeychainStore.service = "com.starixs.SeedDive.onboarding-render"
+        KeychainStore.service = "com.starixs.StarDive.onboarding-render"
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let out = URL(fileURLWithPath: dir)
@@ -149,5 +149,5 @@ enum OnboardingRender {
         return ok
     }
 
-    static let suite = "com.starixs.SeedDive.onboarding-render"
+    static let suite = "com.starixs.StarDive.onboarding-render"
 }

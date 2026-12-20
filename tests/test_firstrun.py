@@ -144,7 +144,7 @@ def test_serve_says_where_the_key_came_from(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
     monkeypatch.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
     notes = serve_notes(Config(provider="openrouter:x/y", decider="local"))
-    assert notes[-1] == "model openrouter:x/y uses OPENROUTER_API_KEY, from SeedDive.app (Keychain)"
+    assert notes[-1] == "model openrouter:x/y uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"
     assert len(notes) == 2 and "push to talk is off" in notes[0]  # no OpenAI key for speech (public #1250)
     assert not any("sk-or" in n for n in notes)
     monkeypatch.delenv("FREEFALL_APP_KEYS")
@@ -154,7 +154,7 @@ def test_serve_says_where_the_key_came_from(monkeypatch):
 def test_serve_without_key_says_who_should_supply_it(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("FREEFALL_APP_KEYS", "")  # started by the app, nothing saved
-    assert "not saved in SeedDive.app" in serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
+    assert "not saved in StarDive.app" in serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
     monkeypatch.delenv("FREEFALL_APP_KEYS")  # started by hand
     monkeypatch.setattr("sys.platform", "darwin")
     note = serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
@@ -167,7 +167,7 @@ def test_missing_key_advice_matches_preview_platform(monkeypatch, platform):
     monkeypatch.delenv("FREEFALL_APP_KEYS", raising=False)
     monkeypatch.setattr("sys.platform", platform)
     note = serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
-    assert "needs OPENROUTER_API_KEY" in note and "SeedDive.app" not in note
+    assert "needs OPENROUTER_API_KEY" in note and "StarDive.app" not in note
     if platform == "win32":
         assert "user environment variables" in note and "export " not in note
         assert "restart" in note
@@ -190,14 +190,14 @@ class _Run:
 
 def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
     _clear_keys(monkeypatch)
-    monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", "com.starixs.SeedDive.test")
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", "com.starixs.StarDive.test")
     run = _Run("OpenRouter", True)
     app = app_selection(run)
     assert app == ("OpenRouter", True)
     keychain_call = run.calls[1]
     assert keychain_call[:2] == ["/usr/bin/security", "find-generic-password"]
     assert "-w" not in keychain_call and "-g" not in keychain_call  # never reads the secret
-    assert keychain_call[keychain_call.index("-s") + 1] == "com.starixs.SeedDive.test"
+    assert keychain_call[keychain_call.index("-s") + 1] == "com.starixs.StarDive.test"
     lines = selected_key_report(Config(provider="openrouter:x/y"), *app)
     assert lines[0] == (
         "Selected model: openrouter:x/y. FAIL: its key OPENROUTER_API_KEY is NOT set in this terminal, "
@@ -213,7 +213,7 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
 
     assert selected_key_report(Config(provider="fake:demo"), *app_selection(_Run("Demo", True))) == [
         "Selected model: fake:demo (needs no key)",
-        "SeedDive.app uses Demo, which needs no key.",
+        "StarDive.app uses Demo, which needs no key.",
     ]
     assert app_selection(_Run(None, True)) == (None, None)  # app never opened
 

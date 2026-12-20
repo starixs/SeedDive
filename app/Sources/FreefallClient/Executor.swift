@@ -52,7 +52,7 @@ public struct ExecOutcome: Sendable {
 /// * drive: real `CGEventPost` to the HID stream (moves the pointer).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
-/// Every posted event carries `SeedDive.eventTag`.
+/// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
     /// App name or bundle id to aim background input at; nil = the app under the point.
@@ -117,14 +117,14 @@ public final class Executor {
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
     /// floating panels, banners, the Dock, menus and popovers count like any
     /// window, so another app's on top of the target blocks the point. Rows
-    /// with alpha 0 are dropped. SeedDive's own windows are dropped only when
+    /// with alpha 0 are dropped. StarDive's own windows are dropped only when
     /// they ignore mouse events (`ownClickThrough`, by window number), and
     /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
     /// global points) go on top as blocking.
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
                            ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
         var out = ownTakingClicks.map {
-            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "SeedDive")
+            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "StarDive")
         }
         for w in info {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }

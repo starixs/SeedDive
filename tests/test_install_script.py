@@ -22,8 +22,8 @@ if SCRIPT is None:
     pytest.skip("install.sh not present", allow_module_level=True)
 
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
-DMG = "SeedDive-macOS.dmg"
-APPIMAGE = "SeedDive-linux-x86_64.AppImage"
+DMG = "StarDive-macOS.dmg"
+APPIMAGE = "StarDive-linux-x86_64.AppImage"
 
 
 def sha256(path: Path) -> str:
@@ -63,18 +63,18 @@ def mounted(tmp_path: Path) -> bool:
 
 @pytest.fixture
 def mac_release(tmp_path):
-    """A release folder with a real DMG holding a tiny SeedDive.app."""
+    """A release folder with a real DMG holding a tiny StarDive.app."""
     if not IS_MAC:
         pytest.skip("needs macOS hdiutil")
     src = tmp_path / "dmgroot"
-    app = src / "SeedDive.app" / "Contents"
+    app = src / "StarDive.app" / "Contents"
     (app / "MacOS").mkdir(parents=True)
     (app / "Info.plist").write_bytes(
         plistlib.dumps(
-            {"CFBundleIdentifier": "com.starixs.SeedDive", "CFBundleExecutable": "SeedDive", "CFBundleVersion": "9.9"}
+            {"CFBundleIdentifier": "com.starixs.StarDive", "CFBundleExecutable": "StarDive", "CFBundleVersion": "9.9"}
         )
     )
-    exe = app / "MacOS" / "SeedDive"
+    exe = app / "MacOS" / "StarDive"
     exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     exe.chmod(0o755)
     release = tmp_path / "release"
@@ -87,7 +87,7 @@ def mac_release(tmp_path):
             "-srcfolder",
             str(src),
             "-volname",
-            "SeedDive",
+            "StarDive",
             "-format",
             "UDZO",
             "-ov",
@@ -146,25 +146,25 @@ def test_good_hash_installs_the_app(tmp_path, mac_release):
     dest = tmp_path / "Apps"
     r = run(tmp_path, mac_release, dest)
     assert r.returncode == 0, r.stdout + r.stderr
-    plist = dest / "SeedDive.app" / "Contents" / "Info.plist"
+    plist = dest / "StarDive.app" / "Contents" / "Info.plist"
     assert plistlib.loads(plist.read_bytes())["CFBundleVersion"] == "9.9"
-    assert os.access(dest / "SeedDive.app" / "Contents" / "MacOS" / "SeedDive", os.X_OK)
+    assert os.access(dest / "StarDive.app" / "Contents" / "MacOS" / "StarDive", os.X_OK)
     assert "Checksum OK" in r.stdout
-    assert not list(dest.glob(".SeedDive.install.*"))
+    assert not list(dest.glob(".StarDive.install.*"))
     assert not mounted(tmp_path) and not leftovers(tmp_path)
 
 
 def test_good_hash_replaces_an_older_install(tmp_path, mac_release):
     write_sums(mac_release, {DMG: sha256(mac_release / DMG).upper()})  # case of the hex does not matter
     dest = tmp_path / "Apps"
-    (dest / "SeedDive.app" / "old").mkdir(parents=True)
+    (dest / "StarDive.app" / "old").mkdir(parents=True)
     upstream = dest / "Freefall.app" / "existing"
     upstream.mkdir(parents=True)
     r = run(tmp_path, mac_release, dest)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert not (dest / "SeedDive.app" / "old").exists()
+    assert not (dest / "StarDive.app" / "old").exists()
     assert upstream.is_dir()
-    assert (dest / "SeedDive.app" / "Contents" / "Info.plist").exists()
+    assert (dest / "StarDive.app" / "Contents" / "Info.plist").exists()
 
 
 @pytest.mark.parametrize("sums", ["bad", "missing", "malformed"])
@@ -173,7 +173,7 @@ def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_release, sums):
     if sums == "bad":
         write_sums(mac_release, {DMG: good[:-1] + ("0" if good[-1] != "0" else "1")})
     elif sums == "missing":
-        write_sums(mac_release, {"SeedDive-other.dmg": good})
+        write_sums(mac_release, {"StarDive-other.dmg": good})
     else:
         write_sums(mac_release, {DMG: good[:40]})
     dest = tmp_path / "Apps"
@@ -187,11 +187,11 @@ def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_release, sums):
 def test_bad_hash_keeps_the_existing_install(tmp_path, mac_release):
     write_sums(mac_release, {DMG: "0" * 64})
     dest = tmp_path / "Apps"
-    keep = dest / "SeedDive.app" / "keep"
+    keep = dest / "StarDive.app" / "keep"
     keep.mkdir(parents=True)
     r = run(tmp_path, mac_release, dest)
     assert r.returncode != 0 and "checksum mismatch" in r.stderr
-    assert keep.exists() and sorted(p.name for p in dest.iterdir()) == ["SeedDive.app"]
+    assert keep.exists() and sorted(p.name for p in dest.iterdir()) == ["StarDive.app"]
 
 
 def test_missing_release_fails(tmp_path):
@@ -208,7 +208,7 @@ def test_linux_good_hash_installs_the_appimage(tmp_path, linux_release):
     dest = tmp_path / "bin"
     r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
     assert r.returncode == 0, r.stdout + r.stderr
-    installed = dest / "seeddive"
+    installed = dest / "stardive"
     assert installed.read_bytes() == (linux_release / APPIMAGE).read_bytes()
     assert os.access(installed, os.X_OK)
     assert not leftovers(tmp_path)
@@ -219,7 +219,7 @@ def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
     dest = tmp_path / "bin"
     r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
     assert r.returncode != 0 and "checksum mismatch" in r.stderr
-    assert not (dest / "seeddive").exists() and not leftovers(tmp_path)
+    assert not (dest / "stardive").exists() and not leftovers(tmp_path)
 
 
 def test_linux_other_arch_is_refused(tmp_path, linux_release):
@@ -230,7 +230,7 @@ def test_linux_other_arch_is_refused(tmp_path, linux_release):
 def test_windows_prints_the_msi_link(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "x", FREEFALL_OS="MINGW64_NT-10.0")
     assert r.returncode == 0
-    assert linux_release.as_uri() + "/SeedDive-windows-x64.msi" in r.stdout
+    assert linux_release.as_uri() + "/StarDive-windows-x64.msi" in r.stdout
     assert not (tmp_path / "x").exists()
 
 

@@ -4,7 +4,7 @@ import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
-/// Starting the local brain the way SeedDive.app does. The live tests need the
+/// Starting the local brain the way StarDive.app does. The live tests need the
 /// repo's .venv (`make app` or `scripts/install.sh --brain`) and are skipped
 /// without it. They bind 127.0.0.1 only and use the scripted demo model or a
 /// synthetic key with no network call.
@@ -82,7 +82,7 @@ import Testing
     @Test func notInstalledSaysWhatToRun() {
         let b = BrainProcess()
         b.install = BrainLaunch.Install(python: "/nonexistent/python", root: "/nonexistent")
-        b.bundlePath = "/nonexistent/app/build/SeedDive.app"
+        b.bundlePath = "/nonexistent/app/build/StarDive.app"
         b.logURL = scratchLog("missing")
         #expect(b.start(host: "127.0.0.1", port: freePort(), providerSpec: "fake:demo", keys: [:])
             == .failed(BrainLaunch.notInstalledMessage))
@@ -92,7 +92,7 @@ import Testing
     @Test func brainThatExitsIsExplained() {
         let b = BrainProcess()
         b.install = BrainLaunch.Install(python: "/usr/bin/false")
-        b.bundlePath = "/nonexistent/app/build/SeedDive.app"
+        b.bundlePath = "/nonexistent/app/build/StarDive.app"
         b.logURL = scratchLog("exits")
         b.startTimeout = 5
         guard case .failed(let why) = b.start(host: "127.0.0.1", port: freePort(), providerSpec: "fake:demo", keys: [:]) else {
@@ -105,7 +105,7 @@ import Testing
 
     @Test func userRunBrainGetsNoKeys() {
         let b = BrainProcess()
-        b.isFreefallBrain = { _, _ in true }  // a SeedDive brain someone else started
+        b.isFreefallBrain = { _, _ in true }  // a StarDive brain someone else started
         b.logURL = scratchLog("foreign")
         let port = freePort()
         let fd = foreignListener(port: port)
@@ -121,7 +121,7 @@ import Testing
         #expect(!asked && b.process == nil)
     }
 
-    // MARK: Only a real SeedDive brain on the port
+    // MARK: Only a real StarDive brain on the port
 
     /// A port whose next one is free too, for the moved-brain tests.
     func freePortPair() -> Int {
@@ -158,12 +158,12 @@ import Testing
         let b = BrainProcess()
         b.logURL = scratchLog("taken")
         b.install = BrainLaunch.Install(python: "/nonexistent/python", root: "/nonexistent")
-        b.bundlePath = "/nonexistent/app/build/SeedDive.app"
+        b.bundlePath = "/nonexistent/app/build/StarDive.app"
         b.isFreefallBrain = { _, _ in false }
         let port = freePortPair()
         let fd = foreignListener(port: port)
         defer { close(fd) }
-        // Not a SeedDive brain: never .alreadyRunning; ours is started next to
+        // Not a StarDive brain: never .alreadyRunning; ours is started next to
         // it (here the brain is not installed, so the start says so).
         #expect(ensure(b, port: port, spec: "fake:demo", keys: { [:] }) == .failed(BrainLaunch.notInstalledMessage))
         #expect(b.lastCommand == nil)
@@ -257,7 +257,7 @@ import Testing
         let pid = try #require(b.process?.processIdentifier)
         // The brain found the key in its environment and says so by name.
         let log = b.logTail()
-        #expect(log.contains("uses OPENROUTER_API_KEY, from SeedDive.app (Keychain)"), "log: \(log)")
+        #expect(log.contains("uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"), "log: \(log)")
         // Never in the log, never in ps-visible arguments.
         #expect(!log.contains(Self.syntheticKey))
         let argv = arguments(of: pid)
@@ -357,7 +357,7 @@ import Testing
 
     @Test(.enabled(if: KeychainStoreTests.enabled)) func roundTripOnATestService() {
         let saved = KeychainStore.service
-        KeychainStore.service = "com.starixs.SeedDive.test.\(UUID().uuidString)"
+        KeychainStore.service = "com.starixs.StarDive.test.\(UUID().uuidString)"
         defer { KeychainStore.service = saved }
         let account = "OPENROUTER_API_KEY"
         #expect(!KeychainStore.has(account: account))

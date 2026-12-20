@@ -31,12 +31,12 @@ CLIENT = '#!/bin/sh\ntouch "$TEST_DIR/client.started"\n'
 def appdir(tmp_path):
     (tmp_path / "AppRun").write_text(APP_RUN.read_text())
     (tmp_path / "AppRun").chmod(0o755)
-    for name, text in (("python/bin/python3", PYTHON), ("usr/bin/seeddive-linux", CLIENT)):
+    for name, text in (("python/bin/python3", PYTHON), ("usr/bin/stardive-linux", CLIENT)):
         path = tmp_path / name
         path.parent.mkdir(parents=True)
         path.write_text(text)
         path.chmod(0o755)
-    marker = tmp_path / "usr/share/seeddive/needs-libpipewire"
+    marker = tmp_path / "usr/share/stardive/needs-libpipewire"
     marker.parent.mkdir(parents=True)
     marker.touch()
     return tmp_path
@@ -79,7 +79,7 @@ def test_with_libpipewire_the_client_starts(appdir):
 
 
 def test_a_client_built_without_pipewire_is_not_checked(appdir):
-    (appdir / "usr/share/seeddive/needs-libpipewire").unlink()
+    (appdir / "usr/share/stardive/needs-libpipewire").unlink()
     done = run(appdir, "client")
     assert done.returncode == 0 and (appdir / "client.started").exists()
 
@@ -91,7 +91,7 @@ def test_the_brain_alone_does_not_need_libpipewire(appdir):
 
 def test_the_build_marks_a_pipewire_client():
     script = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text()
-    assert 'usr/share/seeddive/needs-libpipewire"' in script
+    assert 'usr/share/stardive/needs-libpipewire"' in script
 
 
 @pytest.mark.parametrize("args", [(), ("--help",), ("--http", "127.0.0.1:8766")])

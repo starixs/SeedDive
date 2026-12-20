@@ -1,4 +1,4 @@
-//! SeedDive client for Windows.
+//! StarDive client for Windows.
 //!
 //! The session, protocol, safety and privacy rules come from
 //! `freefall-client-core`. This crate adds the Windows backends:
@@ -36,7 +36,7 @@ use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
-    "seeddive-windows/",
+    "stardive-windows/",
     env!("CARGO_PKG_VERSION_MAJOR"),
     ".",
     env!("CARGO_PKG_VERSION_MINOR")
@@ -49,9 +49,9 @@ pub fn disclosure(a: &Args) -> String {
         None => "your full screen (display 1)".into(),
     };
     format!(
-        "SeedDive is sharing {what} with the brain at {} until this run ends. \
+        "StarDive is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
-         Esc twice may not reach SeedDive while a window running as administrator has focus; \
+         Esc twice may not reach StarDive while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
     )
@@ -61,7 +61,7 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if runner::local_help(&args, "seeddive-windows", "Windows", None) {
+    if runner::local_help(&args, "stardive-windows", "Windows", None) {
         return 0;
     }
     let a = match runner::parse_args(&args) {
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn client_name_reports_the_package_release() {
-        let release = CLIENT_NAME.strip_prefix("seeddive-windows/").unwrap();
+        let release = CLIENT_NAME.strip_prefix("stardive-windows/").unwrap();
         assert!(release.split('.').eq(env!("CARGO_PKG_VERSION").split('.').take(2)));
     }
 
@@ -191,7 +191,7 @@ mod tests {
         let refused = "cannot reach the brain: connection refused (os error 10061)".to_string();
         let explained = explain(refused.clone());
         assert!(explained.starts_with(&refused));
-        assert!(explained.contains("seeddive-brain.cmd"), "{explained}");
+        assert!(explained.contains("stardive-brain.cmd"), "{explained}");
         assert!(explained.contains("--port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);

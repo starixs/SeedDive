@@ -1,4 +1,4 @@
-"""A local session (seeddive mcp without the app) whose screen grab fails
+"""A local session (stardive mcp without the app) whose screen grab fails
 after a frame: the lock screen, a UAC prompt or a lost display. The last frame
 must not be shown, judged or acted on as if it were current, and capture is
 tried again in the background so a running task resumes when the screen is back.

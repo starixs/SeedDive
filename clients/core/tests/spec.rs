@@ -88,7 +88,7 @@ fn client_payloads_fit_the_spec() {
         &s,
         "SessionCreate",
         &SessionCreate {
-            client: "seeddive-windows/0.1".into(),
+            client: "stardive-windows/0.1".into(),
             displays: vec![display],
             modes: vec![Mode::DryRun, Mode::Background],
             mode: Mode::Background,

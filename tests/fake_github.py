@@ -25,11 +25,11 @@ from urllib.parse import urlsplit
 
 from freefall.update import FEED_REPO as REPO  # the one place the feed repo is named
 
-MANIFEST = "seeddive-update.json"
+MANIFEST = "stardive-update.json"
 NAMES = {
-    "macos-arm64": "SeedDive-macOS.dmg",
-    "windows-x64": "SeedDive-windows-x64.msi",
-    "linux-x86_64": "SeedDive-linux-x86_64.AppImage",
+    "macos-arm64": "StarDive-macOS.dmg",
+    "windows-x64": "StarDive-windows-x64.msi",
+    "linux-x86_64": "StarDive-linux-x86_64.AppImage",
 }
 
 

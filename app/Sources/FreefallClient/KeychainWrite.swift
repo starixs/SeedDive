@@ -11,11 +11,11 @@ public enum KeychainWrite {
 }
 
 /// API keys live in the login Keychain as generic passwords (service
-/// `com.starixs.SeedDive`, account = the env var name). They are never read back
+/// `com.starixs.StarDive`, account = the env var name). They are never read back
 /// into the UI, only "Saved in Keychain", and never written to files.
 /// `FREEFALL_KEYCHAIN_SERVICE` points tests at a throwaway service.
 public enum KeychainStore {
-    public static var service = ProcessInfo.processInfo.environment["FREEFALL_KEYCHAIN_SERVICE"] ?? "com.starixs.SeedDive"
+    public static var service = ProcessInfo.processInfo.environment["FREEFALL_KEYCHAIN_SERVICE"] ?? "com.starixs.StarDive"
 
     @discardableResult
     public static func save(_ value: String, account: String, replaceExisting: Bool = true) -> Bool {

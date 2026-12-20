@@ -273,7 +273,7 @@ import Testing
     }
 }
 
-/// Which of SeedDive's windows reach the frames sent to the model.
+/// Which of StarDive's windows reach the frames sent to the model.
 @Suite struct CaptureOwnWindowTests {
     let draw: [UInt32] = [41, 42], other: UInt32 = 7, popover: UInt32 = 50
 
@@ -281,7 +281,7 @@ import Testing
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw)
         #expect(f == .excludeApp(except: draw))
         #expect(f.shows(41, isOurs: true) && f.shows(42, isOurs: true))
-        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of SeedDive stays out
+        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of StarDive stays out
     }
 
     @Test func hidingThemKeepsThemOutOfEveryFrame() {

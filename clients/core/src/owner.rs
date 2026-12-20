@@ -66,10 +66,10 @@ pub fn from_env(brain: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Listener {
     Nothing,
-    /// A SeedDive brain: it upgrades `/v1/freefall-probe` and closes it with
+    /// A StarDive brain: it upgrades `/v1/freefall-probe` and closes it with
     /// 1008 before any session exists (`server/__init__.py` `websocket`).
     /// No session, key or frame is involved.
-    SeedDive,
+    StarDive,
     /// Any other program (another app holding the port).
     Other,
 }
@@ -93,7 +93,7 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
             return Listener::Other;
         }
         match ws.read() {
-            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => return Listener::SeedDive,
+            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => return Listener::StarDive,
             Ok(Message::Close(_)) | Err(_) => return Listener::Other,
             Ok(_) => {}
         }
@@ -106,7 +106,7 @@ pub enum Place {
     /// Start our brain here. `moved`: the asked port was held by another
     /// program, and this note says so.
     Start { addr: SocketAddr, moved: Option<String> },
-    /// A SeedDive brain someone else runs answers at the asked address: use
+    /// A StarDive brain someone else runs answers at the asked address: use
     /// it, unverified.
     Use(SocketAddr),
 }
@@ -123,7 +123,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
                 moved: None,
             });
         }
-        Listener::SeedDive => return Ok(Place::Use(asked)),
+        Listener::StarDive => return Ok(Place::Use(asked)),
         Listener::Other => {}
     }
     let last = asked.port().saturating_add(MORE_PORTS);
@@ -131,7 +131,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
         let addr = SocketAddr::new(asked.ip(), port);
         if probe(addr) == Listener::Nothing {
             let moved = format!(
-                "Port {} is used by another program (not a SeedDive brain), so SeedDive's brain listens on {port} this time.",
+                "Port {} is used by another program (not a StarDive brain), so StarDive's brain listens on {port} this time.",
                 asked.port()
             );
             return Ok(Place::Start {
@@ -147,8 +147,8 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
         format!("ss -ltnp | grep :{p}")
     };
     Err(format!(
-        "Port {p} is used by another program (not a SeedDive brain), and so are ports {} to {last}. \
-         Close the program using port {p} (see which one with: {which}), then start SeedDive again.",
+        "Port {p} is used by another program (not a StarDive brain), and so are ports {} to {last}. \
+         Close the program using port {p} (see which one with: {which}), then start StarDive again.",
         p.saturating_add(1)
     ))
 }
@@ -312,12 +312,12 @@ mod tests {
                 moved: None
             })
         );
-        let freefall = |_: SocketAddr| Listener::SeedDive;
+        let freefall = |_: SocketAddr| Listener::StarDive;
         assert_eq!(place(addr(8765), &freefall), Ok(Place::Use(addr(8765))));
-        // 8765 is another program, 8766 a SeedDive brain we cannot prove: skip both.
+        // 8765 is another program, 8766 a StarDive brain we cannot prove: skip both.
         let busy = |a: SocketAddr| match a.port() {
             8765 => Listener::Other,
-            8766 => Listener::SeedDive,
+            8766 => Listener::StarDive,
             _ => Listener::Nothing,
         };
         match place(addr(8765), &busy).unwrap() {
@@ -373,7 +373,7 @@ mod tests {
             let _ = ws.close(Some(frame));
             let _ = ws.read();
         });
-        assert_eq!(listener(brain_addr, wait), Listener::SeedDive);
+        assert_eq!(listener(brain_addr, wait), Listener::StarDive);
         t.join().unwrap();
     }
 }

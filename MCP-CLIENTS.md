@@ -1,6 +1,6 @@
-# Connect a local agent to SeedDive
+# Connect a local agent to StarDive
 
-The **0.7.0** server exposes 11 tools. The executable is `seeddive`. Existing tool identifiers, transport flags and `FREEFALL_*` environment variables remain compatible. The server name in a client configuration is a local label. The examples below keep the label `freefall` for clients with saved permissions or tool references.
+The **0.7.0** server exposes 11 tools. The executable is `stardive`. Existing tool identifiers, transport flags and `FREEFALL_*` environment variables remain compatible. The server name in a client configuration is a local label. The examples below keep the label `freefall` for clients with saved permissions or tool references.
 
 | Tool | Use |
 |---|---|
@@ -20,12 +20,12 @@ Start with `freefall_status`. Before observing or acting, verify the app, mode a
 
 ## Local transports
 
-Use `make venv` and `source .venv/bin/activate` from a checkout. Prefer stdio. Replace `/absolute/path/to/seeddive` with the output of `command -v seeddive`. For the Linux AppImage, supply `mcp` as a separate argument. Windows source installs use the executable in `.venv\Scripts`.
+Use `make venv` and `source .venv/bin/activate` from a checkout. Prefer stdio. Replace `/absolute/path/to/stardive` with the output of `command -v stardive`. For the Linux AppImage, supply `mcp` as a separate argument. Windows source installs use the executable in `.venv\Scripts`.
 
 For streamable HTTP on the same machine, start the server in a shell that holds the token. Keep the address on loopback and the token out of project files and logs. A cloud process has its own loopback interface.
 ```bash
 export FREEFALL_MCP_TOKEN="$(openssl rand -hex 32)"
-seeddive mcp --http 127.0.0.1:8766 &
+stardive mcp --http 127.0.0.1:8766 &
 freefall_mcp_pid=$!
 ```
 
@@ -33,7 +33,7 @@ If authentication fails, check that the client and server have the same token. A
 
 ## Client reference
 
-The examples below build on upstream client tests against Freefall v0.3.0 with nine tools. Those historic checks describe the named client versions. The commands now point to SeedDive. Recheck the negotiated list on your installation. Prior test outcomes do not establish compatibility with a newer client.
+The examples below build on upstream client tests against Freefall v0.3.0 with nine tools. Those historic checks describe the named client versions. The commands now point to StarDive. Recheck the negotiated list on your installation. Prior test outcomes do not establish compatibility with a newer client.
 
 ## ZCode Preview 4.2.0
 
@@ -48,7 +48,7 @@ In Plan mode, even `freefall_tasks` can require [approval](https://github.com/za
     "servers": {
       "freefall": {
         "type": "stdio",
-        "command": "/absolute/path/to/seeddive",
+        "command": "/absolute/path/to/stardive",
         "args": ["mcp"],
         "enabled": true,
         "timeoutMs": 15000
@@ -86,7 +86,7 @@ Pi uses [`codemode` by default](https://github.com/earendil-works/pi/blob/23b38e
 ```json
 {
   "mcpServers": {
-    "freefall": { "command": "/absolute/path/to/seeddive", "args": ["mcp"] }
+    "freefall": { "command": "/absolute/path/to/stardive", "args": ["mcp"] }
   }
 }
 ```
@@ -110,7 +110,7 @@ Edit [`~/.openclaw/openclaw.json`](https://docs.openclaw.ai/tools/mcp) and run `
 {
   "mcp": {
     "servers": {
-      "freefall": { "command": "/absolute/path/to/seeddive", "args": ["mcp"] }
+      "freefall": { "command": "/absolute/path/to/stardive", "args": ["mcp"] }
     }
   }
 }
@@ -138,14 +138,14 @@ Run `opencode --version` and edit [`~/.config/opencode/opencode.json`](https://o
 
 Run `opencode mcp list` and look for Freefall to show `connected`. On 2.6.0 the first check could show an empty list while the server was starting. Check again on the same running server. On 1.19.6 a wrong token returned HTTP 401 even though the command exited successfully.
 
-**Windows preview, source install.** In PowerShell with the Python environment active, run `(Get-Command seeddive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`seeddive-brain.cmd`](clients/windows/packaging/seeddive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
+**Windows preview, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
 
 ```json
 {
   "mcp": {
     "freefall": {
       "type": "local",
-      "command": ["/absolute/path/to/seeddive", "mcp"],
+      "command": ["/absolute/path/to/stardive", "mcp"],
       "enabled": true,
       "timeout": 15000
     }
@@ -181,7 +181,7 @@ For an existing [editor-managed configuration](https://code.visualstudio.com/doc
   "servers": {
     "freefall": {
       "type": "stdio",
-      "command": "/absolute/path/to/seeddive",
+      "command": "/absolute/path/to/stardive",
       "args": ["mcp"]
     }
   }
@@ -211,7 +211,7 @@ Edit [`~/.qwen/settings.json`](https://qwenlm.github.io/qwen-code-docs/en/users/
 ```json
 {
   "mcpServers": {
-    "freefall": { "command": "/absolute/path/to/seeddive", "args": ["mcp"] }
+    "freefall": { "command": "/absolute/path/to/stardive", "args": ["mcp"] }
   }
 }
 ```
@@ -236,7 +236,7 @@ Edit [`~/.kimi-code/mcp.json`](https://moonshotai.github.io/kimi-code/en/customi
 ```json
 {
   "mcpServers": {
-    "freefall": { "command": "/absolute/path/to/seeddive", "args": ["mcp"] }
+    "freefall": { "command": "/absolute/path/to/stardive", "args": ["mcp"] }
   }
 }
 ```
@@ -261,7 +261,7 @@ Edit [`~/.copilot/mcp-config.json`](https://docs.github.com/en/copilot/how-tos/c
 ```json
 {
   "mcpServers": {
-    "freefall": { "command": "/absolute/path/to/seeddive", "args": ["mcp"], "tools": ["*"] }
+    "freefall": { "command": "/absolute/path/to/stardive", "args": ["mcp"], "tools": ["*"] }
   }
 }
 ```

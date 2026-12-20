@@ -4,7 +4,7 @@ import FreefallCore
 
 /// "Check for Updates..." and the opt-in daily check (design: src/freefall/update.py).
 ///
-/// Flow: check (one GET, in the brain), then "SeedDive X is available (you
+/// Flow: check (one GET, in the brain), then "StarDive X is available (you
 /// have Y). Download?", download with progress in the menu (the brain checks
 /// the signed manifest and SHA-256), stage and check the code signature, then
 /// tr("重启并安装更新？", "Ready. Restart and install?"). Two confirmations; never during a task.
@@ -27,7 +27,7 @@ final class UpdateController: NSObject {
     /// The menu item to keep current (title and action), set by the app delegate.
     var changed: () -> Void = {}
     private var timer: Timer?
-    private let work = DispatchQueue(label: "com.starixs.SeedDive.update")
+    private let work = DispatchQueue(label: "com.starixs.StarDive.update")
 
     /// The app's own folder; a dev or test run sets FREEFALL_UPDATE_PROFILE
     /// so it never touches the real one.
@@ -36,7 +36,7 @@ final class UpdateController: NSObject {
             return URL(fileURLWithPath: p)
         }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SeedDive")
+            .appendingPathComponent("StarDive")
     }
 
     init(state: AppState, appURL: URL = Bundle.main.bundleURL,
@@ -94,9 +94,9 @@ final class UpdateController: NSObject {
         switch phase {
         case .idle: return tr("检查更新…", "Check for Updates…")
         case .checking: return tr("正在检查更新…", "Checking for Updates…")
-        case .available(let o): return tr("下载 SeedDive \(o.version)…", "Download SeedDive \(o.version)…")
-        case .downloading(let o, let pct): return tr("正在下载 SeedDive \(o.version)… \(pct)%", "Downloading SeedDive \(o.version)… \(pct)%")
-        case .ready(let o, _): return tr("重启并安装 SeedDive \(o.version)…", "Restart to Install SeedDive \(o.version)…")
+        case .available(let o): return tr("下载 StarDive \(o.version)…", "Download StarDive \(o.version)…")
+        case .downloading(let o, let pct): return tr("正在下载 StarDive \(o.version)… \(pct)%", "Downloading StarDive \(o.version)… \(pct)%")
+        case .ready(let o, _): return tr("重启并安装 StarDive \(o.version)…", "Restart to Install StarDive \(o.version)…")
         case .installing: return tr("正在安装…", "Installing…")
         }
     }
@@ -151,7 +151,7 @@ final class UpdateController: NSObject {
         case .notifyOnly:
             if case .available(let o) = outcome {
                 phase = .available(o)
-                state.updateNote = tr("发现 SeedDive \(o.version)，当前版本为 \(o.current)。", "SeedDive \(o.version) is available (you have \(o.current)).")
+                state.updateNote = tr("发现 StarDive \(o.version)，当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)).")
             }
         case .tellUser(let words):
             switch outcome {
@@ -166,14 +166,14 @@ final class UpdateController: NSObject {
 
     func askToDownload(_ o: UpdateCheck.Offer) {
         state.updateNote = nil
-        let a = alert(tr("下载 SeedDive \(o.version)？当前版本为 \(o.current)。", "SeedDive \(o.version) is available (you have \(o.current)). Download?"),
+        let a = alert(tr("下载 StarDive \(o.version)？当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)). Download?"),
                       tr("将从 GitHub 下载 \(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file))。", "\(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)) from GitHub. ")
-                      + tr("安装前会验证更新签名。", "SeedDive checks its signature before anything is installed."),
+                      + tr("安装前会验证更新签名。", "StarDive checks its signature before anything is installed."),
                       buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")])
         switch a {
         case .alertFirstButtonReturn: download(o)
         case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
-        default: break  // Later: stays in the menu as "Download SeedDive X…"
+        default: break  // Later: stays in the menu as "Download StarDive X…"
         }
     }
 
@@ -217,7 +217,7 @@ final class UpdateController: NSObject {
     }
 
     func askToRestart(_ o: UpdateCheck.Offer, _ s: UpdateInstaller.Staged) {
-        var info = tr("SeedDive \(o.version) 已下载并验证。应用将退出并重新打开。", "SeedDive \(o.version) is downloaded and verified. SeedDive quits and opens again.")
+        var info = tr("StarDive \(o.version) 已下载并验证。应用将退出并重新打开。", "StarDive \(o.version) is downloaded and verified. StarDive quits and opens again.")
         if let note = s.note { info += "\n\n" + note }
         let a = alert(tr("重启并安装更新？", "Ready. Restart and install?"), info, buttons: [tr("重启", "Restart"), tr("稍后", "Later")], safeDefault: 1)
         guard a == .alertFirstButtonReturn else { return }
@@ -230,7 +230,7 @@ final class UpdateController: NSObject {
 
     func install(_ s: UpdateInstaller.Staged) {
         guard !appURL.path.contains("/AppTranslocation/") else {
-            return fail(tr("当前使用系统临时副本。请将 SeedDive 移到应用程序文件夹，从那里打开后重试。", "Move SeedDive to Applications, open it there and try again."), releases: nil)
+            return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
         phase = .installing
         state.session?.close()
@@ -268,8 +268,8 @@ final class UpdateController: NSObject {
 
     func askToRollback() {
         guard let old = installer.rollbackVersion else { return }
-        let a = alert(tr("返回 SeedDive \(old)？", "Go back to SeedDive \(old)?"),
-                      tr("SeedDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."), buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1)
+        let a = alert(tr("返回 StarDive \(old)？", "Go back to StarDive \(old)?"),
+                      tr("StarDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."), buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1)
         guard a == .alertFirstButtonReturn else { return }
         if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: taskRunning) { return tell(why, releases: nil) }
         state.session?.close()
@@ -286,7 +286,7 @@ final class UpdateController: NSObject {
     // MARK: - Words
 
     func fail(_ words: String, releases: URL?) {
-        if alert(tr("SeedDive 更新失败", "SeedDive could not update"), words, buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")])
+        if alert(tr("StarDive 更新失败", "StarDive could not update"), words, buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")])
             == .alertSecondButtonReturn, let releases {
             NSWorkspace.shared.open(releases)
         }

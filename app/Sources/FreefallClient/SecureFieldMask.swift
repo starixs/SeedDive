@@ -55,10 +55,10 @@ public final class SecureFieldMask: @unchecked Sendable {
             switch self {
             case .noAccess: return "Allow Accessibility to share the screen"
             case .noBounds: return "Screen paused: a password field is focused"
-            case .focusedUnknown: return "SeedDive can't check the focused field for a password. Click into the app to continue."
-            case .webFieldUnknown: return "SeedDive can't check this page for password fields. Click into the page to continue."
+            case .focusedUnknown: return "StarDive can't check the focused field for a password. Click into the app to continue."
+            case .webFieldUnknown: return "StarDive can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
-            case .webPageHidden: return "SeedDive can't see this page's content, so it can't check it for password fields."
+            case .webPageHidden: return "StarDive can't see this page's content, so it can't check it for password fields."
             }
         }
     }
@@ -798,7 +798,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     private static let manualLock = NSLock()
     nonisolated(unsafe) private static var manual = ManualLedger()
     /// Writes the flipped list in order, off the probe's lock.
-    private static let saveQueue = DispatchQueue(label: "com.starixs.SeedDive.manual-accessibility-save")
+    private static let saveQueue = DispatchQueue(label: "com.starixs.StarDive.manual-accessibility-save")
     /// Where the flipped list is kept, so a crash or a forced quit cannot
     /// leave apps changed: set back at the next launch. Set by the app; nil
     /// (tests, tools) keeps the list in memory only.
@@ -910,7 +910,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// the app quits, never on a capture restart inside a session (a restart
     /// would race the next capture's check). Synchronous and under the lock,
     /// so no check interleaves. A process that restarted under the same pid
-    /// is left alone. After a crash or SIGKILL of SeedDive the saved list is
+    /// is left alone. After a crash or SIGKILL of StarDive the saved list is
     /// set back at the next launch (`restoreAfterCrash`).
     public static func restoreManualAccessibility() {
         manualLock.lock()
@@ -974,7 +974,7 @@ public final class SecureFieldMask: @unchecked Sendable {
 /// most `limit` seconds. A probe still running (a hung app) means the next
 /// frames get `unknown` until it returns, so they are held, never sent blind.
 final class Prober: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.starixs.SeedDive.secure-focus")
+    private let queue = DispatchQueue(label: "com.starixs.StarDive.secure-focus")
     private let lock = NSLock()
     private var busy = false
 

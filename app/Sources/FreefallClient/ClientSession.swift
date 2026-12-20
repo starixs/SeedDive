@@ -3,7 +3,7 @@ import Foundation
 import FreefallCore
 
 public struct SessionConfig {
-    public var brainURL = URL(string: SeedDive.defaultBrainURL)!
+    public var brainURL = URL(string: StarDive.defaultBrainURL)!
     /// Background (acting, pointer untouched) by default; Dry-run on request.
     public var mode: InputMode = .background
     public var driveConsent = false
@@ -28,7 +28,7 @@ public struct SessionConfig {
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
-    /// Without an overlay (seeddive-client), confirmations are answered by this policy.
+    /// Without an overlay (stardive-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
     /// The companion flies to each pointer or element action. It flies
@@ -36,7 +36,7 @@ public struct SessionConfig {
     public var flyToTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
     /// nil = by mode: on for drive and dry-run, off for background (the user
-    /// keeps working while SeedDive acts inside another app; Esc twice still
+    /// keeps working while StarDive acts inside another app; Esc twice still
     /// stops everything).
     public var interruptOnUserInput: Bool? = nil
     /// Guide never acts, so the user's own clicks (following the pointer)
@@ -46,18 +46,18 @@ public struct SessionConfig {
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
-    /// Live mode: play the agent's voice (brain -> client PCM). Off for seeddive-client.
+    /// Live mode: play the agent's voice (brain -> client PCM). Off for stardive-client.
     public var speakLive = false
     /// This client streams the microphone (the app). The command-line client
     /// streams none, so its overlay never shows Listening: Live sees the
     /// screen there but hears nothing (public #1182).
     public var sendsMicrophone = true
-    /// Spoken `say` lines (Settings > Voice). nil = silent (seeddive-client default).
+    /// Spoken `say` lines (Settings > Voice). nil = silent (stardive-client default).
     public var speech: SpeechSettings?
     /// The OpenAI key for the optional cloud voice, read only when it is picked.
     public var speechKey: () -> String? = { nil }
     /// Push to talk's last speech path (OnDeviceSpeech.swift): nil = none
-    /// (seeddive-client). The app passes Apple's on-device recognizer.
+    /// (stardive-client). The app passes Apple's on-device recognizer.
     public var onDeviceSpeech: OnDeviceRecognizer?
     /// The language Apple's on-device speech listens for.
     public var speechLocale: Locale = .current
@@ -91,7 +91,7 @@ public struct GuideMark: Equatable, Sendable {
     }
 }
 
-/// What the UI (or seeddive-client) hears about. All callbacks run on the main queue.
+/// What the UI (or stardive-client) hears about. All callbacks run on the main queue.
 public struct SessionEvents {
     public var log: (String) -> Void = { _ in }
     public var connected: (SessionCreated) -> Void = { _ in }
@@ -173,8 +173,8 @@ public final class ClientSession {
     /// Input this session started and has not finished: a command queued or
     /// running, or a key or mouse button still held. Stop clears all of it.
     public var inputUnfinished: Bool { inFlight != nil || !queue.isEmpty || !executor.held.isEmpty }
-    let work = DispatchQueue(label: "com.starixs.SeedDive.exec")
-    let axWork = DispatchQueue(label: "com.starixs.SeedDive.ax")
+    let work = DispatchQueue(label: "com.starixs.StarDive.exec")
+    let axWork = DispatchQueue(label: "com.starixs.StarDive.ax")
     public private(set) var live: LiveState?
     // The brain processes these controls in order. Each stopped Doubao
     // request ends with one off, even when startup itself was refused.
@@ -273,7 +273,7 @@ public final class ClientSession {
 
     /// What this client tells the brain it can do.
     var capabilities: [String] {
-        var c = SeedDive.capabilities
+        var c = StarDive.capabilities
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
@@ -418,7 +418,7 @@ public final class ClientSession {
         return true
     }
 
-    public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain SeedDive started. Nothing was sent to it."
+    public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain StarDive started. Nothing was sent to it."
 
     /// A capturer for this session. A restart (Private mode retry) continues
     /// the numbering: the brain refuses a frame whose seq is not above the
@@ -544,7 +544,7 @@ public final class ClientSession {
         let message: String
         if !permitted {
             message = "Check Screen Recording permission"
-        } else if cause.domain == "SeedDive", cause.code == 2 {
+        } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
         } else {
             message = "Screen capture failed. Try reconnecting."
@@ -1570,7 +1570,7 @@ public final class ClientSession {
         lastRanCmd = cmd.cmd_id
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
-        // While the model may see SeedDive the pill can land in a frame, so
+        // While the model may see StarDive the pill can land in a frame, so
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
@@ -1672,7 +1672,7 @@ public final class ClientSession {
     private nonisolated(unsafe) static weak var _current: ClientSession?
     private nonisolated(unsafe) static var handlersInstalled = false
     private nonisolated(unsafe) static var signalSources: [DispatchSourceSignal] = []
-    private static let signalQueue = DispatchQueue(label: "com.starixs.SeedDive.signals", qos: .userInitiated)
+    private static let signalQueue = DispatchQueue(label: "com.starixs.StarDive.signals", qos: .userInitiated)
 
     static var current: ClientSession? {
         currentLock.withLock { _current }

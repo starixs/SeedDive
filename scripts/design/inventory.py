@@ -181,7 +181,7 @@ SOURCES = {
     "swiftui": "https://developer.apple.com/documentation/swiftui/",
     "bundle": "https://developer.apple.com/documentation/bundleresources/information-property-list",
     "terminal": "https://docs.python.org/3/library/argparse.html",
-    "archive": f"https://github.com/starixs/SeedDive/tree/{REF}/docs/seeddive",
+    "archive": f"https://github.com/starixs/StarDive/tree/{REF}/docs/seeddive",
 }
 for key in ["button", "typography", "input", "radio", "progress", "grid", "space", "card"]:
     SOURCES[key] = "https://arco.design/react/components/" + key
@@ -362,7 +362,7 @@ def write(rows, dest):
     text = [
         "# 基线 UI 元素和样式清单",
         "",
-        f"[完整记录](base-elements.csv)按代码位置列出 {len(rows):,} 项，涉及 {len({r[2] for r in rows})} 个文件。来源为 [base {REF[:7]}](https://github.com/starixs/SeedDive/tree/{REF})。",
+        f"[完整记录](base-elements.csv)按代码位置列出 {len(rows):,} 项，涉及 {len({r[2] for r in rows})} 个文件。来源为 [base {REF[:7]}](https://github.com/starixs/StarDive/tree/{REF})。",
         "",
         "统计单位为源码出现位置。一个组件可在列表中生成多行，条件分支也可能不显示。组件声明、调用、样式、辅助功能和品牌文字分别记录。列号为 UTF-8 字节位置。片段仅供定位，跨行调用请查看源文件。图片与安装文件按文件或展示配置统计。旧实测单列为档案。",
         "",

@@ -1,14 +1,14 @@
-# SeedDive 0.0.2 · 豆包与桌面操作
+# StarDive 0.0.2 · 豆包与桌面操作
 
-本页适用于 [Starixs/SeedDive 的 main 分支](https://github.com/starixs/SeedDive)。[base 分支](https://github.com/starixs/SeedDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
+本页适用于 [Starixs/StarDive 的 main 分支](https://github.com/starixs/StarDive)。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
 
 ## 在 macOS 安装
 
 使用 Apple 芯片 Mac、macOS 14 及以上。先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
 
 ```sh
-git clone https://github.com/starixs/SeedDive.git
-cd SeedDive
+git clone https://github.com/starixs/StarDive.git
+cd StarDive
 make app-adhoc
 open -g app/build/FixtureApp.app
 make open
@@ -23,10 +23,10 @@ make open
 1. 点击模型页最上方的「锐识 Dive 模型」。未主动选择时，应用会根据已有的可用模型或账号推荐，也可能停在离线体验。
 2. 在[火山方舟控制台](https://ark.volcengine.com/region:cn-beijing/apiKey)使用北京地域的 API 密钥。确认账号能访问 `coze-2-2-turbo-261215`。把密钥粘贴到安全输入框，选择「验证并保存」。验证成功只说明密钥可用，模型是否开通还要看实际请求。
 3. 共享范围选择「仅一个应用」，指定 FixtureApp。核对接收方后继续。同一应用的多个窗口都可能包含在内。切换服务商后若出现新接收方，需要再次确认。
-4. 按需为 **SeedDive** 开启屏幕录制、辅助功能和麦克风。系统要求重启时，退出再打开这份应用。授权给终端无法代替应用自己的权限。
+4. 按需为 **StarDive** 开启屏幕录制、辅助功能和麦克风。系统要求重启时，退出再打开这份应用。授权给终端无法代替应用自己的权限。
 5. 要使用豆包按句连续语音，可使用默认模型或兼容的方舟接入点（`ep-*`）。在设置的「语音」页打开「唤起小岛时自动开启连续语音」。选用本地转写模型或本机 Whisper 服务时，连续语音会保持关闭。完成后也可以打字。
 
-<p align="center"><img width="780" src="assets/seeddive-models.png" alt="模型与服务设置，方舟模型和 ARK_API_KEY 的空密钥输入框"></p>
+<p align="center"><img width="780" src="assets/stardive-models.png" alt="模型与服务设置，方舟模型和 ARK_API_KEY 的空密钥输入框"></p>
 
 选用本机服务和默认豆包模型时，规划、控件定位、模型决策、按键录音识别和豆包连续语音共用方舟配置。系统朗读使用 macOS 语音。千问、其他服务商及自建服务的能力和数据去向可能不同，应以实际配置与共享说明为准。
 
@@ -47,7 +47,7 @@ make open
 - **连续语音**　在设置中启用后，按 Shift + Command + 空格唤出 Agent Island，看到「正在听」再说。仅启动应用不会开麦。若提示确认共享范围，确认后再主动唤起一次。默认停顿约 700 毫秒后发出一段录音，判断为请求后再取最新画面规划。可直接追问或插话打断，无需逐句点击发送。画面未就绪时先检查共享窗口。
 - **按住说话**　单句提问可按住 Control + 空格，松开发送。系统输入法占用时，查看设置的「快捷键」页。
 - **指认画面**　在指导模式按住说话快捷键，依次在共享屏幕上指一处或两处，再松手提问。指认时不会点击目标应用。
-- **取消这一轮**　单独说「请停一下」或「SeedDive，停止」。语音识别有延迟，取消一轮后可能仍在收音。「停止播放」会按完整指令处理。
+- **取消这一轮**　单独说「请停一下」或「StarDive，停止」。语音识别有延迟，取消一轮后可能仍在收音。「停止播放」会按完整指令处理。
 - **紧急停止并关麦**　点击「停止」，或在系统能够接收快捷键时连按两次 Esc。已经执行的动作不会自动撤销。
 - **语音确认**　用豆包连续语音交办任务。岛内出现麦克风和口令时，核对操作与对象，单独说「允许本次」或「拒绝」，说完稍停。每次只决定当前一步，之后麦克风继续听。「允许」「好的」不放行，卡片出现前或刚出现的半秒内开始的语音也不算。如果还在等待，可以重说一次。语音识别不验证说话人，注意附近的人声和外放。
 - **等待时间**　连续语音下等待 30 秒，其他输入沿用设置。鼠标悬停可暂停本地倒计时，服务端最多等待 60 秒。超时自动拒绝。说「停止」会拒绝当前待确认的操作。连按两次 Esc 可停止任务并关麦。
@@ -55,18 +55,18 @@ make open
 
 ## 签名与升级
 
-`make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/SeedDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
+`make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/StarDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
 
 | 数据 | 0.0.2 的位置 |
 |---|---|
-| 应用与钥匙串服务标识 | `com.starixs.SeedDive` |
-| 本机模型和记忆 | `~/.seeddive/` |
-| 用户配置 | `~/.config/seeddive/config.toml` |
-| 当前目录的受限配置 | `seeddive.toml` |
-| 会话历史、就绪记录、服务路径 | `~/Library/Application Support/SeedDive/` |
-| 服务日志 | `~/Library/Logs/SeedDive/` |
+| 应用与钥匙串服务标识 | `com.starixs.StarDive` |
+| 本机模型和记忆 | `~/.stardive/` |
+| 用户配置 | `~/.config/stardive/config.toml` |
+| 当前目录的受限配置 | `stardive.toml` |
+| 会话历史、就绪记录、服务路径 | `~/Library/Application Support/StarDive/` |
+| 服务日志 | `~/Library/Logs/StarDive/` |
 
-旧版的同意记录、密钥和历史不会自动迁移。请先退出另一份桌面助手及占用相同端口的服务，运行新应用后重新配置。为防止不同版本同时操作键鼠，只有互斥锁继续共用 `~/.freefall/acting.lock`。如果手动指定了自定义目录或外接服务，应另外检查其存储和访问权限。
+从旧版 SeedDive 或更早版本升级时，同意记录、密钥和历史不会自动迁移。请先退出另一份桌面助手及占用相同端口的服务，运行新应用后重新配置。为防止不同版本同时操作键鼠，只有互斥锁继续共用 `~/.freefall/acting.lock`。如果手动指定了自定义目录或外接服务，应另外检查其存储和访问权限。
 
 ## 常见问题
 

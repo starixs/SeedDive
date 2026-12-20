@@ -6,7 +6,7 @@
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("seeddive-fixture is a Win32 app; it runs on Windows only");
+    eprintln!("stardive-fixture is a Win32 app; it runs on Windows only");
     std::process::exit(2);
 }
 
@@ -123,7 +123,7 @@ mod app {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("SeedDive Fixture"),
+                w!("StarDive Fixture"),
                 WS_POPUP | WS_BORDER | WS_VISIBLE,
                 120,
                 120,

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build, Developer ID sign, notarize, staple and verify dist/SeedDive.dmg using
+# Build, Developer ID sign, notarize, staple and verify dist/StarDive.dmg using
 # Starixs's Apple Developer ID Application certificate (Team 2AR7MGAGB6).
 #
 #   scripts/build_signed_dmg.sh                sign + notarize + Gatekeeper verify
@@ -62,16 +62,25 @@ else
   "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM"
 fi
 
-# Publish-ready naming (`SeedDive-macOS.dmg`) + optional Ed25519 update manifest signing.
+# Publish-ready naming (`StarDive-macOS.dmg`) + optional Ed25519 update manifest signing.
 DIST="${FREEFALL_DMG_DIST:-$ROOT/dist}"
-cp "$DIST/SeedDive.dmg" "$DIST/SeedDive-macOS.dmg"
-( cd "$DIST" && shasum -a 256 SeedDive-macOS.dmg > SHA256SUMS )
+cp "$DIST/StarDive.dmg" "$DIST/StarDive-macOS.dmg"
+( cd "$DIST" && shasum -a 256 StarDive-macOS.dmg > SHA256SUMS )
 
-RELEASE_KEY="${SEEDDIVE_RELEASE_KEY:-$HOME/.seeddive-release-keys/release-ed25519.pk8.pem}"
+RELEASE_KEY="${STARDIVE_RELEASE_KEY:-${SEEDDIVE_RELEASE_KEY:-}}"
+if [ -z "$RELEASE_KEY" ]; then
+  if [ -f "$HOME/.stardive-release-keys/release-ed25519.pk8.pem" ]; then
+    RELEASE_KEY="$HOME/.stardive-release-keys/release-ed25519.pk8.pem"
+  elif [ -f "$HOME/.seeddive-release-keys/release-ed25519.pk8.pem" ]; then
+    RELEASE_KEY="$HOME/.seeddive-release-keys/release-ed25519.pk8.pem"
+  else
+    RELEASE_KEY="$HOME/.stardive-release-keys/release-ed25519.pk8.pem"
+  fi
+fi
 if [ -f "$RELEASE_KEY" ]; then
-  echo "==> Signing update manifest (seeddive-update.json + .sig)"
+  echo "==> Signing update manifest (stardive-update.json + .sig)"
   "$HOST_PY" "$ROOT/scripts/sign_update_manifest.py" sign \
-    --macos-dmg "$DIST/SeedDive-macOS.dmg" \
+    --macos-dmg "$DIST/StarDive-macOS.dmg" \
     --team-id "$EXPECTED_TEAM" \
     --key "$RELEASE_KEY" \
     --out-dir "$DIST"

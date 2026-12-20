@@ -1,6 +1,6 @@
 """One version for a release: every copy matches pyproject.toml, and the Release
 workflow refuses a tag that does not. A copy that lags makes a release that
-reports the wrong version (seeddive --version, the MSI, the Mac updater)."""
+reports the wrong version (stardive --version, the MSI, the Mac updater)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def test_the_client_crates_and_their_lock_entries_carry_it():
 
 
 def test_the_mac_app_carries_it():
-    plist = ROOT / "app" / "Resources" / "SeedDive-Info.plist"
+    plist = ROOT / "app" / "Resources" / "StarDive-Info.plist"
     if not plist.exists():
         pytest.skip("no Mac app in this tree")
     assert plistlib.loads(plist.read_bytes())["CFBundleShortVersionString"] == VERSION
@@ -49,7 +49,7 @@ def test_the_mac_app_shows_it_in_settings():
     assert re.findall(r'public static let version = "([^"]+)"', text) == [VERSION]
     # The hello's client name carries MAJOR.MINOR only.
     major_minor = ".".join(VERSION.split(".")[:2])
-    assert re.findall(r'public static let clientName = "SeedDive\.app/([^"]+)"', text) == [major_minor]
+    assert re.findall(r'public static let clientName = "StarDive\.app/([^"]+)"', text) == [major_minor]
 
 
 def test_the_msi_build_defaults_to_it():
@@ -60,7 +60,7 @@ def test_the_msi_build_defaults_to_it():
 
 def test_the_msi_check_example_names_it():
     script = (ROOT / "clients" / "windows" / "packaging" / "check-msi.ps1").read_text(encoding="utf-8")
-    assert re.findall(r"out/SeedDive-(\d+\.\d+\.\d+)-x64\.msi", script) == [VERSION]
+    assert re.findall(r"out/StarDive-(\d+\.\d+\.\d+)-x64\.msi", script) == [VERSION]
 
 
 def test_the_release_workflow_refuses_a_tag_for_another_version():

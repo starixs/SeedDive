@@ -586,7 +586,7 @@ final class IslandSession: ObservableObject {
         }
         if let issue = state.arkCaptureIssue, !issue.isEmpty, !running && !thinking {
             let text = issue.localizedCaseInsensitiveContains("screen recording")
-                ? tr("没有收到画面。请检查系统设置中 SeedDive 的屏幕录制权限。", "No screen image. Check Screen Recording access for SeedDive in System Settings.")
+                ? tr("没有收到画面。请检查系统设置中 StarDive 的屏幕录制权限。", "No screen image. Check Screen Recording access for StarDive in System Settings.")
                 : issue
             set(.problem, .text(text))
             return

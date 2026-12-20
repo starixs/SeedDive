@@ -1,4 +1,4 @@
-"""Offline checks at the boundaries between SeedDive, the desktop client and MCP."""
+"""Offline checks at the boundaries between StarDive, the desktop client and MCP."""
 
 import asyncio
 from pathlib import Path
@@ -49,10 +49,10 @@ def test_manual_seed_keeps_explicit_choices_and_supports_endpoint_audio(tmp_path
     assert cfg.stt == "whisper-local"
 
 
-def test_update_channel_and_installers_belong_to_seeddive():
-    assert Feed().repo == "starixs/SeedDive"
+def test_update_channel_and_installers_belong_to_stardive():
+    assert Feed().repo == "starixs/StarDive"
     root = Path(__file__).resolve().parents[1]
-    assert "REPO='starixs/SeedDive'" in (root / "docs/install.sh").read_text(encoding="utf-8")
+    assert "REPO='starixs/StarDive'" in (root / "docs/install.sh").read_text(encoding="utf-8")
     assert (root / "LICENSES/Freefall-MIT.txt").read_text().startswith("MIT License")
 
 

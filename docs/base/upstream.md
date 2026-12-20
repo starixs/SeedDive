@@ -1,6 +1,6 @@
-# SeedDive 0.6.0 · 基线来源
+# StarDive 0.6.0 · 基线来源
 
-基于 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 和 [主线 67d3757](https://github.com/walidboulanouar/freefall/tree/67d375713405aab12cea4bc5eadab121d822af71)，从 [0.5.4 的最后一笔主线提交](https://github.com/starixs/SeedDive/commit/6cef0d7097869ab5fb561db0526790f887a751a3) 保留 SeedDive 的历史与授权。
+基于 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 和 [主线 67d3757](https://github.com/walidboulanouar/freefall/tree/67d375713405aab12cea4bc5eadab121d822af71)，从 [0.5.4 的最后一笔主线提交](https://github.com/starixs/StarDive/commit/6cef0d7097869ab5fb561db0526790f887a751a3) 保留 StarDive 的历史与授权。
 
 2026-12-19 UTC 的候选快照有 1,660 个开放 PR，含 91 个草稿。逐个读取提交与共同祖先的文件差异，使用 Git merge-tree 检查对 67d3757 的合并结果。其中 1,227 个没有文本冲突，433 个存在冲突。未对全部候选做人工逐行评审。主仓库其余三条分支均为依赖更新，保留已锁定版本。
 

@@ -56,7 +56,7 @@ final class IslandPanel: NSPanel {
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        title = "SeedDive"
+        title = "StarDive"
         level = .floating
         isOpaque = false
         backgroundColor = .clear

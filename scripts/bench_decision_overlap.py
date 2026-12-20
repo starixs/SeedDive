@@ -1,6 +1,6 @@
 """Measure how much delaying an early completion check changes end-to-end time.
 
-Run with the SeedDive development environment. Only the planner's second
+Run with the StarDive development environment. Only the planner's second
 prefill and the first step_done answer have scripted delays. The brain,
 decision thresholds and safety gate are the normal ones. All events go
 to an in-memory menu. See bench_decision_overlap.md for the controls.

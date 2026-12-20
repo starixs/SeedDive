@@ -34,7 +34,7 @@ public final class RecordingPoster: EventPoster {
     public func clear() { log.removeAll() }
 }
 
-/// Builds CGEvents tagged with `SeedDive.eventTag` and posts them.
+/// Builds CGEvents tagged with `StarDive.eventTag` and posts them.
 public final class CGEventPoster: EventPoster {
     let source: CGEventSource?
     /// Last position we sent to each target, used for button events without coordinates.
@@ -42,7 +42,7 @@ public final class CGEventPoster: EventPoster {
 
     public init() {
         source = CGEventSource(stateID: .privateState)
-        source?.userData = SeedDive.eventTag
+        source?.userData = StarDive.eventTag
         // Let our events through right after real user input.
         source?.localEventsSuppressionInterval = 0
     }
@@ -72,7 +72,7 @@ public final class CGEventPoster: EventPoster {
     }
 
     func tag(_ ev: CGEvent, flags: UInt64) {
-        ev.setIntegerValueField(.eventSourceUserData, value: SeedDive.eventTag)
+        ev.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
         ev.flags = CGEventFlags(rawValue: flags)
     }
 

@@ -63,11 +63,11 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the SeedDive app client.
-            res.error = "open needs the SeedDive app client"
+            # Opening apps and folders is done by the StarDive app client.
+            res.error = "open needs the StarDive app client"
             return res
         if cmd.verb == "copy" and self.live:
-            res.error = "copy needs the SeedDive app client"
+            res.error = "copy needs the StarDive app client"
             return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()

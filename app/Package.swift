@@ -1,5 +1,5 @@
 // swift-tools-version: 6.0
-// SeedDive macOS client. Builds with Command Line Tools only (no Xcode):
+// StarDive macOS client. Builds with Command Line Tools only (no Xcode):
 //   swift build && swift test
 import Foundation
 import PackageDescription
@@ -37,13 +37,13 @@ let testSwift: [SwiftSetting] = v5 + (hasCLTTesting
 let testLink: [LinkerSetting] = hasCLTTesting ? [.unsafeFlags(["-F", cltFrameworks, "-Xlinker", "-rpath", "-Xlinker", cltFrameworks])] : []
 
 let package = Package(
-    name: "SeedDive",
+    name: "StarDive",
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "FreefallCore", targets: ["FreefallCore"]),
         .library(name: "FreefallClient", targets: ["FreefallClient"]),
         .executable(name: "FreefallApp", targets: ["FreefallApp"]),
-        .executable(name: "seeddive-client", targets: ["seeddive-client"]),
+        .executable(name: "stardive-client", targets: ["stardive-client"]),
         .executable(name: "FixtureApp", targets: ["FixtureApp"]),
     ],
     targets: [
@@ -72,7 +72,7 @@ let package = Package(
             swiftSettings: v5,
             linkerSettings: [.linkedFramework("Carbon"), .linkedFramework("Security")]
         ),
-        .executableTarget(name: "seeddive-client", dependencies: ["FreefallCore", "FreefallClient"], swiftSettings: v5),
+        .executableTarget(name: "stardive-client", dependencies: ["FreefallCore", "FreefallClient"], swiftSettings: v5),
         .executableTarget(name: "FixtureApp", dependencies: ["FreefallClient"], swiftSettings: v5),
         .testTarget(name: "FreefallAppTests", dependencies: ["FreefallApp"], swiftSettings: testSwift, linkerSettings: testLink),
         .testTarget(name: "FreefallCoreTests", dependencies: ["FreefallCore"], swiftSettings: testSwift, linkerSettings: testLink),

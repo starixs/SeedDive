@@ -5,7 +5,7 @@ import SwiftUI
 extension SettingsView {
     var startupSection: some View {
         PreferenceGroup(tr("启动与更新", "Startup and updates"), icon: "power") {
-            Toggle(tr("登录时打开 SeedDive", "Open SeedDive at login"), isOn: Binding(get: { launchAtLogin }, set: { on in
+            Toggle(tr("登录时打开 StarDive", "Open StarDive at login"), isOn: Binding(get: { launchAtLogin }, set: { on in
                 state.loginItem.set(on)
                 launchAtLogin = state.loginItem.isOn
                 launchNote = state.loginItem.note
@@ -60,7 +60,7 @@ extension SettingsView {
     var captureNote: String {
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
-                      "Only that app's windows are sent. Other areas are blacked out. SeedDive reads and acts only in the selected app.")
+                      "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")
         }
         if state.usesDoubaoLive {
             return tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
@@ -84,7 +84,7 @@ extension SettingsView {
             PreferenceHint(state.disclosureText)
             PreferenceHint(captureNote)
             if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty { PreferenceHint(appNotesDisclosure) }
-            PreferenceSwitch(tr("让模型看到 SeedDive", "Show SeedDive to the model"),
+            PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
                              tr("关闭后会隐藏指针、提示和指令面板。", "Hide the pointer, notices and command panel from captures when off."), $state.letModelSeeFreefall)
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         permissionsSection
@@ -119,7 +119,7 @@ extension SettingsView {
                 PreferenceHint(tr("本系统可能在「\(ControlPermission.name())」中按应用管理控制权限。可只允许需要操作的应用。", note))
             }
             if let stale = InputReadiness.staleGrantNote(granted) {
-                PreferenceHint(tr("如果系统设置已开启权限，可能仍指向旧的应用副本。核对应用位置，移除旧条目并添加当前的 SeedDive，然后重新打开应用。", stale), color: P.hold)
+                PreferenceHint(tr("如果系统设置已开启权限，可能仍指向旧的应用副本。核对应用位置，移除旧条目并添加当前的 StarDive，然后重新打开应用。", stale), color: P.hold)
             }
             permissionRow(tr("麦克风", "Microphone"), mic.status == .authorized, request: mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
@@ -135,8 +135,8 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("保存在 ~/.seeddive/memory.json。使用远程模型时，记忆摘要也会随请求发送。",
-                                "Stored in ~/.seeddive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
+                             tr("保存在 ~/.stardive/memory.json。使用远程模型时，记忆摘要也会随请求发送。",
+                                "Stored in ~/.stardive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
             if memoryContents.isEmpty { PreferenceHint(tr("还没有保存的记忆。", "Nothing remembered yet.")) }
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) { Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
@@ -207,17 +207,17 @@ extension SettingsView {
             SeedMark(size: 90)
             VStack(alignment: .leading, spacing: 10) {
                 SeedWordmark(size: 23)
-                Text(tr("版本 \(SeedDive.version)", "Version \(SeedDive.version)")).font(T.mono).foregroundStyle(P.ink2)
+                Text(tr("版本 \(StarDive.version)", "Version \(StarDive.version)")).font(T.mono).foregroundStyle(P.ink2)
                 Text(tr("用语音或文字，和模型一起操作桌面。", "Work on your desktop with voice and text.")).font(T.callout)
             }
             Spacer()
         }.padding(.horizontal, 32).padding(.vertical, 17).frame(maxWidth: .infinity).seedSurface(fill: P.tint)
         PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
-            PreferenceHint(tr("SeedDive 采用 PolyForm Noncommercial 许可。上游项目及第三方组件遵循各自许可。",
-                              "SeedDive uses the PolyForm Noncommercial license. Upstream and third-party components retain their licenses."))
+            PreferenceHint(tr("StarDive 采用 PolyForm Noncommercial 许可。上游项目及第三方组件遵循各自许可。",
+                              "StarDive uses the PolyForm Noncommercial license. Upstream and third-party components retain their licenses."))
             HStack(spacing: 22) {
-                Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/SeedDive")!)
-                Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/SeedDive/blob/main/NOTICE.md")!)
+                Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
+                Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
             }.buttonStyle(SeedActionLink())
         }
         PreferenceGroup(tr("故障诊断", "Troubleshooting"), icon: "waveform.path.ecg") {

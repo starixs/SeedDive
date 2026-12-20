@@ -24,7 +24,7 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     shutil.copyfile(REPO / SCRIPT, script)
     (tmp_path / CHECK_MSI).parent.mkdir(parents=True)
     shutil.copyfile(REPO / CHECK_MSI, tmp_path / CHECK_MSI)
-    client = tmp_path / "clients/target/release/seeddive-windows.exe"
+    client = tmp_path / "clients/target/release/stardive-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
     env = dict(os.environ, CARGO_OUTCOME=outcome)
@@ -40,8 +40,8 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
         $global:observed = $env:RUSTFLAGS
         if ($env:CARGO_OUTCOME -eq 'throw') { throw 'cannot start cargo' }
         $global:LASTEXITCODE = if ($env:CARGO_OUTCOME -eq 'failure') { 1 } else { 0 }
-        $exe = Join-Path (Get-Location) 'clients\target\release\seeddive-windows.exe'
-        @{ reason = 'compiler-artifact'; target = @{ name = 'seeddive-windows' }; executable = $exe } |
+        $exe = Join-Path (Get-Location) 'clients\target\release\stardive-windows.exe'
+        @{ reason = 'compiler-artifact'; target = @{ name = 'stardive-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }
     function Invoke-WebRequest { throw 'stopped before download' }

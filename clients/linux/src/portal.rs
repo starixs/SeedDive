@@ -146,11 +146,11 @@ pub fn publish_frame<T>(latest: &Mutex<Option<T>>, frame: T, ready: &mpsc::Sende
 /// once so the client stops instead of waiting out `FIRST_FRAME_TIMEOUT`.
 /// "no more input formats" means the compositor and the client found no
 /// video format in common (public #1495: niri requires a DMA-BUF modifier,
-/// and SeedDive can only read linear ones).
+/// and StarDive can only read linear ones).
 pub fn stream_failed(error: &str) -> String {
     if error.contains("no more input formats") {
         format!(
-            "pipewire: the compositor offers no video format SeedDive can read ({error}): it shares \
+            "pipewire: the compositor offers no video format StarDive can read ({error}): it shares \
              only shared-memory or linear DMA-BUF frames in 32-bit RGB, and this compositor or GPU \
              offered neither; capture stopped"
         )
@@ -312,7 +312,7 @@ mod tests {
         worker.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert!(!err.contains("timed out"), "{err}");
-        assert!(err.contains("no video format SeedDive can read"), "{err}");
+        assert!(err.contains("no video format StarDive can read"), "{err}");
         assert!(err.contains("no more input formats"), "{err}");
         assert!(err.contains("capture stopped"), "{err}");
     }

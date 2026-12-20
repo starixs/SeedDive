@@ -1,22 +1,22 @@
 #!/bin/sh
-# SeedDive AppImage entry point.
+# StarDive AppImage entry point.
 #
-#   SeedDive.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
+#   StarDive.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
 #                                      none is running, then the client
-#   SeedDive.AppImage mcp [flags]      run the bundled MCP server (stdio by default)
-#   SeedDive.AppImage brain [flags]    run only the brain (loopback)
-#   SeedDive.AppImage client [flags]   run only the client
+#   StarDive.AppImage mcp [flags]      run the bundled MCP server (stdio by default)
+#   StarDive.AppImage brain [flags]    run only the brain (loopback)
+#   StarDive.AppImage client [flags]   run only the client
 #
-# Client flags: seeddive-linux --help. Dry-run is the default mode; full
+# Client flags: stardive-linux --help. Dry-run is the default mode; full
 # screen is the default capture, --private NAME binds one app instead.
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 PY="$HERE/python/bin/python3"
-CLIENT="$HERE/usr/bin/seeddive-linux"
+CLIENT="$HERE/usr/bin/stardive-linux"
 export PYTHONNOUSERSITE=1
 
 brain() {
-  exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "seeddive-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
+  exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "stardive-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
 }
 
 listening() {
@@ -43,12 +43,12 @@ pipewire_install() {
 # It is not in the AppImage: it has to match the PipeWire on this computer.
 # Without it the client cannot even start, so say what to install instead.
 need_pipewire() {
-  [ -e "$HERE/usr/share/seeddive/needs-libpipewire" ] || return 0
+  [ -e "$HERE/usr/share/stardive/needs-libpipewire" ] || return 0
   "$PY" -I -c 'import ctypes; ctypes.CDLL("libpipewire-0.3.so.0")' 2>/dev/null && return 0
   {
-    echo "error: SeedDive's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it."
+    echo "error: StarDive's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it."
     echo "Install it with: $(pipewire_install)"
-    echo "Then start SeedDive again."
+    echo "Then start StarDive again."
   } >&2
   exit 1
 }
@@ -64,9 +64,9 @@ need_pipewire
 
 # Only the token made below proves a brain; never one from the environment.
 unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
-# A brain already listens: the client uses it. If it is another SeedDive's
-# brain, which serves only the SeedDive that started it, the client says so in
-# plain words and exits 3 (close the other SeedDive first).
+# A brain already listens: the client uses it. If it is another StarDive's
+# brain, which serves only the StarDive that started it, the client says so in
+# plain words and exits 3 (close the other StarDive first).
 if listening; then
   exec "$CLIENT" "$@"
 fi
@@ -101,7 +101,7 @@ FREEFALL_OWNER_TOKEN=$("$PY" -I -c 'import secrets; print(secrets.token_hex(32))
 FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session
 export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
 # The brain keeps the shell's keys, but a hosted safety check or speech-to-text
-# only when named (public #1250); `SeedDive.AppImage brain` run by hand does not add it.
+# only when named (public #1250); `StarDive.AppImage brain` run by hand does not add it.
 ( brain --only-named-hosted ) &
 BRAIN=$!
 i=0

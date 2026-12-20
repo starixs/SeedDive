@@ -138,7 +138,7 @@ _STOP_WORDS = {
     "отмена",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
-_POLITE = r"hey|ok|okay|please|seed ?dive|freefall|s'il te plait|por favor|bitte|من فضلك"
+_POLITE = r"hey|ok|okay|please|star ?dive|seed ?dive|freefall|s'il te plait|por favor|bitte|من فضلك"
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
@@ -157,7 +157,7 @@ def is_stop(text: str) -> bool:
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
     # Mandarin ASR can join the product name and the first Han character.
     # Only a complete stop phrase can win after removing this prefix.
-    s = re.sub(r"^seed ?dive(?=[\u4e00-\u9fff])", "", s)
+    s = re.sub(r"^(?:star|seed) ?dive(?=[\u4e00-\u9fff])", "", s)
     if s in _JOINED_STOPS or s in _STOP_WORDS:
         return True
     # "stop, stop" / "arrête arrête"

@@ -2,7 +2,7 @@
 // From the repository root: swift app/scripts/make_icon.swift --all
 // Renders the native macOS iconset, the Windows multi-resolution icon, a
 // freedesktop SVG, WiX installer artwork and a 512 px preview using the
-// Starixs SeedDive emblem. No network or third-party renderer.
+// Starixs StarDive emblem. No network or third-party renderer.
 import AppKit
 import CoreGraphics
 import Foundation
@@ -11,9 +11,9 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingL
 let args = CommandLine.arguments.dropFirst()
 let outURL = args.first(where: { !$0.hasPrefix("-") }).map { URL(fileURLWithPath: $0) }
     ?? root.appendingPathComponent("app/Resources/AppIcon.icns")
-let source = root.appendingPathComponent("app/Resources/SeedDive/Orbit.png")
+let source = root.appendingPathComponent("app/Resources/StarDive/Orbit.png")
 guard let badgeArtwork = NSBitmapImageRep(data: try Data(contentsOf: source))?.cgImage else {
-    fatalError("Missing SeedDive badge artwork at \(source.path).")
+    fatalError("Missing StarDive badge artwork at \(source.path).")
 }
 let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
@@ -141,7 +141,7 @@ func icon(at pixels: Int) -> Data {
 }
 
 let fm = FileManager.default
-let tmp = fm.temporaryDirectory.appendingPathComponent("SeedDive-\(UUID().uuidString).iconset")
+let tmp = fm.temporaryDirectory.appendingPathComponent("StarDive-\(UUID().uuidString).iconset")
 try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
 defer { try? fm.removeItem(at: tmp) }
 var images = [Int:Data]()
@@ -176,11 +176,11 @@ if args.contains("--all") {
         offset += data.count
     }
     for px in sizes { ico.append(images[px]!) }
-    try ico.write(to: root.appendingPathComponent("clients/windows/packaging/SeedDive.ico"))
-    try images[512]!.write(to: root.appendingPathComponent("docs/seeddive/mark.png"))
+    try ico.write(to: root.appendingPathComponent("clients/windows/packaging/StarDive.ico"))
+    try images[512]!.write(to: root.appendingPathComponent("assets/stardive-mark.png"))
     let svg = ##"""
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-      <title>SeedDive</title>
+      <title>StarDive</title>
       <defs>
         <linearGradient id="tile" x1="18%" y1="4%" x2="82%" y2="96%">
           <stop offset="0%" stop-color="#22242c"/>
@@ -194,9 +194,11 @@ if args.contains("--all") {
       </g>
     </svg>
     """##
-    try (svg + "\n").write(to: root.appendingPathComponent("clients/linux/packaging/seeddive.svg"), atomically: true, encoding: .utf8)
+    try (svg + "\n").write(to: root.appendingPathComponent("clients/linux/packaging/stardive.svg"), atomically: true, encoding: .utf8)
 }
-if let output = ProcessInfo.processInfo.environment["SEEDDIVE_ICON_PREVIEW"] ?? ProcessInfo.processInfo.environment["FREEFALL_ICON_PREVIEW"] {
+if let output = ProcessInfo.processInfo.environment["STARDIVE_ICON_PREVIEW"]
+    ?? ProcessInfo.processInfo.environment["SEEDDIVE_ICON_PREVIEW"]
+    ?? ProcessInfo.processInfo.environment["FREEFALL_ICON_PREVIEW"] {
     try images[512]!.write(to: URL(fileURLWithPath: output), options: .atomic)
 }
 
@@ -252,7 +254,7 @@ func installerArtwork(banner: Bool) throws {
         }
         for _ in (width * 3)..<padded { bmp.append(0) }
     }
-    let name = banner ? "SeedDiveBanner.bmp" : "SeedDiveDialog.bmp"
+    let name = banner ? "StarDiveBanner.bmp" : "StarDiveDialog.bmp"
     try bmp.write(to: root.appendingPathComponent("clients/windows/packaging/" + name), options: .atomic)
 }
 

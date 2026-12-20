@@ -1,8 +1,8 @@
 """WebSocket sessions and an owner-only local control channel.
 
-POSIX uses a unix socket in ~/.seeddive (0700). Windows has no asyncio unix
+POSIX uses a unix socket in ~/.stardive (0700). Windows has no asyncio unix
 server, so there the control channel is a loopback TCP port; its port and a
-random per-run token go to ~/.seeddive/control-<port>.json, protected by the
+random per-run token go to ~/.stardive/control-<port>.json, protected by the
 user profile's ACLs, and every request must carry that token.
 """
 
@@ -29,7 +29,7 @@ from .session import Session
 
 
 def socket_path(port):
-    directory = Path.home() / ".seeddive"
+    directory = Path.home() / ".stardive"
     if sys.platform == "win32":
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"control-{port}.json"
@@ -41,7 +41,7 @@ def socket_path(port):
         directory.chmod(0o700)
         info = directory.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("~/.seeddive must be private (0700)")
+        raise PermissionError("~/.stardive must be private (0700)")
     path = directory / f"control-{port}.sock"
     # sockaddr_un.sun_path is measured in bytes. A deep or multibyte home
     # can exceed Darwin's 103 usable bytes even for a free loopback port.
@@ -57,7 +57,7 @@ def _short_socket(home_dir: Path, port: int) -> Path:
     parent = root.stat()
     if parent.st_uid != 0 or not parent.st_mode & stat.S_ISVTX:
         raise PermissionError("The system temporary folder must be root-owned and sticky")
-    private = root / f"seeddive-{os.getuid()}-{prefix}"
+    private = root / f"stardive-{os.getuid()}-{prefix}"
     private.mkdir(mode=0o700, exist_ok=True)
     info = private.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -67,7 +67,7 @@ def _short_socket(home_dir: Path, port: int) -> Path:
 
 def active_control_path() -> Path:
     """Private metadata file naming the running brain's port and ownership."""
-    directory = Path.home() / ".seeddive"
+    directory = Path.home() / ".stardive"
     if sys.platform == "win32":
         directory.mkdir(parents=True, exist_ok=True)
         return directory / "active-control.json"
@@ -77,7 +77,7 @@ def active_control_path() -> Path:
         directory.chmod(0o700)
         info = directory.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("~/.seeddive must be private (0700)")
+        raise PermissionError("~/.stardive must be private (0700)")
     return directory / "active-control.json"
 
 

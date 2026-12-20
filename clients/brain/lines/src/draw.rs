@@ -247,7 +247,7 @@ fn draw_text(raw: &str, verb: &str) -> Result<String, String> {
     }
     if asks_for_secret(&t) {
         return Err(format!(
-            "{verb} text asks for a password or code: SeedDive never asks for one on screen"
+            "{verb} text asks for a password or code: StarDive never asks for one on screen"
         ));
     }
     Ok(t)

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RES = ROOT / "app/Resources"
 WIN = ROOT / "clients/windows/packaging"
 LINUX = ROOT / "clients/linux/packaging"
-ID = "com.starixs.SeedDive"
+ID = "com.starixs.StarDive"
 
 
 def read(path):
@@ -22,24 +22,24 @@ def read(path):
 
 
 def test_macos_identity_is_consistent_from_install_through_updates():
-    info = plistlib.loads((RES / "SeedDive-Info.plist").read_bytes())
+    info = plistlib.loads((RES / "StarDive-Info.plist").read_bytes())
     assert info["CFBundleIdentifier"] == ID
-    assert info["CFBundleName"] == info["CFBundleDisplayName"] == info["CFBundleExecutable"] == "SeedDive"
+    assert info["CFBundleName"] == info["CFBundleDisplayName"] == info["CFBundleExecutable"] == "StarDive"
     assert set(info["CFBundleLocalizations"]) == {"en", "zh-Hans"}
     for locale in info["CFBundleLocalizations"]:
         localized = read(RES / f"{locale}.lproj/InfoPlist.strings")
         for key in (k for k in info if k.endswith("UsageDescription")):
             assert f'"{key}"' in localized
-        assert "SeedDive" in localized and "Freefall" not in localized
+        assert "StarDive" in localized and "Freefall" not in localized
     assert f'?? "{ID}"' in read(ROOT / "app/Sources/FreefallClient/KeychainWrite.swift")
     assert f'APP_ID = "{ID}"' in read(ROOT / "src/freefall/cli.py")
-    assert "SeedDive.app" in read(ROOT / "scripts/build_dmg.sh")
-    assert "SeedDive.app" in read(ROOT / "app/Sources/FreefallCore/UpdateInstall.swift")
+    assert "StarDive.app" in read(ROOT / "scripts/build_dmg.sh")
+    assert "StarDive.app" in read(ROOT / "app/Sources/FreefallCore/UpdateInstall.swift")
     assert "LICENSES/Freefall-MIT.txt" in read(ROOT / "app/scripts/bundle.sh")
 
 
 def test_no_upstream_brand_in_user_facing_mac_views():
-    for directory in ("FreefallApp", "FreefallClient/UI", "seeddive-client"):
+    for directory in ("FreefallApp", "FreefallClient/UI", "stardive-client"):
         for source in (ROOT / "app/Sources" / directory).glob("*.swift"):
             for number, text in enumerate(read(source).splitlines(), start=1):
                 if text.strip().startswith("//"):
@@ -51,7 +51,7 @@ def test_mac_and_windows_icons_are_multiresolution():
     icns = (RES / "AppIcon.icns").read_bytes()
     assert icns[:4] == b"icns" and int.from_bytes(icns[4:8], "big") == len(icns)
     assert b"ic10" in icns and b"ic07" in icns
-    ico = (WIN / "SeedDive.ico").read_bytes()
+    ico = (WIN / "StarDive.ico").read_bytes()
     assert struct.unpack_from("<HHH", ico) == (0, 1, 7)
     for i, px in enumerate([16, 24, 32, 48, 64, 128, 256]):
         w, h, _, _, planes, depth, length, offset = struct.unpack_from("<BBBBHHII", ico, 6 + i * 16)
@@ -64,10 +64,10 @@ def test_mac_and_windows_icons_are_multiresolution():
 @pytest.mark.parametrize(("role", "height"), [("Banner", 58), ("Dialog", 312)])
 def test_wix_graphics_match_the_dialog_slots(role, height):
     ns = "{http://wixtoolset.org/schemas/v4/wxs}"
-    pkg = ET.parse(WIN / "SeedDive.wxs").find(f"{ns}Package")
+    pkg = ET.parse(WIN / "StarDive.wxs").find(f"{ns}Package")
     var = pkg.find(f"{ns}WixVariable[@Id='WixUI{role}Bmp']")
-    assert var.get("Value") == f"$(var.ArtDir)\\SeedDive{role}.bmp"
-    image = (WIN / f"SeedDive{role}.bmp").read_bytes()
+    assert var.get("Value") == f"$(var.ArtDir)\\StarDive{role}.bmp"
+    image = (WIN / f"StarDive{role}.bmp").read_bytes()
     assert image[:2] == b"BM"
     assert struct.unpack_from("<IIHHI", image, 18) == (493, height, 1, 24, 0)
     assert '-d "ArtDir=$Here"' in read(WIN / "build-msi.ps1")
@@ -75,11 +75,11 @@ def test_wix_graphics_match_the_dialog_slots(role, height):
 
 def test_linux_desktop_icon_and_portal_registration_have_one_identity():
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read_string(read(LINUX / "seeddive.desktop"))
+    parser.read_string(read(LINUX / "stardive.desktop"))
     entry = parser["Desktop Entry"]
-    assert entry["Name"] == "SeedDive" and entry["Exec"] == entry["Icon"] == "seeddive"
+    assert entry["Name"] == "StarDive" and entry["Exec"] == entry["Icon"] == "stardive"
     assert entry.getboolean("Terminal")
-    assert ET.parse(LINUX / "seeddive.svg").getroot().find("{http://www.w3.org/2000/svg}title").text == "SeedDive"
+    assert ET.parse(LINUX / "stardive.svg").getroot().find("{http://www.w3.org/2000/svg}title").text == "StarDive"
     assert f"{ID}.desktop" in read(LINUX / "build-appimage.sh")
     assert f'DEFAULT_APP_ID: &str = "{ID}"' in read(ROOT / "clients/linux/src/monitor.rs")
 
@@ -106,8 +106,8 @@ def test_catalog_preserves_every_original_reference():
 
 
 def test_no_local_workstation_paths_are_embedded_in_desktop_art():
-    orbit = RES / "SeedDive/Orbit.png"
-    for asset in [orbit, RES / "AppIcon.icns", WIN / "SeedDive.ico", *WIN.glob("*.bmp"), *ROOT.glob("assets/*.png")]:
+    orbit = RES / "StarDive/Orbit.png"
+    for asset in [orbit, RES / "AppIcon.icns", WIN / "StarDive.ico", *WIN.glob("*.bmp"), *ROOT.glob("assets/*.png")]:
         data = asset.read_bytes()
         assert b"/Users/" not in data and b"/home/" not in data and b"\\Users\\" not in data, asset.name
     # A stamp can contain a workstation path even when it isn't drawn.

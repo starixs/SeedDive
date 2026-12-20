@@ -1,0 +1,4 @@
+interface:
+  display_name: "StarDive for Mac"
+  short_description: "Set up StarDive with Doubao and check a test window"
+  default_prompt: "Use $stardive-mac-guide to check StarDive prerequisites and explain how to test Guide mode with FixtureApp."

@@ -188,7 +188,7 @@ public final class BuddyModel: ObservableObject {
         if changed {
             lastStateChange = Self.now
             let status = labelText.isEmpty || labelText == s.word ? s.localizedWord : labelText
-            Announcer.shared.announce(tr("SeedDive，\(status)", "SeedDive is \(status)"))
+            Announcer.shared.announce(tr("StarDive，\(status)", "StarDive is \(status)"))
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
@@ -212,7 +212,7 @@ public final class BuddyModel: ObservableObject {
     public enum ConfirmSource: String, Sendable {
         case click, key, voice
         case accessibility = "accessibility action"
-        case program  // SeedDive itself: a time-out, a state change, a demo
+        case program  // StarDive itself: a time-out, a state change, a demo
     }
 
     /// No approval counts in the first `approveSettle` seconds of a pill: an
@@ -221,16 +221,16 @@ public final class BuddyModel: ObservableObject {
     public static let approveSettle = 0.5
     var clock: () -> Double = { BuddyModel.now }
     /// Why the input being handled now cannot be the user's (it was posted
-    /// by SeedDive, or the executor is acting), or nil.
+    /// by StarDive, or the executor is acting), or nil.
     var injectedReason: () -> String? = { BuddyModel.liveInjectedReason() }
     /// Local log lines (approvals and ignored approvals, with their source).
     public var onLog: ((String) -> Void)?
 
     static func liveInjectedReason() -> String? {
         if let e = (NSApp as NSApplication?)?.currentEvent, InjectedInput.isOurs(e.cgEvent) {
-            return "the event was posted by SeedDive"
+            return "the event was posted by StarDive"
         }
-        return InjectedInput.shared.posting ? "SeedDive was posting input" : nil
+        return InjectedInput.shared.posting ? "StarDive was posting input" : nil
     }
 
     /// Why this approval does not count, or nil.
@@ -243,12 +243,12 @@ public final class BuddyModel: ObservableObject {
         onNeedsDisplay?()
         confirm = Confirm(id: id, summary: summary, voice: voice, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce(tr("SeedDive 请求确认。\(summary)。\(Int(countdown)) 秒后自动拒绝。",
-                                    "SeedDive asks permission. \(summary). Declines in \(Int(countdown)) seconds."), high: true)
+        Announcer.shared.announce(tr("StarDive 请求确认。\(summary)。\(Int(countdown)) 秒后自动拒绝。",
+                                    "StarDive asks permission. \(summary). Declines in \(Int(countdown)) seconds."), high: true)
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
-    /// first `approveSettle` seconds, never from input SeedDive posted.
+    /// first `approveSettle` seconds, never from input StarDive posted.
     public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
         if approved {

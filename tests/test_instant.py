@@ -28,8 +28,8 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
     "text, kind, extra",
     [
         ("向下滚动。", "scroll", dict(dy=360)),
-        ("SeedDive，向下滚动。", "scroll", dict(dy=360)),
-        ("Hey Seed Dive, scroll down", "scroll", dict(dy=360)),
+        ("StarDive，向下滚动。", "scroll", dict(dy=360)),
+        ("Hey Star Dive, scroll down", "scroll", dict(dy=360)),
         ("Freefall, scroll down", "scroll", dict(dy=360)),
         ("向上翻页", "scroll", dict(pages=-1.0)),
         ("下一个标签页", "press", dict(keys=("control", "tab"))),

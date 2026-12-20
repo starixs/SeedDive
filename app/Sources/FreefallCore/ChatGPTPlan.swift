@@ -4,7 +4,7 @@ import Foundation
 /// installed and signed in with (`codex login`). Pure logic here, so it is
 /// testable: where to look for `codex`, and how to read `codex login status`.
 ///
-/// SeedDive never installs or downloads Codex, and never opens the Codex
+/// StarDive never installs or downloads Codex, and never opens the Codex
 /// credential files: it only runs the CLI. The status output is reduced to a
 /// category and thrown away (with an API key sign-in it contains a masked key).
 public enum ChatGPTPlan {
@@ -13,7 +13,7 @@ public enum ChatGPTPlan {
 
     /// The one line shown next to the option.
     public static let explainer =
-        "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; SeedDive only runs the CLI and never reads your Codex sign-in."
+        "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; StarDive only runs the CLI and never reads your Codex sign-in."
 
     public enum SignIn: Equatable, Sendable {
         case unchecked, missing, chatgpt, apiKey, signedOut, unknown

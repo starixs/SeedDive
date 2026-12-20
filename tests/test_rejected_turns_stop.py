@@ -147,7 +147,7 @@ def test_the_app_says_why_nothing_ran():
         for cause in (UNREAD_STUCK, MIXED_STUCK, REFUSED_STUCK)
     }
     assert told[UNREAD_STUCK] == (
-        "Stopped: for several turns the model wrote no line SeedDive could run, so nothing ran on the desktop "
+        "Stopped: for several turns the model wrote no line StarDive could run, so nothing ran on the desktop "
         "(only text, or lines it does not accept)"
     )
     assert told[MIXED_STUCK] == (
@@ -180,7 +180,7 @@ def test_after_an_earlier_action_the_reason_says_only_the_last_turns_ran_nothing
         == f"{UNREAD_STUCK} in the last 3 turns, so nothing ran on the desktop in them; 1 desktop action {RAN_BEFORE}"
     )
     assert failure_message(result) == (
-        "Stopped: for several turns the model wrote no line SeedDive could run, so nothing ran on the desktop in them, "
+        "Stopped: for several turns the model wrote no line StarDive could run, so nothing ran on the desktop in them, "
         "after earlier desktop actions ran (only text, or lines it does not accept)"
     )
 

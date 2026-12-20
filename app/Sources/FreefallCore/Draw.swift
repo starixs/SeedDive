@@ -167,7 +167,7 @@ public enum DrawParser {
     }
 
     static func secretRefusal(_ shape: DrawShape) -> String {
-        "\(shape.rawValue) text asks for a password or code: SeedDive never asks for one on screen"
+        "\(shape.rawValue) text asks for a password or code: StarDive never asks for one on screen"
     }
 
     /// Icons a drawing may not wear (they would pass a mark off as the system's).

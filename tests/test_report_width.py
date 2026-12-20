@@ -1,4 +1,4 @@
-"""`seeddive doctor`'s report has to read on the terminal it is printed to.
+"""`stardive doctor`'s report has to read on the terminal it is printed to.
 
 On a 40-column window (a split pane, a phone SSH session, Windows Terminal at
 half width) every long line ran back to the margin, so the fix list lost its
@@ -69,7 +69,7 @@ def test_no_line_runs_past_the_terminal(doctor, columns):
 
 def test_a_long_line_keeps_every_word_when_it_wraps(doctor):
     narrow = " ".join(doctor(40))
-    assert "seeddive serve" in narrow  # the tail of the brain line survives the wrap
+    assert "stardive serve" in narrow  # the tail of the brain line survives the wrap
     assert "not running" in narrow
 
 
@@ -77,7 +77,7 @@ def test_a_wide_terminal_prints_the_line_whole(doctor):
     lines = doctor(200)
     brain = [line for line in lines if line.startswith("Brain on 127.0.0.1:8765:")]
     assert len(brain) == 1
-    assert "seeddive serve" in brain[0]
+    assert "stardive serve" in brain[0]
 
 
 def test_the_fix_list_keeps_its_numbers_on_a_narrow_terminal(doctor):

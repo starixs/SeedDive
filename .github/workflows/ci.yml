@@ -201,7 +201,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - name: One-command install (brain and SeedDive.app, debug build)
+      - name: One-command install (brain and StarDive.app, debug build)
         run: scripts/install.sh --debug
       - name: Doctor runs
         run: make doctor
@@ -306,7 +306,7 @@ jobs:
       - name: Install, check and remove the MSI
         shell: pwsh
         run: |
-          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "SeedDive-*-x64.msi")
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "StarDive-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
           # What the package ships: launchers, Start menu entry, PATH, setup pages.
           python -I scripts/ci/check_msi.py tables $msi[0].FullName

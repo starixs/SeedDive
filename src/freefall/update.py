@@ -1,15 +1,15 @@
-"""Built-in updates: find, fetch and prove a newer SeedDive release.
+"""Built-in updates: find, fetch and prove a newer StarDive release.
 
-Nothing here runs on its own. The app (or `seeddive update ...`) calls it only
+Nothing here runs on its own. The app (or `stardive update ...`) calls it only
 after the user asked: "Check for Updates..." or the opt-in daily check.
 
 What a check sends: one GET to the GitHub releases API with two headers,
-`Accept` and `User-Agent: SeedDive-update-check`. No cookies, no auth, no
+`Accept` and `User-Agent: StarDive-update-check`. No cookies, no auth, no
 body, no machine or user id. A download adds GETs for the signed manifest,
 its signature and the installer, all from the same public release.
 
 What makes an update trusted:
-1. The release's `seeddive-update.json` is signed with Ed25519 by a key
+1. The release's `stardive-update.json` is signed with Ed25519 by a key
    that is NOT stored on GitHub, and verifies against a public key shipped
    in this build (`update_keys.json`). A hijacked release account alone
    cannot ship an update. No key in this build: no verified updates.
@@ -42,10 +42,10 @@ from urllib.parse import urljoin, urlsplit
 
 # The public repo the releases come from. scripts/export_public.py rewrites
 # it to the repo named by --repo-url.
-FEED_REPO = "starixs/SeedDive"
-USER_AGENT = "SeedDive-update-check"
+FEED_REPO = "starixs/StarDive"
+USER_AGENT = "StarDive-update-check"
 TIMEOUT = 10.0  # seconds per connect and per read
-MANIFEST_NAME = "seeddive-update.json"
+MANIFEST_NAME = "stardive-update.json"
 SIGNATURE_NAME = MANIFEST_NAME + ".sig"
 MAX_API_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -55,8 +55,8 @@ MAX_REDIRECTS = 5
 GITHUB_HOSTS = frozenset(
     {"github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 )
-OFFICIAL_MIRROR_BASE = "https://www.starixs.com/downloads/seeddive"
-OFFICIAL_MIRROR_NOTES = "https://www.starixs.com/news/seeddive"
+OFFICIAL_MIRROR_BASE = "https://www.starixs.com/downloads/stardive"
+OFFICIAL_MIRROR_NOTES = "https://www.starixs.com/news/stardive"
 OFFICIAL_MIRROR_HOSTS = frozenset(
     {
         "www.starixs.com",
@@ -381,7 +381,7 @@ def verify_signature(manifest: bytes, signature_b64: bytes, keys: list[bytes]) -
             return
         except InvalidSignature:
             continue
-    raise UpdateError("The update is not signed by SeedDive's update key, so it was refused.")
+    raise UpdateError("The update is not signed by StarDive's update key, so it was refused.")
 
 
 # ---------------------------------------------------------------- manifest
@@ -537,7 +537,7 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
         raise UpdateError("GitHub's answer was not readable. Try again later.", recoverable=True) from None
     rel = pick_release(releases, current)
     if rel is None:
-        return {"status": "up_to_date", "message": "SeedDive is up to date."}
+        return {"status": "up_to_date", "message": "StarDive is up to date."}
     tag = rel["tag_name"]
     manifest_raw = fetch(feed, feed.asset_url(tag, MANIFEST_NAME), MAX_MANIFEST_BYTES, timeout=timeout)
     sig = fetch(feed, feed.asset_url(tag, SIGNATURE_NAME), MAX_SIGNATURE_BYTES, timeout=timeout)
@@ -552,25 +552,25 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
         return {
             "status": "no_build",
             "version": m.version,
-            "message": f"SeedDive {m.version} has no build for this computer ({platform}).",
+            "message": f"StarDive {m.version} has no build for this computer ({platform}).",
         }
     return Found(m, asset, feed.download_base + f"/{feed.repo}/releases/tag/{tag}")
 
 
 def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
-    """Fetch and verify seeddive-update.json + .sig from a direct static mirror."""
+    """Fetch and verify stardive-update.json + .sig from a direct static mirror."""
     manifest_raw = fetch(feed, feed.asset_url("", MANIFEST_NAME), MAX_MANIFEST_BYTES, timeout=timeout)
     sig = fetch(feed, feed.asset_url("", SIGNATURE_NAME), MAX_SIGNATURE_BYTES, timeout=timeout)
     verify_signature(manifest_raw, sig, keys)  # before anything in it is trusted
     m = parse_manifest(manifest_raw)
     if parse_version(m.version) <= current:
-        return {"status": "up_to_date", "message": "SeedDive is up to date."}
+        return {"status": "up_to_date", "message": "StarDive is up to date."}
     asset = m.assets.get(platform)
     if asset is None:
         return {
             "status": "no_build",
             "version": m.version,
-            "message": f"SeedDive {m.version} has no build for this computer ({platform}).",
+            "message": f"StarDive {m.version} has no build for this computer ({platform}).",
         }
     return Found(m, asset, m.notes_url or feed.releases_page)
 
@@ -675,7 +675,7 @@ def download(
 
 # --------------------------------------------------------------------- CLI
 def cmd_update(args) -> int:
-    """`seeddive update check|download --json`: one JSON object on stdout. Exit 0
+    """`stardive update check|download --json`: one JSON object on stdout. Exit 0
     for an answer (any status), 1 for a refusal or failure (status error)."""
     as_json = getattr(args, "json", False)
     current = args.current or _own_version()
@@ -712,8 +712,8 @@ def cmd_update(args) -> int:
 
 def _sentence(out: dict) -> str:
     if out["status"] == "downloaded":
-        return f"SeedDive {out['version']} downloaded and verified: {out['path']}"
-    return f"SeedDive {out['version']} is available (you have {out['current']}). Notes: {out['notes_url']}"
+        return f"StarDive {out['version']} downloaded and verified: {out['path']}"
+    return f"StarDive {out['version']} is available (you have {out['current']}). Notes: {out['notes_url']}"
 
 
 def _own_version() -> str:

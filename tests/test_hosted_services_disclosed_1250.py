@@ -46,7 +46,7 @@ def env(monkeypatch, tmp_path):
 
 
 def serve_config(env, *argv):
-    """The Config `seeddive serve ARGV` would listen with (the server is not started)."""
+    """The Config `stardive serve ARGV` would listen with (the server is not started)."""
     seen = {}
 
     async def fake_serve(host, port, cfg):
@@ -137,7 +137,7 @@ def test_the_linux_appimage_starts_its_brain_with_only_named_hosted():
     app_run = (Path(__file__).resolve().parents[1] / "clients/linux/packaging/AppRun").read_text()
     code = [ln.strip() for ln in app_run.splitlines() if not ln.strip().startswith("#")]
     assert "( brain --only-named-hosted ) &" in code
-    assert 'brain) shift; brain "$@" ;;' in code  # `SeedDive.AppImage brain` by hand: unchanged
+    assert 'brain) shift; brain "$@" ;;' in code  # `StarDive.AppImage brain` by hand: unchanged
 
 
 def test_session_created_reports_speech_to_text():

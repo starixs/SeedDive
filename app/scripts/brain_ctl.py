@@ -4,7 +4,7 @@
     python3 app/scripts/brain_ctl.py tasks
     python3 app/scripts/brain_ctl.py run_task "type Jev in the search field and press Search"
 
-This is the same channel the MCP server uses (~/.seeddive/control-<port>.sock).
+This is the same channel the MCP server uses (~/.stardive/control-<port>.sock).
 """
 
 import json
@@ -16,7 +16,7 @@ from pathlib import Path
 
 def call(op, **args):
     port = int(os.getenv("FREEFALL_PORT", "8765"))
-    path = Path.home() / ".seeddive" / f"control-{port}.sock"
+    path = Path.home() / ".stardive" / f"control-{port}.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(float(os.getenv("FREEFALL_CTL_TIMEOUT", "120")))
         s.connect(str(path))

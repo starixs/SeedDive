@@ -13,12 +13,12 @@ enum DrawMetrics {
     static let cardWidth: CGFloat = 260
     static let answerWidth: CGFloat = 380
     static let answerMaxHeight: CGFloat = 420
-    /// SeedDive’s two arcs mark every text annotation,
+    /// StarDive’s two arcs mark every text annotation,
     /// so no drawn word passes for the system's or another app's. Its width
     /// with the gap after it.
     static let mark: CGFloat = 16
     static let markSpan: CGFloat = 21
-    /// The "SeedDive" header line on note and answer cards.
+    /// The "StarDive" header line on note and answer cards.
     static let cardHeader: CGFloat = 25
 
     static func textSize(_ s: String, font: NSFont, width: CGFloat = 1000) -> CGSize {
@@ -430,7 +430,7 @@ struct NoteCard: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(tr("SeedDive 备注，\(text)", "SeedDive note, \(text)"))
+        .accessibilityLabel(tr("StarDive 备注，\(text)", "StarDive note, \(text)"))
         .padding(.horizontal, 14).padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .layeredPanel(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -491,7 +491,7 @@ struct AnswerCard: View {
         // Belt and braces with attributed(): no URL ever opens from the card.
         .environment(\.openURL, OpenURLAction { _ in .discarded })
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(tr("SeedDive 的回答", "SeedDive’s answer"))
+        .accessibilityLabel(tr("StarDive 的回答", "StarDive’s answer"))
     }
 
     var blocks: some View { AnswerBody(text).padding(16) }

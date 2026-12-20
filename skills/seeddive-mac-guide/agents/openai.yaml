@@ -1,4 +1,0 @@
-interface:
-  display_name: "SeedDive for Mac"
-  short_description: "Set up SeedDive with Doubao and check a test window"
-  default_prompt: "Use $seeddive-mac-guide to check SeedDive prerequisites and explain how to test Guide mode with FixtureApp."

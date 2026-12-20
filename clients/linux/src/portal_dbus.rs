@@ -599,7 +599,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
     let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop SeedDive (everything it is doing)"));
+    props.insert("description", Value::from("Stop StarDive (everything it is doing)"));
     props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
     let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
     // Drain the bounded message queue while the dialog is open. The

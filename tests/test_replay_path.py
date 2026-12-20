@@ -1,6 +1,6 @@
 """A run log path that is not a regular file is refused, not read forever.
 
-`seeddive replay /dev/zero` pulled the device into memory until the process
+`stardive replay /dev/zero` pulled the device into memory until the process
 died with a MemoryError: the reader opened whatever it was given.
 """
 

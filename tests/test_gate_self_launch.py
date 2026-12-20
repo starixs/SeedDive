@@ -23,6 +23,7 @@ from brain_host import as_brain_host
 TERMINAL = 'text area "Terminal"'
 
 DENY = [
+    "stardive run --live --yes-live --text example",
     "seeddive run --live --yes-live --text example",
     "freefall run --live --yes-live --text hi",
     'freefall run --live --yes-live --max-turns 3 --text "open Notepad and type: hello"',
@@ -54,6 +55,7 @@ DENY = [
 ]
 
 CONFIRM = [
+    "stardive mcp",
     "seeddive mcp",
     "freefall run --live --text hi",
     "freefall run --text hi",

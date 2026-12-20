@@ -413,7 +413,7 @@ def test_copy_sends_the_region_of_the_frame_as_a_picture(monkeypatch):
             img = Image.open(BytesIO(base64.b64decode(c["image"]["png"])))
             assert img.format == "PNG" and img.size == (50, 40) == (c["image"]["width"], c["image"]["height"])
             await ack(ws, c)
-            # The user's clipboard was replaced: SeedDive says so.
+            # The user's clipboard was replaced: StarDive says so.
             assert (await until(ws, "say"))["text"] == CLIPBOARD_NOTICE
             brain = s.planning
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])

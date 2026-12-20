@@ -40,7 +40,7 @@ enum Probe {
 
     /// Element center in frame pixels for the display that holds it. With
     /// `appFrame`, in the pixels of a frame cropped to the app's windows (what
-    /// `seeddive-client connect --target-app` sends by default).
+    /// `stardive-client connect --target-app` sends by default).
     static func locate(app name: String, id: String, appFrame: Bool = false) -> (x: Int, y: Int, mapping: Mapping) {
         let n = node(app: name, id: id)
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
@@ -106,7 +106,7 @@ enum Probe {
     }
 
     /// The element table the client sends for the app (cropped app frame,
-    /// like `seeddive-client connect --target-app`), then element lines run against it
+    /// like `stardive-client connect --target-app`), then element lines run against it
     /// (`press #2`, `type #1 "Jev"`) with the same re-check as a session.
     static func elements(app name: String, lines: [String], mode: InputMode) {
         let a = app(name)
@@ -150,6 +150,6 @@ enum Probe {
 }
 
 func fail(_ msg: String) -> Never {
-    FileHandle.standardError.write(Data(("seeddive-client: " + msg + "\n").utf8))
+    FileHandle.standardError.write(Data(("stardive-client: " + msg + "\n").utf8))
     exit(1)
 }

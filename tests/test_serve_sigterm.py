@@ -1,9 +1,9 @@
 """The Mac app stops the brain it started with SIGTERM (`BrainProcess.stopNow`,
 and `exit_with_app` when the app goes away). The brain then shuts down the way
 Ctrl+C does: it closes its sessions and removes its control socket, instead of
-dying at once and leaving ~/.seeddive/control-<port>.sock behind (public #1931).
+dying at once and leaving ~/.stardive/control-<port>.sock behind (public #1931).
 
-A real `seeddive serve` in a subprocess with a temporary HOME and the fake
+A real `stardive serve` in a subprocess with a temporary HOME and the fake
 provider: no key, no network beyond loopback, no screen."""
 
 import asyncio
@@ -40,7 +40,7 @@ def home():
 
 
 def start_brain(home, port, *, like_the_app=False):
-    """like_the_app: started the way SeedDive.app starts it, with
+    """like_the_app: started the way StarDive.app starts it, with
     FREEFALL_EXIT_WITH_APP=1 and its stdin held open by the app."""
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
     env.update(HOME=str(home), PYTHONUNBUFFERED="1")
@@ -57,7 +57,7 @@ def start_brain(home, port, *, like_the_app=False):
         # Ctrl+C reaches it as in a terminal, even when pytest runs as a background job.
         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
-    control = home / ".seeddive" / f"control-{port}.sock"
+    control = home / ".stardive" / f"control-{port}.sock"
     deadline = time.monotonic() + 20
     while not control.exists():
         if proc.poll() is not None or time.monotonic() > deadline:

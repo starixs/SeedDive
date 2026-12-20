@@ -434,7 +434,7 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
         owner: Some(APP),
         ..Default::default()
     }));
-    let mut cfg = ClientConfig::new("seeddive-windows/0.1");
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.scope = CaptureScope::Private {
         display: 7,
         binding: APP,
@@ -518,7 +518,7 @@ fn each_capture_cycle_reads_the_live_display_layout() {
         os: os.clone(),
         live: [0.0, 0.0],
     });
-    let mut cfg = ClientConfig::new("seeddive-windows/0.1");
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.scope = CaptureScope::Private {
         display: 1,
         binding: APP,
@@ -553,7 +553,7 @@ fn session_create_carries_the_platform() {
     let mut brain = Brain(brain_end);
     brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
     let mut c = Client::new(
-        ClientConfig::new("seeddive-windows/0.1"),
+        ClientConfig::new("stardive-windows/0.1"),
         client_end,
         fakes::backends(None).0,
     );
@@ -957,7 +957,7 @@ fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<
 
 #[test]
 fn background_off_target_window_refusals_get_distinct_local_hints() {
-    let (mut c, mut brain, h) = off_target_session("seeddive-windows/0.1", Mode::Background, "off_target_window");
+    let (mut c, mut brain, h) = off_target_session("stardive-windows/0.1", Mode::Background, "off_target_window");
     let bg = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
     let r = command(
         &mut brain,
@@ -999,9 +999,9 @@ fn background_off_target_window_refusals_get_distinct_local_hints() {
 
 #[test]
 fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures() {
-    let windows = "seeddive-windows/0.1";
+    let windows = "stardive-windows/0.1";
     for (client, mode, error) in [
-        ("seeddive-linux/0.1", Mode::Background, "off_target_window"),
+        ("stardive-linux/0.1", Mode::Background, "off_target_window"),
         (windows, Mode::Drive, "off_target_window"),
         (
             windows,

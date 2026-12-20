@@ -105,7 +105,7 @@ fn xvfb_end_to_end() {
     let scope = CaptureScope::Private {
         display: 1,
         binding: target,
-        name: "seeddive-fixture".into(),
+        name: "stardive-fixture".into(),
     };
     let mut private = X11Capture::new(X11::connect().unwrap(), Some(target)).unwrap();
     // The target's window counts only once Damage reports the app redrew it
@@ -210,7 +210,7 @@ fn xvfb_end_to_end() {
             .read_line(&mut line)
             .unwrap();
         let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
-        let real = freefall_linux::real_backends(Mode::DryRun, Some("seeddive-fixture")).unwrap_or_else(|err| {
+        let real = freefall_linux::real_backends(Mode::DryRun, Some("stardive-fixture")).unwrap_or_else(|err| {
             let x11 = X11::connect().unwrap().candidates(&ProcProbe);
             let atspi = DbusSource::connect().map(|mut d| d.app_names()).unwrap_or_default();
             panic!("{err}\nX11 candidates: {x11:?}\nAT-SPI apps: {atspi:?}")
@@ -220,7 +220,7 @@ fn xvfb_end_to_end() {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
             text: Some("show me a dry run".into()),
             mode: Mode::DryRun,
-            private: Some("seeddive-fixture".into()),
+            private: Some("stardive-fixture".into()),
             fake: false,
             seconds: 20,
             stay: 0,

@@ -9,7 +9,7 @@ import SwiftUI
 enum CatalogRender {
     static func run(to path: String) -> Bool {
         let directory = URL(fileURLWithPath: path, isDirectory: true)
-        let suite = "com.starixs.SeedDive.catalog.\(UUID().uuidString)"
+        let suite = "com.starixs.StarDive.catalog.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else { return false }
         defer { defaults.removePersistentDomain(forName: suite) }
         KeychainStore.service = suite
@@ -215,7 +215,7 @@ private struct PointingPoster: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     SeedMark(size: 40)
-                    Text("SeedDive").font(.system(size: 34, weight: .bold)).tracking(-1.3)
+                    Text("StarDive").font(.system(size: 34, weight: .bold)).tracking(-1.3)
                     Spacer()
                     Text(tr("指到哪，问到哪。", "Point anywhere. Ask right there."))
                         .font(.system(size: 24, weight: .medium))

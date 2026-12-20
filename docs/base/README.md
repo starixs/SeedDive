@@ -1,13 +1,13 @@
-# SeedDive 0.6.0 · 独立基线
+# StarDive 0.6.0 · 独立基线
 
-2026-12-19 同步 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后六笔提交，固定到 [67d3757](https://github.com/walidboulanouar/freefall/commit/67d375713405aab12cea4bc5eadab121d822af71)。本页描述 [base 分支](https://github.com/starixs/SeedDive/tree/base) 的源代码。旧版演示与测试记录仍标注原版本，新代码不沿用旧版成功率。提案版本和署名见[整合记录](upstream.md)。
+2026-12-19 同步 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后六笔提交，固定到 [67d3757](https://github.com/walidboulanouar/freefall/commit/67d375713405aab12cea4bc5eadab121d822af71)。本页描述 [base 分支](https://github.com/starixs/StarDive/tree/base) 的源代码。旧版演示与测试记录仍标注原版本，新代码不沿用旧版成功率。提案版本和署名见[整合记录](upstream.md)。
 
 | 平台 | 入口 | 能力与限制 |
 |---|---|---|
 | macOS 14+，Apple silicon | `make app` 与 `make open` | 原生 SwiftUI 菜单、豆包浮窗、分享、语音、历史、标注、确认。前台控制需单独授权。 |
 | Windows x64 预览 | `clients/windows` | Rust 客户端、MSI 构建脚本，支持文字和模拟桌面。实际采集与后台操作依赖本机权限。 |
 | Linux x86_64 预览 | `clients/linux` | X11、Wayland、AT-SPI、AppImage 构建脚本。后台模式只向指定应用的控件发送操作。 |
-| 共用服务 | `seeddive` 或兼容命令 `freefall` | Python 3.11+，MCP 默认使用标准输入输出，GUI 与服务按既有协议通信。 |
+| 共用服务 | `stardive` 或兼容命令 `freefall` | Python 3.11+，MCP 默认使用标准输入输出，GUI 与服务按既有协议通信。 |
 
 仅源码，未附新版安装包。Windows 和 Linux 的无界面客户端保留预演、指导、指定应用后台操作和模拟后端，不提供 macOS 的前台控制授权窗。桌面实体权限、语音质量和模型可用性需在目标机器验证。
 
@@ -23,7 +23,7 @@ cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux -- --fak
 模型服务切换至豆包时，先在系统环境中提供自己的 `ARK_API_KEY`，再显式选择模型。不要把密钥写入命令参数、日志、源码或公开问题。
 
 ```sh
-.venv/bin/seeddive serve --provider ark:coze-2-2-turbo-261215
+.venv/bin/stardive serve --provider ark:coze-2-2-turbo-261215
 ```
 
 桌面应用内置的豆包配置将规划、视觉判断、按键语音和豆包连续语音指向火山方舟北京地域。连续语音先识别音频，在确认这是给助手的请求后取最新画面规划。旧版将音频和截图合在一起产生首批指令的捷径已停用。用户明确指定的本机语音优先。命令行、外接服务和单独选择的其他 Live 服务须分别核对接收方。个人密钥的计费依供应商而定。

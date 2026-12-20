@@ -464,14 +464,14 @@ public enum OverlayGeometry {
 
 // MARK: - Capture: which of our own windows the model sees
 
-/// What the full-display capture filter does with SeedDive's own windows.
+/// What the full-display capture filter does with StarDive's own windows.
 public enum OwnWindowFilter: Equatable, Sendable {
-    /// Leave out SeedDive's app, except these windows (the drawing layer).
+    /// Leave out StarDive's app, except these windows (the drawing layer).
     case excludeApp(except: [UInt32])
-    /// Show SeedDive's windows, except these.
+    /// Show StarDive's windows, except these.
     case excludeWindows([UInt32])
 
-    /// `includeOwn`: the user lets the model see SeedDive (popover, companion).
+    /// `includeOwn`: the user lets the model see StarDive (popover, companion).
     /// `drawVisible`: the model sees its own drawings (default on).
     public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32]) -> OwnWindowFilter {
         switch (includeOwn, drawVisible) {

@@ -51,7 +51,7 @@ def _proxy(host: str) -> str | bool | None:
 
 def _jpeg(frame: Frame) -> bytes:
     """Compress a copy for Omni. Preserve the full field of view and the
-    original frame used by SeedDive for resolving targets and posting input."""
+    original frame used by StarDive for resolving targets and posting input."""
     with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as image:
         if image.size != (frame.width, frame.height) or image.width * image.height > 16_000_000:
             raise ValueError("invalid Live frame")

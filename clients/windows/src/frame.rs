@@ -207,7 +207,7 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
     if session == Some(0) {
         return Some(
             "capture: this process runs in Windows session 0 (an SSH or service logon), which has no desktop \
-             to capture. Run seeddive-windows from a signed-in desktop session, or use --fake"
+             to capture. Run stardive-windows from a signed-in desktop session, or use --fake"
                 .into(),
         );
     }
@@ -217,11 +217,11 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
             "capture: Windows says screen capture (Windows.Graphics.Capture) is not available in this session. \
              It needs Windows 10 1903 or later and a desktop with a display driver: a remote, virtual or \
              locked-down session (no GPU or Basic Display Adapter only, capture blocked by policy) can turn it \
-             off. Run seeddive-windows from the signed-in desktop of this PC, or use --fake to check the rest"
+             off. Run stardive-windows from the signed-in desktop of this PC, or use --fake to check the rest"
                 .into(),
         ),
         Err(e) => Some(format!(
-            "capture: the Windows.Graphics.Capture check failed: {e}. Run seeddive-windows from the signed-in \
+            "capture: the Windows.Graphics.Capture check failed: {e}. Run stardive-windows from the signed-in \
              desktop of this PC, and include this line if you report it"
         )),
     }

@@ -14,8 +14,8 @@ private final class CapturePasteboard: PasteboardWriting {
 
 @MainActor
 private func reportState(logDir: URL) -> (AppState, CapturePasteboard) {
-    KeychainStore.service = "com.starixs.SeedDive.report-tests"
-    let suite = "com.starixs.SeedDive.report-tests"
+    KeychainStore.service = "com.starixs.StarDive.report-tests"
+    let suite = "com.starixs.StarDive.report-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
     let s = AppState(store: store)

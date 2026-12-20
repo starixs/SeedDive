@@ -78,7 +78,7 @@ public struct ModelPicks: Equatable, Sendable {
     }
 
     /// Where the app finds the file: in its own Resources (bundle.sh copies
-    /// it), else in the repo it was built from (`<root>/app/build/SeedDive.app`).
+    /// it), else in the repo it was built from (`<root>/app/build/StarDive.app`).
     public static func candidates(resources: URL?, bundlePath: String) -> [URL] {
         var out: [URL] = []
         if let resources { out.append(resources.appendingPathComponent("model_picks.json")) }

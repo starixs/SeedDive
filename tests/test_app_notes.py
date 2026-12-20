@@ -312,12 +312,12 @@ def test_a_working_folder_config_cannot_turn_notes_back_on(tmp_path, monkeypatch
     user.write_text("app_notes = false\n", encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "seeddive.toml").write_text("max_turns = 3\napp_notes = true\n", encoding="utf-8")
+    (tmp_path / "stardive.toml").write_text("max_turns = 3\napp_notes = true\n", encoding="utf-8")
     cfg = config.load_config()
     assert cfg.max_turns == 3 and cfg.app_notes is False
     assert "ignoring app_notes" in capsys.readouterr().err
     # An explicit --config path keeps full trust.
-    assert config.load_config(tmp_path / "seeddive.toml").app_notes is True
+    assert config.load_config(tmp_path / "stardive.toml").app_notes is True
 
 
 # ------------------------------------------------------- review hardening (#110)
@@ -408,7 +408,7 @@ def test_cli_hints_when_macos_shows_the_app_under_another_name(cli, monkeypatch)
     monkeypatch.setattr(cli_module, "_running_apps", lambda: [("Mail.app", "Courrier"), ("Safari.app", "Safari")])
     code, out, err = cli("add", "Mail", MAIL_NOTE)
     assert code == 0 and out == "Mail: 1 of 5 notes\n"
-    assert 'macOS shows this app as "Courrier"' in err and 'seeddive notes add "Courrier"' in err
+    assert 'macOS shows this app as "Courrier"' in err and 'stardive notes add "Courrier"' in err
     assert cli("add", "Safari", "Use private windows")[2] == ""  # shown as typed: no hint
     assert cli("add", "Courrier", MAIL_NOTE)[2] == ""
 

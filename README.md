@@ -1,14 +1,14 @@
-<h1 align="center"><img src="docs/seeddive/mark.png" alt="" width="42" align="absmiddle"> SeedDive · 豆包桌面助手</h1>
+<h1 align="center"><img src="assets/stardive-mark.png" alt="" width="42" align="absmiddle"> StarDive · 豆包桌面助手</h1>
 
 <p align="center">用语音或文字告诉它你想做什么。先看指引，再决定是否让它操作。</p>
 <p align="center"><a href="README.en.md">English</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
 <p align="center"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/seeddive-desktop-dark.png">
-  <img src="assets/seeddive-desktop-light.png" width="980" alt="SeedDive 的豆包指令浮窗、单应用共享、操作模式和实时任务状态。使用模拟任务渲染。">
+  <img src="assets/seeddive-desktop-light.png" width="980" alt="StarDive 的豆包指令浮窗、单应用共享、操作模式和实时任务状态。使用模拟任务渲染。">
 </picture></p>
 
-**SeedDive 0.0.2 源码版**由 [Starixs](https://github.com/starixs/SeedDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
+**StarDive 0.0.2 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
 
 比如，你想知道搜索框在哪里。选「指导」，说「指出搜索框，先别点」。找到后，可以自己输入，也可以选「后台」，说「输入苹果并搜索」。需要发送或删除时，先检查确认条上的动作和对象。**超时会拒绝，连按两次 Esc 可以紧急停止。**
 
@@ -16,11 +16,11 @@
 
 ## 在 Mac 上试用
 
-推荐 Apple 芯片、macOS 14 及以上、Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/SeedDive.app`。旧发行包和网站录像使用早期界面。
+推荐 Apple 芯片、macOS 14 及以上、Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/StarDive.app`。旧发行包和网站录像使用早期界面。
 
 ```sh
-git clone https://github.com/starixs/SeedDive.git
-cd SeedDive
+git clone https://github.com/starixs/StarDive.git
+cd StarDive
 make app-adhoc
 make open
 ```
@@ -30,9 +30,9 @@ make open
 - **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
 - **开始说话**　在设置的「语音」页打开「唤起小岛时自动开启连续语音」后，按 Shift + Command + 空格唤出 Agent Island 即可。看到「正在听」后直接说，停顿后自动处理，回复时可以插话。单句提问仍可按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
 
-<p align="center"><img width="312" src="assets/seeddive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
+<p align="center"><img width="312" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
 
-从 0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换。请重新授权并配置密钥。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
+本项目原名 SeedDive。从旧版 SeedDive、0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换（`com.starixs.StarDive`）。请重新授权并配置密钥。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
 
 ## 选一种工作方式
 
@@ -53,9 +53,9 @@ make open
 
 | 平台 | 入口 | 支持范围 |
 |---|---|---|
-| macOS | `SeedDive.app`、`seeddive-client` | 菜单栏、浮窗、语音、设置、历史、屏幕标注和四种操作模式 |
-| Windows x64 | `seeddive-windows.exe`、开始菜单 SeedDive | 命令行预览、模拟客户端、指定应用的后台操作及 MSI 工程 |
-| Linux x86_64 | `seeddive-linux`、AppImage | 命令行预览、X11、Wayland、AT-SPI。功能受桌面环境和授权限制 |
+| macOS | `StarDive.app`、`stardive-client` | 菜单栏、浮窗、语音、设置、历史、屏幕标注和四种操作模式 |
+| Windows x64 | `stardive-windows.exe`、开始菜单 StarDive | 命令行预览、模拟客户端、指定应用的后台操作及 MSI 工程 |
+| Linux x86_64 | `stardive-linux`、AppImage | 命令行预览、X11、Wayland、AT-SPI。功能受桌面环境和授权限制 |
 
 [Windows 安装与开发](clients/windows/README.md)　·　[Linux 与共用参数](clients/README.md)　·　[模型配置与试用步骤](DOUBAO.zh-CN.md)
 
@@ -63,7 +63,7 @@ make open
 
 ## 连接其他 Agent
 
-`make venv` 后，用 `.venv/bin/seeddive mcp` 启动标准输入输出服务。当前提供 11 个工具，保留 `freefall_*` 调用名。先用 `freefall_status` 检查模式和会话，该调用不读取截图。授权观察后，再使用 `freefall_observe`。任务超时先查状态，避免重复执行。命令行回放用 [skipped repeat] 标出跳过的重复命令。
+`make venv` 后，用 `.venv/bin/stardive mcp` 启动标准输入输出服务。当前提供 11 个工具，保留 `freefall_*` 调用名。先用 `freefall_status` 检查模式和会话，该调用不读取截图。授权观察后，再使用 `freefall_observe`。任务超时先查状态，避免重复执行。命令行回放用 [skipped repeat] 标出跳过的重复命令。
 
 [连接示例与工具清单](MCP-CLIENTS.md)　·　[首击评测](scripts/bench_click.md)　·　[工具轨迹评测](scripts/bench_tools.md)　·　[回归方法](scripts/bench_regressions.md)
 
@@ -71,10 +71,10 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/SeedDive/tree/main) 是 SeedDive 0.0.2。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
-- [base](https://github.com/starixs/SeedDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
-- [0.5.4 及更早版本](https://github.com/starixs/SeedDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.2。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
+- [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 
-感谢 [Freefall 项目](https://github.com/walidboulanouar/freefall)及其贡献者。SeedDive 由参与[豆包适配](https://github.com/walidboulanouar/freefall/pull/396)的 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起，是独立维护的社区项目。品牌名称只说明兼容性。
+感谢 [Freefall 项目](https://github.com/walidboulanouar/freefall)及其贡献者。StarDive 由参与[豆包适配](https://github.com/walidboulanouar/freefall/pull/396)的 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起，是独立维护的社区项目。品牌名称只说明兼容性。
 
 Starixs 有权许可的新增部分采用 [PolyForm Noncommercial 1.0.0](LICENSE)。上游及既有 [MIT](LICENSES/Freefall-MIT.txt) 授权继续有效。[许可范围与商业使用](NOTICE.md)

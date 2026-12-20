@@ -14,7 +14,7 @@ public enum SeedLanguage {
             }
         }
     }
-    public static let preferenceKey = "seedDiveInterfaceLanguage"
+    public static let preferenceKey = "starDiveInterfaceLanguage"
     public static func preference(in defaults: UserDefaults) -> Choice {
         defaults.string(forKey: preferenceKey).flatMap(Choice.init(rawValue:)) ?? .system
     }
@@ -33,7 +33,8 @@ public enum SeedLanguage {
     /// Resolve once so a running task or an approval cannot change language
     /// halfway through. The menu explains that a new choice takes effect at launch.
     public static let current = resolve(preference(in: .standard),
-                                        override: ProcessInfo.processInfo.environment["SEEDDIVE_LANGUAGE"],
+                                        override: ProcessInfo.processInfo.environment["STARDIVE_LANGUAGE"]
+                                            ?? ProcessInfo.processInfo.environment["SEEDDIVE_LANGUAGE"],
                                         system: Locale.preferredLanguages.first ?? "zh-Hans")
     public static var chinese: Bool { current == .chinese }
 }

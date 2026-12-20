@@ -31,7 +31,7 @@ import Testing
         tap.onDecision = { d, _ in s.userInput(d) }
         s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
         #expect(s.acceptsTakeover)
-        #expect(tap.handle(ObservedInput(kind: .keyDown, userData: SeedDive.eventTag, time: 0)) == .ignore)
+        #expect(tap.handle(ObservedInput(kind: .keyDown, userData: StarDive.eventTag, time: 0)) == .ignore)
         for i in 0..<8 {
             tap.handle(ObservedInput(kind: .mouseMove, time: 0.01 * Double(i), x: 12 * Double(i), y: 0))
         }

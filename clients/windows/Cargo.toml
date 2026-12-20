@@ -1,6 +1,6 @@
 [package]
 name = "freefall-windows"
-description = "SeedDive client for Windows"
+description = "StarDive client for Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "seeddive-windows"
+name = "stardive-windows"
 path = "src/main.rs"
 
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]
-name = "seeddive-fixture"
+name = "stardive-fixture"
 path = "src/bin/fixture.rs"
 
 [dependencies]

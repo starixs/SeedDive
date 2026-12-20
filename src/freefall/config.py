@@ -1,7 +1,7 @@
 """Typed configuration from TOML + environment + CLI overrides.
 
-Lookup order (later wins): defaults, ~/.config/seeddive/config.toml,
-./seeddive.toml, environment (FREEFALL_*), CLI flags. The
+Lookup order (later wins): defaults, ~/.config/stardive/config.toml,
+./stardive.toml, environment (FREEFALL_*), CLI flags. The
 working-directory file may not set keys, endpoints or safety settings
 (CWD_CONFIG_UNTRUSTED).
 
@@ -91,9 +91,9 @@ FREEFALL_ENVS = {
 # A config file is a page of settings, not a data file: cap what is read so a
 # path that is a device or a runaway file cannot be pulled into memory.
 MAX_CONFIG_BYTES = 1024 * 1024
-CWD_CONFIG = Path("seeddive.toml")
+CWD_CONFIG = Path("stardive.toml")
 CONFIG_PATHS = [
-    Path.home() / ".config" / "seeddive" / "config.toml",
+    Path.home() / ".config" / "stardive" / "config.toml",
     CWD_CONFIG,
 ]
 # A config file in the working directory can ride along with a cloned repo.
@@ -295,7 +295,7 @@ class Config:
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
     # install folders, then absolute PATH folders; else an absolute path. Never
-    # installed or downloaded by SeedDive, and never set by ./seeddive.toml.
+    # installed or downloaded by StarDive, and never set by ./stardive.toml.
     codex_bin: str = ""
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
 
@@ -312,8 +312,8 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    data_dir: str = str(Path.home() / ".seeddive")
-    # Per-app notes (data_dir/app-notes.json, `seeddive notes`): sent to the
+    data_dir: str = str(Path.home() / ".stardive")
+    # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
     app_notes: bool = True
@@ -511,7 +511,7 @@ def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
     if dropped:
         print(
-            f"warning: ignoring {', '.join(dropped)} from ./seeddive.toml (a working-directory "
+            f"warning: ignoring {', '.join(dropped)} from ./stardive.toml (a working-directory "
             "config may not change keys, endpoints or safety checks; use the user config or --config)",
             file=sys.stderr,
             flush=True,

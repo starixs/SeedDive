@@ -37,7 +37,7 @@ def test_missing_voice_extra_has_install_instructions(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", None)
     _, status, hint = microphone()
     assert status == "not checked"
-    assert "seeddive[voice]" in hint
+    assert "stardive[voice]" in hint
 
 
 class _BrokenImport:

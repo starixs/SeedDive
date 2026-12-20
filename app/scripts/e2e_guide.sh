@@ -9,7 +9,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APP="$ROOT/app"
 PY="${PYTHON:-$ROOT/.venv/bin/python}"
-FREEFALL_CLIENT="$APP/.build/debug/seeddive-client"
+FREEFALL_CLIENT="$APP/.build/debug/stardive-client"
 LOG="${E2E_LOG:-$ROOT/.scratch/e2e-guide}"
 PORT="${E2E_PORT:-8799}"  # not the app's 8765
 mkdir -p "$LOG"
@@ -43,9 +43,9 @@ FREEFALL_FAKE_SCRIPT_FILE="$LOG/script.txt" PYTHONPATH="$ROOT/src" "$PY" \
 BRAINPID=$!
 sleep 2
 
-echo "== seeddive-client connect --mode guide --target-app FixtureApp --overlay --text \"where do I search\""
+echo "== stardive-client connect --mode guide --target-app FixtureApp --overlay --text \"where do I search\""
 "$FREEFALL_CLIENT" connect --brain "ws://127.0.0.1:$PORT" --mode guide --target-app FixtureApp --overlay \
-  --text "where do I search" --once 14 >"$LOG/seeddive-client.log" 2>&1 &
+  --text "where do I search" --once 14 >"$LOG/stardive-client.log" 2>&1 &
 CLIENTPID=$!
 wait "$CLIENTPID" || true
 CLIENTPID=""
@@ -54,12 +54,12 @@ FRONT_AFTER="$(osascript -e 'tell application "System Events" to get name of fir
 VALUE="$("$FREEFALL_CLIENT" read --app FixtureApp --id search-field)"
 RESULT="$("$FREEFALL_CLIENT" read --app FixtureApp --id result-label)"
 echo "== client log"
-grep -E "session.created|say |cmd |guide |overlay landed|error" "$LOG/seeddive-client.log" || true
+grep -E "session.created|say |cmd |guide |overlay landed|error" "$LOG/stardive-client.log" || true
 
-POINT_CMD="$(grep -E 'cmd c_[0-9]+ ok point #[0-9]+ "Search here" +via=overlay' "$LOG/seeddive-client.log" | grep -c 'id=search-field' || true)"
-AT="$(sed -n 's/.*guide point at \([0-9.]*,[0-9.]*\) rect .* label "Search here".*/\1/p' "$LOG/seeddive-client.log" | head -1)"
-LANDED="$(sed -n 's/.*overlay landed at \([0-9.]*,[0-9.]*\) labels \["Search here"\].*/\1/p' "$LOG/seeddive-client.log" | head -1)"
-ACTED="$(grep -cE 'cmd c_[0-9]+ .*(click|type) ' "$LOG/seeddive-client.log" || true)"
+POINT_CMD="$(grep -E 'cmd c_[0-9]+ ok point #[0-9]+ "Search here" +via=overlay' "$LOG/stardive-client.log" | grep -c 'id=search-field' || true)"
+AT="$(sed -n 's/.*guide point at \([0-9.]*,[0-9.]*\) rect .* label "Search here".*/\1/p' "$LOG/stardive-client.log" | head -1)"
+LANDED="$(sed -n 's/.*overlay landed at \([0-9.]*,[0-9.]*\) labels \["Search here"\].*/\1/p' "$LOG/stardive-client.log" | head -1)"
+ACTED="$(grep -cE 'cmd c_[0-9]+ .*(click|type) ' "$LOG/stardive-client.log" || true)"
 echo "== point cmd on search-field: $POINT_CMD; guide point at [$AT]; overlay landed at [$LANDED]"
 echo "== acting lines that reached the client: $ACTED"
 echo "== AX read-back: field=[$VALUE] result=[$RESULT]; frontmost before=[$FRONT_BEFORE] after=[$FRONT_AFTER]"

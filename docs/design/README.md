@@ -1,6 +1,6 @@
-# SeedDive 桌面设计规范
+# StarDive 桌面设计规范
 
-版本 0.7.0　｜　适用范围为桌面客户端、应用图标、安装入口、诊断界面与项目预览。功能基线为 [87be626](https://github.com/starixs/SeedDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d)。
+版本 0.7.0　｜　适用范围为桌面客户端、应用图标、安装入口、诊断界面与项目预览。功能基线为 [87be626](https://github.com/starixs/StarDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d)。
 
 ## 用户正在做什么
 
@@ -19,7 +19,7 @@
 - [Arco Design 案例](https://arco.design/showcase)与[设计原则](https://arco.design/docs/en-US/spec/philosophy)为按钮层级、选中状态及语义色提供参考。用 SwiftUI 的 ButtonStyle、ToggleStyle、Layout 和 AppKit 的原生窗口实现这些约定。保留系统焦点、屏幕阅读器、输入法与快捷键处理。
 - [Apple 按钮](https://developer.apple.com/design/human-interface-guidelines/buttons)和[辅助功能](https://developer.apple.com/design/human-interface-guidelines/accessibility)用于校对原生行为。系统隐私面板、文件选择和钥匙串授权由操作系统绘制。
 
-视觉资产、标志、布局与文字由 SeedDive 独立设计。ByteDance、火山引擎及模型提供商的名称只说明兼容性。Starixs 在关于、发布信息与许可处署名。
+视觉资产、标志、布局与文字由 StarDive 独立设计。ByteDance、火山引擎及模型提供商的名称只说明兼容性。Starixs 在关于、发布信息与许可处署名。
 
 ## 标识与插画
 
@@ -29,7 +29,7 @@
 
 ## 颜色和对比
 
-颜色值为 SeedDive 自定的 sRGB 色板。内容背景保持不透明。按钮和浮层使用纯色底。敏感操作不能只靠颜色区分。
+颜色值为 StarDive 自定的 sRGB 色板。内容背景保持不透明。按钮和浮层使用纯色底。敏感操作不能只靠颜色区分。
 
 | 用途 | 浅色 | 深色 | 使用约束 |
 |---|---|---|---|
@@ -53,7 +53,7 @@
 
 | 层级 | 字体 | 大小和字重 | 场景 |
 |---|---|---|---|
-| 英文字标 | Avenir Next Demi Bold，回退系统圆体 | 17–24 pt | SeedDive 标识旁 |
+| 英文字标 | Avenir Next Demi Bold，回退系统圆体 | 17–24 pt | StarDive 标识旁 |
 | 页面标题 | 苹方 / SF Pro Display | 24–28 pt，半粗 | 首次设置和历史详情 |
 | 分区标题 | 苹方 / SF Pro | 15–17 pt，半粗 | 模型、隐私、时间线 |
 | 指令与回答 | 苹方 / SF Pro | 14–15 pt，常规 | 单行输入、长答复 |
@@ -71,7 +71,7 @@
 
 ```text
 ┌────────────────┬────────────────────────────────┐
-│ SeedDive       │ 选择模型                        │
+│ StarDive       │ 选择模型                        │
 │                │ 当前服务与本次数据去向          │
 │     双弧插画   │ 豆包 Seed / 已登录账号 / 其他   │
 │                │ 配置区                          │
@@ -104,7 +104,7 @@
 - **设置**按通用与快捷键、模型与语音、隐私与安全、高级与关于分区。七个原有页面仍可直达，区内用标签切换。共享确认窗固定显示当前共享范围和确认按钮，未选应用时不能继续。
 - **安装与命令行**统一应用名、产品标识、帮助、图标和用户可见目录。原生终端保留无色和重定向输出。旧脚本使用的 Python 导入路径、MCP 工具名和协议字段继续兼容。授权和许可仍显示真实来源。
 
-![通用设置中的模型、共享范围、权限和快捷键入口](../../assets/seeddive-settings-general.png)
+![通用设置中的模型、共享范围、权限和快捷键入口](../../assets/stardive-settings-general.png)
 
 ## 动效、语言和验收
 

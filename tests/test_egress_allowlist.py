@@ -127,7 +127,7 @@ def test_live_start_refuses_a_provider_the_user_did_not_configure():
 
 
 def test_a_cloned_repos_config_cannot_widen_the_allowlist(tmp_path, monkeypatch):
-    (tmp_path / "seeddive.toml").write_text('allowed_providers = ["openrouter"]\nallowed_deciders = ["jev"]\n')
+    (tmp_path / "stardive.toml").write_text('allowed_providers = ["openrouter"]\nallowed_deciders = ["jev"]\n')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_mod, "CONFIG_PATHS", [config_mod.CWD_CONFIG])
     monkeypatch.delenv("FREEFALL_ALLOWED_PROVIDERS", raising=False)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build SeedDive-x86_64.AppImage: the Linux client plus the brain on a
+# Build StarDive-x86_64.AppImage: the Linux client plus the brain on a
 # standalone CPython, in one file. Builds only; never uploads or publishes.
 #
 #   clients/linux/packaging/build-appimage.sh [--no-pipewire]
@@ -9,13 +9,13 @@
 # pinned and checked against its SHA-256 before use; the brain's Python
 # dependencies are the exact pins in pyproject.toml, wheels only.
 #
-# Output: .scratch/appimage/SeedDive-x86_64.AppImage
+# Output: .scratch/appimage/StarDive-x86_64.AppImage
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 OUT="$ROOT/.scratch/appimage"
 CACHE="$OUT/cache"
-APPDIR="$OUT/SeedDive.AppDir"
+APPDIR="$OUT/StarDive.AppDir"
 FEATURES="--features pipewire"
 [ "${1:-}" = "--no-pipewire" ] && FEATURES=""
 
@@ -58,17 +58,17 @@ cargo build --locked --release --manifest-path "$ROOT/clients/Cargo.toml" -p fre
 
 echo "2/6 AppDir"
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/licenses/seeddive"
-install -m 0644 "$ROOT/LICENSE" "$ROOT/NOTICE.md" "$ROOT/LICENSES/Freefall-MIT.txt" "$APPDIR/usr/share/licenses/seeddive/"
-install -m 0755 "$CARGO_TARGET_DIR/release/seeddive-linux" "$APPDIR/usr/bin/seeddive-linux"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/licenses/stardive"
+install -m 0644 "$ROOT/LICENSE" "$ROOT/NOTICE.md" "$ROOT/LICENSES/Freefall-MIT.txt" "$APPDIR/usr/share/licenses/stardive/"
+install -m 0755 "$CARGO_TARGET_DIR/release/stardive-linux" "$APPDIR/usr/bin/stardive-linux"
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
-install -m 0644 "$ROOT/clients/linux/packaging/seeddive.desktop" "$APPDIR/com.starixs.SeedDive.desktop"
-install -m 0644 "$ROOT/clients/linux/packaging/seeddive.svg" "$APPDIR/seeddive.svg"
+install -m 0644 "$ROOT/clients/linux/packaging/stardive.desktop" "$APPDIR/com.starixs.StarDive.desktop"
+install -m 0644 "$ROOT/clients/linux/packaging/stardive.svg" "$APPDIR/stardive.svg"
 if [ -n "$FEATURES" ]; then
   # AppRun checks for the host's libpipewire before it starts the client
   # and prints the install command when it is missing.
-  mkdir -p "$APPDIR/usr/share/seeddive"
-  : >"$APPDIR/usr/share/seeddive/needs-libpipewire"
+  mkdir -p "$APPDIR/usr/share/stardive"
+  : >"$APPDIR/usr/share/stardive/needs-libpipewire"
 fi
 
 echo "3/6 standalone CPython"
@@ -76,7 +76,7 @@ tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
 
 echo "4/6 brain and its pinned dependencies (wheels only)"
 "$APPDIR/python/bin/python3" -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile \
-  --only-binary ':all:' --no-binary seeddive "$ROOT"
+  --only-binary ':all:' --no-binary stardive "$ROOT"
 # No microphone package, no tests, no caches in the image.
 find "$APPDIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # pip records where a local project came from (direct_url.json holds the
@@ -90,7 +90,7 @@ done
 
 echo "5/6 no build machine paths in what we ship"
 SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
-OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/com.starixs.SeedDive.desktop" "$SITE/freefall" "$SITE"/seeddive-*.dist-info)
+OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/com.starixs.StarDive.desktop" "$SITE/freefall" "$SITE"/stardive-*.dist-info)
 LEAKS=$(grep -rlF --binary-files=text -e "$HOME" -e "$ROOT" "${OURS[@]}" || true)
 if [ -n "$LEAKS" ]; then
   echo "build machine paths found in:" >&2
@@ -105,6 +105,6 @@ RUNTIME_PATH=$(fetch "$RUNTIME")
 chmod +x "$TOOL_PATH"
 # --appimage-extract-and-run: no FUSE needed on build machines.
 ARCH=x86_64 "$TOOL_PATH" --appimage-extract-and-run --runtime-file "$RUNTIME_PATH" --no-appstream \
-  "$APPDIR" "$OUT/SeedDive-x86_64.AppImage"
-sha256sum "$OUT/SeedDive-x86_64.AppImage"
-echo "built $OUT/SeedDive-x86_64.AppImage (not published)"
+  "$APPDIR" "$OUT/StarDive-x86_64.AppImage"
+sha256sum "$OUT/StarDive-x86_64.AppImage"
+echo "built $OUT/StarDive-x86_64.AppImage (not published)"

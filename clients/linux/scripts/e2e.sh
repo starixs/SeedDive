@@ -85,7 +85,7 @@ start_fixture() { # status name color x y
   exit 1
 }
 
-start_fixture "$SCRATCH/target.json" seeddive-fixture '#2050c0' 100 100
+start_fixture "$SCRATCH/target.json" stardive-fixture '#2050c0' 100 100
 start_fixture "$SCRATCH/other.json" freefall-other '#e02020' 300 200
 sleep 0.5
 

@@ -224,7 +224,7 @@ struct SettingsView: View {
             )
             SetupSegments(label: tr("界面语言", "Interface language"),
                           options: SeedLanguage.Choice.allCases.map { ($0, $0.title) }, selection: choice)
-            PreferenceHint(tr("下次打开 SeedDive 时生效。不会更改语音识别语言或模型设置。",
+            PreferenceHint(tr("下次打开 StarDive 时生效。不会更改语音识别语言或模型设置。",
                               "Applies at next launch. Your spoken language and model settings stay as they are."))
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {

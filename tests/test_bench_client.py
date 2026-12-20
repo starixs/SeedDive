@@ -16,7 +16,7 @@ class _Hub:
 
 def test_client_up_closes_the_log_and_reaps_the_child_when_it_never_connects(tmp_path, monkeypatch):
     if sys.platform == "win32":
-        fake = tmp_path / "seeddive.cmd"
+        fake = tmp_path / "stardive.cmd"
         fake.write_text("@exit /b 3\r\n", encoding="utf-8")
     else:
         fake = tmp_path / "freefall"

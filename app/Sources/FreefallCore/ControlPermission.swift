@@ -1,9 +1,9 @@
 import Foundation
 
-/// The macOS permission that lets SeedDive press and type in other apps.
+/// The macOS permission that lets StarDive press and type in other apps.
 /// macOS 27.3 moved it from Accessibility to "System & App Protection
 /// Override" (support.apple.com/149699), and the Accessibility link opens
-/// that page. SeedDive names the page the user lands on, and says that it can
+/// that page. StarDive names the page the user lands on, and says that it can
 /// be limited to chosen apps (public #1508).
 public enum ControlPermission {
     public static let overrideName = "System & App Protection Override"
@@ -20,8 +20,8 @@ public enum ControlPermission {
     /// One line under the permission row, nil where the old name still holds.
     public static func note(_ v: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String? {
         guard movesToOverride(v) else { return nil }
-        return "On this macOS, Accessibility for apps like SeedDive is called \(overrideName). "
-            + "You can choose only the apps SeedDive may control (Ask First or At Any Time) "
+        return "On this macOS, Accessibility for apps like StarDive is called \(overrideName). "
+            + "You can choose only the apps StarDive may control (Ask First or At Any Time) "
             + "instead of Bypass System Protections."
     }
 }

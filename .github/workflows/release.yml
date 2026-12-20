@@ -1,9 +1,9 @@
 # On a v* tag: build the downloads whose build scripts are in the tree, then
 # a DRAFT release with them, SHA256SUMS, an SBOM and build provenance
 # attestations. Never publishes: a maintainer reads the draft and publishes it.
-#   SeedDive-macOS.dmg              scripts/build_dmg.sh, checked by scripts/check_dmg.sh
-#   SeedDive-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
-#   SeedDive-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
+#   StarDive-macOS.dmg              scripts/build_dmg.sh, checked by scripts/check_dmg.sh
+#   StarDive-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
+#   StarDive-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
 #                                   pinned python.org embeddable Python, signed by the PSF)
 # The DMG is ad-hoc signed and not notarized until five secrets exist in the
 # `release` environment: MACOS_CERT_P12 (or CSC_LINK, base64 of the Developer ID
@@ -154,7 +154,7 @@ jobs:
             exit 1
           fi
           echo "FREEFALL_NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
-      - name: Build SeedDive.dmg (ad-hoc unless signing secrets exist)
+      - name: Build StarDive.dmg (ad-hoc unless signing secrets exist)
         if: steps.has.outputs.dmg == 'true'
         # FREEFALL_SIGN_ID comes from the keychain step, which runs only with the
         # signing secrets; without it build_dmg.sh signs ad hoc.
@@ -180,12 +180,12 @@ jobs:
         if: steps.has.outputs.dmg == 'true'
         run: |
           mkdir -p out
-          cp dist/SeedDive.dmg out/SeedDive-macOS.dmg
+          cp dist/StarDive.dmg out/StarDive-macOS.dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.has.outputs.dmg == 'true'
         with:
           name: release-dmg
-          path: out/SeedDive-macOS.dmg
+          path: out/StarDive-macOS.dmg
           if-no-files-found: error
           retention-days: 7
       - name: Remove the keychain and key
@@ -226,12 +226,12 @@ jobs:
         run: |
           clients/linux/packaging/build-appimage.sh
           mkdir -p out
-          cp .scratch/appimage/SeedDive-x86_64.AppImage out/SeedDive-linux-x86_64.AppImage
+          cp .scratch/appimage/StarDive-x86_64.AppImage out/StarDive-linux-x86_64.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.has.outputs.appimage == 'true'
         with:
           name: release-appimage
-          path: out/SeedDive-linux-x86_64.AppImage
+          path: out/StarDive-linux-x86_64.AppImage
           if-no-files-found: error
           retention-days: 7
 
@@ -262,16 +262,16 @@ jobs:
           clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
           # What the package ships: launchers, Start menu entry, PATH, setup
           # pages (the v0.2.0 MSI had none of the first or the last two).
-          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/SeedDive-$version-x64.msi"
+          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/StarDive-$version-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           # Install it on this runner, check what a user sees, and remove it.
-          clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/SeedDive-$version-x64.msi" -Version $version
+          clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/StarDive-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item "clients/windows/packaging/out/SeedDive-$version-x64.msi" out/SeedDive-windows-x64.msi
+          Copy-Item "clients/windows/packaging/out/StarDive-$version-x64.msi" out/StarDive-windows-x64.msi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-msi
-          path: out/SeedDive-windows-x64.msi
+          path: out/StarDive-windows-x64.msi
           if-no-files-found: error
           retention-days: 7
 
@@ -301,17 +301,17 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          if [ -f packaging/homebrew/seeddive.rb ] && [ -f dist/SeedDive-macOS.dmg ]; then
-            sum="$(sha256sum dist/SeedDive-macOS.dmg | cut -d' ' -f1)"
-            python3 scripts/ci/fill_cask.py packaging/homebrew/seeddive.rb "${TAG#v}" "$sum" dist/seeddive.rb
-            echo "Homebrew cask: seeddive.rb, version ${TAG#v}, sha256 $sum (copy it to the tap)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f packaging/homebrew/stardive.rb ] && [ -f dist/StarDive-macOS.dmg ]; then
+            sum="$(sha256sum dist/StarDive-macOS.dmg | cut -d' ' -f1)"
+            python3 scripts/ci/fill_cask.py packaging/homebrew/stardive.rb "${TAG#v}" "$sum" dist/stardive.rb
+            echo "Homebrew cask: stardive.rb, version ${TAG#v}, sha256 $sum (copy it to the tap)" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::notice::no packaging/homebrew/seeddive.rb or no DMG: no cask in this release"
+            echo "::notice::no packaging/homebrew/stardive.rb or no DMG: no cask in this release"
           fi
       - name: SBOM (SPDX, from the dependency graph)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/seeddive-sbom.spdx.json
+        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/stardive-sbom.spdx.json
       - name: SHA256SUMS
         working-directory: dist
         run: |
@@ -341,6 +341,6 @@ jobs:
               gh release upload "$TAG" dist/* --clobber
               if [ -f "$notes" ]; then gh release edit "$TAG" --notes-file "$notes"; fi
               ;;
-            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "SeedDive $TAG" ;;
+            none) gh release create "$TAG" dist/* --draft --verify-tag "${how[@]}" --title "StarDive $TAG" ;;
             *) echo "::error::$TAG is already published; not uploading"; exit 1 ;;
           esac

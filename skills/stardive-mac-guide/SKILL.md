@@ -1,22 +1,22 @@
 ---
-name: seeddive-mac-guide
-description: "Help a user set up, troubleshoot, or evaluate Starixs SeedDive on macOS with Doubao Seed. Use for SeedDive-specific questions about Ark configuration, Chinese voice control, app sharing, permissions and the gallery demonstration. 适用于 SeedDive 的豆包接入、单应用共享和四种操作模式排查。"
-license: "PolyForm Noncommercial 1.0.0. See https://github.com/starixs/SeedDive/blob/main/NOTICE.md for scope."
+name: stardive-mac-guide
+description: "Help a user set up, troubleshoot, or evaluate Starixs StarDive on macOS with Doubao Seed. Use for StarDive-specific questions about Ark configuration, Chinese voice control, app sharing, permissions and the gallery demonstration. 适用于 StarDive 的豆包接入、单应用共享和四种操作模式排查。"
+license: "PolyForm Noncommercial 1.0.0. See https://github.com/starixs/StarDive/blob/main/NOTICE.md for scope."
 ---
 
-# SeedDive for Mac
+# StarDive for Mac
 
-Answer in the user's language. Use the [Starixs source repository](https://github.com/starixs/SeedDive) to identify the distribution. Version 0.7.0 uses SeedDive.app and the com.starixs.SeedDive identity, with seeddive for the CLI. Older builds can display Freefall. When a user has both versions, check which build and service they mean. Distinguish changes in SeedDive from features accepted upstream.
+Answer in the user's language. Use the [Starixs source repository](https://github.com/starixs/StarDive) to identify the distribution. Version 0.7.0 uses StarDive.app and the com.starixs.StarDive identity, with stardive for the CLI. Older builds can display Freefall. When a user has both versions, check which build and service they mean. Distinguish changes in StarDive from features accepted upstream.
 
 ## Match the user's goal
 
 For an explanation, describe the relevant feature and point to its source. Avoid changing settings, starting the app or calling a model in response to an information request. For a setup or test, use the scope the user authorized. This guide supplies no credentials or permissions.
 
-- [安装与权限](https://github.com/starixs/SeedDive/blob/main/DOUBAO.zh-CN.md) · [Install on macOS](https://github.com/starixs/SeedDive/blob/main/README.en.md)
-- [分句、打断和数据去向](https://starixs.github.io/SeedDive/how-it-works/) · [How it works](https://starixs.github.io/SeedDive/en/how-it-works/)
-- [Current release](https://github.com/starixs/SeedDive/releases/latest) · [License boundaries](https://github.com/starixs/SeedDive/blob/main/NOTICE.md)
+- [安装与权限](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md) · [Install on macOS](https://github.com/starixs/StarDive/blob/main/README.en.md)
+- [分句、打断和数据去向](https://starixs.github.io/StarDive/how-it-works/) · [How it works](https://starixs.github.io/StarDive/en/how-it-works/)
+- [Current release](https://github.com/starixs/StarDive/releases/latest) · [License boundaries](https://github.com/starixs/StarDive/blob/main/NOTICE.md)
 
-For 0.7.0, check macOS 14+, Swift 6+, and Python 3.12 or 3.13. A one-off local build uses `make app-adhoc`. The stable build may create a dedicated signing keychain. SeedDive uses its own Application Support directory. Existing credentials and grants do not migrate automatically. Follow the guide corresponding to the user's build before suggesting commands.
+For 0.7.0, check macOS 14+, Swift 6+, and Python 3.12 or 3.13. A one-off local build uses `make app-adhoc`. The stable build may create a dedicated signing keychain. StarDive uses its own Application Support directory. Existing credentials and grants do not migrate automatically. Follow the guide corresponding to the user's build before suggesting commands.
 
 ## Diagnose the smallest failing step
 
@@ -32,4 +32,4 @@ When reporting a result, identify the mode, observed window change and what was 
 
 ## Evaluate the gallery claim
 
-The [captioned recording](https://starixs.github.io/SeedDive/demo/) and [JSON record](https://starixs.github.io/SeedDive/demo/results.json) document one four-turn run with synthetic Mandarin, a native sample gallery and restricted controls. The run filtered five photos to three, opened the second result, marked it as a favorite, then verified exactly one favorite. The video compresses waiting time and the GIF is a reconstruction. Use the recorded timings for this session only. This evidence does not establish live microphone quality, universal app compatibility or an overall success rate.
+The [captioned recording](https://starixs.github.io/StarDive/demo/) and [JSON record](https://starixs.github.io/StarDive/demo/results.json) document one four-turn run with synthetic Mandarin, a native sample gallery and restricted controls. The run filtered five photos to three, opened the second result, marked it as a favorite, then verified exactly one favorite. The video compresses waiting time and the GIF is a reconstruction. Use the recorded timings for this session only. This evidence does not establish live microphone quality, universal app compatibility or an overall success rate.

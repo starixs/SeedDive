@@ -1,6 +1,6 @@
 # macOS Developer ID 签名与苹果公证指南（智码星图）
 
-SeedDive macOS 分发包复用北京智码星图科技有限公司（`beijing starixs technology co ltd`，Team ID `2AR7MGAGB6`）的 **Developer ID Application** 证书与苹果公证（Notarization）凭据，与 `raixis-desktop` 保持同一套本地与 CI 约定。所有证书与私钥均**不入库**。
+StarDive macOS 分发包复用北京智码星图科技有限公司（`beijing starixs technology co ltd`，Team ID `2AR7MGAGB6`）的 **Developer ID Application** 证书与苹果公证（Notarization）凭据，与 `raixis-desktop` 保持同一套本地与 CI 约定。所有证书与私钥均**不入库**。
 
 ## 1. 本机一次性配置（每台打包 Mac 一次）
 
@@ -45,7 +45,7 @@ SeedDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
 
 在仓库 **Settings → Environments → `release`** 中配置以下 5 项 Secret（同时兼容 `raixis-desktop` 命名）：
 
-| 用途 | SeedDive 变量名 | 兼容 `raixis-desktop` 变量名 | 说明 |
+| 用途 | StarDive 变量名 | 兼容 `raixis-desktop` 变量名 | 说明 |
 |---|---|---|---|
 | Developer ID `.p12` | `MACOS_CERT_P12` | `CSC_LINK` | `.p12` 的单行 base64 |
 | `.p12` 导入密码 | `MACOS_CERT_PASSWORD` | `CSC_KEY_PASSWORD` | 导出 `.p12` 时设置的密码 |
@@ -56,18 +56,18 @@ SeedDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
 
 ## 4. 应用内自动更新密钥与官网直链发布
 
-SeedDive 内置更新器优先访问智码星图官网静态源 `https://www.starixs.com/downloads/seeddive/`（国内直连，免代理），不可达或尚未上传时自动回退至 `starixs/SeedDive` GitHub Releases。
+StarDive 内置更新器优先访问智码星图官网静态源 `https://www.starixs.com/downloads/stardive/`（国内直连，免代理），不可达或尚未上传时自动回退至 `starixs/StarDive` GitHub Releases。
 
 - **离线 Ed25519 更新密钥**（做法与 `raixis-desktop` 一致）：
-  - **私钥仅保存在本机** `~/.seeddive-release-keys/release-ed25519.pk8.pem`（目录 `0700`、文件 `0600`），**绝不提交进仓库**，务必在密码管理器与离线介质至少两处备份（若私钥丢失，旧客户端将无法验证后续自动更新）。
+  - **私钥仅保存在本机** `~/.stardive-release-keys/release-ed25519.pk8.pem`（目录 `0700`、文件 `0600`；若本机仍放在旧路径 `~/.seeddive-release-keys/release-ed25519.pk8.pem`，发版脚本会自动兼容回退），**绝不提交进仓库**，务必在密码管理器与离线介质至少两处备份（若私钥丢失，旧客户端将无法验证后续自动更新）。
   - **公钥**写入仓库 `src/freefall/update_keys.json` 并随安装包下发。
 - **自动生成签名清单**：本机存在私钥时，运行 `make dmg-signed` 会在公证验收通过后自动产出：
-  - `dist/SeedDive-macOS.dmg`（Developer ID 签名 + 苹果公证装订）
-  - `dist/seeddive-update.json` 与 `dist/seeddive-update.json.sig`（Ed25519 签名并已自校验）
+  - `dist/StarDive-macOS.dmg`（Developer ID 签名 + 苹果公证装订）
+  - `dist/stardive-update.json` 与 `dist/stardive-update.json.sig`（Ed25519 签名并已自校验）
   - `dist/SHA256SUMS`
-- **一键上传到官网 OSS 下载源**：运行 `scripts/publish_oss.sh`（使用本机 `aliyun` CLI），会自动先验签再按「归档版本包 → 最新包 → 签名与清单」顺序发布到 `oss://starixs-downloads/seeddive/`，官网 `https://www.starixs.com/downloads/seeddive/` 即可立即提供下载与自动更新。
+- **一键上传到官网 OSS 下载源**：运行 `scripts/publish_oss.sh`（使用本机 `aliyun` CLI），会自动先验签再按「归档版本包 → 最新包 → 签名与清单」顺序发布到 `oss://starixs-downloads/stardive/`，官网 `https://www.starixs.com/downloads/stardive/` 即可立即提供下载与自动更新。
 - **手动单独签发 / 校验清单**：
   ```bash
-  .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/SeedDive-macOS.dmg --out-dir dist
+  .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/StarDive-macOS.dmg --out-dir dist
   .venv/bin/python scripts/sign_update_manifest.py verify --dir dist
   ```

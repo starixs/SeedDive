@@ -1,7 +1,8 @@
-"""Generate, sign, and verify SeedDive update manifests (`seeddive-update.json` + `.sig`).
+"""Generate, sign, and verify StarDive update manifests (`stardive-update.json` + `.sig`).
 
 Private key convention (aligned with raixis-desktop, never committed to git):
-  ~/.seeddive-release-keys/release-ed25519.pk8.pem  (dir 0700, file 0600)
+  ~/.stardive-release-keys/release-ed25519.pk8.pem  (dir 0700, file 0600)
+  (falls back automatically to legacy ~/.seeddive-release-keys/release-ed25519.pk8.pem)
 
 The corresponding Ed25519 public key lives in `src/freefall/update_keys.json`.
 """
@@ -25,9 +26,26 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from freefall import update
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_KEY_PATH = Path.home() / ".seeddive-release-keys" / "release-ed25519.pk8.pem"
+DEFAULT_KEY_PATH = Path.home() / ".stardive-release-keys" / "release-ed25519.pk8.pem"
+LEGACY_KEY_PATH = Path.home() / ".seeddive-release-keys" / "release-ed25519.pk8.pem"
 STARIXS_TEAM_ID = "2AR7MGAGB6"
 DEFAULT_NOTES_URL = update.OFFICIAL_MIRROR_NOTES
+
+
+def resolve_default_key_path(environ: dict[str, str] | None = None, home: Path | None = None) -> Path:
+    """Resolve the offline update signing key, keeping compatibility with legacy SeedDive paths."""
+    env = os.environ if environ is None else environ
+    override = env.get("STARDIVE_RELEASE_KEY") or env.get("SEEDDIVE_RELEASE_KEY")
+    if override:
+        return Path(override)
+    base = Path.home() if home is None else home
+    primary = base / ".stardive-release-keys" / "release-ed25519.pk8.pem"
+    legacy = base / ".seeddive-release-keys" / "release-ed25519.pk8.pem"
+    if primary.exists():
+        return primary
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def _project_version(root: Path = ROOT) -> str:
@@ -48,7 +66,7 @@ def load_private_key(key_path: Path, keys_file: Path | None = None) -> Ed25519Pr
     if not key_path.exists():
         raise SystemExit(
             f"error: update signing private key not found at {key_path}\n"
-            "Set SEEDDIVE_RELEASE_KEY or pass --key /path/to/release-ed25519.pk8.pem."
+            "Set STARDIVE_RELEASE_KEY (or legacy SEEDDIVE_RELEASE_KEY) or pass --key /path/to/release-ed25519.pk8.pem."
         )
     st = os.lstat(key_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -178,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("sign", help="build, sign, and self-verify seeddive-update.json + .sig")
+    s = sub.add_parser("sign", help="build, sign, and self-verify stardive-update.json + .sig")
     s.add_argument("--version", default="", help="semver X.Y.Z (default: pyproject.toml)")
     s.add_argument("--macos-dmg", type=Path, default=None)
     s.add_argument("--windows-msi", type=Path, default=None)
@@ -186,11 +204,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--team-id", default=STARIXS_TEAM_ID, help="macOS Developer ID Team ID (pass '' for ad-hoc)")
     s.add_argument("--windows-publisher", default=None)
     s.add_argument("--notes-url", default=DEFAULT_NOTES_URL)
-    s.add_argument("--key", type=Path, default=Path(os.environ.get("SEEDDIVE_RELEASE_KEY") or DEFAULT_KEY_PATH))
+    s.add_argument("--key", type=Path, default=None)
     s.add_argument("--keys-file", type=Path, default=None)
     s.add_argument("--out-dir", type=Path, default=ROOT / "dist")
 
-    v = sub.add_parser("verify", help="verify seeddive-update.json, .sig and local asset SHA-256")
+    v = sub.add_parser("verify", help="verify stardive-update.json, .sig and local asset SHA-256")
     v.add_argument("--dir", type=Path, default=ROOT / "dist")
     v.add_argument("--keys-file", type=Path, default=None)
 
@@ -207,7 +225,8 @@ def main(argv: list[str] | None = None) -> int:
             windows_publisher=args.windows_publisher,
             notes_url=args.notes_url,
         )
-        m_path, s_path = sign_manifest(manifest, args.key, args.out_dir, keys_file=args.keys_file)
+        key_path = args.key or resolve_default_key_path()
+        m_path, s_path = sign_manifest(manifest, key_path, args.out_dir, keys_file=args.keys_file)
         print(f"Wrote verified manifest: {m_path}")
         print(f"Wrote Ed25519 signature: {s_path}")
         return 0

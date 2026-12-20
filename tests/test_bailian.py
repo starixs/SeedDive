@@ -56,7 +56,7 @@ def test_workspace_env_and_untrusted_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("FREEFALL_BAILIAN_WORKSPACE", raising=False)
     monkeypatch.delenv("FREEFALL_BAILIAN_PLATFORM", raising=False)
-    (tmp_path / "seeddive.toml").write_text('bailian_workspace = "unexpected"\nbailian_platform = "qianwen"\n')
+    (tmp_path / "stardive.toml").write_text('bailian_workspace = "unexpected"\nbailian_platform = "qianwen"\n')
     from freefall import config
 
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])

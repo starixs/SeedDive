@@ -26,8 +26,8 @@ private final class FakeMic: MicrophoneStreaming {
 
 @MainActor
 private func watchState(_ mic: FakeMic) -> AppState {
-    KeychainStore.service = "com.starixs.SeedDive.listening-watch-tests"
-    let suite = "com.starixs.SeedDive.listening-watch-tests"
+    KeychainStore.service = "com.starixs.StarDive.listening-watch-tests"
+    let suite = "com.starixs.StarDive.listening-watch-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
     let s = AppState(store: store, mic: mic)
@@ -115,7 +115,7 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
     now += 1.75
     state.checkMicrophoneAudio()
     #expect(popover.statusText.0 == "Listening")
-    #expect(accessible == "SeedDive, \(BuddyState.listening.localizedWord). \(disclosure)")
+    #expect(accessible == "StarDive, \(BuddyState.listening.localizedWord). \(disclosure)")
     #expect(updates == initial)
 
     now += 0.25
@@ -123,7 +123,7 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
     state.checkMicrophoneAudio()  // No repeat notification on the next check.
     #expect(updates == initial + 1)
     #expect(popover.statusText.0 == AppState.noAudioWarning)
-    #expect(state.menuBarAccessibilityLabel == "SeedDive, \(AppState.noAudioWarning). \(disclosure)")
+    #expect(state.menuBarAccessibilityLabel == "StarDive, \(AppState.noAudioWarning). \(disclosure)")
     #expect(state.menuBarActivity.isActive)
     #expect(state.menuBarTitle == title && state.sendingText == disclosure)
 
@@ -147,18 +147,18 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
     for label in [BuddyState.waiting, .working, .thinking, .paused] {
         state.label = label
         #expect(popover.statusText.0 == label.word)
-        #expect(state.menuBarAccessibilityLabel == "SeedDive, \(label.localizedWord). \(state.sendingText)")
+        #expect(state.menuBarAccessibilityLabel == "StarDive, \(label.localizedWord). \(state.sendingText)")
     }
     state.label = .listening
     #expect(popover.statusText.0 == AppState.noAudioWarning)
     state.status = .connecting
     #expect(popover.statusText.0 == "Connecting")
-    #expect(state.menuBarAccessibilityLabel == "SeedDive")
+    #expect(state.menuBarAccessibilityLabel == "StarDive")
     state.status = .connected
     #expect(state.menuBarAccessibilityLabel.contains(AppState.noAudioWarning))
     state.endLive(notify: false)
     #expect(popover.statusText.0 == "Ready")
-    #expect(state.menuBarAccessibilityLabel == "SeedDive. \(state.sendingText)")
+    #expect(state.menuBarAccessibilityLabel == "StarDive. \(state.sendingText)")
 }
 
 // MARK: - Push to talk
