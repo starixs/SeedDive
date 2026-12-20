@@ -41,7 +41,11 @@ START=$(date +%s)
 [ "$(uname -s)" = Darwin ] || fail "the DMG is built on macOS"
 [ "$(uname -m)" = arm64 ] || fail "the bundled runtime is Apple silicon only for now; build on an Apple silicon Mac"
 case "$EDITION" in
-  official|opensource) ;;
+  official)
+    # Actions invokes this script directly, without build_signed_dmg.sh.
+    export STARDIVE_OFFICIAL_RAIXIS_ONLY="${STARDIVE_OFFICIAL_RAIXIS_ONLY:-${SEEDDIVE_OFFICIAL_RAIXIS_ONLY:-1}}"
+    ;;
+  opensource) ;;
   *) fail "STARDIVE_EDITION must be official or opensource, not $EDITION" ;;
 esac
 command -v swift >/dev/null 2>&1 || fail "Swift is missing on this build machine: xcode-select --install"
