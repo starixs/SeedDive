@@ -283,6 +283,10 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     req = work / f"in-{target}.txt"
     req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())), encoding="utf-8")
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
+    if target == "macos":
+        # Match the app's deployment target. uv defaults to 13.0 for Darwin,
+        # which excludes the MLX wheels required by the local speech extra.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
     subprocess.run(
         [
             "uv",
