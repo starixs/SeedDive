@@ -1,4 +1,4 @@
-# StarDive 0.0.3 · 豆包与桌面操作
+# StarDive 0.0.5 · 豆包与桌面操作
 
 本页适用于 [Starixs/StarDive 的 main 分支](https://github.com/starixs/StarDive)。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
 
@@ -59,7 +59,7 @@ make open
 
 `make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/StarDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
 
-| 数据 | 0.0.3 的位置 |
+| 数据 | 0.0.5 的位置 |
 |---|---|
 | 应用与钥匙串服务标识 | `com.starixs.StarDive` |
 | 本机模型和记忆 | `~/.stardive/` |
