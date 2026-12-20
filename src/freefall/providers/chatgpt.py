@@ -821,6 +821,7 @@ class ChatGPTProvider:
             raise ProviderError("Codex thread/start returned no thread id")
         queue = client.subscribe(thread_id)
         turn_id = ""
+        cancelled_start = False
         finished = False
         sent_lines = 0
         text: list[str] = []
@@ -836,7 +837,13 @@ class ChatGPTProvider:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
                 turn_params["effort"] = self.effort
-            turn = await client.request("turn/start", turn_params)
+            try:
+                turn = await client.request("turn/start", turn_params)
+            except asyncio.CancelledError:
+                # This ephemeral thread has just one turn. Codex accepts an
+                # empty turnId to interrupt startup before we know its id.
+                cancelled_start = True
+                raise
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
             # A deadline per read, never around the yields below: those would
@@ -929,7 +936,7 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
             client.unsubscribe(thread_id)
-            if turn_id and not finished and not client.closed:
+            if (turn_id or cancelled_start) and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
                 try:

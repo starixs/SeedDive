@@ -698,6 +698,29 @@ def test_codex_error_keeps_plain_messages_and_cut_json():
     assert cut.startswith('Codex error: {"type":"error"') and 'Set the model to "default"' in cut
 
 
+def test_stop_before_the_turn_id_arrives_interrupts_startup():
+    reader = None
+    interrupted = asyncio.Event()
+
+    async def turn(t):
+        # fake_codex queued the turn/start reply, but the reader has not resumed.
+        reader.cancel()
+        request = await t.to_codex.get()
+        await t.from_codex.put({"id": request["id"], "result": {}})
+        interrupted.set()
+
+    async def consume(p):
+        nonlocal reader
+        reader = asyncio.ensure_future(anext(p.stream(MSGS)))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, 2)
+        await asyncio.wait_for(interrupted.wait(), 2)
+
+    _, t = run_memory(turn, consume)
+    interrupts = [m["params"] for m in t.sent if m.get("method") == "turn/interrupt"]
+    assert interrupts == [{"threadId": "T", "turnId": ""}]
+
+
 def test_stopping_mid_turn_interrupts_codex():
     """Esc twice cancels the brain's task while Codex is still thinking."""
 
