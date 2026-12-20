@@ -108,26 +108,145 @@ extension SettingsView {
 
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
+            let _ = (perms.accessibility, perms.screen)
             let granted = state.currentPermissions()
+            let controlName = ControlPermission.displayName()
+            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
+
+            if !preview, case .differentInstall(let peers) = runningConflict {
+                HStack(alignment: .center, spacing: 10) {
+                    PreferenceHint(
+                        tr("检测到另有 \(peers.count) 个其他位置的 SeedDive 正在运行，可能导致系统权限开关不生效。",
+                           "Another copy of SeedDive is running from a different location, which can stop permissions from taking effect."),
+                        color: P.hold
+                    )
+                    Spacer(minLength: 8)
+                    Button(tr("关闭旧副本", "Quit other copy")) {
+                        AppInstallLifecycle.terminateOtherCopies()
+                        runningConflict = AppInstallLifecycle.currentRunningConflict()
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                }
+            }
+
+            if !preview, case .needsMoveToApplications(_, let targetPath) = installStatus {
+                HStack(alignment: .center, spacing: 10) {
+                    PreferenceHint(
+                        tr("当前未从「应用程序」文件夹运行，可能导致权限无法持久保存。",
+                           "SeedDive is not running from Applications, which can keep macOS permissions from sticking."),
+                        color: P.hold
+                    )
+                    Spacer(minLength: 8)
+                    Button(tr("移到应用程序并重启", "Move to Applications")) {
+                        AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                }
+            }
+
             permissionRow(tr("屏幕录制", "Screen Recording"), granted.screenRecordingWorks) {
                 PermissionsModel.open("Privacy_ScreenCapture")
             }
-            permissionRow(tr("辅助功能", ControlPermission.name()), granted.accessibility) {
+            permissionRow(controlName, granted.accessibility) {
                 PermissionsModel.open("Privacy_Accessibility")
             }
-            if !preview, let note = ControlPermission.note() {
-                PreferenceHint(tr("本系统可能在「\(ControlPermission.name())」中按应用管理控制权限。可只允许需要操作的应用。", note))
+            if !preview, let note = ControlPermission.displayNote() {
+                PreferenceHint(note)
             }
             if let stale = InputReadiness.staleGrantNote(granted) {
-                PreferenceHint(tr("如果系统设置已开启权限，可能仍指向旧的应用副本。核对应用位置，移除旧条目并添加当前的 SeedDive，然后重新打开应用。", stale), color: P.hold)
+                PreferenceHint(
+                    tr("如果系统设置里「\(controlName)」或「屏幕录制」已经打开但仍显示未授权，通常是旧版本权限记录冲突。可点击下方按钮重置旧记录并重新打开系统设置。",
+                       stale),
+                    color: P.hold
+                )
+                if !preview && !missingResettable.isEmpty {
+                    HStack(spacing: 14) {
+                        Button(resettingPermissions
+                               ? tr("正在重置权限…", "Resetting permissions…")
+                               : tr("重置旧权限并重开设置", "Reset stale permission & open Settings")) {
+                            resetStalePermissions(missingResettable)
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(resettingPermissions)
+
+                        Button(tr("在访达中显示 SeedDive", "Reveal SeedDive in Finder")) {
+                            PermissionActions.revealAppInFinder()
+                        }
+                        .buttonStyle(SeedActionLink())
+                    }
+                }
+            }
+            if let note = permissionActionNote {
+                PreferenceHint(note, color: permissionActionIsError ? P.danger : P.ink2)
             }
             permissionRow(tr("麦克风", "Microphone"), mic.status == .authorized, request: mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
             }
             .disabled(mic.requesting)
-            .onAppear { if !preview { mic.refresh() } }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if !preview { mic.refresh() }
+        }
+        .onAppear {
+            guard !preview else { return }
+            perms.poll()
+            mic.refresh()
+            refreshInstallState()
+        }
+        .onDisappear {
+            guard !preview else { return }
+            perms.stopPolling()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard !preview else { return }
+            perms.refresh()
+            mic.refresh()
+            refreshInstallState()
+        }
+    }
+
+    private func refreshInstallState() {
+        installStatus = AppInstallLifecycle.currentInstallStatus()
+        runningConflict = AppInstallLifecycle.currentRunningConflict()
+    }
+
+    private func resetStalePermissions(_ kinds: [PermissionKind]) {
+        guard !resettingPermissions, !kinds.isEmpty else { return }
+        resettingPermissions = true
+        permissionActionNote = nil
+        permissionActionIsError = false
+        let firstName = kinds[0].displayName()
+        let includesScreen = kinds.contains(.screenRecording)
+        PermissionActions.resetPermissions(kinds, reopenPane: kinds[0].settingsPane) { outcome in
+            resettingPermissions = false
+            perms.refresh()
+            switch outcome {
+            case .succeeded:
+                permissionActionIsError = false
+                if includesScreen && kinds.count == 1 {
+                    permissionActionNote = tr(
+                        "已清除旧记录并重新打开「\(firstName)」，开启后请退出并重新打开 SeedDive。",
+                        "Cleared the stale entry and reopened \(firstName). After turning it on, quit and reopen SeedDive."
+                    )
+                } else {
+                    permissionActionNote = tr(
+                        "已清除旧记录并重新打开「\(firstName)」，请在列表中打开 SeedDive 开关。",
+                        "Cleared the stale entry and reopened \(firstName). Turn on SeedDive in the list."
+                    )
+                }
+            case .cancelled:
+                permissionActionIsError = false
+                permissionActionNote = tr("已取消重置权限。", "Permission reset was cancelled.")
+            case .invalidBundleID:
+                permissionActionIsError = true
+                permissionActionNote = tr(
+                    "无法识别当前应用包标识，请在访达中确认从「应用程序」里的 SeedDive.app 启动。",
+                    "Could not read this app's bundle identifier. Launch SeedDive.app from Applications and try again."
+                )
+            case .failed(let message):
+                permissionActionIsError = true
+                let detail = message.isEmpty ? "" : "（\(message)）"
+                permissionActionNote = tr(
+                    "未能自动重置旧记录\(detail)。请点击「在访达中显示 SeedDive」，在系统设置中用左下角减号移除旧条目后重新拖入。",
+                    "Could not reset automatically\(message.isEmpty ? "" : " (\(message))"). Reveal SeedDive in Finder, remove the old entry with -, and add this copy."
+                )
             }
         }
     }

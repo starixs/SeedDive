@@ -56,8 +56,14 @@ struct SettingsView: View {
 
     @ObservedObject var state: AppState
     @Environment(\.onboardingStatic) var preview
+    @StateObject var perms = PermissionsModel()
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
+    @ViewState var resettingPermissions = false
+    @ViewState var permissionActionNote: String?
+    @ViewState var permissionActionIsError = false
+    @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
+    @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
