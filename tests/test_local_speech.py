@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import dataclasses
 import hashlib
 import os
 import re
@@ -43,6 +44,49 @@ def web(data, seen=None):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+def test_install_retries_only_the_file_interrupted_mid_download(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    first, second = files["a.onnx"], files["vocab.txt"]
+    prefix = second[: len(second) // 2]
+    # Force httpx to deliver some bytes to the installer before the timeout.
+    monkeypatch.setattr(local_speech, "CHUNK", len(prefix))
+    progress, seen, events = [], [], []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield prefix
+            assert list(folder.glob("*.part"))
+            events.append("timeout")
+            raise httpx.ReadTimeout("transfer interrupted")
+
+        def close(self):
+            events.append("closed")
+
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/a.onnx"):
+            return httpx.Response(200, content=first)
+        return httpx.Response(200, stream=Interrupted())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(local_speech.LocalSpeechError):
+            local_speech.install(SPEC, progress.append, copies=[], http=client)
+        assert events == ["timeout", "closed"]
+    assert progress[-1] == pytest.approx((len(first) + len(prefix)) / (len(first) + len(second)))
+
+    assert seen == ["/org/tiny/resolve/abc123/onnx/a.onnx", "/org/tiny/resolve/abc123/vocab.txt"]
+    assert (folder / "a.onnx").read_bytes() == first
+    assert not (folder / "vocab.txt").exists() and not local_speech.installed(SPEC)
+    assert not list(folder.glob("*.part"))
+
+    seen.clear()
+    with web(files, seen) as client:
+        local_speech.install(SPEC, copies=[], http=client)
+    assert seen == ["https://huggingface.co/org/tiny/resolve/abc123/vocab.txt"]
+    assert local_speech.installed(SPEC) and not list(folder.glob("*.part"))
+    assert all((folder / name).read_bytes() == data for name, data in files.items())
+
+
 def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     seen, steps = [], []
     assert not local_speech.installed(SPEC)
@@ -52,6 +96,51 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert steps == sorted(steps) and steps[-1] == 1.0
     local_speech.remove(SPEC)
     assert not local_speech.installed(SPEC)
+
+
+@pytest.mark.parametrize("failed, corrupt", [("a.onnx", False), ("vocab.txt", False), ("vocab.txt", True)])
+def test_interrupted_upgrade_retries_only_the_files_still_needed(files, monkeypatch, failed, corrupt):
+    # Two files change in place, as in the Canary update. Different sizes distinguish the catalogs.
+    old = local_speech.MODELS[SPEC]
+    with web(files) as client:
+        folder = local_speech.install(SPEC, copies=[], http=client)
+    assert local_speech.installed(SPEC)
+
+    updated = {name: content + b"!" for name, content in files.items()}
+    catalog = {
+        name: (old.files[name][0], len(content), hashlib.sha256(content).hexdigest())
+        for name, content in updated.items()
+    }
+    monkeypatch.setitem(local_speech.MODELS, SPEC, dataclasses.replace(old, revision="def456", files=catalog))
+    available = updated.copy()
+    if corrupt:
+        available[failed] = b"?" * len(updated[failed])
+    else:
+        del available[failed]
+    seen = []
+    urls = [f"https://huggingface.co/org/tiny/resolve/def456/{path}" for path, _, _ in catalog.values()]
+    with web(available, seen) as client, pytest.raises(local_speech.LocalSpeechError):
+        local_speech.install(SPEC, copies=[], http=client)
+
+    # A failure before the first replacement leaves the old install usable.
+    # A failure after it leaves a mix that satisfies neither catalog.
+    intact = failed == "a.onnx"
+    assert seen == (urls[:1] if intact else urls)
+    assert (folder / "a.onnx").read_bytes() == (files if intact else updated)["a.onnx"]
+    assert (folder / "vocab.txt").read_bytes() == files["vocab.txt"]
+    assert not list(folder.glob("*.part"))
+    assert not local_speech.installed(SPEC)
+    with monkeypatch.context() as previous:
+        previous.setitem(local_speech.MODELS, SPEC, old)
+        assert local_speech.installed(SPEC) is intact
+
+    seen.clear()
+    with web(updated, seen) as client:
+        local_speech.install(SPEC, copies=[], http=client)
+    assert seen == (urls if intact else urls[1:])
+    assert not list(folder.glob("*.part"))
+    assert local_speech.installed(SPEC)
+    assert all((folder / name).read_bytes() == data for name, data in updated.items())
 
 
 def test_overlapping_speech_installs_keep_each_download_intact(files):
@@ -75,7 +164,9 @@ def test_overlapping_speech_installs_keep_each_download_intact(files):
 def test_a_wrong_or_failed_download_never_looks_installed(files):
     with pytest.raises(local_speech.LocalSpeechError, match="not the expected"):
         local_speech.install(SPEC, http=web({**files, "a.onnx": b"x" * 5000}))
-    with pytest.raises(local_speech.LocalSpeechError, match="Download failed"):
+    with pytest.raises(
+        local_speech.LocalSpeechError, match=r"Download failed for vocab\.txt \(HTTP 404 from Hugging Face\)"
+    ):
         local_speech.install(SPEC, http=web({"a.onnx": files["a.onnx"]}))
     assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
 
