@@ -97,10 +97,13 @@ def test_starixs_mirror_host_allowlist_and_default_feeds():
     assert mirror.releases_page == update.OFFICIAL_MIRROR_NOTES
     mirror.check_url("https://www.starixs.com/downloads/seeddive/seeddive-update.json")
     mirror.check_url("https://starixs.com/downloads/seeddive/SeedDive-macOS.dmg")
+    mirror.check_url("https://downloads.starixs.com/seeddive/SeedDive-macOS.dmg")
+    mirror.check_url("https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/seeddive/v0.0.1/SeedDive-macOS.dmg")
     for bad in (
         "http://www.starixs.com/downloads/seeddive/seeddive-update.json",
         "https://evil.example.com/SeedDive-macOS.dmg",
         "https://www.starixs.com.evil.com/SeedDive-macOS.dmg",
+        "https://other-bucket.oss-cn-hangzhou.aliyuncs.com/seeddive/SeedDive-macOS.dmg",
     ):
         with pytest.raises(UpdateError, match="Refused"):
             mirror.check_url(bad)

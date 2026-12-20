@@ -57,7 +57,14 @@ GITHUB_HOSTS = frozenset(
 )
 OFFICIAL_MIRROR_BASE = "https://www.starixs.com/downloads/seeddive"
 OFFICIAL_MIRROR_NOTES = "https://www.starixs.com/news/seeddive"
-OFFICIAL_MIRROR_HOSTS = frozenset({"www.starixs.com", "starixs.com"})
+OFFICIAL_MIRROR_HOSTS = frozenset(
+    {
+        "www.starixs.com",
+        "starixs.com",
+        "downloads.starixs.com",
+        "starixs-downloads.oss-cn-hangzhou.aliyuncs.com",
+    }
+)
 MIRROR_ENV = "FREEFALL_UPDATE_MIRROR"
 PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64")
 KEYS_FILE = Path(__file__).with_name("update_keys.json")

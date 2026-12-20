@@ -65,7 +65,7 @@ SeedDive 内置更新器优先访问智码星图官网静态源 `https://www.sta
   - `dist/SeedDive-macOS.dmg`（Developer ID 签名 + 苹果公证装订）
   - `dist/seeddive-update.json` 与 `dist/seeddive-update.json.sig`（Ed25519 签名并已自校验）
   - `dist/SHA256SUMS`
-- **上传到官网静态目录**：将上述 3 个核心文件上传到 `https://www.starixs.com/downloads/seeddive/`（同时推荐保留一份归档到 `https://www.starixs.com/downloads/seeddive/v<版本号>/SeedDive-macOS.dmg` 防止 CDN 缓存旧文件），官网下载按钮直接指向 `https://www.starixs.com/downloads/seeddive/SeedDive-macOS.dmg` 即可。
+- **一键上传到官网 OSS 下载源**：运行 `scripts/publish_oss.sh`（使用本机 `aliyun` CLI），会自动先验签再按「归档版本包 → 最新包 → 签名与清单」顺序发布到 `oss://starixs-downloads/seeddive/`，官网 `https://www.starixs.com/downloads/seeddive/` 即可立即提供下载与自动更新。
 - **手动单独签发 / 校验清单**：
   ```bash
   .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/SeedDive-macOS.dmg --out-dir dist
