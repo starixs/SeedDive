@@ -216,6 +216,37 @@ def test_without_the_extra_install_says_so_and_installs_nothing(files, no_extra,
     assert out.startswith("error On-device speech is not part of this brain") and "make app" in out
 
 
+def test_preload_checks_the_runtime_in_the_background(monkeypatch):
+    from threading import Event, current_thread
+    from types import SimpleNamespace
+
+    from freefall import cli, server
+
+    caller = current_thread()
+    checked, warned = [], Event()
+
+    def problem(spec):
+        checked.append(current_thread())
+        return local_speech.NO_RUNTIME
+
+    def output(line, **kwargs):
+        if local_speech.NO_RUNTIME in line:
+            warned.set()
+
+    async def serve(*args):
+        pass
+
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setattr(local_speech, "problem", problem)
+    monkeypatch.setattr(local_speech, "_model", None)
+    monkeypatch.setattr(cli, "print", output, raising=False)
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(stt=SPEC, provider="fake:demo", decider="fake"))
+    monkeypatch.setattr(server, "serve", serve)
+    cli.cmd_serve(SimpleNamespace(host="127.0.0.1", port=0))
+    assert warned.wait(timeout=3)
+    assert len(checked) == 1 and checked[0] is not caller
+
+
 def test_nothing_installs_python_packages_at_runtime():
     for name in ("install_runtime", "runtime_pins", "_installer"):
         assert not hasattr(local_speech, name), name
