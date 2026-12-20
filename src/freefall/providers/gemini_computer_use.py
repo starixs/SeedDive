@@ -544,7 +544,7 @@ class GeminiComputerUseProvider:
                                         yielded = True
                                         yield pending
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
+                if not yielded and _drop_thinking_for_retry(payload, exc, max_tokens):
                     retried = True
                     self.timing = StreamTiming()
                     continue

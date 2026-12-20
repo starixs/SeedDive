@@ -437,6 +437,24 @@ def test_gemini_reuses_encoded_frames_only_within_a_retry(mock, monkeypatch, gem
     assert encoded == [FRAME, FRAME]
 
 
+@pytest.mark.parametrize(
+    "spec",
+    ["gemini:gemini-2.5-flash", "gemini:gemini-3.5-flash-lite", "gemini-computer-use:gemini-3.5-flash-lite"],
+)
+def test_gemini_retry_gets_the_same_thinking_budget_as_the_next_turn(mock, monkeypatch, spec):
+    provider = get_provider(spec, cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+    replies = iter([httpx.Response(400), gemini_reply("ready"), gemini_reply("ready")])
+    seen = mock(lambda request: next(replies))
+
+    assert collect(provider)
+    assert len(seen) == 2
+    assert collect(provider)
+    first, retry, later = (json.loads(request.content)["generationConfig"] for request in seen)
+    assert "thinkingConfig" in first and "thinkingConfig" not in retry
+    assert retry == later
+    assert retry["maxOutputTokens"] > first["maxOutputTokens"]
+
+
 def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     from freefall.providers.gemini import default_thinking
 
