@@ -45,7 +45,8 @@ def session(monkeypatch):
     s = Session(cfg, ws=SimpleNamespace(send=send))
     s.events = []
     s.media(frame())
-    return s
+    yield s
+    s.tasks.close()
 
 
 def events(s, kind):
@@ -641,6 +642,30 @@ def test_new_phrase_in_the_same_packet_supersedes_pending_transcription(session,
             assert s.live.turn is not None
             await s.live.turn
             assert captured_clips == [latest + pause]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("speak", [False, True])
+def test_an_option_from_a_question_is_only_an_echo_when_spoken(session, monkeypatch, speak):
+    s = session
+
+    async def recognize(*_):
+        return "查看日历"
+
+    async def run():
+        monkeypatch.setattr(ark, "recognize", recognize)
+        monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "ok"\n'))
+        try:
+            await s.live_start(ARK_SEED, speak=speak)
+            await s.emit("say", text="你想查看天气还是查看日历？")
+            microphone(s)
+            await asyncio.wait_for(s.live.turn, 3)
+            heard = [t["text"] for t in events(s, "live.transcript") if t["role"] == "user"]
+            assert heard == ([] if speak else ["查看日历"])
+            assert [t.title for t in s.tasks.list()] == ([] if speak else ["查看日历"])
         finally:
             await s.close()
 

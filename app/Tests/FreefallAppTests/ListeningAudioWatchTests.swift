@@ -818,3 +818,79 @@ func islandRealtimeWakeRequiresAnExplicitOptInForThatVoiceAndDisclosure() {
     island.send(.invoke)
     #expect(!state.live && mic.starts == 1 && mic.stops == 1)
 }
+
+@MainActor @Test(arguments: [false, true])
+func arkVoiceChangesEndLiveUntilExplicitRestart(initiallyOn: Bool) throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let session = try #require(state.session)
+    state.voiceOn = initiallyOn
+    var sent: [Envelope] = []
+    session.connection.sentTap = { sent.append($0) }
+    island.send(.invoke)
+    defer { state.setLive(false) }
+    try #require(state.live && mic.starts == 1)
+    #expect(sent.first?.data["speak"]?.bool == initiallyOn)
+    state.voiceRate = 0.7
+    #expect(state.live && mic.stops == 0)
+
+    state.voiceOn.toggle()
+    #expect(!state.live && !state.liveReady && !state.wantsLive)
+    #expect(mic.starts == 1 && mic.stops == 1)
+    #expect(sent.map(\.type) == [EventType.liveStart, EventType.liveStop])
+    #expect(state.overlay.model.bubble?.text == tr("朗读设置已更改，连续语音已关闭。准备好后请重新开启。",
+                                                   "Spoken replies changed. Turn Live back on when ready."))
+    session.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": .bool(false), "provider": .string(LiveProviders.doubao)
+    ]))
+    #expect(!state.live && mic.starts == 1)
+    state.setLive(true)
+    #expect(state.live && mic.starts == 2 && sent.last?.data["speak"]?.bool == !initiallyOn)
+}
+
+@MainActor @Test func arkChangingVoiceWhileWaitingCancelsThePendingWake() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let session = try #require(state.session)
+    state.voiceOn = true
+    state.arkFrameReady = false
+    island.send(.invoke)
+    defer { state.setLive(false) }
+    try #require(state.awaitingLiveStart && mic.starts == 0)
+    state.voiceRate = 0.6
+    #expect(state.awaitingLiveStart)
+    state.voiceOn = false
+    deliverWakeFrame(session)
+    #expect(!state.awaitingLiveStart && !state.live && mic.starts == 0)
+}
+
+@MainActor @Test func spokenReplyChangesLeaveRealtimeAndPushToTalkAlone() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.voiceOn = true
+    state.setLive(true)
+    try #require(state.live)
+    state.voiceOn = false
+    #expect(state.live && mic.stops == 0)
+    state.setLive(false)
+
+    state.startListening()
+    defer { state.stopListening() }
+    try #require(state.listening)
+    state.voiceOn = true
+    #expect(state.listening && mic.starts == 2 && mic.stops == 1)
+}
+
+@MainActor @Test func arkPendingDisclosureCannotStartAfterASpeakerChange() {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    state.session = nil
+    state.wantsLive = true
+    state.voiceRate = 0.6
+    #expect(state.wantsLive)
+    state.voiceOn.toggle()
+    #expect(!state.wantsLive && !state.live && mic.starts == 0)
+}

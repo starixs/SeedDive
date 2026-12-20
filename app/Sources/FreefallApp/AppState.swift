@@ -327,8 +327,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    // Spoken replies (Settings > Voice). Applied to the next session.
-    @Published var voiceOn: Bool { didSet { defaults.set(voiceOn, forKey: "voiceOn"); speechChanged() } }
+    // Spoken replies (Settings > Voice).
+    @Published var voiceOn: Bool {
+        didSet {
+            defaults.set(voiceOn, forKey: "voiceOn")
+            speechChanged(wasEnabled: oldValue)
+        }
+    }
     @Published var voiceEngine: SpeechSettings.Engine { didSet { defaults.set(voiceEngine.rawValue, forKey: "voiceEngine"); speechChanged() } }
     @Published var voiceName: String { didSet { defaults.set(voiceName, forKey: "voiceName"); speechChanged() } }
     @Published var voiceRate: Double { didSet { defaults.set(voiceRate, forKey: "voiceRate"); speechChanged() } }
@@ -341,8 +346,25 @@ final class AppState: ObservableObject {
         SpeechSettings(enabled: voiceOn, engine: singlePlatform ? .system : voiceEngine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
     }
 
+    /// Ark learns whether to filter playback echoes at Live startup.
+    func speechChanged(wasEnabled: Bool? = nil) {
+        let wasSpeaking = session?.speaksDoubaoReplies
+        applySpeechSettings()
+        guard usesDoubaoLive, live || awaitingLiveStart || wantsLive else { return }
+        // No session yet while waiting for a connection. The Ark voice
+        // always uses the local engine, so only the toggle affects it.
+        let changed = session == nil ? (wasEnabled != nil && wasEnabled != voiceOn && !quietSessions)
+                                     : wasSpeaking != session?.speaksDoubaoReplies
+        guard changed else { return }
+        endDoubaoLive()
+        let note = tr("朗读设置已更改，连续语音已关闭。准备好后请重新开启。",
+                      "Spoken replies changed. Turn Live back on when ready.")
+        overlay.model.say(note)
+        if answer == nil && !waitingForDecision { showProblem(note) }
+    }
+
     /// The running session keeps its engine; swap it for the new settings.
-    func speechChanged() {
+    private func applySpeechSettings() {
         session?.speakLive = liveVoice
         session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
     }

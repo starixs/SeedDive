@@ -260,6 +260,12 @@ public final class ClientSession {
         }
     }
 
+    /// Ark can hear a reply only when the Mac will actually read it aloud.
+    /// A missing cloud key can cause a local fallback.
+    public var speaksDoubaoReplies: Bool {
+        speakLive && speaker != nil && !(speaker is OpenAISpeech)
+    }
+
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
 
@@ -792,7 +798,8 @@ public final class ClientSession {
     public func startLive(provider: String? = nil) {
         resumeInput()
         if LiveProviders.isDoubao(provider) && mayTalk { doubaoRequested = true }
-        send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
+        let speak = LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive
+        send(EventType.liveStart, LiveStart(provider: provider, speak: speak))
     }
 
     public func stopLive() {
@@ -1257,8 +1264,10 @@ public final class ClientSession {
     func say(_ text: String) {
         overlay?.model.say(text)
         // Doubao Live returns text. Use only the opted-in local voice here.
-        let localReply = LiveProviders.isDoubao(live?.provider) && speakLive && !(speaker is OpenAISpeech)
-        if !stopped && overlay?.model.confirm?.voice != true && (live == nil || localReply) { speaker?.speak(text) }
+        // Keep a late line out of the new voice until the old run acknowledges Stop.
+        let ordinary = live == nil && !doubaoRequested && pendingDoubaoStops == 0
+        let localReply = LiveProviders.isDoubao(live?.provider) && speaksDoubaoReplies
+        if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(text) }
         events.say(text)
     }
 

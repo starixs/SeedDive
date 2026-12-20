@@ -91,6 +91,10 @@ extension SettingsView {
     var spokenReplies: some View {
         PreferenceGroup(tr("朗读回复", "Spoken replies"), icon: "speaker.wave.2") {
             Toggle(tr("朗读回复", "Speak replies"), isOn: $state.voiceOn)
+            if state.usesDoubaoLive && (state.live || state.awaitingLiveStart || state.wantsLive) {
+                PreferenceHint(tr("切换朗读会关闭连续语音。需要继续时请重新开启麦克风。",
+                                  "Changing spoken replies stops Live. Turn the microphone back on to continue."))
+            }
             let local = state.speechSettings.engine == .system
             PreferenceRow(tr("朗读方式", "Voice engine")) {
                 if state.singlePlatform {
