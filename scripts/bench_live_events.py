@@ -19,6 +19,7 @@ from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 from freefall.types import Frame
 
+CLEANUP_TIMEOUT_S = 3
 SCENARIOS = ("interrupt", "cancel", "redelivery", "lost_reply", "frame_burst")
 
 
@@ -81,7 +82,9 @@ class Wire(FakeLiveBackend):
 
 async def settle(agent):
     while agent.tasks:
-        await asyncio.gather(*list(agent.tasks), return_exceptions=True)
+        # Cancelling gather waits for every worker's cancellation handler.
+        # Let the deadline interrupt this wait, then cancel tools explicitly.
+        await asyncio.shield(asyncio.gather(*agent.tasks, return_exceptions=True))
         await asyncio.sleep(0)
 
 
@@ -120,19 +123,31 @@ async def calls(agent, fx, wire, scenario, phase, rng):
         await settle(agent)
     fx.events.append(scenario)
     retries = 0
+
+    def counts():
+        return len(wire.replies), len(agent.metrics.errors)
+
+    # Two replies to one retry can hide a missing reply to the previous one.
+    lost = scenario == "lost_reply"
+    delivered = int(phase == 3 and not lost)
+    errors = int(phase == 3 and lost)
+    on_time = counts() == (delivered, errors)
     if scenario == "cancel":
-        before_cancel = len(wire.replies)
         await agent._on_event(LiveEvent("tool_cancel", args={"ids": [cid]}))
     else:
         retries = rng.randint(1, 4)
         for _ in range(retries):
             await agent._on_event(event)
+            if phase == 3:
+                delivered += 1
+            on_time &= counts() == (delivered, errors)
     fx.release.set()
     fx.finish.set()
     await settle(agent)
     # Redelivery after the task was removed must use the cached answer, even
     # after cancellation or a transport error while sending the first reply.
-    before_replay = len(wire.replies)
+    before_replay, errors = counts()
+    on_time &= errors == int(lost)
     await agent._on_event(event)
     await settle(agent)
     actions = 0 if scenario == "cancel" and phase < 2 else 1
@@ -140,12 +155,11 @@ async def calls(agent, fx, wire, scenario, phase, rng):
     if fx.actions != ["press tab"] * actions or wire.replies != [(cid, success)] * (before_replay + 1):
         return False
     if scenario == "cancel":
-        # Only phase 3 completed the original reply before cancellation.
-        return before_cancel == before_replay == int(phase == 3) and not agent.metrics.errors
+        return on_time and before_replay == delivered and not agent.metrics.errors
     # Only phase 3 sends retries after the original answer is cached.
     cached = retries if phase == 3 else 0
     if scenario == "redelivery":
-        return before_replay == 1 + cached and not agent.metrics.errors
+        return on_time and before_replay == 1 + cached and not agent.metrics.errors
     if before_replay != cached:
         return False
     # Same command with a fresh ID is a new request, even on this connection.
@@ -154,7 +168,8 @@ async def calls(agent, fx, wire, scenario, phase, rng):
     await agent._on_event(fresh)
     await settle(agent)
     return (
-        fx.actions == ["press tab", "press tab"]
+        on_time
+        and fx.actions == ["press tab", "press tab"]
         and wire.replies[before_replay:] == [(cid, True), (fresh.call_id, True)]
         and len(agent.metrics.errors) == 1
     )
@@ -195,8 +210,18 @@ async def trial(scenario, phase, seed):
     finally:
         # Closing the agent must not add another effect or reply after scoring.
         counts = len(fx.actions), len(wire.replies)
-        await agent.close()
-        await settle(agent)
+        try:
+            async with asyncio.timeout(CLEANUP_TIMEOUT_S):
+                await agent.close()
+                await settle(agent)
+        except TimeoutError:
+            passed = False
+            fault = fault or "cleanup_timeout"
+            agent.cancel_tools()
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            agent.cancel_tools()
+            raise
         if counts != (len(fx.actions), len(wire.replies)):
             passed = False
     return dict(
@@ -213,7 +238,7 @@ async def trial(scenario, phase, seed):
         frames_seen=fx.ring.seq,
         frames_sent=len(wire.sent),
         final_replies=len(fx.final),
-        events=fx.events,
+        events=list(fx.events),
     )
 
 

@@ -98,9 +98,6 @@ def replay(trace):
             raise ValueError("invalid fault origin")
         if end not in (*FAULTS, "complete") or not isinstance(provider, str) or not provider:
             raise ValueError("invalid provider or terminal event")
-        if terminal in ("cancel", "complete"):
-            errors.append("retry_after_terminal")
-            break
         if active and provider != active and guard.text:
             errors.append("switch_after_output")
         active = provider
@@ -109,7 +106,9 @@ def replay(trace):
             text, offset = item["text"], item["offset"]
             if not isinstance(text, str) or type(offset) is not int or offset < 0:
                 raise ValueError("invalid positioned chunk")
-            extent = max(extent, offset + len(text))
+            # An empty delta can start a retry without confirming any text.
+            if text:
+                extent = max(extent, offset + len(text))
             ready = guard.feed(Delta(text, offset, count - 1))
             if guard.diverged:
                 errors.append("diverged")
@@ -135,6 +134,10 @@ def replay(trace):
             if terminal != "cancel" or not isinstance(attempt["late"], list):
                 raise ValueError("late data is only allowed after cancellation")
             dropped += len(attempt["late"])
+        # Reject a retry without charging its time or its effects to the closed stream.
+        if end in ("cancel", "complete") and count < len(attempts):
+            errors.append("retry_after_terminal")
+            break
     if terminal == "complete" and len(effects) != 1:
         errors.append("expected_one_effect")
     if errors:
@@ -157,7 +160,7 @@ def replay(trace):
         errors=sorted(set(errors)),
         effects=len(effects),
         acting_provider=effects[0] if effects else None,
-        finishing_provider=active,
+        finishing_provider=active if outcome in ("completed", "recovered") else None,
         recovery_ms=previous - first_time if outcome == "recovered" else None,
         repeated_chunks=guard.repeats,
         buffered_chunks=guard.reordered,

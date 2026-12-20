@@ -17,7 +17,9 @@ def test_fault_matrix(case):
     if row["outcome"] == "recovered":
         assert row["effects"] == 1 and row["recovery_ms"] == 250
         assert row["acting_provider"] == ("secondary" if row["phase"] == "before_output" else "primary")
+        assert row["finishing_provider"] == row["acting_provider"]
     else:
+        assert row["finishing_provider"] is None
         assert row["effects"] == int(row["phase"] == "after_action")
         assert row["recovery_ms"] is None
 
@@ -41,6 +43,18 @@ def test_no_flush_from_failed_tail_on_short_restart():
     trace["attempts"][-1]["chunks"] = []
     r = bench.replay(trace)
     assert r["effects"] == 0 and "incomplete_restart" in r["errors"]
+
+
+@pytest.mark.parametrize("prefix", ["", "click 24"])
+def test_empty_delta_does_not_confirm_an_unfinished_line(prefix):
+    trace = trial()
+    first, retry = trace["attempts"]
+    end = len(first["chunks"][0]["text"])
+    retry["chunks"] = [{"offset": 0, "text": prefix}] if prefix else []
+    retry["chunks"].append({"offset": end, "text": ""})
+    row = bench.replay(trace)
+    assert row["restarts"] == 1 and row["effects"] == 0
+    assert row["outcome"] == "invalid" and row["finishing_provider"] is None
 
 
 @pytest.mark.parametrize(
@@ -72,6 +86,18 @@ def test_cancellation_cannot_resume_with_late_data():
     assert "retry_after_terminal" in row["errors"] and row["effects"] == 0
 
 
+@pytest.mark.parametrize("end", ["cancel", "complete"])
+def test_retry_after_terminal_does_not_extend_the_trial(end):
+    trace = trial("after_action", "cancel") if end == "cancel" else trial("before_output")
+    before = bench.replay(trace)
+    trace["attempts"].append(dict(provider="late", end="complete", at_ms=600, chunks=[]))
+    row = bench.replay(trace)
+    assert row["elapsed_ms"] == before["elapsed_ms"] and row["attempts"] == before["attempts"]
+    assert row["outcome"] == "invalid" and row["errors"] == ["retry_after_terminal"]
+    assert row["effects"] == 1 and row["acting_provider"] == before["acting_provider"]
+    assert row["finishing_provider"] is None and row["recovery_ms"] is None
+
+
 def test_invalid_count_duplicate_or_time():
     trace = trial()
     with pytest.raises(ValueError):
@@ -98,6 +124,7 @@ def test_late_recovery_retains_the_recorded_action():
     assert late["elapsed_ms"] == 350 and late["errors"] == ["deadline_exceeded"]
     assert late["outcome"] == "invalid" and late["effects"] == 1
     assert late["acting_provider"] == "secondary" and late["recovery_ms"] is None
+    assert late["finishing_provider"] is None
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, float("nan"), float("inf")])
@@ -114,6 +141,7 @@ def test_startup_failure_then_healthy_request_and_missing_origin():
     assert failure["outcome"] == "exhausted" and failure["fault_origin"] == "unknown"
     assert success["outcome"] == "completed" and success["effects"] == 1
     assert success["fault_origin"] is None and success["attempts"] == 1
+    assert success["finishing_provider"] == "secondary"
 
 
 def test_fault_origin_describes_the_injection_site_only():
