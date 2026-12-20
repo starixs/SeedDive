@@ -77,10 +77,12 @@ def sign_v1(
     key: str,
     access_key_id: str,
     access_key_secret: str,
+    public_read: bool = False,
 ) -> str:
-    """Aliyun OSS V1 Authorization header for requests without x-oss-* headers."""
+    """Include the exact object ACL header in the OSS V1 canonical request."""
     canonical_resource = f"/{bucket}/{key.lstrip('/')}"
-    string_to_sign = f"{method}\n{content_md5}\n{content_type}\n{date_gmt}\n{canonical_resource}"
+    acl = "x-oss-object-acl:public-read\n" if public_read else ""
+    string_to_sign = f"{method}\n{content_md5}\n{content_type}\n{date_gmt}\n{acl}{canonical_resource}"
     sig = hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
     return f"OSS {access_key_id}:{base64.b64encode(sig).decode('ascii')}"
 
@@ -134,6 +136,7 @@ def put_object(
     scheme: str = "https",
     port: int | None = None,
     timeout: float = TIMEOUT_S,
+    public_read: bool = False,
 ) -> None:
     size = path.stat().st_size
     md5_b64 = file_md5_b64(path)
@@ -150,6 +153,7 @@ def put_object(
             key=key,
             access_key_id=access_key_id,
             access_key_secret=access_key_secret,
+            public_read=public_read,
         )
         conn: http.client.HTTPConnection
         if scheme == "https":
@@ -164,6 +168,8 @@ def put_object(
             conn.putheader("Content-MD5", md5_b64)
             conn.putheader("Content-Length", str(size))
             conn.putheader("Cache-Control", cache_control)
+            if public_read:
+                conn.putheader("x-oss-object-acl", "public-read")
             conn.putheader("Authorization", auth)
             conn.endheaders()
             with path.open("rb") as fh:
@@ -201,11 +207,20 @@ def publish_dir(
     scheme: str = "https",
     port: int | None = None,
     dry_run: bool = False,
+    public_windows: bool = False,
 ) -> dict:
     signer = _load_signer()
     verified = signer.verify_dir(dist_dir, keys_file=keys_file)
     tag, plan = upload_plan(dist_dir, prefix=prefix)
     host = host_override or f"{bucket}.{endpoint}"
+    if public_windows:
+        if (bucket, endpoint, prefix) != (DEFAULT_BUCKET, DEFAULT_ENDPOINT, "stardive/windows"):
+            raise SystemExit("public Windows downloads require the official Windows prefix")
+        if verified["assets"] != ["StarDive-windows-x64.exe"]:
+            raise SystemExit("public Windows downloads require a Windows-only EXE manifest")
+        expected = hashlib.sha256((dist_dir / verified["assets"][0]).read_bytes()).hexdigest()
+        if (dist_dir / "SHA256SUMS").read_text(encoding="ascii").split() != [expected, verified["assets"][0]]:
+            raise SystemExit("public Windows checksum file does not match the EXE")
 
     uploaded: list[str] = []
     for local_path, key, ct, cc in plan:
@@ -224,6 +239,7 @@ def publish_dir(
                 access_key_secret=access_key_secret,
                 scheme=scheme,
                 port=port,
+                public_read=public_windows,
             )
         uploaded.append(key)
     return {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
@@ -246,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--keys-file", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--public-windows", action="store_true", help="Set public-read only on this Windows release's files"
+    )
     args = ap.parse_args(argv)
 
     ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "").strip()
@@ -262,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         access_key_secret=ak_secret,
         keys_file=args.keys_file,
         dry_run=args.dry_run,
+        public_windows=args.public_windows,
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0

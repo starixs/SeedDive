@@ -169,6 +169,46 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
         want_md5 = base64.b64encode(hashlib.md5(req["body"]).digest()).decode("ascii")
         assert req["headers"]["content-md5"] == want_md5
         assert req["headers"]["authorization"].startswith("OSS AK_TEST:")
+        assert "x-oss-object-acl" not in req["headers"]
+
+
+def test_public_windows_objects_only(tmp_path):
+    signer = _load_module("sign_windows", "scripts/sign_update_manifest.py")
+    uploader = _load_module("upload_windows", "scripts/upload_oss.py")
+    priv, keys = _make_keypair(tmp_path)
+    exe = tmp_path / "StarDive-windows-x64.exe"
+    exe.write_bytes(b"windows-exe")
+    manifest = signer.build_manifest(version="0.0.5", windows_msi=exe)
+    signer.sign_manifest(manifest, priv, tmp_path, keys_file=keys)
+    checksum = tmp_path / "SHA256SUMS"
+    checksum.write_text(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  {exe.name}\n", encoding="ascii")
+    with _MockOSS() as server:
+        kwargs = dict(
+            access_key_id="test",
+            access_key_secret="fixture",
+            keys_file=keys,
+            host_override="127.0.0.1",
+            port=server.port,
+            scheme="http",
+            public_windows=True,
+        )
+        with pytest.raises(SystemExit, match="prefix"):
+            uploader.publish_dir(tmp_path, prefix="stardive", **kwargs)
+        uploader.publish_dir(tmp_path, prefix="stardive/windows", **kwargs)
+        checksum.write_text("wrong", encoding="ascii")
+        with pytest.raises(SystemExit, match="checksum"):
+            uploader.publish_dir(tmp_path, prefix="stardive/windows", **kwargs)
+    assert len(server.received) == 7
+    for item in server.received:
+        headers = item["headers"]
+        assert item["path"].startswith("/stardive/windows/")
+        assert headers["x-oss-object-acl"] == "public-read"
+        canonical = (
+            f"PUT\n{headers['content-md5']}\n{headers['content-type']}\n{headers['date']}\n"
+            f"x-oss-object-acl:public-read\n/starixs-downloads{item['path']}"
+        )
+        signature = hmac.digest(b"fixture", canonical.encode(), "sha1")
+        assert headers["authorization"] == "OSS test:" + base64.b64encode(signature).decode()
 
 
 def test_publish_dir_refuses_tampered_binary(tmp_path):
