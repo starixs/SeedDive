@@ -2,6 +2,10 @@
 
 本目录包含 WPF 小岛、中文设置、语音、标注和简体中文 NSIS 安装向导。它复用仓库的 Rust 客户端、Python 服务和 [Windows 打包脚本](../clients/windows/packaging/build-msi.ps1)。原有 MSI 和命令行入口仍可独立构建。此目录的构建不会发布版本或上传文件。
 
+## 选择本次操作的应用
+
+在前台控制或后台操作模式下，如果共享范围仍为整个主屏幕，或尚未选择应用，提交指令时小岛会保留原文并列出已打开的应用。确认应用名称后点“继续”，再核对本次共享范围、模型和指令。飞书在列表中显示为 Feishu。刚打开的窗口可点“刷新”查找。点击键盘可返回编辑。选择仅对本次任务有效，不会改写设置里的共享范围。指导与预演仍可使用整个主屏幕。
+
 ## 构建
 
 使用 Windows x64、PowerShell 7、.NET Framework 4.8、Rust MSVC、Windows SDK、.NET SDK、Python 3.13 和 Unicode NSIS 3（验证版本 3.04）。在仓库根目录运行，确保 makensis.exe 在 PATH 中，或传入 -MakeNSIS。

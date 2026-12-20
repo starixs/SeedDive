@@ -15,7 +15,8 @@ class Smoke {
     b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));w.UpdateLayout();
  }
  static void Check(Window w,string id){
-    if(!((UIElement)w.FindName(id)).IsVisible)throw new Exception("missing "+id);
+    var element=w.FindName(id) as UIElement;
+    if(element==null||!element.IsVisible)throw new Exception("missing "+id);
     Console.WriteLine(id+" visible");
  }
  static void Shot(Window w,string path){
@@ -74,9 +75,40 @@ class Smoke {
         Click(w,"Mode2");Click(w,"Mode1");Check(island,"Wing");
         Click(island,"Keyboard");await Task.Delay(100);
         Shot(island,Path.Combine(dir,"guide.png"));Click(island,"Dismiss");
+        var target=(ComboBox)w.FindName("Target");
+        Click(w,"Nav2");Click(w,"ScreenMode");Click(w,"Nav0");
+        string screen=target.Text;
         Click(w,"Mode3");Check(w,"SafetyPage");
         ((CheckBox)w.FindName("DriveConsent")).IsChecked=true;
         if(!(type.GetField("modeIndex",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(obj).Equals(3)))throw new Exception("drive");
+        Click(island,"Keyboard");input.Text="在飞书中打开日历";Click(island,"Go");
+        Check(island,"AppChoice");Check(island,"ContinueTask");
+        var picker=(ComboBox)island.FindName("TaskApp");
+        if(screen.Length==0||picker.Items.Contains(screen)||target.Text!=screen||input.Text!="在飞书中打开日历")throw new Exception("unsafe selection or lost prompt");
+        var suggest=type.GetMethod("SuggestApp",BindingFlags.NonPublic|BindingFlags.Static);
+        if((string)suggest.Invoke(null,new object[]{new[]{"notepad","Feishu"},input.Text,"notepad"})!="Feishu"||
+           suggest.Invoke(null,new object[]{new[]{"notepad"},input.Text,"notepad"})!=null||
+           suggest.Invoke(null,new object[]{new[]{"Feishu","Lark"},input.Text,"Feishu"})!=null||
+           (string)suggest.Invoke(null,new object[]{new[]{"notepad"},"打开日历","notepad"})!="notepad")
+            throw new Exception("incorrect app suggestion");
+        if(picker.Items.Contains("Feishu")&&!picker.Items.Contains("Lark")&&(string)picker.SelectedItem!="Feishu")throw new Exception("missed Feishu window");
+        Click(island,"RefreshApps");Check(island,"AppChoice");
+        Shot(island,Path.Combine(dir,"choose.png"));
+        picker.SelectedIndex=-1;
+        if(((Button)island.FindName("ContinueTask")).IsEnabled)throw new Exception("no selection");
+        if(picker.Items.Count>0){
+            picker.SelectedIndex=picker.Items.Contains("Feishu")?picker.Items.IndexOf("Feishu"):0;
+            Click(island,"ContinueTask");
+            if(((TextBlock)w.FindName("State")).Text!="缺少密钥"||target.Text!=screen)throw new Exception("continue did not validate or changed settings");
+        }
+        Click(island,"Keyboard");Check(island,"Input");
+        if(input.Text!="在飞书中打开日历")throw new Exception("lost prompt on edit");
+        Click(island,"Dismiss");target.Text="";
+        Click(w,"Mode2");Click(island,"Keyboard");Click(island,"Go");
+        Check(island,"AppChoice");Click(island,"Dismiss");
+        Click(w,"Mode1");target.Text=screen;Click(island,"Keyboard");Click(island,"Go");
+        if(((TextBlock)w.FindName("State")).Text!="缺少密钥")throw new Exception("whole-screen guide");
+        Click(island,"Dismiss");target.Text="";
         Click(w,"Mode0");Click(w,"Nav1");Click(w,"Tab1");Check(w,"VoicePage");
         Click(w,"Tab0");((ComboBox)w.FindName("Provider")).SelectedIndex=1;
         if(!((TextBox)w.FindName("Model")).Text.StartsWith("anthropic"))throw new Exception("provider");
