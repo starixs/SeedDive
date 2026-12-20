@@ -37,6 +37,37 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
     #expect(existing.model == Doubao.model)
 }
 
+@MainActor @Test func officialEditionSkipsOllamaWhenASavedKeyWins() {
+    let state = makeEditionState(edition: .official)
+    state.keyIsSaved = { $0 == Doubao.key }
+    state.applyBrainSettings = {}
+    var codex = 0, ollama = 0, finished = 0
+    state.checkCodexSignIn = { done in codex += 1; done() }
+    state.listOllamaModels = { done in
+        ollama += 1
+        done(["qwen2.5vl:7b"])
+    }
+    state.pickFirstModel { finished += 1 }
+    #expect(finished == 1)
+    #expect(codex == 0 && ollama == 0)
+    #expect(state.provider == Doubao.name)
+}
+
+@MainActor @Test func officialEditionWaitsForLocalModelsWithNoEligibleKey() {
+    let state = makeEditionState(edition: .official)
+    state.keyIsSaved = { $0 == "OPENAI_API_KEY" }
+    state.chatgptSignIn = .chatgpt
+    state.applyBrainSettings = {}
+    var codex = 0, finished = 0
+    var ollama: (([String]) -> Void)?
+    state.checkCodexSignIn = { done in codex += 1; done() }
+    state.listOllamaModels = { ollama = $0 }
+    state.pickFirstModel { finished += 1 }
+    #expect(codex == 0 && finished == 0)
+    ollama?(["qwen2.5vl:7b"])
+    #expect(finished == 1 && state.provider == "Local")
+}
+
 @MainActor
 @Test func officialEditionDisablesOpenAISpeechRealtimeAndBrainKeys() {
     let state = makeEditionState(edition: .official) { d in

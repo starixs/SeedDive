@@ -24,20 +24,35 @@ extension AppState {
         applyFirstModel(fromKeys)
         guard ModelChoice.mayImprove(provider: provider, edition: edition) else { done(); return }
         let checkChatGPT = edition.supportsChatGPTPlan
-        // Slow checks call back on the main queue; the pick runs after the last one.
-        var remaining = checkChatGPT ? 2 : 1
-        var pulled: [String] = []
+        // A saved provider beats Ollama. On editions without ChatGPT there
+        // is no remaining check that could improve that pick.
+        if !checkChatGPT, !BrainLaunch.provider(named: provider, edition: edition).scripted {
+            done()
+            return
+        }
+        // Both callbacks run on the main queue. Only this launch's sign-in
+        // check can make the Ollama answer unnecessary.
+        var checkedCodex = !checkChatGPT
+        var pulled: [String]?
+        var finished = false
         let finish = { [weak self] in
-            remaining -= 1
-            guard remaining == 0, let self else { return }
+            guard !finished, let self, checkedCodex else { return }
+            let chatgpt: ChatGPTPlan.SignIn = checkChatGPT ? self.chatgptSignIn : .unchecked
+            guard chatgpt.usable || pulled != nil else { return }
+            finished = true
             if self.providerPickedForMe {  // the user may have chosen meanwhile
-                let chatgpt: ChatGPTPlan.SignIn = checkChatGPT ? self.chatgptSignIn : .unchecked
                 self.applyFirstModel(ModelChoice.firstWorking(keySaved: self.keyIsSaved, chatgpt: chatgpt,
-                                                              ollamaModels: pulled, edition: self.edition))
+                                                              ollamaModels: pulled ?? [], edition: self.edition))
             }
             done()
         }
-        if checkChatGPT { checkCodexSignIn { finish() } }
+        if checkChatGPT {
+            checkCodexSignIn {
+                checkedCodex = true
+                finish()
+            }
+        }
+        guard !finished else { return }
         listOllamaModels { models in
             pulled = models
             finish()
