@@ -1363,9 +1363,13 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
-                    if t.startedByUser, t.task_id != activeTaskID { linkedCapture?.prioritize(t.title) }
+                    if t.task_id != activeTaskID {
+                        if t.startedByUser { linkedCapture?.beginQuestion(t.title) }
+                        else { linkedCapture?.endQuestion() }
+                    }
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
+                    linkedCapture?.endQuestion()
                     activeTaskID = nil
                     if skipsElementTables { retireElementTables() }
                 }
@@ -1765,6 +1769,15 @@ public final class ClientSession {
         return true
     }
 
+    static func requiresDisplayTarget(_ command: Command) -> Bool {
+        if case .draw(let spec) = command, spec.shape == .answer, spec.nums.isEmpty, spec.element == nil {
+            // The overlay places a plain written answer on the chosen input
+            // display. No model-supplied position or input is involved.
+            return false
+        }
+        return command.isMutating || command.point != nil || command.isShow
+    }
+
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
@@ -1773,7 +1786,7 @@ public final class ClientSession {
         var refuseTarget = false
         if let group = linkedCapture, let next = queue.first,
            let action = CommandParser.parse(next.line)?.command,
-           action.isMutating || action.point != nil || action.isShow {
+           Self.requiresDisplayTarget(action) {
             if let waitingForDisplay, waitingForDisplay != group.requestID {
                 refuseTarget = true
             } else if group.awaitingTarget {

@@ -42,6 +42,8 @@ import Testing
         #expect(shared.mentioned(in: "请查看第２块屏幕") == [3])
         #expect(shared.mentioned(in: "左侧的那台显示器和右边屏幕") == [3, 12])
         #expect(shared.mentioned(in: "请看一下屏幕右上角") == [])
+        #expect(shared.mentioned(in: "turn down the bright screen") == [])
+        #expect(shared.mentioned(in: "read the RIGHT monitor") == [12])
     }
 
     @Test func freshGrantRequiredForTheSamePixelsAfterRotationOrNewMirror() {
@@ -282,6 +284,60 @@ import Testing
         #expect(!group.checkLayout() && ended == 1)
     }
 
+    @MainActor @Test func recoveringAnAnswerPrioritizesFreshReferencesButNeverRestoresAnOldGrant() throws {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        defer { group.stop() }
+        var now = 1.0
+        group.timestamp = { now }
+        group.beginQuestion("对比第一屏与第二屏")
+        let old = try #require(group.stream.grants.issue(12))
+        group.maskChanged(3, why: .focusedUnknown, since: now)
+        now = 2
+        group.maskChanged(3, why: nil, since: 1)
+        #expect(!group.stream.grants.admits(old))
+        var f = Self.frame(12, size: 1024, t: 2.1)
+        f.preview = (Data([1]), 1, 1)
+        #expect(group.stream.enqueue(f, lease: group.stream.grants.issue(12)!, at: 2.2))
+        #expect(group.stream.next(at: 2.2)?.media.payload[12] == 3)
+        group.endQuestion()
+        group.maskChanged(3, why: .focusedUnknown, since: now)
+        group.maskChanged(3, why: nil, since: now)
+        f.seq = 2
+        #expect(group.stream.enqueue(f, lease: group.stream.grants.issue(12)!, at: 2.2))
+        #expect(group.stream.next(at: 2.2)?.media.payload[12] == 4)
+    }
+
+    @Test func inputStartsFirstAndReferenceWatchdogsUseDifferentPhases() {
+        for count in [2, 3, 8, 64] {
+            for heartbeat in [0.5, 0.75, 1, 4] {
+                let phases = (0..<count).map {
+                    LinkedDisplayCapture.captureOffset(index: $0, count: count, heartbeat: heartbeat)
+                }
+                #expect(phases.first == 0)
+                #expect(Set(phases).count == count)
+                #expect(phases == phases.sorted())
+                #expect(phases.last! < min(0.5, heartbeat / 2))
+            }
+        }
+        #expect(LinkedDisplayCapture.captureOffset(index: 0, count: 1, heartbeat: .infinity) == 0)
+    }
+
+    @Test func concurrentCapturesEachRequireTheirOwnPasswordVerdict() async {
+        let prober = Prober()
+        await withTaskGroup(of: Bool.self) { calls in
+            for i in 1...16 {
+                calls.addTask {
+                    let bounds = CGRect(x: i * 50, y: 0, width: 21, height: 20)
+                    let result = prober.run(limit: 2) { .secure(bounds) }
+                    return result == .secure(bounds)
+                }
+            }
+            for await matched in calls { #expect(matched) }
+        }
+        // An expired caller cannot take an empty slot and start new AX work.
+        #expect(prober.run(limit: 0) { Issue.record("Expired probe ran"); return .none } == .unknown)
+    }
+
     @Test func keysNeedAnIdentifiedFieldWhollyInsideTheInputDisplay() {
         let executor = Executor(mode: .drive)
         executor.linkedDisplay = Self.selection.geometries.first
@@ -382,6 +438,35 @@ import Testing
         s.userStop()
         for _ in 0..<100 where group.isRecognizing { try await Task.sleep(for: .milliseconds(10)) }
         #expect(replies.count == 2 && !s.inputUnfinished && s.stopped)
+    }
+
+    @MainActor @Test func unanchoredAnswerIsShownWhileReferenceInputIsBlocked() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.sharedDisplayID = 7
+        cfg.linkedDisplays = Self.selection
+        cfg.ownerToken = BrainLaunch.newOwnerToken()
+        let s = ClientSession(config: cfg)
+        s.brainVerified = true
+        s.inventory = { Self.layout }
+        s.beginLinkedCapture = { _ in }
+        s.startLinkedCapture(Self.selection)
+        defer { s.close() }
+        s.recordFrame(Self.frame(7, t: s.clock.now()))
+        s.linkedCapture?.prioritize("请读第二屏的标题")
+        try #require(s.linkedCapture?.needsScreenChoice == true)
+        var replies = [ExecOutcome]()
+        s.events.commandDone = { _, out in replies.append(out) }
+        let lines = ["answer \"Title\"", "answer 0 0 \"Here\"", "point 0 0", "click 0 0"]
+        for (index, line) in lines.enumerated() {
+            let command = WireCommand(cmdID: String(index), line: line, frameSeq: 1, mode: "dry-run")
+            let payload = try JSONValue.from(CommandsEvent(cmds: [command]))
+            s.handle(Envelope(type: EventType.commands, ts: s.clock.now(), data: payload))
+            let result = try #require(replies.last)
+            #expect(result.ok == (index == 0))
+            if index != 0 { #expect(result.error == "read_only_display") }
+        }
+        #expect(replies.count == 4)
     }
 
     @Test func fullAndPreviewUseTheSameRedaction() throws {

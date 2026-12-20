@@ -55,6 +55,22 @@ import Testing
         #expect(box.asked == 1 && box.frames.count == 1)
     }
 
+    @Test func aClearedLinkedHoldRequestsFreshPixelsOnceAndStillChecksTheMask() throws {
+        let (c, box) = try capturer(quiet: 0)
+        let start = c.clock.now()
+        c.quietTick(afterHold: true)
+        drain(c)
+        c.quietTick(afterHold: true)
+        drain(c)
+        #expect(box.frames.count == 1 && box.asked == 1)
+        #expect(try #require(box.frames.first?.captured) >= start)
+        let (held, second) = try capturer(quiet: 0)
+        held.secureFields = { _ in .hold(.noAccess) }
+        held.quietTick(afterHold: true)
+        drain(held)
+        #expect(second.asked == 1 && second.frames.isEmpty)
+    }
+
     @Test func aStreamThatCallsBackOrJustSentNeedsNoSnapshot() throws {
         let (c, box) = try capturer(quiet: 1.5)
         c.lastCallback = c.clock.now()  // idle callbacks keep coming

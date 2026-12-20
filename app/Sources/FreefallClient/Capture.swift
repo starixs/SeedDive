@@ -120,8 +120,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public func start() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        try await start(content: content)
+    }
+
+    /// Linked streams share one discovery call. Identity, geometry and
+    /// masking are still checked independently for each running source.
+    func start(content initial: SCShareableContent) async throws {
+        guard !stopped else { throw Self.stoppedError }
         wireMaskLog()
-        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var content = initial
         // A just-launched app can take a moment to appear in the shareable
         // content. Wait for it; never fall back to the whole display, or the
         // model would see everything else on screen.
@@ -585,6 +593,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// When the stream last called back (session clock).
     var lastCallback: Double = -1
     var snapshotPending = false
+    private var lastRecovery: Double?
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
@@ -602,10 +611,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// with the same filter and configuration and handle it like a stream
     /// frame: same geometry check, Private-mode binding and password mask.
     /// New pixels, never an old frame with a new time. Runs on the capture queue.
-    func quietTick() {
+    func quietTick(afterHold: Bool = false) {
         guard !stopped, !snapshotPending, !regionPending else { return }
         let asked = clock.now()
-        guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
+        if afterHold {
+            // The frame that cleared the hold was captured before the new
+            // grant. Request fresh pixels, without a loop on a flapping hold.
+            if let lastRecovery, asked - lastRecovery < max(1, options.heartbeat) { return }
+            lastRecovery = asked
+        } else {
+            guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
+        }
         snapshotPending = true
         let generation = filterGeneration
         snapshot(configuration(for: display)) { [weak self] pb in
@@ -616,7 +632,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 // filter change since (display move) makes the picture stale.
                 guard let pb, !self.stopped, self.lastCallback < asked, self.filterGeneration == generation else { return }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
-                self.process(pb, status: nil, displayTime: nil, captured: asked)
+                self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold)
             }
         }
     }
@@ -631,7 +647,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
-    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?) {
+    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?, afterHold: Bool = false) {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime) else { return }
@@ -650,7 +666,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         guard let grid else { return }
         let changed = gate.feed(grid, width: w, height: h)
-        if changed != nil || clock.now() - lastSent >= options.heartbeat {
+        if afterHold || changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
             emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
         }

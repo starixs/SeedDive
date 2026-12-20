@@ -9,6 +9,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from PIL import Image
 
@@ -253,8 +254,9 @@ def test_real_socket_planner_coordinates_and_pcm_interleaving(monkeypatch, spoke
                 else:
                     await send(ws, "input.text.append", text="Compare the blue side with the input screen.")
                 cmd = (await event(ws, "computer.commands"))["cmds"][0]
-                assert calls[0][0] == [12, 3, 7]
-                assert "read-only" in calls[0][1] and "image 3" in calls[0][1]
+                assert calls[0][0] == [7, 3, 12]
+                assert "Use only image 1 (screen 1" in calls[0][1]
+                assert "read-only" in calls[0][1] and "image 3 = screen 3" in calls[0][1]
                 assert cmd["frame_seq"] == 2 and cmd["target"] == dict(x=40, y=48, display=7)
                 await ack(ws, cmd)
                 await send(ws, "computer.input.nack", scope="escape", cmd_ids=[])
@@ -324,6 +326,12 @@ def test_live_fairness_no_reference_control_and_freshness(monkeypatch):
         ("第十一屏", set(), True),
         ("第13屏", set(), True),
         ("请看一下屏幕右上角", set(), False),
+        ("列出所有已共享屏幕上的文件", {7, 3, 12}, True),
+        ("请按第1屏、第2屏的顺序列出每一块屏幕的标题", {7, 3, 12}, False),
+        ("第2屏与其他所有显示器的报价相同吗", {7, 3, 12}, True),
+        ("read all shared displays", {7, 3, 12}, True),
+        ("a small screen or a bright display", set(), False),
+        ("请看屏幕上的每一行", set(), False),
         ("请读出二号屏幕的金额", {3}, True),
         ("帮我看一下两号屏幕的通知", {3}, True),
         ("第２块屏幕", {3}, True),
@@ -425,6 +433,47 @@ def test_unseen_reference_gap_cannot_refresh_a_read_or_erase_a_screen_constraint
     assert inbox.live_request.read_only and inbox.live_request.sources == {3}
 
 
+def test_an_unanchored_answer_to_a_reference_question_is_read_only(monkeypatch):
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import requires_display_target
+
+    for line in ['answer "Current total"', 'say "Current total"', 'done "ok"']:
+        assert not requires_display_target(parse_line(line, width=128, height=96))
+    for line in ['answer 0 0 "Here"', "point 0 0", "inspect 1 1 20 20", "click 0 0", 'type "test"']:
+        assert requires_display_target(parse_line(line, width=128, height=96))
+
+    class Planner(FakeProvider):
+        async def stream(self, messages, *, images=(), **kwargs):
+            assert [f.meta["display"] for f in images] == [7, 3, 12]
+            assert "selected 3 screens" in messages[-1].content
+            yield 'answer "The read-only title is green."\ndone "answered"\n'
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"), owner_token=APP_OWNER_TOKEN)
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
+                cfg = create()
+                cfg["capabilities"].append("draw")
+                await send(ws, "session.create", **cfg, **owner_fields())
+                await event(ws, "session.created", display_segments=True)
+                await event(ws, "computer.label.updated", label="Listening")
+                for seq, display in enumerate((12, 3, 7), 1):
+                    await ws.send(segments(seq, display)[0])
+                await send(ws, "input.text.append", text="Read screen 2")
+                command = (await event(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == 'answer "The read-only title is green."'
+                assert "target" not in command and command["frame_seq"] == 3
+                await ack(ws, command)
+                done = (await event(ws, "computer.commands"))["cmds"][0]
+                assert done["line"] == 'done "answered"'
+                await ack(ws, done)
+                await event(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
 def test_change_at_last_dispatch_await_cancels_a_write(monkeypatch):
     from freefall.commands import parse_line
     from freefall.server.dispatch import WireSink
@@ -452,6 +501,121 @@ def test_change_at_last_dispatch_await_cancels_a_write(monkeypatch):
         assert "stale_target" in result.error
         s.request.assert_not_awaited()
         await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["say", "answer", "done", "write", "positioned", "primary_changed", "side_changed", "missing", "stop", "late"],
+)
+def test_only_plain_replies_can_survive_a_hold_and_only_against_fresh_identical_views(monkeypatch, case):
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import WireSink
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "a" * 64
+        await s.create(create())
+        for seq, display in enumerate([7, 3, 12], 1):
+            s.media(segments(seq, display)[0])
+        before = s.ring.newest()
+        sink = WireSink(s)
+        sink.display_request = s.display_inbox.route("Read screen 1 and screen 2")
+        assert len(await s.display_context(sink.display_request, sink=sink)) == 2
+        s.note_frames_held("privacy")
+        s.note_frames_held(None)
+        for seq, display in enumerate([7, 3, 12], 4):
+            if case == "missing" and display == 12:
+                continue
+            changed = display == {"primary_changed": 7, "side_changed": 12}.get(case)
+            s.media(segments(seq, display, jpeg=frame(seq, "orange")[HEADER.size :] if changed else None)[0])
+        if case == "stop":
+            s.fresh_after = s.clock.now()
+        calls = []
+
+        async def request(*args, **kwargs):
+            calls.append(kwargs["cmds"][0])
+            if case == "late":
+                s.note_frames_held("privacy")
+            return {"ok": True}
+
+        monkeypatch.setattr(s, "request", request)
+        monkeypatch.setattr(s, "emit", AsyncMock())
+        monkeypatch.setattr(s, "label", AsyncMock())
+        if case == "missing":
+            monkeypatch.setattr("freefall.server.display_stream.TTL", 0.01)
+        s.cmd_id = "c_1"
+        line = {
+            "write": 'type "test"',
+            "positioned": 'answer 30 40 "note"',
+            "answer": 'answer "text"',
+            "done": 'done "complete"',
+        }.get(case, 'say "summary"')
+        result = await sink.execute(parse_line(line, width=128, height=96), before)
+        if case in ("say", "done", "answer"):
+            assert not result.error and [c["frame_seq"] for c in calls] == [4]
+            # The old snapshot stays invalid for every later desktop action.
+            assert s.frame_hold(before) and not s.display_inbox.still_current(sink.display_versions, s.clock.now())
+        else:
+            assert result.error
+            if case != "late":
+                assert not calls
+        spoken = [c for c in s.emit.await_args_list if c.args[0] == "say"]
+        assert len(spoken) == int(case == "say")
+        await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_real_planner_waits_for_privacy_clear_and_never_announces_an_unverified_answer(monkeypatch, changed):
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", stt_language="zh"), owner_token=APP_OWNER_TOKEN)
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        class Planner(FakeProvider):
+            async def stream(self, messages, *, images=(), **kwargs):
+                started.set()
+                await resume.wait()
+                yield 'say "green title"\n'
+
+        monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
+                await send(ws, "session.create", **create(), **owner_fields())
+                await event(ws, "session.created", display_segments=True)
+                await event(ws, "computer.label.updated", label="Listening")
+                s = next(iter(hub.sessions))
+                for seq, display in enumerate((12, 3, 7), 1):
+                    await ws.send(segments(seq, display)[0])
+                await send(ws, "input.text.append", text="Read screen 2")
+                await asyncio.wait_for(started.wait(), 3)
+                await send(ws, "client.state", held=[], frames_held="privacy")
+                await until(lambda: s.frames_held is not None)
+                waiting = asyncio.Event()
+                original = s.planning._wait_frames
+
+                async def wait_for_clear():
+                    waiting.set()
+                    return await original()
+
+                monkeypatch.setattr(s.planning, "_wait_frames", wait_for_clear)
+                resume.set()
+                await asyncio.wait_for(waiting.wait(), 3)
+                assert not s.acted
+                await send(ws, "client.state", held=[])
+                for seq, display in enumerate((7, 12, 3), 4):
+                    jpeg = frame(seq, "orange")[HEADER.size :] if changed and display == 3 else None
+                    await ws.send(segments(seq, display, jpeg=jpeg)[0])
+                if not changed:
+                    c = (await event(ws, "computer.commands"))["cmds"][0]
+                    assert c["line"] == 'say "green title"' and c["frame_seq"] == 4
+                    await ack(ws, c)
+                answer = (await event(ws, "say"))["text"]
+                assert ("重新核对" in answer) if changed else answer == "green title"
+                updated = await event(ws, "task.updated", state="done", needs_input=True)
+                assert ("green title" in str(updated)) is not changed and not s.acted
 
     asyncio.run(run())
 
@@ -766,3 +930,83 @@ def test_source_counter_is_monotonic_and_cannot_change_within_a_message():
     with pytest.raises(ValueError):
         feed(inbox, segments(9, 7, source_seq=0)[0])
     assert feed(inbox, segments(10, 7, source_seq=3)[0]).meta["source_seq"] == 3
+
+
+def test_normalized_coordinates_belong_to_current_input_even_with_history_references_and_zoom():
+    from freefall.providers.base import Frame, Message, coordinate_frame
+    from freefall.providers.gemini_computer_use import GeminiComputerUseProvider
+    from test_gemini_providers import mock_http
+
+    def picture(w, h, ordinal=None):
+        return Frame(b"jpeg", w, h, 1, meta={"ordinal": ordinal} if ordinal else {})
+
+    current = picture(1280, 800, 1)
+    zoom = picture(300, 214)
+    views = [picture(640, 400, 1), current, picture(432, 960, 2), zoom]
+    assert coordinate_frame(views) is current
+    assert coordinate_frame([picture(480, 320), zoom]) is zoom
+    part = {"functionCall": {"name": "click", "args": {"x": 500, "y": 250}}}
+    event = {"candidates": [{"content": {"parts": [part]}}]}
+
+    async def run():
+        provider = GeminiComputerUseProvider(api_key="offline")
+        return [chunk async for chunk in provider.stream([Message("user", "Click")], images=views)]
+
+    with mock_http(lambda _: httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")):
+        assert asyncio.run(run()) == ["click 640 200\n"]
+
+
+def test_numbered_screen_captions_stay_next_to_their_images_across_planners():
+    from freefall.providers import anthropic, chatgpt, gemini, gemini_computer_use, openai_compatible, openai_responses
+    from freefall.providers.base import Frame, Message, label_views
+
+    q = [Message("user", "Compare the visible titles")]
+    frames = [
+        Frame(b"previous", 100, 100, 0, meta={"ordinal": 1}),
+        Frame(b"input", 100, 100, 1, meta={"ordinal": 1}),
+        Frame(b"marked", 250, 100, 2, meta={"ordinal": 6}),
+        Frame(b"grid", 200, 220, 3, meta={"overview": [2, 3, 4, 5]}),
+    ]
+    labels = ["Screen 1 (history)", "Screen 1 (input)", "Screen 6 (read-only)", "Numbered overview (read-only)"]
+    messages = [
+        openai_compatible.build_payload("test", q, frames, 30)["messages"][-1]["content"][:-1],
+        openai_responses.inputs(q, frames)[-1]["content"][1:],
+        gemini.build_payload(q, frames, 30, None)["contents"][-1]["parts"][:-1],
+        gemini_computer_use.build_payload(q, frames)["contents"][-1]["parts"][:-1],
+        chatgpt.build_input(q, frames)[1][:-1],
+        anthropic.build_payload("test", q, frames, 30)["messages"][-1]["content"][:-1],
+    ]
+    for message in messages:
+        assert [b["text"] for b in message[::2]] == labels
+        for part, f in zip(message[1::2], frames, strict=True):
+            assert f.b64() in json.dumps(part)
+    fake_label = Frame(b"foo", 100, 100, 0, meta={"ordinal": "untrusted"})
+    assert label_views([fake_label, fake_label], [{}, {}]) == [{}, {}]
+
+
+def test_live_footer_uses_selected_order_and_keeps_private_capture_unlabelled(monkeypatch):
+    from PIL import ImageDraw
+    from freefall.live.seed_view import encode_view
+
+    inbox = DisplayInbox(displays())
+    primary = feed(inbox, segments(1, 7)[0])
+    feed(inbox, segments(2, 3)[0])
+    reference = inbox.references[3]
+    text = ImageDraw.ImageDraw.text
+    calls = []
+
+    def record(self, xy, line, *args, **kw):
+        calls.append((xy, line))
+        return text(self, xy, line, *args, **kw)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
+    view = encode_view(primary, inbox.displays, private=False)
+    assert any("SCREEN 1" in line and xy[1] >= view.height for xy, line in calls)
+    assert any("CLICK AREA" in line for _, line in calls)
+    calls.clear()
+    other = encode_view(reference, inbox.displays, private=False, context_only=True)
+    assert any("SCREEN 2" in line and xy[1] >= other.height for xy, line in calls)
+    assert any("READ ONLY" in line for _, line in calls)
+    calls.clear()
+    encode_view(primary, inbox.displays, private=True)
+    assert not any("SCREEN" in line for _, line in calls)

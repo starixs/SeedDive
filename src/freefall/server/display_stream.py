@@ -33,6 +33,7 @@ _DIRECTIONS = (
     ("上", "top", 1, 1),
     ("下", "bottom", 1, -1),
 )
+_ALL = re.compile(r"(?:所有|全部|每[一1]?[块台个]?|各[块台个]?)(?:已?共享的?|的)?(?:屏幕?|显示器)")
 
 
 def _ordinal(value):
@@ -54,6 +55,7 @@ class DisplayRequest:
     sources: frozenset[int] = frozenset()
     read_only: bool = False
     unresolved: bool = False
+    all_views: bool = False
 
 
 NO_REQUEST = DisplayRequest()
@@ -115,7 +117,8 @@ class DisplayInbox:
         """Screen N uses the selection order. Display N names a Quartz ID.
         A location can narrow a request. It cannot grant control of a screen.
         """
-        query = "".join(unicodedata.normalize("NFKC", text[:512]).casefold().split())
+        normalized = unicodedata.normalize("NFKC", text[:512]).casefold()
+        query = "".join(normalized.split())
         ids = list(self.displays)
         found = set()
         unresolved = False
@@ -135,10 +138,10 @@ class DisplayInbox:
         for cn, en, axis, sign in _DIRECTIONS:
             # "看一下屏幕" and "屏幕右上角" describe no monitor direction.
             modifier = "[侧边面方]?" if axis == 0 else "[方边面]"
-            direction = rf"{cn}{modifier}的?(?:那[一1]?[块台个])?(?:屏|显示器)|{en}(?:screen|display|monitor)"
+            direction = rf"{cn}{modifier}的?(?:那[一1]?[块台个])?(?:屏|显示器)"
             if axis == 1:
                 direction += rf"|(?<!一){cn}屏(?!幕)"
-            if not re.search(direction, query):
+            if not re.search(direction, query) and not re.search(rf"\b{en}\s*(?:screen|display|monitor)\b", normalized):
                 continue
             rank = {i: sign * d["origin"][axis] for i, d in self.displays.items()}
             hits = {i for i, pos in rank.items() if pos == min(rank.values())}
@@ -149,7 +152,14 @@ class DisplayInbox:
             found.add(self.foreground)
         if not found and re.search(r"第.{1,3}(?:屏|显示器)|[块台]屏幕", query):
             unresolved = True
-        return DisplayRequest(frozenset(found), unresolved or bool(found and self.foreground not in found), unresolved)
+        all_views = bool(
+            _ALL.search(query)
+            or re.search(r"\b(?:all|each|every)\s+(?:shared\s+)?(?:screens?|displays?|monitors?)\b", normalized)
+        )
+        read_only = unresolved or bool((found or all_views) and self.foreground not in found)
+        if all_views:
+            found.update(ids)
+        return DisplayRequest(frozenset(found), read_only, unresolved, all_views)
 
     def contains_pointer(self, point):
         if not isinstance(point, dict) or not all(_number(point.get(k)) for k in ("x", "y")):
@@ -241,6 +251,7 @@ class DisplayInbox:
         if not 0 <= self.age(frame, now) <= TTL:
             return None
         if source == self.foreground:
+            self._updated.set()
             return frame
         prior = self.references.pop(source, None)
         # ABA matters: a source changing away and back during a confirmation
@@ -336,6 +347,44 @@ class DisplayInbox:
     def read_set(self, request: DisplayRequest, frames: list[Frame]) -> dict[int, int]:
         versions = {f.meta["display"]: f.meta["revision"] for f in frames}
         return {source: versions.get(source, -1) for source in request.sources if source != self.foreground}
+
+    @staticmethod
+    def answer_views(frames: list[Frame]) -> dict[int, bytes]:
+        # Include every supplied reference, also the source of each thumbnail.
+        # Keep no second set of screen buffers while a model is thinking.
+        return {f.meta["display"]: hashlib.sha256(f.jpeg).digest() for f in frames}
+
+    async def recheck_answer(self, session, original: Frame, views: dict[int, bytes], cutoff) -> Frame | None:
+        """After a privacy hold, only an unchanged, independently recaptured
+        set can support a text-only reply. Never update command versions here.
+        """
+        if not views or original.meta.get("display") != self.foreground:
+            return None
+        try:
+            async with asyncio.timeout(TTL):
+                while not session._closed and not session.stopping and not session.guard_tripped():
+                    if session.display_inbox is not self or session._fresh_cutoff != cutoff:
+                        return None
+                    now = session.clock.now()
+                    self._expire(now)
+                    active = session.ring.newest()
+                    if active and session._frame_ready(active, cutoff):
+                        if active.meta.get("display") != self.foreground or active.jpeg != original.jpeg:
+                            return None
+                        if views.keys() <= self.references.keys():
+                            refs = [self.references[source] for source in views]
+                            if self.answer_views(refs) != views:
+                                return None
+                            if all(
+                                session._frame_ready(f, cutoff) and 0 <= self.age(f, now) <= TTL
+                                for f in [active, *refs]
+                            ):
+                                return active
+                    self._updated.clear()
+                    await self._updated.wait()
+        except TimeoutError:
+            pass
+        return None
 
     def live_snapshot(self) -> dict[int, int]:
         """Pin what was visible when the model began a response, before any tool calls."""

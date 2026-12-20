@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import FreefallCore
+import ScreenCaptureKit
 
 /// Capture and scheduling for a frozen selection. Only masked JPEGs cross
 /// the capture-queue boundary. Session changes always create a new group.
@@ -29,6 +30,8 @@ final class LinkedDisplayCapture {
         var matches = [ScreenTextEvidence]()
     }
     private var reading = false
+    // IDs only. Never retain pixels, OCR, grants or an old command across a hold.
+    private var questionSources = [UInt32]()
     var isRecognizing: Bool { reading || lookup != nil }
     private var lookup: Lookup?
     private(set) var requestID = UUID()
@@ -56,6 +59,14 @@ final class LinkedDisplayCapture {
         self.clock = clock
         timestamp = clock.now
         self.options = options
+    }
+
+    /// A common start produces bursts of same-tick watchdog snapshots and
+    /// AX probes. Start the input source first, then space the reference
+    /// streams across one watchdog interval, never more than half a second.
+    static func captureOffset(index: Int, count: Int, heartbeat: Double) -> Double {
+        guard count > 1, (1..<count).contains(index), heartbeat.isFinite, heartbeat > 0 else { return 0 }
+        return min(0.5, heartbeat / 2) * Double(index) / Double(count)
     }
 
     func start() {
@@ -86,12 +97,27 @@ final class LinkedDisplayCapture {
                     if note != ScreenCapturer.needsAccessibility { self?.fail("display_capture") }
                 }
             }
-            Task {
-                do { try await c.start() }
-                catch {
-                    await MainActor.run { [weak self] in
-                        if !c.stopped { self?.fail("display_capture") }
-                    }
+        }
+        Task { @MainActor [weak self] in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                self?.startStreams(content)
+            } catch {
+                self?.fail("display_capture")
+            }
+        }
+    }
+
+    private func startStreams(_ content: SCShareableContent) {
+        let ordered = stream.selection.sources
+        let origin = DispatchTime.now()
+        for (index, id) in ordered.enumerated() {
+            let delay = Self.captureOffset(index: index, count: ordered.count, heartbeat: options.heartbeat)
+            DispatchQueue.main.asyncAfter(deadline: origin + delay) { [weak self] in
+                guard let self, self.checkLayout(), let source = self.sources[id], !source.stopped else { return }
+                Task { @MainActor [weak self] in
+                    do { try await source.start(content: content) }
+                    catch { if !source.stopped { self?.fail("display_capture") } }
                 }
             }
         }
@@ -105,7 +131,8 @@ final class LinkedDisplayCapture {
         sources.removeAll()
     }
 
-    func reset(stop: Bool = false) {
+    func reset(stop: Bool = false, duringHold: Bool = false) {
+        if !duringHold || stop { endQuestion() }
         requestID = UUID()
         needsScreenChoice = false
         lookup = nil
@@ -120,12 +147,27 @@ final class LinkedDisplayCapture {
             let first = held.isEmpty
             held.insert(id)
             if first {
-                reset()
+                reset(duringHold: true)
                 onHold(why, since)
             }
         } else if held.remove(id) != nil, held.isEmpty {
-            reset()
+            reset(duringHold: true)
+            if !questionSources.isEmpty { stream.prioritize(questionSources, at: timestamp()) }
             onHold(nil, since)
+            refreshMissingViews()
+        }
+    }
+
+    private func refreshMissingViews() {
+        let ordered = stream.selection.sources
+        for (index, id) in ordered.enumerated() {
+            guard let lease = stream.grants.issue(id) else { continue }
+            let delay = Self.captureOffset(index: index, count: ordered.count, heartbeat: options.heartbeat)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, !self.paused, self.held.isEmpty, self.stream.grants.admits(lease),
+                      self.latest[id] == nil, let source = self.sources[id], self.checkLayout() else { return }
+                source.queue.async { [weak source] in source?.quietTick(afterHold: true) }
+            }
         }
     }
 
@@ -189,6 +231,18 @@ final class LinkedDisplayCapture {
             }
         }
     }
+
+    func beginQuestion(_ text: String) {
+        let selection = stream.selection
+        let named = selection.mentioned(in: String(text.prefix(512))).filter { $0 != selection.foreground }
+        let other = selection.sources.dropFirst().filter { !named.contains($0) }
+        // The planner shows at most three individual references. If it
+        // needs to recheck a reply after a hold, send those details first.
+        questionSources = Array((named + other).prefix(3))
+        prioritize(text)
+    }
+
+    func endQuestion() { questionSources.removeAll() }
 
     /// A match can prioritize a view or veto ambiguous input. It never
     /// grants input authority, forwards OCR strings or switches displays.
@@ -320,7 +374,8 @@ extension LinkedDisplays {
     /// Screen numbers are the stable UI order for this grant. Ties in a
     /// direction stay ambiguous. A mirror never gets a separate ordinal.
     func mentioned(in text: String) -> [UInt32] {
-        let query = text.precomposedStringWithCompatibilityMapping.lowercased().filter { !$0.isWhitespace }
+        let normalized = text.precomposedStringWithCompatibilityMapping.lowercased()
+        let query = normalized.filter { !$0.isWhitespace }
         let positions = geometries
         let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
         func ordinal(_ i: Int) -> String {
@@ -345,11 +400,13 @@ extension LinkedDisplays {
             ("上[方边面]", "top", \DisplayGeometry.y, 1.0),
             ("下[方边面]", "bottom", \DisplayGeometry.y, -1.0)
         ] {
-            var pattern = "\(cn)的?(?:那[一1]?[块台个])?(?:屏|显示器)|\(en)(?:screen|display|monitor)"
+            var pattern = "\(cn)的?(?:那[一1]?[块台个])?(?:屏|显示器)"
             if let side = cn.first, side == "上" || side == "下" {
                 pattern += "|(?<!一)\(side)屏(?!幕)"
             }
-            guard query.range(of: pattern, options: .regularExpression) != nil else { continue }
+            guard query.range(of: pattern, options: .regularExpression) != nil ||
+                  normalized.range(of: "\\b\(en)\\s*(?:screen|display|monitor)\\b", options: .regularExpression) != nil
+            else { continue }
             let ranked = positions.map { $0[keyPath: key] * sign }
             if let min = ranked.min(), min != ranked.max() {
                 for (d, value) in zip(positions, ranked) where value == min { hits.insert(d.id) }

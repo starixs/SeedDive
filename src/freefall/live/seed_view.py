@@ -197,6 +197,11 @@ def encode_view(
     display = source.display
     layout = not private and display is not None and len(displays) > 1 and display in displays
     screen = "APP" if private else f"DISPLAY {display if display is not None else '?'}"
+    # Match the screen numbers the user sees and says. Use the existing
+    # footer, outside the clickable capture. Unlinked clients retain IDs.
+    ordinal = frame.meta.get("ordinal")
+    if layout and type(ordinal) is int and 1 <= ordinal <= len(displays):
+        screen = f"SCREEN {ordinal}"
     pointer = ""
     if not private and cursor and 0 <= cursor[0] < w and 0 <= cursor[1] < h:
         pointer = f"    CURSOR {cursor[0] * width // w},{cursor[1] * height // h}"

@@ -19,7 +19,7 @@ from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .gemini import output_budget
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, coordinate_frame, label_views
 from .gemini import _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
@@ -376,7 +376,7 @@ def build_payload(
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
         image_parts = [{"inlineData": {"mimeType": f.mime, "data": f.b64()}} for f in images]
-        contents[-1]["parts"] = image_parts + contents[-1]["parts"]
+        contents[-1]["parts"] = label_views(images, image_parts) + contents[-1]["parts"]
 
     if not contents:
         contents.append({"role": "user", "parts": [{"text": "Inspect the screen and choose the next action."}]})
@@ -464,8 +464,9 @@ class GeminiComputerUseProvider:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
 
-        width = images[-1].width if images else self.default_width
-        height = images[-1].height if images else self.default_height
+        target = coordinate_frame(images) if images else None
+        width = target.width if target else self.default_width
+        height = target.height if target else self.default_height
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 

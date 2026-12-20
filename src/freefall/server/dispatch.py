@@ -16,12 +16,33 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    SHOW_VERBS,
+    Command,
+    describe_command,
+    parse_line,
+)
 from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+
+
+def requires_display_target(cmd: Command) -> bool:
+    # A plain written answer uses the client's answer card without pointing
+    # at any pixels. Positioned answers and element anchors still need a target.
+    if cmd.verb == "answer" and "x" not in cmd.args and "y" not in cmd.args:
+        return False
+    return cmd.verb in MUTATING | COORD_VERBS | SHOW_VERBS | {"inspect"}
+
+
+def _plain_reply(cmd: Command) -> bool:
+    return cmd.verb in {"say", "answer", "done"} and not requires_display_target(cmd)
 
 
 def target(cmd, frame):
@@ -329,6 +350,9 @@ class WireSink(Executor):
         self.display_read_only = False
         self.display_request = None
         self.display_versions: dict[int, int] = {}
+        self.answer_views: dict[int, bytes] = {}
+        self.answer_cutoff = None
+        self.only_replies = True
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -341,14 +365,17 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
-        if self.display_read_only and cmd.verb in MUTATING | COORD_VERBS | draw.ALL_DRAW_VERBS:
+        linked = self.display_request is not None
+        if linked and not _plain_reply(cmd):
+            self.only_replies = False
+        if self.display_read_only and requires_display_target(cmd):
             return ExecResult(cmd, error="read_only_display")
         if cmd.verb in MUTATING and cmd.verb != "scroll":
             # "again" repeats a scroll only while nothing else has gone out
             # since: after a click, key or typed text (even one that failed)
             # the old scroll is no longer what the user is looking at.
             s.last_scroll = None
-        if cmd.verb == "say":
+        if cmd.verb == "say" and not linked:
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
@@ -424,9 +451,26 @@ class WireSink(Executor):
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
-            # A hold can arrive during the gate, confirmation or label. Even
-            # after recovery this line still belongs to its pre-hold frame.
-            return ExecResult(cmd, error=s.held_message())
+            # Input never crosses a hold. For an answer-only turn we may
+            # verify a fresh, byte-identical set of already masked views.
+            if not (
+                linked
+                and self.only_replies
+                and not action
+                and s.display_inbox
+                and s.cfg.frames_per_turn == 1
+                and -1 not in self.display_versions.values()
+            ):
+                return ExecResult(
+                    cmd, error="display_answer_changed" if linked and self.only_replies else s.held_message()
+                )
+            fresh = await s.display_inbox.recheck_answer(s, frame, self.answer_views, self.answer_cutoff)
+            if self.stopping():
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if fresh is None:
+                return ExecResult(cmd, error="display_answer_changed")
+            frame = fresh
+            item["seq"] = item["frame_seq"] = fresh.seq
         if (
             self.display_versions
             and cmd.verb in MUTATING
@@ -449,6 +493,13 @@ class WireSink(Executor):
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
             return ExecResult(cmd, error=error)
+        if linked and cmd.verb == "say":
+            # Do not expose even the first line before the desktop receipt.
+            if self.stopping() or s.stopping or s._closed:
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if s.frame_hold(frame) is not None:
+                return ExecResult(cmd, error="display_answer_changed")
+            await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
         if _wrong_typed_field(cmd, typed_table, observed):
             # Text may already have landed elsewhere. Never retry as a stale target.
@@ -675,6 +726,22 @@ class SessionBrain(Brain):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
+        if (
+            getattr(self.executor, "display_request", None) is not None
+            and self.executor.only_replies
+            and _plain_reply(cmd)
+            and self._frames_held_now()
+        ):
+            # Wait on the session's normal privacy barrier first. The short
+            # packet deadline is only for receiving new images after recovery.
+            reason = await self._wait_frames()
+            if reason or self._stopping():
+                if assessment:
+                    assessment.cancel()
+                if not self._stopping():
+                    self.killswitch.trigger("display_answer_changed")
+                self._not_run(cmd)
+                return
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
         s.serial += 1
@@ -708,6 +775,16 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if error == "display_answer_changed" and getattr(s, "display_inbox", None):
+            # Brain records say/answer before asking its executor. A rejected
+            # reply must not become a spoken result or a remembered answer.
+            if cmd.verb in {"say", "answer"} and self.said and self.said[-1] == cmd.args.get("text"):
+                self.said.pop()
+            self._done_summary = None
+            self._refused_turn = True
+            self.interrupt("screen changed during reply")
+            self.killswitch.trigger("display_answer_changed")
+            return
         if error == "read_only_display" and getattr(s, "display_inbox", None):
             # No input went out. Do not let the model retry a different
             # coordinate on the wrong screen or finish this as a success.

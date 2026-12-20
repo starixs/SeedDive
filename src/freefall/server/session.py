@@ -1533,6 +1533,16 @@ class Session:
             b.display_context = partial(self.display_context, request, sink=b.executor)
             b.executor.display_request = request
             b.executor.display_read_only = request.read_only
+            count = len(self.display_inbox.displays)
+            b.hints.append(
+                f"The user selected {count} screens numbered 1 through {count}. For a question about all screens, "
+                "include every screen number once and say which views are missing. Never assume an unseen screen is blank."
+            )
+            if request.all_views:
+                numbers = ", ".join(str(i) for i in range(1, count + 1))
+                b.hints.append(
+                    f"All selected screens are requested this turn. Cover these screen numbers in order: {numbers}."
+                )
             if request.unresolved:
                 b.hints.append("The named screen is ambiguous or outside the shared set. Ask which screen to use.")
             elif request.read_only:
@@ -1568,6 +1578,8 @@ class Session:
             details = [f for f in details if inbox.still_current({f.meta["display"]: f.meta["revision"]}, now)]
         if sink is not None:
             sink.display_versions = inbox.read_set(request, details)
+            sink.answer_views = inbox.answer_views(details + (extra if summary is not None else []))
+            sink.answer_cutoff = self._fresh_cutoff
         for frame in details:
             inbox.served(frame)
         return details + ([summary] if summary is not None else [])
@@ -1786,14 +1798,22 @@ class Session:
             if (
                 self.display_inbox
                 and result.status == "stopped"
-                and b.killswitch.reason == "read_only_display"
+                and b.killswitch.reason in ("read_only_display", "display_answer_changed")
                 and not self.stopping
             ):
-                question = (
-                    "Which display should receive input? Choose it in Privacy and repeat your request."
-                    if self.cfg.stt_language.lower().startswith("en")
-                    else "要操作哪块屏幕？请在「隐私与共享」里确认操作屏，再告诉我。"
-                )
+                english = self.cfg.stt_language.lower().startswith("en")
+                if b.killswitch.reason == "display_answer_changed":
+                    question = (
+                        "I could not verify all views after sharing paused. Please check the screens and ask again."
+                        if english
+                        else "共享暂停后，我没能重新核对所有画面。请确认屏幕内容后再问一次。"
+                    )
+                else:
+                    question = (
+                        "Which display should receive input? Choose it in Privacy and repeat your request."
+                        if english
+                        else "要操作哪块屏幕？请在「隐私与共享」里确认操作屏，再告诉我。"
+                    )
                 result = replace(result, status="asked", summary=question)
                 await self.emit("say", text=question)
             if b.cfg.guide:
