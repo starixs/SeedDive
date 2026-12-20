@@ -405,7 +405,11 @@ jobs:
       - name: SBOM (SPDX, from the dependency graph)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/seeddive-sbom.spdx.json
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/seeddive-sbom.spdx.json; then
+            rm -f dist/seeddive-sbom.spdx.json
+            echo "::notice::dependency-graph SBOM unavailable; skipping SBOM in draft release"
+          fi
       - name: SHA256SUMS
         working-directory: dist
         run: |

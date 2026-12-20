@@ -740,7 +740,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum SeedDive {
-    public static let version = "0.0.2"
+    public static let version = "0.0.3"
     public static let clientName = "SeedDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event SeedDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
