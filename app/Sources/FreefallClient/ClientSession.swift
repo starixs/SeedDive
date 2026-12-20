@@ -187,10 +187,9 @@ public final class ClientSession {
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
     lazy var voice = VoicePlayer()
-    var lastState: ClientState?
+    private var reports = ClientStateReports()
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
-    var lastRanCmd: String?  // cmd_id of the last command this client finished
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
@@ -1000,7 +999,7 @@ public final class ClientSession {
         } else {
             events.log("frames flow again")
         }
-        lastState = nil  // report the change now
+        reports.last = nil  // report the change now
         publishState(force: true)
     }
 
@@ -1019,16 +1018,25 @@ public final class ClientSession {
         // Each read carries the last command that had run when it started
         // (`after_cmd`): the brain discards a read that a later focus-moving
         // command may have made stale, however late the read arrives.
-        if AXPermission.trusted, !readingFocus {
+        let trusted = AXPermission.trusted
+        let mayRefresh = trusted && !stopped && framesHeld == nil
+        if trusted, !readingFocus {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
-            let after = lastRanCmd
+            let after = reports.command
+            let began = clock.now()
+            let identity = reports.needsIdentity(at: began) && mayRefresh ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
+            let ticket = generation
+            let session = sessionID
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.readingFocus = false
+                    guard self.generation == ticket, self.sessionID == session else { return }
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
+                    self.reports.read(started: began, app: identity)
                 }
             }
         }
@@ -1048,8 +1056,8 @@ public final class ClientSession {
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
-        guard coarse != lastState else { return }
-        lastState = coarse
+        let focusPID = config.targetApp == nil ? front?.processIdentifier : targetPID
+        guard reports.shouldSend(coarse, focusApp: mayRefresh ? focusPID.flatMap(ProcessIdentity.of) : nil) else { return }
         var data = (try? JSONValue.from(s)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -1070,6 +1078,9 @@ public final class ClientSession {
             if let c = try? env.payload(SessionCreated.self), created(c) {
                 sessionID = c.session
                 seenCmds.reset()  // a new session numbers its commands from 1 again
+                reports = ClientStateReports()
+                lastFocus = nil
+                lastFocusAfter = nil
                 events.connected(c)
             }
         case EventType.labelUpdated:
@@ -1567,7 +1578,7 @@ public final class ClientSession {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
         busy = !queue.isEmpty
-        lastRanCmd = cmd.cmd_id
+        reports.finished(cmd.cmd_id, at: clock.now())
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see SeedDive the pill can land in a frame, so
@@ -1624,6 +1635,7 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        reports.discardRead()
         simulation.cancel()
         executor.cancel()
         let sem = DispatchSemaphore(value: 0)
@@ -1706,5 +1718,45 @@ public final class ClientSession {
             sources.append(src)
         }
         currentLock.withLock { signalSources = sources }
+    }
+}
+
+/// Records the same coarse state used by the existing half-second publisher.
+struct ClientStateReports {
+    var last: ClientState?
+    private(set) var command: String?
+    private var refreshAfter: Double?
+    private var observation: ProcessIdentity?
+
+    mutating func finished(_ id: String, at now: Double) {
+        command = id
+        refreshAfter = now + 1.2  // FOCUS_REPORT_LAG_S in server/dispatch.py
+        observation = nil
+    }
+
+    func needsIdentity(at now: Double) -> Bool {
+        guard let refreshAfter else { return false }
+        return now >= refreshAfter
+    }
+
+    mutating func read(started: Double, app: ProcessIdentity?) {
+        observation = needsIdentity(at: started) ? app : nil
+    }
+
+    mutating func discardRead() { observation = nil }
+
+    mutating func shouldSend(_ state: ClientState, focusApp: @autoclosure () -> ProcessIdentity?) -> Bool {
+        defer { last = state; observation = nil }
+        // The brain can discard a report received too soon after a command.
+        // Repeat only a new, settled read of the current app and command.
+        if let observation, state.ax_focus == nil || state.ax_focus?.after_cmd == command, observation == focusApp() {
+            // Retire the check even for a non-text result. Idle sessions
+            // should not keep looking up the process on every timer tick.
+            refreshAfter = nil
+            if let role = state.ax_focus?.role, ["AXTextField", "AXTextArea", "AXSearchField"].contains(role) {
+                return true
+            }
+        }
+        return state != last
     }
 }
