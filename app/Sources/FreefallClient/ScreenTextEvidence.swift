@@ -80,8 +80,9 @@ public struct ScreenTextEvidence: Codable, Sendable {
   /// Vision returns a bottom-left box relative to the recognition region.
   /// Keep all reported spans in the same top-left, full-image space.
   static func normalizedBox(_ box: CGRect, in region: CGRect) -> [Double] {
-    [region.minX + region.width * box.minX, 1 - (region.minY + region.height * box.maxY),
-     box.width * region.width, box.height * region.height]
+    let x = Double(region.minX + region.width * box.minX)
+    let y = 1.0 - Double(region.minY + region.height * box.maxY)
+    return [x, y, Double(box.width * region.width), Double(box.height * region.height)]
   }
 
   static func confirmed(_ retry: [Span], against first: [Span]) -> [Span] {
@@ -109,13 +110,13 @@ public struct ScreenTextEvidence: Codable, Sendable {
     }
     func score(_ index: Int) -> Double {
       let r = rows[index]
-      var gap = min(0.2, r.minY, 1 - r.maxY)
+      var gap: CGFloat = min(0.2, r.minY, 1 - r.maxY)
       for j in rows.indices where j != index {
         let other = rows[j]
         let separation = max(r.minY - other.maxY, other.minY - r.maxY)
         gap = min(gap, max(0, separation))
       }
-      return r.height * (0.02 + gap)
+      return Double(r.height * (0.02 + gap))
     }
     guard let index = rows.indices.max(by: { score($0) < score($1) }) else { return nil }
     let best = rows[index]

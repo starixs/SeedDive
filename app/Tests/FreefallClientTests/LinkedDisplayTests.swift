@@ -435,4 +435,32 @@ import Testing
         #expect(group.needsScreenChoice && matches == [[7, 3, 12]])
         group.stop()
     }
+
+    @MainActor @Test func recheckEarlierScreensThatChangeWhileTheLastOneIsBeingRead() async throws {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        group.inventory = { Self.layout }
+        group.write = { _, done in done(true) }
+        var matches = [[UInt32]]()
+        group.onMatches = { matches.append($0) }
+        group.recognize = { [weak group] frame, lease, _ in
+            if lease.source == 12 {
+                DispatchQueue.main.async {
+                    guard let group else { return }
+                    var newer = Self.frame(3, size: 401, t: group.clock.now())
+                    newer.seq = 2
+                    group.receive(newer, from: 3)
+                }
+            }
+            let hash = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
+            let label = ScreenTextEvidence.Span(text: "草稿", confidence: 1, box: [0, 0, 0.1, 0.2])
+            let present = lease.source == 7 || (lease.source == 3 && frame.seq == 2)
+            return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
+                                      sequence: frame.seq, digest: hash, spans: present ? [label] : [], revision: 1)
+        }
+        for id in Self.selection.sources { group.receive(Self.frame(id, size: 300, t: group.clock.now()), from: id) }
+        group.prioritize("打开草稿")
+        for _ in 0..<200 where group.awaitingTarget { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(group.needsScreenChoice && matches == [[7, 3]])
+        group.stop()
+    }
 }

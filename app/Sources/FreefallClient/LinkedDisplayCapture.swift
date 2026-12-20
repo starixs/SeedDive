@@ -22,6 +22,7 @@ final class LinkedDisplayCapture {
         let deadline: Double
         var remaining: [UInt32]
         var retried = Set<UInt32>()
+        var checked: [UInt32: UInt32] = [:]
         var matches = [ScreenTextEvidence]()
     }
     private var reading = false
@@ -225,6 +226,20 @@ final class LinkedDisplayCapture {
             return
         }
         let grants = stream.grants
+        // An earlier screen can change while the last one is being read.
+        // Recheck it at most once. Dropping a stale hint alone could turn a
+        // tie into a false unique match on the input display.
+        if job.remaining.isEmpty {
+            for id in stream.selection.sources {
+                guard let seq = job.checked[id] else { continue }
+                guard latest[id]?.frame.seq != seq || clock.now() - (latest[id]?.verified ?? 0) > 2 else { continue }
+                job.matches.removeAll { $0.source == id }
+                job.checked[id] = nil
+                if job.retried.insert(id).inserted { job.remaining.append(id) }
+                else { needsScreenChoice = true }
+            }
+            lookup = job
+        }
         if job.remaining.isEmpty {
             lookup = nil
             finish(job, grants: grants)
@@ -255,6 +270,7 @@ final class LinkedDisplayCapture {
                     if current.retried.insert(id).inserted { current.remaining.append(id) }
                     else { self.needsScreenChoice = true }
                 } else if let result {
+                    current.checked[id] = sample.frame.seq
                     if result.matches(current.query) { current.matches.append(result) }
                 } else {
                     self.needsScreenChoice = true
