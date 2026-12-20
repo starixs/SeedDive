@@ -99,11 +99,7 @@ extension SettingsView {
     }
 
     func permissionRow(_ name: String, _ ok: Bool, request: Bool = false, action: @escaping () -> Void) -> some View {
-        PreferenceRow(name) {
-            StatusTag(text: ok ? tr("已授权", "Allowed") : tr("未授权", "Not granted"), color: ok ? P.success : P.hold)
-            Button(request ? tr("允许", "Allow") : tr("系统设置", "System Settings"), action: action)
-                .accessibilityLabel(name + " " + (request ? tr("允许", "Allow") : tr("系统设置", "System Settings")))
-        }
+        PermissionSettingRow(name: name, allowed: ok, request: request, action: action)
     }
 
     var permissionsSection: some View {
@@ -347,6 +343,25 @@ extension SettingsView {
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
+        }
+    }
+}
+
+struct PermissionSettingRow: View {
+    let name: String
+    let allowed: Bool
+    let request: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let status = allowed ? tr("已授权", "Allowed") : tr("未授权", "Not granted")
+        let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
+        return PreferenceRow(name) {
+            StatusTag(text: status, color: allowed ? P.success : P.hold)
+                .accessibilityHidden(true)
+            Button(title, action: action)
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(status)
         }
     }
 }
