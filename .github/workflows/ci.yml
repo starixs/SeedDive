@@ -1,7 +1,8 @@
-# The merge gate. Every pull request and every push to main runs the same
-# checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
-# a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
-# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
+# The merge gate. Push to main and manual runs execute the full check set
+# (`make ci` in CONTRIBUTING.md). Pull requests use a fast path-filter job
+# (`changes`) so unaffected platforms (especially macOS runners) are skipped,
+# while keeping stable job names: lint, schema, python-*, rust-*, linux-e2e,
+# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review, msi.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -24,6 +25,31 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      schema: ${{ steps.detect.outputs.schema }}
+      python_matrix: ${{ steps.detect.outputs.python_matrix }}
+      has_python: ${{ steps.detect.outputs.has_python }}
+      rust_matrix: ${{ steps.detect.outputs.rust_matrix }}
+      has_rust: ${{ steps.detect.outputs.has_rust }}
+      linux_e2e: ${{ steps.detect.outputs.linux_e2e }}
+      swift: ${{ steps.detect.outputs.swift }}
+      install: ${{ steps.detect.outputs.install }}
+      msi: ${{ steps.detect.outputs.msi }}
+      audit: ${{ steps.detect.outputs.audit }}
+      workflows: ${{ steps.detect.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: detect
+        run: python3 scripts/ci/detect_changes.py
+
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -35,6 +61,20 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache CI tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .tools
+          key: ci-tools-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
+      - name: Cache Python package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.cache/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'scripts/ci/requirements-tools.txt') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
       - name: Rust toolchain (pinned)
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
       - name: ruff, ruff format, cargo fmt; mypy count (report only)
@@ -42,6 +82,8 @@ jobs:
 
   schema:
     name: schema
+    needs: changes
+    if: needs.changes.outputs.schema == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,20 +93,28 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache Python package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.cache/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
       - name: Protocol schema and its examples validate; brain frames match it
         run: make ci-schema
 
   python:
     name: python-${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.has_python == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macos, os: macos-latest }
-          - { name: ubuntu, os: ubuntu-latest }
-          - { name: windows, os: windows-latest }
+        include: ${{ fromJSON(needs.changes.outputs.has_python == 'true' && needs.changes.outputs.python_matrix || '[{"name":"none","os":"ubuntu-latest"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -72,6 +122,28 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache Python package downloads (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/Library/Caches/uv
+            ~/.cache/pip
+            ~/Library/Caches/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Python package downloads (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/AppData/Local/uv/cache
+            ~/AppData/Local/pip/Cache
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
       - name: Tests with coverage (floor on macOS)
         if: runner.os != 'Windows'
         run: make ci-python
@@ -85,15 +157,14 @@ jobs:
 
   rust:
     name: rust-${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.has_rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macos, os: macos-latest }
-          - { name: ubuntu, os: ubuntu-latest }
-          - { name: windows, os: windows-latest }
+        include: ${{ fromJSON(needs.changes.outputs.has_rust == 'true' && needs.changes.outputs.rust_matrix || '[{"name":"none","os":"ubuntu-latest"}]') }}
     defaults:
       run:
         shell: bash
@@ -104,12 +175,49 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache Python package downloads (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/Library/Caches/uv
+            ~/.cache/pip
+            ~/Library/Caches/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Python package downloads (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/AppData/Local/uv/cache
+            ~/AppData/Local/pip/Cache
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: cargo-rust-${{ matrix.name }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            cargo-rust-${{ matrix.name }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Rust toolchain (pinned)
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
           rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
       - name: Clippy (warnings are errors) and every client test, end to end with the real brain
         if: runner.os != 'Windows'
+        env:
+          # Backtracking is pure CPU regex logic (~6 min in release) and already runs on rust-ubuntu
+          # for every PR that runs rust-macos; push to main still runs it on both platforms.
+          CI_SKIP_RUST_BACKTRACKING: ${{ (github.event_name == 'pull_request' && matrix.name == 'macos') && '1' || '0' }}
         run: make ci-rust
       - name: Clippy and client tests (Windows)
         if: runner.os == 'Windows'
@@ -141,6 +249,8 @@ jobs:
   # AppImage build (never uploaded). Linux only, so no make target.
   linux-e2e:
     name: linux-e2e
+    needs: changes
+    if: needs.changes.outputs.linux_e2e == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -150,6 +260,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache Python package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.cache/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: cargo-linux-e2e-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            cargo-linux-e2e-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: System packages (virtual display, accessibility bus, GTK, PipeWire headers)
         run: |
           # Nothing comes from the runner's preinstalled packages.microsoft.com
@@ -175,12 +305,21 @@ jobs:
 
   swift:
     name: swift
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache SwiftPM build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: app/.build
+          key: swift-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**', 'app/Tests/**') }}
+          restore-keys: |
+            swift-test-${{ runner.os }}-${{ runner.arch }}-
       - name: Toolchain
         run: |
           sw_vers
@@ -192,6 +331,8 @@ jobs:
   # it writes the app's settings, so `make ci` never runs it on a dev machine.
   install:
     name: install
+    needs: changes
+    if: needs.changes.outputs.install == 'true'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -201,6 +342,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache Python package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/Library/Caches/uv
+            ~/.cache/pip
+            ~/Library/Caches/pip
+          key: py-cache-install-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-install-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache SwiftPM build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: app/.build
+          key: swift-install-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**') }}
+          restore-keys: |
+            swift-install-${{ runner.os }}-${{ runner.arch }}-
       - name: One-command install (brain and SeedDive.app, debug build)
         run: scripts/install.sh --debug
       - name: Doctor runs
@@ -218,11 +377,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache CI tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .tools
+          key: ci-tools-gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: Secrets in the full history
         run: make ci-secrets
 
   audit:
     name: audit
+    needs: changes
+    if: needs.changes.outputs.audit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -232,11 +398,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache CI tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .tools
+          key: ci-tools-audit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only)
         run: make ci-deps
 
   workflows:
     name: workflows
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -246,6 +419,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache CI tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .tools
+          key: ci-tools-workflows-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: actionlint, zizmor and the workflow policy
         run: make ci-workflows
 
@@ -286,6 +464,8 @@ jobs:
   # menu entry, the installed brain) and removed (check-msi.ps1).
   msi:
     name: msi
+    needs: changes
+    if: needs.changes.outputs.msi == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -295,6 +475,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: cargo-msi-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            cargo-msi-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Rust toolchain (pinned)
         shell: bash
         run: |

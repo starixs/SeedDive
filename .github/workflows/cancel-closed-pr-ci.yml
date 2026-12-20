@@ -1,0 +1,122 @@
+# Cancel stale queued or in-progress CI runs once their PR is closed or merged.
+#
+# Same-repo PR closures cancel immediately via `pull_request: [closed]`.
+# Fork PRs receive a read-only token on `pull_request`, so merges into `main`
+# also sweep any remaining closed/merged PR runs under the trusted `push` token
+# without using `pull_request_target` or checking out untrusted code.
+name: Cancel closed PR CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cancel-closed-pr-ci
+  cancel-in-progress: false
+
+jobs:
+  cancel-stale-pr-runs:
+    name: cancel-stale-pr-runs
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Cancel CI runs belonging to closed or merged PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          CLOSED_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          CLOSED_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["GH_REPO"]
+          event_name = os.environ["EVENT_NAME"]
+          closed_pr_number = int(os.environ["CLOSED_PR_NUMBER"]) if os.environ["CLOSED_PR_NUMBER"] else None
+          closed_pr_sha = os.environ["CLOSED_PR_HEAD_SHA"]
+
+          def gh_api(path: str, method: str = "GET", allow_statuses: tuple[str, ...] = ()):
+              cmd = ["gh", "api", "--method", method, path]
+              res = subprocess.run(cmd, capture_output=True, text=True)
+              if res.returncode != 0:
+                  if any(code in res.stderr for code in allow_statuses):
+                      return None
+                  sys.stderr.write(f"gh api {method} {path} failed: {res.stderr}\n")
+                  sys.exit(res.returncode)
+              return json.loads(res.stdout) if res.stdout.strip() else {}
+
+          active_runs = []
+          for status in ("queued", "in_progress", "waiting", "pending"):
+              for page in range(1, 4):
+                  data = gh_api(
+                      f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&status={status}&per_page=100&page={page}"
+                  )
+                  batch = data.get("workflow_runs", [])
+                  active_runs.extend(batch)
+                  if len(batch) < 100:
+                      break
+
+          seen = set()
+          pr_state_cache = {}
+          sha_pulls_cache = {}
+
+          def pr_is_closed(number: int) -> bool:
+              if number not in pr_state_cache:
+                  pr = gh_api(f"repos/{repo}/pulls/{number}", allow_statuses=("404",))
+                  pr_state_cache[number] = bool(pr) and pr.get("state") == "closed"
+              return pr_state_cache[number]
+
+          def pulls_for_run(run: dict) -> list[int]:
+              nums = [int(p["number"]) for p in run.get("pull_requests", []) if p.get("number")]
+              if nums:
+                  return nums
+              sha = run.get("head_sha") or ""
+              if not sha:
+                  return []
+              if sha not in sha_pulls_cache:
+                  pulls = gh_api(f"repos/{repo}/commits/{sha}/pulls", allow_statuses=("404", "422"))
+                  sha_pulls_cache[sha] = [int(p["number"]) for p in (pulls or []) if p.get("number")]
+              return sha_pulls_cache[sha]
+
+          cancelled = 0
+          for run in active_runs:
+              run_id = run["id"]
+              if run_id in seen:
+                  continue
+              seen.add(run_id)
+
+              should_cancel = False
+              if event_name == "pull_request" and closed_pr_number is not None:
+                  run_prs = [int(p["number"]) for p in run.get("pull_requests", []) if p.get("number")]
+                  if closed_pr_number in run_prs or (closed_pr_sha and run.get("head_sha") == closed_pr_sha):
+                      should_cancel = True
+              else:
+                  nums = pulls_for_run(run)
+                  if nums and all(pr_is_closed(n) for n in nums):
+                      should_cancel = True
+
+              if not should_cancel:
+                  continue
+
+              resp = gh_api(f"repos/{repo}/actions/runs/{run_id}/cancel", method="POST", allow_statuses=("409",))
+              if resp is None:
+                  print(f"skip run #{run.get('run_number')} ({run_id}): already completed or cancelled")
+              else:
+                  print(f"cancelled run #{run.get('run_number')} ({run_id}, branch={run.get('head_branch')})")
+                  cancelled += 1
+
+          print(f"done: checked {len(seen)} active PR CI run(s), cancelled {cancelled}")
+          PY

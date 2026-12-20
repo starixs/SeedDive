@@ -260,7 +260,11 @@ ci-rust: venv
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
 	# The deny patterns' timing guard (debug builds skip it).
+ifeq ($(CI_SKIP_RUST_BACKTRACKING),1)
+	@echo "ci-rust: skipping release backtracking test (covered by rust-ubuntu)"
+else
 	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
+endif
 
 # A bare @State attribute fails to build with the macOS 27 SDK under Command
 # Line Tools (it is a macro there whose plugin ships only with Xcode, #386).

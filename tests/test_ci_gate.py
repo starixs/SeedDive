@@ -215,3 +215,99 @@ def test_a_job_key_written_plainly_still_needs_a_timeout(gate, tmp_path, key):
     text = GOOD.replace("  a:\n", key).replace("    timeout-minutes: 5\n", "")
     problems = problems_of(gate, tmp_path, text)
     assert any("job a has no timeout-minutes" in p for p in problems), problems
+
+
+def test_detect_changes_full_matrix_when_paths_none():
+    detect = load_script("detect_changes")
+    res = detect.classify(None)
+    assert res["schema"] is True
+    assert res["swift"] is True
+    assert res["install"] is True
+    assert res["linux_e2e"] is True
+    assert res["msi"] is True
+    assert res["audit"] is True
+    assert res["workflows"] is True
+    assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
+    assert [m["name"] for m in res["rust_matrix"]] == ["macos", "ubuntu", "windows"]
+
+
+def test_detect_changes_swift_only_skips_heavy_macos_python_and_rust():
+    detect = load_script("detect_changes")
+    res = detect.classify(["app/Sources/FreefallApp/AppState.swift", "app/Tests/FreefallAppTests/FooTests.swift"])
+    assert res["swift"] is True
+    assert res["install"] is True
+    assert res["has_rust"] is False
+    assert res["linux_e2e"] is False
+    assert res["msi"] is False
+    assert res["schema"] is False
+    # Static Python tests inspect app/Sources/*.swift on ubuntu without taking a macOS slot.
+    assert [m["name"] for m in res["python_matrix"]] == ["ubuntu"]
+
+
+def test_detect_changes_protocol_swift_triggers_schema():
+    detect = load_script("detect_changes")
+    res = detect.classify(["app/Sources/FreefallCore/Protocol.swift"])
+    assert res["schema"] is True
+    assert res["swift"] is True
+
+
+def test_detect_changes_tests_only_skips_swift_install_and_rust():
+    detect = load_script("detect_changes")
+    res = detect.classify(["tests/test_http_client_loops.py"])
+    assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
+    assert res["has_rust"] is False
+    assert res["swift"] is False
+    assert res["install"] is False
+    assert res["linux_e2e"] is False
+    assert res["msi"] is False
+
+
+def test_detect_changes_windows_client_skips_macos_and_linux_e2e():
+    detect = load_script("detect_changes")
+    res = detect.classify(["clients/windows/src/lib.rs"])
+    assert [m["name"] for m in res["rust_matrix"]] == ["ubuntu", "windows"]
+    assert [m["name"] for m in res["python_matrix"]] == ["ubuntu", "windows"]
+    assert res["msi"] is True
+    assert res["linux_e2e"] is False
+    assert res["swift"] is False
+    assert res["install"] is False
+
+
+def test_detect_changes_docs_only_skips_all_heavy_jobs():
+    detect = load_script("detect_changes")
+    res = detect.classify(["README.md", "docs/index.md"])
+    assert res["has_python"] is False
+    assert res["has_rust"] is False
+    assert res["swift"] is False
+    assert res["install"] is False
+    assert res["linux_e2e"] is False
+    assert res["msi"] is False
+    assert res["audit"] is False
+    assert res["workflows"] is False
+
+
+def test_detect_changes_ci_workflow_triggers_full_checks():
+    detect = load_script("detect_changes")
+    for path in (".github/workflows/ci.yml", "./.github/workflows/ci.yml"):
+        res = detect.classify([path])
+        assert res["workflows"] is True
+        assert res["audit"] is True
+        assert res["swift"] is True
+        assert res["install"] is True
+        assert [m["name"] for m in res["python_matrix"]] == ["macos", "ubuntu", "windows"]
+        assert [m["name"] for m in res["rust_matrix"]] == ["macos", "ubuntu", "windows"]
+
+
+def test_detect_changes_aux_workflow_runs_only_workflows():
+    detect = load_script("detect_changes")
+    res = detect.classify([".github/workflows/cancel-closed-pr-ci.yml"])
+    assert res["workflows"] is True
+    assert res["has_python"] is False
+    assert res["has_rust"] is False
+    assert res["swift"] is False
+    assert res["install"] is False
+
+
+def test_detect_changes_falls_back_to_full_matrix_without_merge_parents(tmp_path):
+    detect = load_script("detect_changes")
+    assert detect.changed_paths_from_git(tmp_path) is None
