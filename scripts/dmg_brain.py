@@ -499,8 +499,17 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     model_report = work / "models.json"
     subprocess.run(
         [
-            py, "-I", "-B", str(Path(__file__).resolve()), "stage-models",
-            "--brain", str(brain), "--cache", str(cache), "--report", str(model_report),
+            py,
+            "-I",
+            "-B",
+            str(Path(__file__).resolve()),
+            "stage-models",
+            "--brain",
+            str(brain),
+            "--cache",
+            str(cache),
+            "--report",
+            str(model_report),
         ],
         check=True,
         env=env,
