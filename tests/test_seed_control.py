@@ -11,6 +11,7 @@ from freefall.config import ARK_SEED, SEED_REALTIME, Config
 from freefall.live import seed_realtime as seed
 from freefall.live.agent import ACT_LINE_LIMIT, TOOLS
 from freefall.server.session import HEADER, Session
+from brain_host import as_brain_host
 from test_seed_realtime import Peer
 from test_seed_stream import control, until
 from test_server import frame
@@ -493,6 +494,8 @@ def test_jev_box_reaches_client_in_source_pixels_without_extra_scaling(monkeypat
 
 
 def test_direct_cua_batch_keeps_hard_denials_and_skips_action_reviews(monkeypatch):
+    as_brain_host(monkeypatch, "macos")  # The direct client and Cmd+Option+Esc are macOS-specific.
+
     async def run():
         async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
             risk = AsyncMock(side_effect=AssertionError("unexpected review"))
@@ -1179,7 +1182,7 @@ def test_same_call_type_requires_a_client_bound_click_and_new_view(monkeypatch, 
             await until(lambda: d.commands)
             click = d.commands[0]["cmd_id"]
             observed = {} if change == "unbound" else {"text_target": "bound"}
-            d.s.resolve(click, {"ok": True, "observed": observed})
+            d.s.resolve(click, {"ok": True, "at": 0.4, "observed": observed})
             await until(lambda: d.s.live._click)
             assert len(d.commands) == 1
             if change == "takeover":
@@ -1193,7 +1196,9 @@ def test_same_call_type_requires_a_client_bound_click_and_new_view(monkeypatch, 
                 await d.s.receive(control("media.frame.meta", seq=2, display=1, scale=1.0))
                 await until(lambda: len(d.sent("input_image_buffer.append")) >= 2)
             elif change != "unbound":
-                await d.picture(2, "blue")
+                # The ACK and frame may arrive in one host clock tick. Use the client's capture time.
+                d.s.media(frame(2, "blue"))
+                await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0, captured=0.5))
                 await until(lambda: len(d.commands) == 2)
                 assert d.commands[1]["after_click"] == click and d.commands[1]["frame_seq"] == 2
                 d.ack = True
