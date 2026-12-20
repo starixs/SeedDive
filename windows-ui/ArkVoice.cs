@@ -67,7 +67,22 @@ public sealed partial class Desktop {
     readonly DispatcherTimer sampleTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(54)};
     readonly MemoryStream phrase=new MemoryStream();
     string arkSecret,arkModel;
+    bool localSpeech;
     int speakingFrames,silentFrames,voiceSession;
+    bool HasBundledSenseVoice(){
+        string bundledDir=Path.Combine(Root,@"brain\models\sensevoice-small");
+        string userDir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".stardive\models\sensevoice-small");
+        return (File.Exists(Path.Combine(bundledDir,"model.int8.onnx"))&&File.Exists(Path.Combine(bundledDir,"tokens.txt")))
+            ||(File.Exists(Path.Combine(userDir,"model.int8.onnx"))&&File.Exists(Path.Combine(userDir,"tokens.txt")));
+    }
+    bool StartLocalSpeech(bool live){
+        localSpeech=true;arkSecret=null;arkModel="sensevoice:small";
+        try{
+            recording=new Microphone();sampleTimer.Start();
+            VoiceState(true,live?"正在连续聆听 · 本机 SenseVoice 识别，说“停止”可关麦。":"正在听 · 松开后本机转写，录音留在本机。");
+            return true;
+        }catch(Exception e){VoiceError(e.Message);return false;}
+    }
     void ConfigureCloud(){
         sampleTimer.Tick+=ReadCloud;
         Check("CloudVoice").Checked+=delegate{
@@ -78,6 +93,7 @@ public sealed partial class Desktop {
         Check("CloudVoice").Unchecked+=delegate{StopVoice();};
     }
     bool StartCloud(bool live){
+        localSpeech=false;
         if(Choice("Provider").SelectedIndex!=0){VoiceError("豆包转写需要先选择火山方舟。");return false;}
         arkSecret=Get<PasswordBox>("Key").Password.Trim();
         if(arkSecret.Length==0)arkSecret=Environment.GetEnvironmentVariable("ARK_API_KEY");
@@ -96,7 +112,7 @@ public sealed partial class Desktop {
         if(recording!=null)recording.Dispose();
         recording=null;phrase.SetLength(0);silentFrames=speakingFrames=0;
         if(transcription!=null)End(transcription);
-        transcription=null;arkSecret=null;
+        transcription=null;arkSecret=null;localSpeech=false;
     }
     void ReadCloud(object sender,EventArgs args){
         try{
@@ -124,8 +140,9 @@ public sealed partial class Desktop {
                 WorkingDirectory=Root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
             foreach(string k in ps.EnvironmentVariables.Keys.Cast<string>().ToArray())
                 if(k.StartsWith("FREEFALL_")||k.EndsWith("_API_KEY"))ps.EnvironmentVariables.Remove(k);
-            ps.EnvironmentVariables["ARK_API_KEY"]=arkSecret;ps.EnvironmentVariables["FREEFALL_EXIT_WITH_APP"]="1";
-            if(!live)Text("State").Text="火山方舟正在转写…";
+            if(!localSpeech&&!String.IsNullOrEmpty(arkSecret))ps.EnvironmentVariables["ARK_API_KEY"]=arkSecret;
+            ps.EnvironmentVariables["FREEFALL_EXIT_WITH_APP"]="1";
+            if(!live)Text("State").Text=localSpeech?"本机正在转写…":"火山方舟正在转写…";
             transcription=p=Process.Start(ps);
             var output=p.StandardOutput.ReadToEndAsync();var errors=p.StandardError.ReadToEndAsync();
             await p.StandardInput.BaseStream.WriteAsync(clip,0,clip.Length);p.StandardInput.Close();
@@ -133,7 +150,11 @@ public sealed partial class Desktop {
             heard=(await output).Trim();await errors;
             if(p.ExitCode!=0||heard.Length==0)throw new IOException();
         }catch(Exception){
-            if(version==voiceSession){StopVoice();VoiceError("转写未完成。请检查声音、模型权限和网络连接。");}
+            if(version==voiceSession){
+                bool wasLocal=localSpeech;
+                StopVoice();
+                VoiceError(wasLocal?"本机转写未完成，请检查麦克风后重试。":"转写未完成。请检查声音、模型权限和网络连接。");
+            }
             return;
         }finally{
             Array.Clear(clip,0,clip.Length);

@@ -34,20 +34,16 @@ import Testing
 @Test func noSpeechHeardLocalizesAndOpensVoiceSettings() throws {
     let state = onboardingState()
 
-    state.speechModel = "whisper:small"
+    state.speechModel = "sensevoice:small"
     state.voiceLanguage = ""
     let zhNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: true))
     #expect(zhNotice.short == "未识别到语音")
     #expect(zhNotice.full.contains("未识别到语音"))
-    #expect(!zhNotice.full.contains("欧洲语言"))
+    #expect(zhNotice.full.contains("设置 → 语音"))
 
     let enNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: false))
     #expect(enNotice.short == "No speech heard")
     #expect(enNotice.full.contains("Settings > Voice"))
-
-    state.speechModel = "parakeet:v3"
-    let mismatchZh = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: true))
-    #expect(mismatchZh.full.contains("Parakeet v3") && mismatchZh.full.contains("欧洲语言"))
 
     // Receiving the brain's "No speech heard" error routes Settings to Voice and updates overlay + card.
     let session = ClientSession(config: SessionConfig())

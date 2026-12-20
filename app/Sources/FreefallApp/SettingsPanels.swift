@@ -58,13 +58,22 @@ extension SettingsView {
     }
 
     var captureNote: String {
+        if state.usesSeedRealtime {
+            let scope = state.captureMode == .app
+                ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
+                : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
+            return state.seedRealtimeNote + " " + scope
+        }
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
                       "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")
         }
         if state.usesDoubaoLive {
-            return tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
-                      "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
+            return state.usesRaixis
+                ? tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
+                : tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
         }
         return tr("共享时，当前显示器上所有可见窗口和前台应用文字都可能发给模型。语音按当前转写设置处理。",
                   "Screen sharing streams the visible windows and current app text to the model. Audio follows your speech settings.")

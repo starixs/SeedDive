@@ -6,9 +6,10 @@
 #   scripts/build_signed_dmg.sh --no-notarize  Developer ID sign only (local smoke)
 #
 # Defaults match raixis-desktop's macOS packaging convention (no secrets in repo):
-#   FREEFALL_SIGN_ID          Developer ID Application: beijing starixs technology co ltd (2AR7MGAGB6)
-#   FREEFALL_EXPECTED_TEAM_ID 2AR7MGAGB6
-#   FREEFALL_NOTARY_PROFILE   raixis-notary (unless FREEFALL_NOTARY_* or APPLE_API_* is set)
+#   FREEFALL_SIGN_ID              Developer ID Application: beijing starixs technology co ltd (2AR7MGAGB6)
+#   FREEFALL_EXPECTED_TEAM_ID     2AR7MGAGB6
+#   FREEFALL_NOTARY_PROFILE       raixis-notary (unless FREEFALL_NOTARY_* or APPLE_API_* is set)
+#   STARDIVE_OFFICIAL_RAIXIS_ONLY 1 (Raixis-only official UI; set 0 to include all open-source providers)
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -16,7 +17,7 @@ NO_NOTARIZE=0
 for arg in "$@"; do
   case "$arg" in
     --no-notarize) NO_NOTARIZE=1 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -40,6 +41,8 @@ DEFAULT_PROFILE="raixis-notary"
 
 export FREEFALL_SIGN_ID="${FREEFALL_SIGN_ID:-${MACOS_SIGN_ID:-$DEFAULT_SIGN_ID}}"
 export STARDIVE_EDITION="${STARDIVE_EDITION:-official}"
+export STARDIVE_OFFICIAL_RAIXIS_ONLY="${STARDIVE_OFFICIAL_RAIXIS_ONLY:-${SEEDDIVE_OFFICIAL_RAIXIS_ONLY:-1}}"
+export SEEDDIVE_OFFICIAL_RAIXIS_ONLY="$STARDIVE_OFFICIAL_RAIXIS_ONLY"
 EXPECTED_TEAM="${FREEFALL_EXPECTED_TEAM_ID:-${APPLE_TEAM_ID:-$DEFAULT_TEAM_ID}}"
 
 if [ "$NO_NOTARIZE" = 1 ]; then

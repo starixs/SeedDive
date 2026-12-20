@@ -65,7 +65,13 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        *args: object,
+        status: int | None = None,
+        retry_after: float | None = None,
+        vendor: str | None = None,
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
@@ -73,6 +79,7 @@ class ProviderError(RuntimeError):
         # seconds, when there was one (blip_delay and next_step read them).
         self.status = status
         self.retry_after = retry_after
+        self.vendor = vendor
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
@@ -146,7 +153,16 @@ def next_step(exc: BaseException) -> str | None:
     for e in _chain(exc):
         status = _status(e)
         if status in (401, 403):
+            if (
+                getattr(e, "vendor", None) == "raixis"
+                or "stardive login" in str(e)
+                or "seeddive login" in str(e)
+                or "锐识" in str(e)
+            ):
+                return None
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
+        if status == 402:
+            return None
         if status == 429:
             return "Wait a minute or pick another model."
         if status in BLIP_STATUS:

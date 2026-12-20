@@ -21,7 +21,7 @@ from freefall.audio.stt import make_stt
 from freefall.cli import main
 from freefall.config import Config
 
-SPEC = "whisper:small"
+SPEC = "sensevoice:small"
 
 
 @pytest.fixture
@@ -30,10 +30,15 @@ def files(monkeypatch, tmp_path):
     remote = {"a.onnx": "onnx/a.onnx", "vocab.txt": "vocab.txt"}
     files = {n: (remote[n], len(d), hashlib.sha256(d).hexdigest()) for n, d in data.items()}
     monkeypatch.setitem(
-        local_speech.MODELS, SPEC, local_speech.LocalModel("tiny", "org/tiny", "abc123", files, "whisper", "int8")
+        local_speech.MODELS,
+        SPEC,
+        local_speech.LocalModel(
+            "tiny", "org/tiny", "abc123", files, backend="sherpa-sensevoice", copy_folders=("blurt-tiny",)
+        ),
     )
     monkeypatch.setattr(local_speech, "other_copies", lambda: [])
     monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("FREEFALL_BUNDLED_MODELS_DIR", "")
     return data
 
 
@@ -186,12 +191,12 @@ def test_install_reuses_a_verified_copy(files, tmp_path):
 
 def test_speech_model_command(files, monkeypatch, capsys):
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
     assert main(["speech-model", "status"]) == 0
     out = capsys.readouterr().out
     assert f"{SPEC} missing\n" in out and "needs-runtime" not in out
-    monkeypatch.setattr(local_speech, "installed", lambda spec: True)
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: False)
+    monkeypatch.setattr(local_speech, "user_installed", lambda spec: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: False)
     assert main(["speech-model", "status"]) == 0
     out = capsys.readouterr().out  # a model without the extra cannot run, so it is offered again
     assert out.startswith("needs-runtime\n") and f"{SPEC} missing\n" in out
@@ -203,11 +208,68 @@ def test_speech_model_command(files, monkeypatch, capsys):
     )
 
 
+def test_bundled_model_status_and_remove_protection(files, monkeypatch, tmp_path, capsys):
+    bundled_root = tmp_path / "bundled"
+    bundled_folder = bundled_root / "tiny"
+    bundled_folder.mkdir(parents=True)
+    for name, content in files.items():
+        (bundled_folder / name).write_bytes(content)
+    monkeypatch.setenv("FREEFALL_BUNDLED_MODELS_DIR", str(bundled_root))
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
+
+    assert local_speech.is_bundled(SPEC)
+    assert local_speech.installed(SPEC)
+    assert local_speech.resolved_model_dir(SPEC) == bundled_folder
+    assert main(["speech-model", "status"]) == 0
+    assert f"{SPEC} bundled\n" in capsys.readouterr().out
+
+    # Cannot delete the read-only bundled model when no user override exists.
+    assert main(["speech-model", "remove", SPEC]) == 1
+    assert "bundled with StarDive" in capsys.readouterr().out
+
+    # Installing a user override takes precedence; removing it falls back to bundled.
+    local_speech.install(SPEC, copies=[], http=web(files))
+    assert local_speech.resolved_model_dir(SPEC) == local_speech.model_dir(SPEC)
+    assert main(["speech-model", "status"]) == 0
+    assert f"{SPEC} ready\n" in capsys.readouterr().out
+    assert main(["speech-model", "remove", SPEC]) == 0
+    assert capsys.readouterr().out == "bundled\n"
+    assert local_speech.resolved_model_dir(SPEC) == bundled_folder
+
+
+def test_install_falls_back_to_hf_mirror(files):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.host == "huggingface.co":
+            raise httpx.ConnectError("blocked")
+        name = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, content=files[name])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        local_speech.install(SPEC, copies=[], http=client, hosts=local_speech.DOWNLOAD_HOSTS)
+    assert local_speech.installed(SPEC)
+    assert any(u.startswith("https://hf-mirror.com/") for u in seen)
+
+
+def test_install_reuses_copy_folder_aliases(files, tmp_path):
+    other = tmp_path / "blurt"
+    (other / "blurt-tiny/onnx").mkdir(parents=True)
+    (other / "blurt-tiny/onnx/a.onnx").write_bytes(files["a.onnx"])
+    (other / "blurt-tiny/vocab.txt").write_bytes(files["vocab.txt"])
+    seen = []
+    local_speech.install(SPEC, copies=[other], http=web(files, seen))
+    assert local_speech.installed(SPEC) and seen == []
+
+
 @pytest.fixture
 def speech_packages(monkeypatch):
     """Simulate complete package metadata independently of native loading."""
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
-    monkeypatch.setattr(local_speech, "installed", lambda spec: spec == SPEC)
+    monkeypatch.setattr(local_speech, "user_installed", lambda spec: spec == SPEC)
+    monkeypatch.setattr(local_speech, "is_bundled", lambda spec: False)
     package = SimpleNamespace(read_text=lambda name: "pip")
     metadata = SimpleNamespace(distribution=lambda name: package)
     calls = []
@@ -219,7 +281,7 @@ def speech_packages(monkeypatch):
 
 @pytest.mark.parametrize(
     ("module", "error"),
-    [("numpy", ImportError), ("onnx_asr", RuntimeError), ("onnxruntime", OSError)],
+    [("numpy", ImportError), ("sherpa_onnx", OSError)],
 )
 def test_unloadable_runtime_is_neither_ready_nor_a_fallback(speech_packages, module, error, capsys):
     _, calls = speech_packages
@@ -250,7 +312,7 @@ def test_runtime_imports_only_after_installation_and_only_once(speech_packages, 
     assert f"{SPEC} ready\n" in capsys.readouterr().out
     assert local_speech.downloaded() == SPEC
     assert local_speech.problem(SPEC) is None
-    assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+    assert calls[:2] == ["numpy", "sherpa_onnx"]
 
 
 @pytest.mark.parametrize("works", [True, False])
@@ -278,7 +340,7 @@ def test_overlapping_runtime_checks_share_the_first_result(speech_packages, work
     with ThreadPoolExecutor(max_workers=2) as pool:
         checks = [pool.submit(local_speech.runtime_available) for _ in range(2)]
         assert [check.result(timeout=5) for check in checks] == [works, works]
-    assert calls == (["numpy", "onnx_asr", "onnxruntime"] if works else ["numpy"])
+    assert calls == (["numpy", "sherpa_onnx"] if works else ["numpy"])
 
 
 @pytest.fixture
@@ -286,7 +348,7 @@ def no_extra(monkeypatch):
     """A brain without the local-stt extra. Any attempt to install Python
     packages at runtime fails the test: the extra ships with the brain."""
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
-    monkeypatch.setattr(local_speech, "runtime_available", lambda: False)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: False)
     for module, name in (
         (subprocess, "run"),
         (subprocess, "Popen"),
@@ -390,15 +452,15 @@ def test_a_missing_extra_is_explained(files, no_extra, capsys):
 def test_the_extra_stays_out_of_the_default_install():
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extra = {p.split("==")[0] for p in project["optional-dependencies"]["local-stt"]}
-    assert {"onnx-asr", "onnxruntime", "numpy"} <= extra
+    assert {"sherpa-onnx", "sherpa-onnx-core", "mlx-qwen3-asr", "numpy"} <= extra
     assert not extra & {p.split("==")[0] for p in project["dependencies"]}
 
 
 def test_local_speech_needs_no_key():
     from freefall.cli import serve_notes
 
-    cfg = Config(provider="fake:demo", decider="local", stt="parakeet:v3")
-    assert serve_notes(cfg) == [] and cfg.stt == "parakeet:v3"
+    cfg = Config(provider="fake:demo", decider="local", stt="sensevoice:small")
+    assert serve_notes(cfg) == [] and cfg.stt == "sensevoice:small"
 
 
 def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
@@ -411,3 +473,30 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
+    import sys
+
+    root = Path(__file__).parents[1]
+    sys.path.insert(0, str(root / "scripts"))
+    try:
+        import dmg_brain
+    finally:
+        sys.path.remove(str(root / "scripts"))
+
+    # Mark SPEC as bundled and seed local cache so staging stays completely offline.
+    bundled_model = dataclasses.replace(local_speech.MODELS[SPEC], bundled=True)
+    monkeypatch.setitem(local_speech.MODELS, SPEC, bundled_model)
+    cache = tmp_path / "cache"
+    seed = cache / "models" / bundled_model.folder
+    seed.mkdir(parents=True)
+    for name, content in files.items():
+        (seed / name).write_bytes(content)
+
+    brain = tmp_path / "StarDive.app" / "Contents" / "Resources" / "brain"
+    brain.mkdir(parents=True)
+    rows = dmg_brain.stage_bundled_models(brain, cache, root=root)
+    assert len(rows) == 1 and rows[0]["spec"] == SPEC
+    dest = brain / "models" / bundled_model.folder
+    assert all((dest / name).read_bytes() == content for name, content in files.items())

@@ -11,7 +11,7 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY"])
+                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "SEED_REALTIME_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
@@ -24,6 +24,18 @@ import Testing
         let recipients = Disclosure.recipients(provider: "Doubao", liveProvider: nil, openAIKey: false)
         #expect(recipients == ["Volcengine Ark (Doubao)"])
         #expect(!Disclosure.Consent(accepted: ["OpenAI"]).covers(recipients))
+    }
+
+    @Test func seedRealtimeUsesOnlyItsOwnSavedKeyAlongsideArk() {
+        let account = "SEED_REALTIME_API_KEY"
+        let accounts = BrainLaunch.brainKeyAccounts(provider: "Doubao", liveProvider: LiveProviders.seedRealtime)
+        #expect(accounts == ["ARK_API_KEY", account])
+        #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: LiveProviders.seedRealtime).contains(account))
+        let base = [account: "inherited"]
+        let arkOnly = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "planner"])
+        #expect(arkOnly[account] == nil)
+        let both = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "planner", account: "voice"])
+        #expect(both[account] == "voice" && both[Doubao.key] == "planner")
     }
 
     @Test func brainGetsTheSelectedProvidersKeyNotEveryKey() {
@@ -215,7 +227,7 @@ import Testing
                                         host: "127.0.0.1", port: 1, providerSpec: "fake:demo",
                                         extraArguments: BrainLaunch.Voice(local: true, model: LocalSpeechModel.all[0].id).serveArguments,
                                         exists: { $0 == "/x/py" })
-        #expect(Array(c.arguments.suffix(4)) == ["--app-provider", "fake:demo", "--stt", "parakeet:v3"])
+        #expect(Array(c.arguments.suffix(4)) == ["--app-provider", "fake:demo", "--stt", "sensevoice:small"])
     }
 
     @Test func fallsBackToUvThenExplains() throws {

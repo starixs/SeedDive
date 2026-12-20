@@ -422,7 +422,7 @@ def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(mon
     cfg = Config(provider=seed)
     serve_notes(cfg)
     assert cfg.stt == seed
-    for other in ("off", "whisper-local", "whisper-local:custom", "parakeet:v3", "openai-compatible:custom"):
+    for other in ("off", "whisper-local", "whisper-local:custom", "sensevoice:small", "openai-compatible:custom"):
         cfg = Config(provider=seed, stt=other)
         serve_notes(cfg)
         assert cfg.stt == other

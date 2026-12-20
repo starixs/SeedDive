@@ -31,46 +31,46 @@ import Testing
     @Test func installReportsProgressAndHandsBackTheReadyModel() async throws {
         let m = try models("""
         case "$2" in
-          status) echo "parakeet:v3 missing"; echo "whisper:small ready";;
+          status) echo "qwen3-asr:1.7b missing"; echo "sensevoice:small bundled";;
           install) echo "progress 0.5"; sleep 0.2; echo "progress 1"; echo ready;;
         esac
         """)
         m.refresh()
-        await wait(m) { m.state("whisper:small") == .ready }
-        #expect(m.state("parakeet:v3") == .missing)
+        await wait(m) { m.state("sensevoice:small") == .bundled }
+        #expect(m.state("qwen3-asr:1.7b") == .missing)
         var picked: String?
         // The status run may still be finishing: one tool at a time, so retry until it is accepted.
         for _ in 0..<250 where m.working == nil && picked == nil {
-            m.install("parakeet:v3") { picked = "parakeet:v3" }
+            m.install("qwen3-asr:1.7b") { picked = "qwen3-asr:1.7b" }
             if m.working == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
         }
-        #expect(m.working == "parakeet:v3" || picked == "parakeet:v3")
+        #expect(m.working == "qwen3-asr:1.7b" || picked == "qwen3-asr:1.7b")
         await wait(m) { picked != nil }
-        #expect(picked == "parakeet:v3")
-        #expect(m.state("parakeet:v3") == .ready)
+        #expect(picked == "qwen3-asr:1.7b")
+        #expect(m.state("qwen3-asr:1.7b") == .ready)
         #expect(m.working == nil)
     }
 
     @Test func aRejectedHashIsShownAndNothingIsSelected() async throws {
         let m = try models(#"echo "progress 0.9"; echo "error The downloaded file vocab.txt is not the expected one. Try again."; exit 1"#)
         var picked = false
-        m.install("whisper:small") { picked = true }
+        m.install("sensevoice:small") { picked = true }
         await wait(m) { m.working == nil }
         #expect(!picked)
-        #expect(m.state("whisper:small") == .failed("The downloaded file vocab.txt is not the expected one. Try again."))
+        #expect(m.state("sensevoice:small") == .failed("The downloaded file vocab.txt is not the expected one. Try again."))
     }
 
     @Test func cancelStopsTheToolAndTheModelIsMissing() async throws {
         let m = try models(#"echo "progress 0.1"; exec sleep 30"#)
         var picked = false
-        m.install("whisper:turbo") { picked = true }
-        await wait(m) { m.state("whisper:turbo") == .downloading(0.1) }
+        m.install("qwen3-asr:1.7b") { picked = true }
+        await wait(m) { m.state("qwen3-asr:1.7b") == .downloading(0.1) }
         m.cancel()
         #expect(m.working == nil)
-        #expect(m.state("whisper:turbo") == .missing)
+        #expect(m.state("qwen3-asr:1.7b") == .missing)
         try? await Task.sleep(nanoseconds: 200_000_000)
         #expect(!picked)
-        #expect(m.state("whisper:turbo") == .missing)
+        #expect(m.state("qwen3-asr:1.7b") == .missing)
     }
 
     @Test func appStateOwnedInstallAutoSelectsAfterViewLeavesAndIgnoresMidDownloadRefresh() async throws {
@@ -78,7 +78,7 @@ import Testing
         try """
         #!/bin/sh
         case "$2" in
-          status) echo "whisper:small missing";;
+          status) echo "qwen3-asr:1.7b missing"; echo "sensevoice:small bundled";;
           install) echo "progress 0.5"; sleep 0.25; echo "progress 1"; echo ready;;
         esac
         """.write(toFile: tool, atomically: true, encoding: .utf8)
@@ -91,23 +91,12 @@ import Testing
         do {
             let section = SpeechRecognitionSection(state: state)
             #expect(section.models === state.speechModels)
-            state.installSpeechModel("whisper:small")
+            state.installSpeechModel("qwen3-asr:1.7b")
         }
         // View is gone (switched tab / closed window); refresh must not disrupt the download.
         state.speechModels.refresh()
-        await wait(state.speechModels) { state.speechModel == "whisper:small" }
-        #expect(state.speechModel == "whisper:small")
-        #expect(state.speechModels.state("whisper:small") == .ready)
-    }
-
-    @Test func chineseMismatchNoteWarnsForEuropeanModelsOnlyWhenChineseExpected() {
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "", chineseUI: true)?.contains("不支持中文") == true)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "canary:180m-flash", voiceLanguage: "", chineseUI: true)?.contains("不支持中文") == true)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "zh", chineseUI: false)?.contains("cannot recognize Chinese") == true)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "en", chineseUI: true) == nil)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "", chineseUI: false) == nil)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "whisper:small", voiceLanguage: "", chineseUI: true) == nil)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "whisper:turbo", voiceLanguage: "zh", chineseUI: true) == nil)
-        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "", voiceLanguage: "zh", chineseUI: true) == nil)
+        await wait(state.speechModels) { state.speechModel == "qwen3-asr:1.7b" }
+        #expect(state.speechModel == "qwen3-asr:1.7b")
+        #expect(state.speechModels.state("qwen3-asr:1.7b") == .ready)
     }
 }

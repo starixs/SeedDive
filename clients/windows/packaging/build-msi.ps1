@@ -233,6 +233,11 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
+# Bundle the default offline speech model (SenseVoice Small) next to brain\python.
+& $Python -I -B $LockTool stage-models --brain (Join-Path $Stage "brain") --cache (Join-Path $Out "cache")
+if ($LASTEXITCODE -ne 0) { throw "failed to stage the bundled speech model" }
+& $Python -I -B -c "import sherpa_onnx, numpy; from freefall.audio import local_speech; assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; print('local-stt ok')"
+if ($LASTEXITCODE -ne 0) { throw "bundled local speech model or sherpa-onnx failed smoke check" }
 # The launchers: stardive.cmd (the Start menu entry) starts the brain through
 # stardive-brain.cmd and asks for tasks; bin\stardive-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
@@ -271,7 +276,7 @@ $Own = @(Get-ChildItem -LiteralPath (Join-Path $Stage "bin") -Recurse -File) +
     Get-ChildItem -Recurse -File) +
   @(Get-Item -LiteralPath (Join-Path $Stage "stardive-brain.cmd"))
 if ($Own.Count -lt 3) { throw "the files to check for the cargo home were not found" }
-$Hits = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List) +
+$Hits = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object { $_.Extension -ne ".onnx" } | Select-String -SimpleMatch -Pattern $Needles -List) +
   @($Own | Select-String -SimpleMatch -Pattern $CargoNeedles -List)
 if ($Hits) {
   $Hits | ForEach-Object { Write-Host "build path in: $($_.Path)" }

@@ -8,7 +8,7 @@ contributors to review, not a validated language benchmark.
 ```sh
 python scripts/bench_speech.py
 python scripts/bench_speech.py --manifest references.jsonl --results a.jsonl --results b.jsonl
-python scripts/bench_speech.py --manifest references.jsonl --local parakeet:v3 --endpoint 40
+python scripts/bench_speech.py --manifest references.jsonl --local sensevoice:small --endpoint 40
 ```
 
 For the last example, only models already installed through Freefall can run.

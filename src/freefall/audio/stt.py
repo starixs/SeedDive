@@ -7,9 +7,10 @@
                           loopback only: the audio never leaves the machine (README: Voice that stays on your Mac)
   openai-compatible:<model> a local or self-hosted server; the key is optional
   ark:<model>             Doubao Seed on Ark Responses, with an inline WAV clip
+  raixis:<model>          Doubao Seed via Raixis Responses gateway, with an inline WAV clip
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
-  parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
+  sensevoice:small, qwen3-asr:1.7b
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
 
@@ -20,6 +21,7 @@ means the service detects it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import ipaddress
@@ -80,7 +82,14 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
-VENDOR_LABELS = {"ark": "Doubao", "openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
+VENDOR_LABELS = {
+    "ark": "Doubao",
+    "raixis": "Raixis",
+    "openai": "OpenAI",
+    "groq": "Groq",
+    "deepseek": "DeepSeek",
+    "gemini": "Gemini",
+}
 
 
 class MissingSTTKey(RuntimeError):
@@ -382,15 +391,23 @@ class DeepSeekTranscription:
 
 
 class ArkTranscription:
-    """A complete utterance goes to Ark as an inline WAV. No separate Files API upload or Live session."""
+    """A complete utterance goes to Ark or Raixis as an inline WAV. No separate Files API upload or Live session."""
 
-    def __init__(self, model: str, config: Config, language: str = ""):
-        from ..providers.ark import ArkProvider
-
+    def __init__(self, model: str, config: Config, language: str = "", vendor: str = "ark"):
+        if vendor not in ("ark", "raixis"):
+            raise ValueError(f"unsupported Ark transcription vendor {vendor!r}")
         if not model:
-            raise ValueError("ark speech-to-text needs a model")
-        self.name = f"ark:{model}"
-        self.provider = ArkProvider(model, config)
+            raise ValueError(f"{vendor} speech-to-text needs a model")
+        self.vendor = vendor
+        self.name = f"{vendor}:{model}"
+        if vendor == "raixis":
+            from ..providers.raixis import RaixisProvider
+
+            self.provider = RaixisProvider(model, config)
+        else:
+            from ..providers.ark import ArkProvider
+
+            self.provider = ArkProvider(model, config)
         self.language = normalize_language(language)
 
     @property
@@ -398,7 +415,10 @@ class ArkTranscription:
         return self.provider.key_missing
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if self.key_missing:
+        if self.vendor == "raixis":
+            if await asyncio.to_thread(lambda: self.key_missing):
+                raise MissingSTTKey(self.name)
+        elif self.key_missing:
             raise MissingSTTKey(self.name)
         if not pcm or len(pcm) % 2 or rate <= 0:
             return ""
@@ -510,6 +530,8 @@ def make_stt(spec: str, config: Config) -> STT:
         return BailianTranscription(model, config)
     if vendor == "ark":
         return ArkTranscription(model, config, language)
+    if vendor == "raixis":
+        return ArkTranscription(model, config, language, vendor="raixis")
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
     if is_local(spec):

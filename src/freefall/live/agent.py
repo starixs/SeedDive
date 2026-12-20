@@ -354,14 +354,15 @@ class LiveAgent:
         self.closed = True
         job = self._delegated_job
         pending = self.cancel_tools()
+        # Stop both media pumps before waiting on any delegated operation.
+        # A provider disconnect may initiate shutdown from the event task itself.
+        others = [t for t in self.loops if t is not asyncio.current_task()]
+        for t in others:
+            t.cancel()
         if job is not None and not job.done() and job is self.s.job and self.s.live in (None, self):
             await self.s.stop(notify=False)
         if getattr(self.backend, "wait_for_delegate", False) is True:
             await asyncio.gather(*pending, return_exceptions=True)
-        # A provider disconnect initiates shutdown from the event loop task itself.
-        others = [t for t in self.loops if t is not asyncio.current_task()]
-        for t in others:
-            t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
@@ -577,18 +578,22 @@ class LiveAgent:
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
-            if getattr(self.backend, "cancel_on_interrupt", False) is True:
+            cancel = getattr(self.backend, "cancel_on_interrupt", False) is True
+            if cancel:
                 self.refs.clear()
                 job = self._delegated_job
                 pending = self.cancel_tools()
-                if job is not None and job is s.job and not job.done():
-                    await s.stop(notify=False)
-                await asyncio.gather(*pending, return_exceptions=True)
-            # Discard the partial reply before either turn_complete or the next reply arrives.
+            # Flush the speaker before waiting for a tool or planner to unwind.
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
-            await s.emit("live.activity", who="agent", active=False, interrupted=True)
+            try:
+                await s.emit("live.activity", who="agent", active=False, interrupted=True)
+            finally:
+                if cancel:
+                    if job is not None and job is s.job and not job.done():
+                        await s.stop(notify=False)
+                    await asyncio.gather(*pending, return_exceptions=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
@@ -630,17 +635,20 @@ class LiveAgent:
         await s.stop()
 
     # ------------------------------------------------------------------- tools
-    async def _tool(self, ev: LiveEvent) -> None:
-        t0 = self.s.clock.now()
-        self.last_tool_t = t0
-        handler = {
+    def _tool_handler(self, name: str):
+        return {
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
             "say": self.tool_say,
             "task": self.tool_task,
             "draw": self.tool_draw,
-        }.get(ev.name)
+        }.get(name)
+
+    async def _tool(self, ev: LiveEvent) -> None:
+        t0 = self.s.clock.now()
+        self.last_tool_t = t0
+        handler = self._tool_handler(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:

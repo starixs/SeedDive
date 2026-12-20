@@ -5,7 +5,9 @@ import SwiftUI
 
 extension AppState {
     var sharingScope: String {
-        if captureMode == .screen { return tr("整个屏幕", "Entire screen") }
+        if captureMode == .screen {
+            return sharedDisplayID.map { tr("显示器 \($0)", "Display \($0)") } ?? tr("整个屏幕", "Entire screen")
+        }
         guard let app = sharedApp else { return tr("请选择要共享的应用", "Choose an app to share") }
         return tr("仅共享「\(app)」", "Share only \(app)")
     }
@@ -14,12 +16,24 @@ extension AppState {
 struct SharingControls: View {
     @ObservedObject var state: AppState
     let apps: [String]
+    @ViewState private var screens: [UInt32] = []
+    @Environment(\.onboardingStatic) private var isStatic
+
+    private func name(_ id: UInt32?) -> String {
+        guard let id else { return tr("开始共享时鼠标所在屏幕", "Pointer screen at start") }
+        let title = Displays.screen(for: id)?.localizedName ?? tr("未连接", "Disconnected")
+        return "\(title) · \(id)"
+    }
 
     var body: some View {
         SetupSegments(label: tr("共享范围", "Sharing scope"), options: [
             (CaptureMode.screen, tr("整个屏幕", "Entire screen")),
             (CaptureMode.app, tr("仅一个应用", "One app"))
         ], selection: $state.captureMode)
+        .onAppear { if !isStatic { screens = Displays.all().map(\.id) } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            if !isStatic { screens = Displays.all().map(\.id) }
+        }
         if state.captureMode == .app {
             PreferenceRow(tr("共享应用", "App to share")) {
                 Picker(tr("共享应用", "App to share"), selection: $state.privateApp) {
@@ -30,6 +44,18 @@ struct SharingControls: View {
                             value: state.privateApp.isEmpty ? tr("选择应用", "Choose an app") : state.privateApp)
                 .frame(width: 240)
                 .accessibilityLabel(tr("选择仅共享的应用", "App to share in Private mode"))
+            }
+        } else if screens.count > 1 || state.sharedDisplayID != nil {
+            PreferenceRow(tr("共享显示器", "Display to share")) {
+                Picker(tr("共享显示器", "Display to share"), selection: $state.sharedDisplayID) {
+                    Text(name(nil)).tag(UInt32?.none)
+                    ForEach(screens, id: \.self) { id in Text(name(id)).tag(Optional(id)) }
+                    if let id = state.sharedDisplayID, !screens.contains(id) {
+                        Text(name(id)).tag(Optional(id)).disabled(true)
+                    }
+                }
+                .seedPicker(tr("共享显示器", "Display to share"), value: name(state.sharedDisplayID))
+                .frame(width: 260)
             }
         }
     }

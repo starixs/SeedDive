@@ -14,6 +14,7 @@ import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
+from functools import partial
 from io import BytesIO
 
 from PIL import Image
@@ -29,14 +30,15 @@ from ..brain import BrainConfig
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
-from ..config import is_ark_live_spec, split_spec
+from ..config import SEED_REALTIME, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.ark import ArkConversation
-from ..providers import get_provider
+from ..live.seed_agent import SeedRealtimeAgent, current_action
+from ..providers import ProviderError, get_provider
 from ..providers.openrouter import OpenRouterProvider, ReasoningHint
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -369,6 +371,7 @@ class Session:
         self._openrouter_reasoning = ReasoningHint()
         self.display = 0
         self.live = None
+        self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
         # while the app is already requesting a new one over its WebSocket.
         self._mode_change = asyncio.Lock()
@@ -826,17 +829,34 @@ class Session:
             if not self.guard_tripped():
                 await self.start(text, user=True, **({"selection": selection} if selection else {}))
         except MissingSTTKey as exc:
-            await self.audio_error(
-                _fit(
-                    f"No key for {exc.vendor_label} speech. See Settings.",
-                    f"No {exc.vendor_label} speech key. See Settings.",
-                    "No speech key. See Settings.",
-                ),
-                f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
-                "a speech model on this Mac in Settings > Voice. You can still type.",
-                fallback=True,
-            )
+            if exc.vendor_label == "Raixis":
+                await self.audio_error(
+                    _fit("Not signed in to Raixis. See Settings.", "Sign in to Raixis. See Settings."),
+                    "Not signed in to Raixis for speech to text. Sign in in Settings > Models or run `stardive login`, "
+                    "or pick a speech model on this Mac in Settings > Voice. You can still type.",
+                    fallback=True,
+                )
+            else:
+                await self.audio_error(
+                    _fit(
+                        f"No key for {exc.vendor_label} speech. See Settings.",
+                        f"No {exc.vendor_label} speech key. See Settings.",
+                        "No speech key. See Settings.",
+                    ),
+                    f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+                    "a speech model on this Mac in Settings > Voice. You can still type.",
+                    fallback=True,
+                )
         except SpeechOff:
+            if self.cfg.provider.startswith("ark:") and not is_ark_live_spec(self.cfg.provider):
+                await self.audio_error(
+                    "Check Ark model in Settings > Models.",
+                    "This custom Ark planner has no speech-to-text configured. For Seed-Realtime, "
+                    "restore the default Doubao desktop model and select Live A/V under Doubao Live. "
+                    "For push to talk with a custom endpoint, select a local speech model.",
+                    fallback=True,
+                )
+                return
             # public #1220: a local planner sends no voice to a hosted service.
             await self.audio_error(
                 _fit("Pick a speech model in Settings > Voice.", "Voice is off. See Settings."),
@@ -887,6 +907,12 @@ class Session:
         if type(key) is not int or not 0 < key < 2**63:  # SQLite INTEGER
             return None
         return self.tasks.get(key)
+
+    async def acknowledge_manual_input(self):
+        # The Mac drops queued input after takeover. Only the ordered receipt
+        # of a new request may reopen desktop commands without a voice reply.
+        if isinstance(self.live, SeedRealtimeAgent):
+            await self.emit("live.activity", who="user", active=False, manual_input=True)
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -984,6 +1010,7 @@ class Session:
                         selection = self.desktop.selection(self)
                         if not selection:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
+                    await self.acknowledge_manual_input()
                     await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
@@ -1003,6 +1030,8 @@ class Session:
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
+                        if isinstance(self.live, SeedRealtimeAgent):
+                            await self.live_stop()
                         await self.stop()
                         self.mode = "dry-run"
             case "computer.command.results":
@@ -1016,7 +1045,10 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                if isinstance(self.live, SeedRealtimeAgent):
+                    await self.live.takeover()
+                else:
+                    await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -1031,6 +1063,7 @@ class Session:
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
             case "answer.insert":
+                await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
             case "draw.event":
                 self.draw_event(d)
@@ -1040,7 +1073,10 @@ class Session:
                 try:
                     await self.live_start(d.get("provider"), speak=d.get("speak") is True)
                 except LiveStartError:
-                    if self.live is None and self.cfg.provider.startswith("bailian:"):
+                    if self.live is None and (
+                        self.cfg.provider.startswith("bailian:")
+                        or (d.get("provider") or self.cfg.live_provider) == SEED_REALTIME
+                    ):
                         self.drop_audio()
             case "live.stop":
                 await self.live_stop()
@@ -1335,13 +1371,26 @@ class Session:
             CONTROL_CALLER.reset(token)
 
     def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
-        from ..cli import _key_vendor
+        """Raise MissingKey when `spec` needs an API key or Raixis sign-in that is not available."""
+        from .. import raixis_auth
+        from ..cli import _is_raixis_spec, _key_vendor
 
+        if _is_raixis_spec(spec):
+            if not raixis_auth.is_logged_in():
+                raise MissingKey("raixis", "", self.platform)
+            return
         vendor = _key_vendor(spec)
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
+
+    async def _require_key_async(self, spec):
+        from ..cli import _is_raixis_spec
+
+        if _is_raixis_spec(spec):
+            await asyncio.to_thread(self.require_key, spec)
+        else:
+            self.require_key(spec)
 
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None):
         """user=True only for tasks the user started in the app (typed, spoken,
@@ -1381,7 +1430,7 @@ class Session:
                 and resolve_platform(self.platform) == "linux"
             ):
                 return self.start_instant(text, intent, mode, decider, user=user)
-        self.require_key(provider or self.cfg.provider)
+        await self._require_key_async(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -1837,7 +1886,8 @@ class Session:
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
             if is_ark_live_spec(spec):
                 why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else '"Voice stays on this Mac" is on'
-                error = f"{why}. Doubao Live would send a voice clip to Volcengine Ark after you pause."
+                target = "Raixis" if split_spec(spec)[0] == "raixis" else "Volcengine Ark"
+                error = f"{why}. Doubao Live would send a voice clip to {target} after you pause."
                 await self.emit("live.state", on=False, provider=spec, error=error)
                 raise LiveStartError("Doubao Live is off while voice stays on this Mac")
             # Live streams the microphone to its model; "voice stays on this
@@ -1851,6 +1901,8 @@ class Session:
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
+            if spec == SEED_REALTIME:
+                raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
@@ -1867,9 +1919,26 @@ class Session:
         for n, candidate in enumerate(candidates):
             backend = None
             try:
-                if split_spec(candidate)[0] == "ark":
-                    agent = ArkConversation(self, candidate, speak=speak)
+                cand_vendor = split_spec(candidate)[0]
+                if cand_vendor in ("ark", "raixis"):
+                    verified = False
+                    if cand_vendor == "raixis" and is_ark_live_spec(candidate) and candidate == self.cfg.provider:
+                        from .. import raixis_auth
+
+                        if not await asyncio.to_thread(raixis_auth.is_logged_in):
+                            raise ProviderError(
+                                "尚未登录锐识账号，请先执行 stardive login 登录后再使用连续语音。",
+                                status=401,
+                                vendor="raixis",
+                            )
+                        verified = True
+                    agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
                     break
+                if split_spec(candidate)[0] == "seed-realtime":
+                    if candidate != SEED_REALTIME or not is_ark_live_spec(cfg.provider):
+                        raise ValueError("Seed-Realtime requires a supported Ark desktop planner")
+                    if self.capture_mode == "app" and not self.target_app:
+                        raise ValueError("Select an app to share before starting Seed-Realtime")
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
                 grounder = None
                 if cfg.grounder:
@@ -1881,7 +1950,8 @@ class Session:
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent_type = SeedRealtimeAgent if candidate == SEED_REALTIME else LiveAgent
+                agent = agent_type(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
             except Exception as exc:
@@ -1918,6 +1988,8 @@ class Session:
         agent, self.live = self.live, None
         if agent is None:
             return
+        if isinstance(agent, SeedRealtimeAgent):
+            self._last_seed_metrics = agent.diagnostics()
         starts = self.live_starts
         try:
             await agent.close()
@@ -2002,7 +2074,17 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                action = current_action.get()
+                if action and not action.valid():
+                    return ["denied: stale_view"]
+                brain = self.brain()
+                if action:
+                    # The user's confirmation covers this line alone. Never
+                    # extend the lifetime of the model's VIEW or the batch.
+                    line_action = replace(action)
+                    brain.executor.live_action = line_action
+                    brain.gate.confirm = partial(line_action.confirm, brain.gate.ask)
+                return await brain.raw(lines)
             finally:
                 await self.label("Listening")
 
@@ -2202,6 +2284,7 @@ class Session:
                 # MCP freefall_status: what a caller needs before it acts, without
                 # a screenshot (observe captures and sends one). Spec names only,
                 # never keys; the same names egress.check lists when it refuses.
+                seed = self.live.diagnostics() if isinstance(self.live, SeedRealtimeAgent) else self._last_seed_metrics
                 return dict(
                     mode=self.mode,
                     label=self.status,
@@ -2211,6 +2294,7 @@ class Session:
                     decider=self.cfg.decider,
                     providers=egress.configured("provider", self.cfg),
                     deciders=egress.configured("decider", self.cfg),
+                    **({"seed_realtime": seed} if seed else {}),
                 )
             case "task_status":
                 t = self._lookup_task(args["id"])
@@ -2225,7 +2309,7 @@ class Session:
                     mode = args["mode"]
                     self.idle()
                     self.validate_mode(mode)
-                    if mode != self.mode and isinstance(self.live, ArkConversation):
+                    if mode != self.mode and isinstance(self.live, (ArkConversation, SeedRealtimeAgent)):
                         await self.live_stop()
                         # Another task can start or Drive consent can be
                         # withdrawn while the cancelled transcription drains.
