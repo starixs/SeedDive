@@ -46,6 +46,10 @@ does not tell you which actions already ran. Check before repeating a task.
 
 ## Linux client
 
+Linux Background mode acts on accessibility elements. If the first
+captured frame has no usable elements, the client says so. The capture
+succeeded, and controls can still appear in later frames.
+
 In Background mode the client marks fields without the AT-SPI EditableText
 interface with (no type #N). A planner cannot type through that reference.
 The client does not fall back to global keystrokes. Other supported operations

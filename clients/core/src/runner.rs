@@ -699,6 +699,42 @@ mod tests {
     }
 
     #[test]
+    fn linux_background_reports_an_empty_first_table_after_filtering() {
+        // Freefall #2418: a GTK 4 button at (0, 0) mapped into a frame starting at
+        // (47, 19). The tree contains a button, but its centre is off frame.
+        let outside = [-47, -19, 65, 44];
+        let linux = "seeddive-linux/0.0.2";
+        for (client, mode, rect, warn) in [
+            (linux, "background", outside, true),
+            (linux, "background", [16, 401, 65, 44], false),
+            (linux, "dry-run", outside, false),
+            (linux, "guide", outside, false),
+            ("seeddive-windows/0.0.2", "background", outside, false),
+        ] {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut args = parse_args(&s(&["--mode", mode, "--private", "Fixture"])).unwrap();
+            args.brain = url;
+            args.text = Some("test".into());
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            h.tree.borrow_mut().push(crate::privacy::AxNode {
+                owner: Some(FAKE_TARGET),
+                role: "button".into(),
+                enabled: true,
+                rect,
+                ..Default::default()
+            });
+            let lines = run(client, &args, backends).unwrap();
+            let got = brain.join().unwrap();
+            assert!(got.frames > 0);
+            assert!(got.kinds.iter().any(|k| k == "ax.elements"));
+            assert!(got.kinds.iter().any(|k| k == "input.text.append"));
+            let warning = "capture: first frame has no usable accessibility elements";
+            assert_eq!(lines.iter().any(|l| l.starts_with(warning)), warn, "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("sent no frame")));
+        }
+    }
+
+    #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
         // The Linux menu entry runs `freefall` with no arguments: it used to
         // send one full-screen frame before looking at --text.

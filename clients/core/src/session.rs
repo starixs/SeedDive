@@ -370,6 +370,15 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        // Linux Background can act only on elements. A later frame may have them.
+        if self.tables.is_empty()
+            && elements.is_empty()
+            && self.cfg.mode == Mode::Background
+            && self.cfg.platform.as_deref() == Some("linux")
+        {
+            self.log
+                .push("first frame has no usable accessibility elements for Linux Background mode".into());
+        }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));
