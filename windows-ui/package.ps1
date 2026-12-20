@@ -7,7 +7,7 @@ $items=Get-ChildItem -LiteralPath $stage -Recurse -Force
 if($items.Count -eq 0 -or ($items | Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint})){throw 'Invalid stage'}
 $files=@($items | Where-Object {-not $_.PSIsContainer})
 if(Test-Path -LiteralPath "$stage\demo.txt"){throw "Unexpected demo content"}
-foreach($required in @("SeedDiveDesktop.exe","desktop.toml","bin\seeddive-windows.exe","brain\python\python.exe","brain\python\Lib\site-packages\freefall\server\windows_ui.py","LICENSE.txt","NOTICE.md","Freefall-MIT.txt")){
+foreach($required in @("SeedDiveDesktop.exe","DesktopUpdate.py","desktop.toml","bin\seeddive-windows.exe","brain\python\python.exe","brain\python\Lib\site-packages\freefall\server\windows_ui.py","LICENSE.txt","NOTICE.md","Freefall-MIT.txt")){
  if(!(Test-Path -LiteralPath (Join-Path $stage $required) -PathType Leaf)){throw "Missing $required"}
 }
 $commands=foreach($f in $files){
@@ -18,6 +18,22 @@ $commands+=foreach($d in ($items | Where-Object PSIsContainer | Sort-Object {$_.
  'RMDir "$INSTDIR\'+$d.FullName.Substring($stage.Length+1).Replace('$','$$')+'"'
 }
 [IO.File]::WriteAllLines("$env:TEMP\files.nsh",[string[]]$commands,[Text.UTF8Encoding]::new($true))
+# Only move paths owned by this payload. Keep unrelated files in place.
+$payload=@('Uninstall.exe')+@($files | ForEach-Object {$_.FullName.Substring($stage.Length+1).Replace('$','$$')})
+$save=@()
+$restore=@()
+$discard=@()
+for($i=0;$i -lt $payload.Length;$i++){
+ $path='$INSTDIR\'+$payload[$i]
+ $backup='$INSTDIR\.seeddive-rollback\'+$i
+ $save+=@(('IfFileExists "'+$path+'" 0 +3'),('Rename "'+$path+'" "'+$backup+'"'),'IfErrors restore')
+ $restore+=@(('IfFileExists "'+$backup+'" 0 +3'),('Delete "'+$path+'"'),('Rename "'+$backup+'" "'+$path+'"'))
+ $discard+=('Delete "'+$backup+'"')
+}
+foreach($part in 'save','restore','discard'){
+ [IO.File]::WriteAllLines("$env:TEMP\$part.nsh",[string[]](Get-Variable -Name $part -ValueOnly),[Text.UTF8Encoding]::new($true))
+}
+New-Item -ItemType Directory -Path .\dist -Force | Out-Null
 & $MakeNSIS /INPUTCHARSET UTF8 /V3 windows-ui\Setup.nsi
 if($LASTEXITCODE){throw '打包失败'}
-Get-FileHash -LiteralPath .\dist\SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe | Format-List
+Get-FileHash -LiteralPath .\dist\SeedDive-windows-x64.exe | Format-List

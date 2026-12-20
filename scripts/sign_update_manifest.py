@@ -181,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("sign", help="build, sign, and self-verify seeddive-update.json + .sig")
     s.add_argument("--version", default="", help="semver X.Y.Z (default: pyproject.toml)")
     s.add_argument("--macos-dmg", type=Path, default=None)
-    s.add_argument("--windows-msi", type=Path, default=None)
+    s.add_argument("--windows-msi", "--windows-exe", type=Path, default=None)
     s.add_argument("--linux-appimage", type=Path, default=None)
     s.add_argument("--team-id", default=STARIXS_TEAM_ID, help="macOS Developer ID Team ID (pass '' for ad-hoc)")
     s.add_argument("--windows-publisher", default=None)

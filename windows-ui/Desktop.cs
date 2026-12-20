@@ -15,7 +15,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 [assembly: AssemblyTitle("SeedDive 智能助手")]
-[assembly: AssemblyVersion("0.0.2.0")]
+[assembly: AssemblyVersion("0.0.4.0")]
 
 public sealed partial class Desktop {
     static readonly string Root = Path.GetDirectoryName(typeof(Desktop).Assembly.Location);
@@ -57,7 +57,7 @@ public sealed partial class Desktop {
         Get<PasswordBox>("Key").PasswordChanged+=delegate {Label("KeyHint").Visibility=Get<PasswordBox>("Key").SecurePassword.Length==0?Visibility.Visible:Visibility.Hidden;};
 
         Button("Stop").Click+=delegate {Cancel();};
-        RefreshTargets();SetupIsland();SetProvider();SettingsEvents();
+        RefreshTargets();SetupIsland();SetProvider();SettingsEvents();SetupUpdates();
     }
     void RefreshTargets(){
         var list=Choice("Target");

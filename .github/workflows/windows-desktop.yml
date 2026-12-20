@@ -1,0 +1,84 @@
+name: Publish Windows desktop EXE
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: Signed EXE asset ID from the SeedDive draft release
+        type: string
+        required: true
+      sha256:
+        description: Independently verified installer SHA-256
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seeddive-windows-desktop
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: startsWith(github.ref, 'refs/tags/vwindows-')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: release
+    env:
+      PYTHONPATH: ${{ github.workspace }}/src
+      INSTALLER: SeedDive-windows-x64.exe
+      PUBLISHER: Beijing Starixs Technology Co., Ltd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Verify approved asset without running the installer
+        env:
+          ASSET: ${{ inputs.asset_id }}
+          EXPECTED: ${{ inputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^vwindows-(\d+\.\d+\.\d+)$') { throw 'Invalid tag' }
+          $version = $Matches[1]
+          if ($env:ASSET -notmatch '^\d+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid asset or digest' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $file = "dist/$env:INSTALLER"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/octet-stream" }
+          Invoke-WebRequest -Headers $headers -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET" -OutFile $file
+          $hash = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+          if ($hash -ne $env:EXPECTED) { throw 'Digest mismatch' }
+          $s = Get-AuthenticodeSignature -LiteralPath $file
+          if ($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or
+              $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne $env:PUBLISHER) { throw 'Untrusted EXE' }
+          if ((Get-Item $file).VersionInfo.FileVersion -ne "$version.0") { throw 'Version mismatch' }
+          "$hash  $env:INSTALLER" | Set-Content dist/SHA256SUMS -Encoding ascii
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Install locked signing dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r scripts/brain-lock-windows.txt
+      - name: Sign and verify the Windows-only update manifest
+        env:
+          RELEASE_KEY_DATA: ${{ secrets.SEEDDIVE_RELEASE_KEY }}
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP 'seeddive-release.pk8.pem'
+          try {
+            if ($env:RELEASE_KEY_DATA -match 'BEGIN PRIVATE KEY') {
+              [IO.File]::WriteAllText($key, $env:RELEASE_KEY_DATA)
+            } else {
+              [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:RELEASE_KEY_DATA))
+            }
+            python scripts/sign_update_manifest.py sign --version $env:VERSION --windows-exe "dist/$env:INSTALLER" --windows-publisher $env:PUBLISHER --key $key --out-dir dist
+            if ($LASTEXITCODE) { throw 'Signing failed' }
+            python scripts/sign_update_manifest.py verify --dir dist
+            if ($LASTEXITCODE) { throw 'Verification failed' }
+          } finally {
+            if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key }
+          }
+      - name: Publish only the desktop channel
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: python scripts/upload_oss.py --dir dist --prefix seeddive/windows

@@ -116,6 +116,41 @@ def test_starixs_mirror_host_allowlist_and_default_feeds():
     assert update.default_feeds({update.MIRROR_ENV: "off"}) == [Feed()]
 
 
+def test_windows_desktop_channel(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("DesktopUpdate", ROOT / "windows-ui" / "DesktopUpdate.py")
+    desktop = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(desktop)
+    signer = _load_signer()
+    private, keys = _make_keypair(tmp_path)
+    site = tmp_path / "windows"
+    site.mkdir()
+    exe = site / desktop.NAME
+    exe.write_bytes(b"installer fixture")
+    manifest = signer.build_manifest(version="0.0.5", windows_msi=exe, windows_publisher=desktop.PUBLISHER)
+    _, signature = signer.sign_manifest(manifest, private, site, keys_file=keys)
+    with _StaticServer(site) as srv:
+        monkeypatch.setattr(desktop, "FEED", Feed.loopback_direct(srv.base, keys_file=keys))
+        assert desktop.run("0.0.4") == {"status": "available", "version": "0.0.5"}
+        assert desktop.run("0.0.5") == {"status": "current"}
+        assert desktop.run("0.0.6") == {"status": "current"}
+        with pytest.raises(UpdateError, match="Release changed"):
+            desktop.run("0.0.4", "0.0.6", tmp_path / "wrong")
+        output = tmp_path / "download"
+        result = desktop.run("0.0.4", "0.0.5", output)
+        assert result["sha256"] == hashlib.sha256((output / desktop.NAME).read_bytes()).hexdigest()
+        exe.write_bytes(b"x" * exe.stat().st_size)
+        with pytest.raises(UpdateError, match="SHA-256"):
+            desktop.run("0.0.4", "0.0.5", tmp_path / "corrupt")
+        manifest["assets"]["windows-x64"]["publisher"] = "Unexpected"
+        signer.sign_manifest(manifest, private, site, keys_file=keys)
+        with pytest.raises(UpdateError, match="publisher"):
+            desktop.run("0.0.4")
+        signature.write_bytes(b"invalid")
+        with pytest.raises(UpdateError, match="signature"):
+            desktop.run("0.0.4")
+
+
 def test_sign_and_verify_manifest_and_direct_mirror_download(tmp_path):
     signer = _load_signer()
     priv_path, keys_file = _make_keypair(tmp_path)

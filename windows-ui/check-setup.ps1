@@ -39,7 +39,7 @@ public static class SetupTest {
  public static void Click(IntPtr w){if(w==IntPtr.Zero || !IsWindowEnabled(w))throw new Exception("Unavailable control");PostMessage(w,245,IntPtr.Zero,IntPtr.Zero);}
 }
 '@
-$setup=(Resolve-Path -LiteralPath .\dist\SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe).Path
+$setup=(Resolve-Path -LiteralPath .\dist\SeedDive-windows-x64.exe).Path
 $process=Start-Process -FilePath $setup -ArgumentList "/D=$testDir" -WindowStyle Hidden -PassThru
 try{
  for($i=0;$i -lt 100;$i++){

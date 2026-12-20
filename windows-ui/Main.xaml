@@ -37,6 +37,7 @@
     <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="12,7,0,14"><Image Name="Logo" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/><TextBlock Text="设置" FontWeight="SemiBold" FontSize="20" Margin="9,0,0,0"/></StackPanel>
     <StackPanel DockPanel.Dock="Bottom">
      <Button Name="Float" Style="{StaticResource Nav}" Content="打开指令框"/>
+     <Button Name="CheckUpdate" Style="{StaticResource Nav}" Content="检查更新"/>
      <Button Name="History" Style="{StaticResource Nav}" Content="任务记录"/>
      <Border Height="1" Background="#DEDEDA" Margin="10,10,10,14"/>
      <TextBlock Text="桌面服务" FontSize="13" Foreground="#50595D" FontWeight="SemiBold" Margin="12,0,0,9"/>
@@ -55,6 +56,7 @@
     <Image Name="SetupLogo" Width="25" Height="25" RenderOptions.BitmapScalingMode="HighQuality"/>
     <TextBlock Text="SeedDive" FontFamily="Segoe UI" FontSize="19" FontWeight="SemiBold" Margin="9,0" VerticalAlignment="Center"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+     <Button Name="WizardUpdate" Content="检查更新" Foreground="#006781" Margin="0,0,12,0"/>
      <TextBlock Name="Stage1" Text="1  模型" FontWeight="SemiBold"/><TextBlock Text="  ›  " FontSize="16" Foreground="#787C80" Margin="6,0"/><TextBlock Name="Stage2" Text="2  权限" FontWeight="SemiBold"/>
     </StackPanel>
    </DockPanel>
@@ -102,6 +104,14 @@
       <TextBlock Style="{StaticResource Note}" Text="稳妥模式会在操作之间留出更多时间，等待画面变化。"/>
       <Border Style="{StaticResource Heading}"><TextBlock Text="界面语言" Style="{StaticResource Label}"/></Border>
       <TextBlock Text="简体中文" Foreground="#006781"/>
+      <Border Style="{StaticResource Heading}"><StackPanel Orientation="Horizontal"><Path Stroke="#006781" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M8,1 V8 M4,4 A7,7 0 1 0 12,4" Width="16" Height="17" Stretch="Uniform"/><TextBlock Text="启动与更新" Style="{StaticResource Label}" Margin="10,0"/></StackPanel></Border>
+      <CheckBox Name="LaunchAtLogin" Content="登录时打开 SeedDive" Margin="0,4,0,14"/>
+      <CheckBox Name="DailyUpdates" Content="每天检查一次更新" Margin="0,0,0,6"/>
+      <TextBlock Style="{StaticResource Note}" Text="仅向官网查询新版本。下载需要你的确认，也可以从任务栏通知区域手动检查。"/>
+      <DockPanel Margin="0,14,0,0">
+       <Button Name="ManualUpdate" DockPanel.Dock="Right" Style="{StaticResource Tab}" Foreground="#006781" Content="检查更新…" MinWidth="108" Padding="14,8"/>
+       <TextBlock Name="UpdateVersion" VerticalAlignment="Center" Foreground="#50595D" FontSize="13"/>
+      </DockPanel>
      </StackPanel>
      <StackPanel Name="KeysPage">
       <Border Style="{StaticResource Heading}"><TextBlock Text="全局快捷键" Style="{StaticResource Label}"/></Border>
@@ -161,8 +171,8 @@
       <TextBlock Style="{StaticResource Note}" Text="危险操作需要你在小岛中明确批准。超时自动拒绝。已执行的动作无法自动撤销。"/>
      </StackPanel>
      <StackPanel Name="AboutPage">
-      <Border Style="{StaticResource Heading}"><TextBlock Text="SeedDive  ·  Windows 0.0.2.0" Style="{StaticResource Label}"/></Border>
-      <TextBlock Style="{StaticResource Note}" Text="基于 Starixs / SeedDive 的本地适配版，仅供非商业使用。"/>
+      <Border Style="{StaticResource Heading}"><TextBlock Text="SeedDive  ·  Windows 0.0.4.0" Style="{StaticResource Label}"/></Border>
+      <TextBlock Style="{StaticResource Note}" Text="可在“通用与快捷键”的“启动与更新”中开启每日检查。"/>
       <StackPanel Orientation="Horizontal" Margin="0,16"><Button Name="Rerun" Style="{StaticResource Tab}" Content="重新进行首次设置"/><Button Name="Folder" Style="{StaticResource Tab}" Content="打开安装目录"/><Button Name="Quit" Content="退出助手" Foreground="#B62D40"/></StackPanel>
       <Border Style="{StaticResource Heading}"><TextBlock Text="最近一次运行" Style="{StaticResource Label}"/></Border>
       <TextBox Name="Result" IsReadOnly="True" Background="Transparent" BorderThickness="0" Padding="0" TextWrapping="Wrap" MaxHeight="180" VerticalScrollBarVisibility="Auto" Text="暂无任务。"/>

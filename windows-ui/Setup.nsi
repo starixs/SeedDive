@@ -6,6 +6,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
+!include "WordFunc.nsh"
 !define APP "SeedDive 智能助手"
 !define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\SeedDiveIslandLocal"
 !define ICON "..\clients\windows\packaging\SeedDive.ico"
@@ -14,18 +15,18 @@ SetCompressor /SOLID lzma
 Name "${APP}"
 Caption "安装 SeedDive 智能助手"
 UninstallCaption "卸载 SeedDive 智能助手"
-BrandingText "SeedDive   ·   中文桌面版   0.0.2.0"
-OutFile "..\dist\SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe"
+BrandingText "SeedDive   ·   中文桌面版   0.0.4.0"
+OutFile "..\dist\SeedDive-windows-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\SeedDiveIsland"
-VIProductVersion "0.0.2.0"
+VIProductVersion "0.0.4.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP}"
 VIAddVersionKey /LANG=2052 "FileDescription" "SeedDive 中文桌面版安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.0.2.0"
-VIAddVersionKey /LANG=2052 "LegalCopyright" "本地适配版 · 原项目版权归原作者所有"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.0.4.0"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "SeedDive · 原项目版权归原作者所有"
 !define MUI_ABORTWARNING
 !define MUI_PAGE_HEADER_TEXT "选择安装目录"
 !define MUI_PAGE_HEADER_SUBTEXT "为当前用户安装，无需单独安装运行环境。"
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请直接填写安装路径，或点击“浏览”选择空文件夹。安装后会在桌面和开始菜单创建快捷方式。$\r$\n$\r$\n本地适配版仅供非商业使用。安装包包含原项目的许可与署名文件。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "首次安装请选择空文件夹。更新会沿用原安装目录并保留个人设置。安装后会在桌面和开始菜单创建快捷方式。$\r$\n$\r$\n仅供非商业使用。安装包包含原项目的许可与署名文件。"
 !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录"
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckFolder
 !insertmacro MUI_PAGE_DIRECTORY
@@ -37,6 +38,7 @@ Page custom Finish FinishLeave
 Var LaunchApp
 Var ShowFolder
 Var FinishPage
+Var Previous
 Function .onInit
  SetShellVarContext current
  ${IfNot} ${RunningX64}
@@ -46,11 +48,26 @@ Function .onInit
  ReadRegStr $0 HKCU "${REG}" "InstallLocation"
  StrCmp $0 "" done
  IfFileExists "$0\Uninstall.exe" 0 done
- MessageBox MB_ICONINFORMATION "已安装中文桌面版，位置为 $0。请先从系统的“已安装的应用”中卸载中文桌面版，再重新安装。" /SD IDOK
+ IfFileExists "$0\SeedDiveDesktop.exe" 0 done
+ StrCpy $Previous "$0"
+ StrCpy $INSTDIR "$0"
+ ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
+ ${VersionCompare} "$1" "0.0.4.0" $2
+ StrCmp $2 1 0 done
+ MessageBox MB_ICONSTOP "电脑上已安装更高版本，已取消本次安装。" /SD IDOK
  Abort
  done:
 FunctionEnd
 Function CheckFolder
+ StrCmp $Previous "" fresh
+ StrCmp $Previous $INSTDIR reuse
+ MessageBox MB_ICONEXCLAMATION "更新时请保留原安装目录 $Previous。如需更换目录，请先卸载已有版本。" /SD IDOK
+ Abort
+ reuse:
+ IfFileExists "$INSTDIR\.seeddive-rollback" 0 done
+ MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份。请先检查并恢复备份，避免覆盖文件。" /SD IDOK
+ Abort
+ fresh:
  StrLen $0 $INSTDIR
  IntCmp $0 115 check check longpath
  longpath:
@@ -106,6 +123,12 @@ FunctionEnd
 Section
  Call CheckFolder
  SetOutPath "$INSTDIR"
+ StrCmp $Previous "" extract
+ ClearErrors
+ CreateDirectory "$INSTDIR\.seeddive-rollback"
+ IfErrors report
+ !include "..\clients\windows\packaging\out\ui-temp\save.nsh"
+ extract:
  SetOverwrite off
  ClearErrors
  File /r "..\clients\windows\packaging\out\stage\*.*"
@@ -116,15 +139,24 @@ Section
  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\SeedDiveDesktop.exe"
  WriteRegStr HKCU "${REG}" "DisplayName" "${APP}"
  WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\SeedDiveDesktop.exe"
- WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.2.0"
+ WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.4.0"
  WriteRegStr HKCU "${REG}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "${REG}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
  WriteRegDWORD HKCU "${REG}" "NoModify" 1
  WriteRegDWORD HKCU "${REG}" "NoRepair" 1
+ WriteRegStr HKCU "${REG}" "Publisher" "Beijing Starixs Technology Co., Ltd"
  IfErrors failed
+ StrCmp $Previous "" done
+ !include "..\clients\windows\packaging\out\ui-temp\discard.nsh"
+ RMDir "$INSTDIR\.seeddive-rollback"
  Goto done
  failed:
- MessageBox MB_ICONSTOP "部分文件或快捷方式无法写入，请检查目录权限和磁盘空间。" /SD IDOK
+ StrCmp $Previous "" report
+ restore:
+ !include "..\clients\windows\packaging\out\ui-temp\restore.nsh"
+ RMDir "$INSTDIR\.seeddive-rollback"
+ report:
+ MessageBox MB_ICONSTOP "未能完成安装。请先退出 SeedDive，再检查目录权限和磁盘空间后重试。" /SD IDOK
  Abort
  done:
 SectionEnd
@@ -145,6 +177,9 @@ Section "Uninstall"
  Delete "$DESKTOP\${APP}.lnk"
  Delete "$SMPROGRAMS\${APP}.lnk"
  DeleteRegKey HKCU "${REG}"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SeedDiveIsland"
+ StrCmp $1 '"$INSTDIR\SeedDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SeedDiveIsland"
  Delete "$INSTDIR\Uninstall.exe"
  RMDir "$INSTDIR"
 SectionEnd

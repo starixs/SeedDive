@@ -81,6 +81,7 @@ public sealed partial class Desktop {
             tray=new Forms.NotifyIcon{Text="SeedDive 智能助手",Icon=System.Drawing.Icon.ExtractAssociatedIcon(Path.Combine(Root,"SeedDiveDesktop.exe")),Visible=true};
             var menu=new Forms.ContextMenuStrip();
             menu.Items.Add("打开设置",null,delegate{ShowMain();});
+            menu.Items.Add("检查更新",null,delegate{ShowMain();CheckUpdates(true);});
             menu.Items.Add("显示悬浮窗",null,delegate{ShowIsland();});
             menu.Items.Add("停止并关麦",null,delegate{Cancel();});
             menu.Items.Add("退出",null,delegate{ExitApp();});

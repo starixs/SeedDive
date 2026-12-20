@@ -48,7 +48,7 @@ class Smoke {
       if(started)return;started=true;
       try{
         await Task.Delay(220);
-        Check(w,"WizardHeader");Check(w,"ModelPage");
+        Check(w,"WizardHeader");Check(w,"WizardUpdate");Check(w,"ModelPage");
         if(((Button)w.FindName("Next")).IsEnabled)throw new Exception("empty key");
         Shot(w,args[1]);
         var box=(PasswordBox)w.FindName("Key");
@@ -65,7 +65,12 @@ class Smoke {
         Shot(island,Path.Combine(dir,"typing.png"));
         var input=(TextBox)island.FindName("Input");input.Text=" ";input.Clear();
         Click(island,"Main");await Task.Delay(240);
-        Check(w,"General");Check(w,"Sidebar");Shot(w,Path.Combine(dir,"settings.png"));
+        Check(w,"General");Check(w,"Sidebar");Check(w,"CheckUpdate");Shot(w,Path.Combine(dir,"settings.png"));
+        var scroll=(ScrollViewer)w.FindName("Scroll");
+        scroll.ScrollToEnd();await Task.Delay(120);
+        Check(w,"LaunchAtLogin");Check(w,"DailyUpdates");Check(w,"ManualUpdate");
+        if(((CheckBox)w.FindName("DailyUpdates")).IsChecked==true)throw new Exception("opt-in");
+        Shot(w,Path.Combine(dir,"updates.png"));scroll.ScrollToTop();
         Click(w,"Mode2");Click(w,"Mode1");Check(island,"Wing");
         Click(island,"Keyboard");await Task.Delay(100);
         Shot(island,Path.Combine(dir,"guide.png"));Click(island,"Dismiss");
@@ -77,6 +82,8 @@ class Smoke {
         if(!((TextBox)w.FindName("Model")).Text.StartsWith("anthropic"))throw new Exception("provider");
         Click(w,"Nav3");Check(w,"AboutPage");
         Click(w,"Nav0");Click(w,"Tab1");Check(w,"ShortcutList");
+        if(((Button)w.FindName("ManualUpdate")).IsVisible)throw new Exception("wrong settings page");
+        Shot(w,Path.Combine(dir,"shortcuts.png"));
         Console.WriteLine(((TextBlock)w.FindName("ShortcutList")).Text);
         Click(island,"Keyboard");input.Text="验证未配置时的提交保护";
         Click(island,"Go");Check(island,"Reading");

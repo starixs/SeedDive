@@ -90,6 +90,7 @@ public sealed partial class Desktop {
         onboarding=false;View.Title="SeedDive 设置";
         View.Width=880;Page(0);View.Hide();ShowIsland();SetPhase("ready");
         if(persist)SavePrefs(true);
+        CheckIfDue();
     }
     void SavePrefs(bool onboarded){
         try{

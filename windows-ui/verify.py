@@ -7,7 +7,7 @@ import struct
 import zlib
 
 base = Path(__file__).resolve().parent.parent
-setup = base / "dist/SeedDive-Assistant-0.0.2.0-zh-CN-x64.exe"
+setup = base / "dist/SeedDive-windows-x64.exe"
 stage = base / "clients/windows/packaging/out/stage"
 data = setup.read_bytes()
 
