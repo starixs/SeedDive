@@ -4,6 +4,7 @@ import ast
 import asyncio
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -496,7 +497,10 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
 
     brain = tmp_path / "StarDive.app" / "Contents" / "Resources" / "brain"
     brain.mkdir(parents=True)
-    rows = dmg_brain.stage_bundled_models(brain, cache, root=root)
+    report = tmp_path / "models.json"
+    args = ["stage-models", "--brain", str(brain), "--cache", str(cache), "--report", str(report)]
+    assert dmg_brain.main(args) == 0
+    rows = json.loads(report.read_text(encoding="utf-8"))
     assert len(rows) == 1 and rows[0]["spec"] == SPEC
     dest = brain / "models" / bundled_model.folder
     assert all((dest / name).read_bytes() == content for name, content in files.items())
