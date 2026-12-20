@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import ssl
+from collections import deque
 from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlencode
 
@@ -189,6 +190,9 @@ class OpenAIRealtimeBackend:
         await self._send({"type": "response.create"})
 
     async def events(self) -> AsyncIterator[LiveEvent]:
+        # One current caption, even when an earlier transcription finishes
+        # later. Keep only recent speech IDs, never any audio or text.
+        speech_items: deque[str] = deque(maxlen=64)
         while True:
             try:
                 ev = json.loads(await self._ws.recv())
@@ -197,6 +201,17 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
+            if self.vendor == "openai":
+                item = ev.get("item_id")
+                if kind in ("input_audio_buffer.speech_started", "input_audio_buffer.committed"):
+                    if isinstance(item, str) and item and item not in speech_items:
+                        speech_items.append(item)
+                elif kind in (
+                    "conversation.item.input_audio_transcription.delta",
+                    "conversation.item.input_audio_transcription.completed",
+                ):
+                    if speech_items and item != speech_items[-1] and item in speech_items:
+                        continue
             if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
                 yield LiveEvent("transcript_out", text=ev.get("delta", ""))
             elif kind == "response.output_audio.delta":

@@ -190,6 +190,64 @@ def test_openai_session_update_has_tools_and_vad():
     assert b.prefers_crops and b.max_fps <= 1
 
 
+def test_openai_late_transcription_does_not_replace_the_current_caption():
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="k")
+        session = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(session, backend, None, None)
+        tx = "conversation.item.input_audio_transcription."
+        messages = [
+            dict(type="input_audio_buffer.speech_started", item_id="a"),
+            dict(type="input_audio_buffer.speech_stopped", item_id="a"),
+            dict(type="input_audio_buffer.speech_started", item_id="b"),
+            dict(type="input_audio_buffer.speech_stopped", item_id="b"),
+            dict(type=tx + "delta", item_id="b", delta="New "),
+            dict(type=tx + "delta", item_id="a", delta="Old"),
+            dict(type=tx + "delta", item_id="b", delta="request"),
+            dict(type=tx + "completed", item_id="b", transcript="New request."),
+            dict(type=tx + "completed", item_id="a", transcript="Old."),
+            dict(type="response.done", response=dict(status="completed")),
+        ]
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        try:
+            async for event in backend.events():
+                if event.kind == "turn_complete":
+                    break
+                await agent._on_event(event)
+            return [json.loads(c.args[0]) for c in session.ws.send.await_args_list]
+        finally:
+            await session.close()
+
+    frames = asyncio.run(run())
+    captions = [f["data"] for f in frames if f["type"] == "live.transcript"]
+    assert [(c["text"], c["final"]) for c in captions] == [
+        ("New ", False),
+        ("New request", False),
+        ("New request.", True),
+    ]
+
+
+def test_openai_late_transcription_only_drops_known_older_items():
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="k")
+        tx = "conversation.item.input_audio_transcription.completed"
+        messages = [
+            dict(type="input_audio_buffer.committed", item_id="a"),
+            dict(type="input_audio_buffer.committed", item_id="b"),
+            dict(type=tx, item_id="a", transcript="Old"),
+            dict(type=tx, item_id="b", transcript="New"),
+            dict(type=tx, item_id="c", transcript="Unannounced"),
+            dict(type=tx, transcript="No ID"),
+        ]
+        backend._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        events = backend.events()
+        assert [await anext(events) for _ in range(3)] == [
+            LiveEvent("transcript_in", text=text, final=True) for text in ("New", "Unannounced", "No ID")
+        ]
+
+    asyncio.run(run())
+
+
 def test_openai_dispatches_only_completed_function_calls():
     def call(call_id, status):
         fields = dict(call_id=call_id, name="say", arguments='{"text":"hello"}')
