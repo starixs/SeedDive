@@ -24,6 +24,8 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
+RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
+RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 
@@ -73,7 +75,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "ark": "https://ark.cn-beijing.volces.com/api/v3",
-    "raixis": "https://api.raixis.com/api/seeddive/v1",
+    "raixis": RAIXIS_API + "/api/seeddive/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",

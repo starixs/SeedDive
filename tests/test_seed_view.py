@@ -188,3 +188,35 @@ def test_visual_coordinates_use_the_whole_wire_image_and_only_the_shared_area(wi
     assert abs(sy - y * height / view.height) <= 1
     assert view.grid_line("drag 90 100 1000 1000") is None
     assert view.grid_line("scroll 750 500 -12 15") == f"scroll {x} {y} -12 15"
+
+
+def test_retina_crop_marker_maps_from_full_canvas_to_capture():
+    from freefall.commands import parse_line
+    from freefall.live.seed_view import source_line
+
+    # Same fixture as BackgroundMouseTests.retinaCropMarkerHitsWindowLocalPoint.
+    image = Image.new("RGB", (1280, 800), "black")
+    ImageDraw.Draw(image).rectangle((310, 424, 330, 444), fill="white")
+    buf = BytesIO()
+    image.save(buf, "JPEG")
+    frame = Frame(
+        buf.getvalue(),
+        1280,
+        800,
+        1.0,
+        seq=17,
+        meta={"display": 7, "region": [-750, 50, 800, 500], "scale": 2, "windows": 1},
+    )
+    view = encode_view(frame, DISPLAYS, private=True)
+    with decode(view) as wire:
+        # Locate the marker independently of the encoder's coordinate math.
+        area = wire.crop((0, 0, wire.width, view.height)).convert("L")
+        bounds = area.point(lambda p: 255 if p > 200 else 0).getbbox()
+        assert bounds is not None
+        left, top, right, bottom = bounds
+        x = round(500 * (left + right) / wire.width)
+        y = round(500 * (top + bottom) / wire.height)
+    line = view.grid_line(f"click {x} {y}")
+    cmd = parse_line(line, width=view.width, height=view.height)
+    assert source_line(view, cmd) == "click 320 434 left"
+    assert view.grid_line("click 250 950") is None

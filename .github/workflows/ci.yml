@@ -317,9 +317,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: app/.build
-          key: swift-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**', 'app/Tests/**') }}
+          key: swift-test-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**', 'app/Tests/**') }}
           restore-keys: |
-            swift-test-${{ runner.os }}-${{ runner.arch }}-
+            swift-test-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Toolchain
         run: |
           sw_vers
@@ -357,9 +357,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: app/.build
-          key: swift-install-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**') }}
+          key: swift-install-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**') }}
           restore-keys: |
-            swift-install-${{ runner.os }}-${{ runner.arch }}-
+            swift-install-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-
       - name: One-command install (brain and StarDive.app, debug build)
         run: scripts/install.sh --debug
       - name: Doctor runs

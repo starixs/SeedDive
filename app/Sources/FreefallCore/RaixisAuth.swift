@@ -5,6 +5,8 @@ import Foundation
 /// accounts and every open-source provider side by side.
 public enum RaixisAccount {
     public static let providerName = "Raixis"
+    public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
+    public static let jevPreference = testGateway ? "raixisTestJevAvailable" : "raixisJevAvailable"
     public static let defaultModel = "doubao-seed-2-2-turbo"
     public static let rechargeURL = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
 
@@ -17,14 +19,16 @@ public enum RaixisAccount {
         public let credits: Int
         public let creditDebt: Int
         public let rechargeURL: URL
+        public let jevAvailable: Bool
 
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
-                    rechargeURL: URL = RaixisAccount.rechargeURL) {
+                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false) {
             self.email = email
             self.displayName = displayName
             self.credits = credits
             self.creditDebt = creditDebt
             self.rechargeURL = rechargeURL
+            self.jevAvailable = jevAvailable
         }
 
         public var label: String {
@@ -59,6 +63,7 @@ public enum RaixisAccount {
             let credits: IntLike?
             let credit_debt: IntLike?
             let recharge_url: String?
+            let jev_available: Bool?
         }
 
         /// Parse JSON printed by `stardive whoami --json` or `stardive login --json`.
@@ -74,7 +79,8 @@ public enum RaixisAccount {
             let credits = raw.credits?.value ?? 0
             let creditDebt = raw.credit_debt?.value ?? 0
             let url = RaixisAccount.validatedRechargeURL(raw.recharge_url)
-            return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url)
+            return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url,
+                           jevAvailable: raw.jev_available == true)
         }
     }
 

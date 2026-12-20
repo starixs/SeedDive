@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import AVFoundation
 import Combine
@@ -511,5 +512,76 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
         guard now - (lastPCM ?? start) >= timeout else { return false }
         warned = true
         return true
+    }
+}
+
+/// Main-queue playback reference for Seed's 24 kHz mono stream. Match the
+/// waveform, never gate the mic on playback time or microphone volume alone.
+struct PlaybackEcho {
+    private let rate = 24_000.0
+    private let history = 12_000 // half a second at 24 kHz
+    private var reference: [Double] = []
+    private var end = 0.0
+
+    mutating func append(_ pcm: Data, at now: Double) {
+        guard pcm.count.isMultiple(of: 2) else { return }
+        if now > end {
+            // Keep short gaps on the playback timeline for delayed taps.
+            let gap = Int((now - end) * rate)
+            if gap >= history { reference.removeAll() }
+            else { reference.append(contentsOf: repeatElement(0, count: gap)) }
+            end = now
+        }
+        // Retire old playback even if the microphone stops delivering.
+        let queued = Int((end - now) * rate)
+        reference.removeFirst(max(0, reference.count - queued - history))
+        reference += samples(pcm)
+        end += Double(pcm.count / 2) / rate
+    }
+
+    private func samples(_ pcm: Data) -> [Double] {
+        pcm.withUnsafeBytes { bytes in
+            stride(from: 0, to: bytes.count, by: 2).map {
+                Double(bytes.loadUnaligned(fromByteOffset: $0, as: Int16.self))
+            }
+        }
+    }
+
+    mutating func subtract(from pcm: Data, capturedAt time: Double) -> Data {
+        guard !reference.isEmpty else { return pcm }
+        // Search only the last half second (output latency, room and tap
+        // buffering). Exclude audio queued for playback after capture.
+        let played = reference.count - Int((end - time) * rate)
+        reference.removeFirst(min(reference.count, max(0, played - history)))
+        let available = min(played, history, reference.count)
+        let n = pcm.count / 2
+        guard pcm.count.isMultiple(of: 2), (480...960).contains(n), available >= n else { return pcm }
+        let mic = samples(pcm)
+        let energy = vDSP.sumOfSquares(mic)
+        guard energy > 0 else { return pcm }
+
+        // Sliding normalized correlation across packet boundaries. Only
+        // subtract a fitted copy when it explains most of the mic energy.
+        var dots = [Double](repeating: 0, count: available - n + 1)
+        vDSP_convD(reference, 1, mic, 1, &dots, 1, vDSP_Length(dots.count), vDSP_Length(n))
+        var power = vDSP.sumOfSquares(reference.prefix(n))
+        var best = energy * 0.8
+        var match: (offset: Int, gain: Double)?
+        for i in dots.indices {
+            if i > 0 {
+                let old = reference[i - 1], new = reference[i + n - 1]
+                power += new * new - old * old
+            }
+            guard power > 0 else { continue }
+            let explained = dots[i] * dots[i] / power
+            if explained > best {
+                best = explained
+                match = (i, dots[i] / power)
+            }
+        }
+        guard let match else { return pcm }
+        return PCMChunker.littleEndian(mic.indices.map {
+            Int16(clamping: Int((mic[$0] - match.gain * reference[match.offset + $0]).rounded()))
+        })
     }
 }

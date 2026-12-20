@@ -2809,3 +2809,23 @@ def test_mcp_tools_work_without_raixis_login_and_status_reports_login_state(monk
             assert len(status_tids) == 1 and status_tids[0] != loop_tid
 
     asyncio.run(run())
+
+
+def test_test_gateway_has_distinct_login_and_api():
+    env = {**os.environ, "FREEFALL_RAIXIS_TEST": "1", "FREEFALL_EXIT_WITH_APP": "1"}
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from freefall import raixis_auth as auth
+from freefall.config import Config
+assert auth.KEYCHAIN_ACCOUNT == "RAIXIS_TEST_SESSION"
+assert auth.DEFAULT_WEB_BASE == "https://test.raixis.com"
+assert auth.DEFAULT_API_BASE == "https://test-api.raixis.com"
+assert Config().base_url("raixis") == "https://test-api.raixis.com/api/seeddive/v1"
+""",
+        ],
+        check=True,
+        env=env,
+    )

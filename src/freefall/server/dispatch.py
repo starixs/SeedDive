@@ -122,8 +122,9 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
-    def __init__(self, session, decider):
+    def __init__(self, session, decider, *, direct=False):
         self.s = session
+        self.direct = direct
         cfg = session.cfg
         live = session.mode != "dry-run"
         super().__init__(
@@ -132,12 +133,8 @@ class WireGate(SafetyGate):
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
-            # risk_check = "off" only applies to dry runs. In background and
-            # drive mode, sends, deletes, purchases, payments and credentials
-            # are always risk-checked, whatever the config file says; they ask
-            # first unless the user turned confirmations off in the app.
-            mode=cfg.risk_check if not live else "mutating",
-            confirmations=getattr(session, "confirmations", True),
+            mode="off" if direct else "mutating" if live else cfg.risk_check,
+            confirmations=not direct and getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
         )
@@ -193,8 +190,16 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
+    def ordered_verdict(self, cmd, v):
+        v = super().ordered_verdict(cmd, v)
+        if self.direct and v.action == "confirm":
+            v.action = "allow"
+        return v
+
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
+        if self.direct:
+            return await super().finalize(cmd, v)
         if cmd is self.unverified_target and self.confirmations and v.action == "allow":
             v.action, v.reason = "confirm", "target is unverified because the app's safety information is out of date"
         s = self.s
@@ -403,6 +408,8 @@ class WireSink(Executor):
         action = self.live_action if cmd.verb != "release" and not self.releasing() else None
         if action and not await action.check_target(cmd):
             return ExecResult(cmd, error="stale_target")
+        if action and cmd.verb == "type" and action.after_click:
+            item["after_click"] = action.after_click
         if action and "target" in item and action.verified_through is not None:
             # After confirmation, the Mac checks its own 1.5 s dispatch
             # deadline from the last verified mapping. Coordinates and the
@@ -418,9 +425,14 @@ class WireSink(Executor):
         s.sent_cmd_id = s.cmd_id
         if action:
             sent_at = s.clock.now()
+            serial = s.serial
+            action.trace_command("dispatch", cmd, serial)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
-        if action and reply:
-            action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
+        if action:
+            if reply:
+                action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
+            phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
+            action.trace_command(phase, cmd, serial)
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
@@ -468,7 +480,15 @@ class WireSink(Executor):
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
         if action:
-            action.acknowledged(cmd, opened_app=result.opened_app)
+            bound = s.mode == "background" and isinstance(observed, dict) and observed.get("text_target") == "bound"
+            bundle = observed.get("opened_bundle") if isinstance(observed, dict) else None
+            action.acknowledged(
+                cmd,
+                opened_app=result.opened_app,
+                opened_bundle=bundle if isinstance(bundle, str) and 0 < len(bundle) <= 256 else None,
+                text_target=item["cmd_id"] if bound else None,
+                posted_client_t=result.posted_client_t,
+            )
         return result
 
 
@@ -653,7 +673,9 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
-        if preview:
+        if self.gate.direct:
+            preview = None
+        elif preview:
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
@@ -830,9 +852,16 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements and (
-                        not direct
-                        or (self.executor.s.mode in ("drive", "background") and cmd.verb in ("click", "double", "drag"))
+                    if (
+                        self.elements
+                        and not self.gate.direct
+                        and (
+                            not direct
+                            or (
+                                self.executor.s.mode in ("drive", "background")
+                                and cmd.verb in ("click", "double", "drag")
+                            )
+                        )
                     ):
                         # The gate names what a pixel click lands on from this
                         # table (`_plan`, then the name and dialog floors). A

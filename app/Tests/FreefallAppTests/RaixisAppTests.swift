@@ -484,3 +484,31 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!cancelled.3)
     #expect(cancelled.0 != 0)
 }
+
+@MainActor
+@Test func raixisJevLoginPreservesRealtimeAndWithholdsVendorKey() {
+    let suite = "com.starixs.StarDive.raixis-jev"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.provider = Doubao.name
+    state.model = Doubao.model
+    state.doubaoLive = true
+    state.seedRealtime = true
+    state.keyIsSaved = { _ in true }
+    state.runRaixisCLI = { args, _, done in
+        let json = args.first == "logout" ? #"{"ok":true,"logged_out":true}"#
+            : #"{"ok":true,"authenticated":true,"jev_available":true}"#
+        done(0, Data(json.utf8), Data(), false)
+        return {}
+    }
+    state.signInRaixis(forJev: true)
+    #expect(state.usesSeedRealtime && state.usesHostedJev)
+    #expect(state.brainEnvironment["FREEFALL_JEV_GATEWAY"] == "raixis")
+    #expect(!state.keyAccountsForBrain.contains(BrainLaunch.jevKey))
+    #expect(state.recipients(includeLive: true).contains("Raixis (Jev)"))
+    #expect(state.recipients(includeLive: true).contains("TypeSafe"))
+    #expect(!state.recipients(includeLive: false).contains("Raixis (Jev)"))
+    state.signOutRaixis()
+    #expect(!state.usesHostedJev)
+    #expect(state.usesSeedRealtime)
+}

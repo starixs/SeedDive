@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
-        if state.usesRaixis {
+        if state.usesRaixis || state.usesHostedJev {
             state.refreshRaixisAccount()
         }
         if !state.onboarded {

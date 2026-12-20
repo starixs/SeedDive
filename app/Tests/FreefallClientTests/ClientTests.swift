@@ -1033,6 +1033,38 @@ import Testing
 
     // MARK: Regression tests for axType duplicate insertion
 
+    @Test func onlyUnavailableTextInputFallsBackToProcessKeys() {
+        for writable in [false, true] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .background, poster: poster)
+            ex.lastPID = 2147483647
+            ex.axTypeSettleTimeout = 0
+            var attempts = 0
+            let field = Executor.AXTextField(readValue: { "" }, isSettable: { _ in writable },
+                                            set: { _, _ in attempts += 1; return true })
+            let out = ex.typeIntoElement("苹果", pid: 2147483647, mapping: nil, focus: { true },
+                                         axInsert: { ex.axType("苹果", field: field, planned: []) },
+                                         clickCenter: { Issue.record("unexpected click"); return Executor.axFocusFailed })
+            if writable {
+                #expect(out.error == "insertion_unverified" && attempts == 1 && poster.log.isEmpty)
+            } else {
+                #expect(out.ok && out.via == "pid-events" && attempts == 0)
+                #expect(poster.log.compactMap { $0.0.text } == ["苹果"])
+                #expect(poster.log.allSatisfy { $0.1 == .process(2147483647) })
+            }
+        }
+    }
+
+    @Test func valueOnlyEditorKeepsTheCaretAndSelectionForKeyFallback() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        var field = Executor.AXTextField(readValue: { "前后" }, isSettable: { $0 == kAXValueAttribute },
+                                         set: { _, _ in Issue.record("unexpected append"); return false })
+        for range in [NSRange(location: 1, length: 0), NSRange(location: 1, length: 1)] {
+            field.readRange = { range }
+            #expect(ex.axType("中", field: field, planned: []) == nil)
+        }
+    }
+
     @Test func axTypeWaitsForAsyncChromiumSelectedTextInsteadOfDuplicating() {
         // Electron/Chromium `contenteditable` starts with `"\n"` and applies
         // `kAXSelectedTextAttribute` asynchronously across renderer IPC.
@@ -1138,15 +1170,15 @@ import Testing
         #expect(secureOut?.observed["value"] == nil)
         #expect(secureSets == 1)
 
-        // Genuine AX no-op still returns nil so pid-events fallback remains available.
+        // A delayed success and an ignored write look identical at the deadline.
         var noopSets = 0
         let noopField = Executor.AXTextField(
             readValue: { "" },
             isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
             set: { _, _ in noopSets += 1; return true }
         )
-        #expect(ex.axType("hello", field: noopField, planned: []) == nil)
-        #expect(noopSets == 2)
+        #expect(ex.axType("hello", field: noopField, planned: [])?.error == "insertion_unverified")
+        #expect(noopSets == 1)
     }
 
     @Test func axTypeRequiresCountIncreaseWhenAppendingDuplicateTextViaAXValue() {
@@ -1161,7 +1193,7 @@ import Testing
             isSettable: { $0 == kAXValueAttribute },
             set: { _, _ in changed = true; return true }
         )
-        #expect(ex.axType("hello", field: field, planned: []) == nil)
+        #expect(ex.axType("hello", field: field, planned: [])?.error == "insertion_unverified")
 
         // When it truly appends a second "hello", accept it.
         var appended = false

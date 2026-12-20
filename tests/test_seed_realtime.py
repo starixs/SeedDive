@@ -96,6 +96,29 @@ def test_handshake_and_stop(peer):
     asyncio.run(run())
 
 
+def test_active_turn_filters_short_noise_but_keeps_the_start_of_speech(peer):
+    async def run():
+        b = backend()
+        b.require_user_turns()
+        peer.push("session.created")
+        await b.connect("", [])
+        b._events({"type": seed._ASR + "completed", "transcript": "打开应用"})
+        b._events({"type": "response.created", "response_id": "one"})
+        quiet = bytes(960)
+        tap = struct.pack("<480h", *([7000, -7000] * 240))
+        voice = [struct.pack("<480h", *([k, -k] * 240)) for k in range(500, 1300, 100)]
+        chunks = [tap, tap, quiet, quiet, quiet, quiet, quiet] + voice + [quiet] * 9
+        for chunk in chunks:
+            await b.send_audio(chunk, 24000)
+        sent = [base64.b64decode(m["audio"]) for m in peer.sent if m["type"] == "input_audio_buffer.append"]
+        assert len(sent) == len(chunks)
+        assert [p for p in sent if any(p)] == [seed.resample_pcm16(p, 24000, 16000) for p in voice]
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
 def test_media_and_pacing(peer, monkeypatch):
     async def run():
         b = backend()

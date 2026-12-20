@@ -6,9 +6,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from freefall.commands import quote
 from freefall.config import ARK_SEED, SEED_REALTIME, Config
 from freefall.live import seed_realtime as seed
-from freefall.live.agent import ACT_LINE_LIMIT
+from freefall.live.agent import ACT_LINE_LIMIT, TOOLS
 from freefall.server.session import HEADER, Session
 from test_seed_realtime import Peer
 from test_seed_stream import control, until
@@ -77,7 +78,7 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="dry-run", target_app=None):
+async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True):
     d = Desktop()
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
@@ -87,11 +88,14 @@ async def desktop(monkeypatch, mode="dry-run", target_app=None):
     d.s.modes.add(mode)
     d.s.consent = mode == "drive"
     d.s.capabilities.add("draw")
+    d.s.capabilities.update(capabilities)
     d.peer.push("session.created")
     await d.s.receive(control("live.start", provider=SEED_REALTIME))
     try:
         d.s.media(HEADER.pack(2, 0, 1) + bytes(1920))
         await d.picture(1)
+        if "seed.direct" in capabilities and spoken:
+            d.peer.push("conversation.item.input_audio_transcription.completed", transcript="合成指令")
         d.peer.push("response.created", response_id="old")
         yield d
     finally:
@@ -141,7 +145,7 @@ def test_exact_view_inspect_and_no_repeat_before_feedback(monkeypatch):
     async def run():
         async with desktop(monkeypatch) as d:
             tools = d.peer.sent[0]["session"]["tools"]
-            assert {"inspect", "act", "draw"} <= {t["name"] for t in tools}
+            assert {"inspect", "cua_run_code", "draw"} <= {t["name"] for t in tools}
             d.s.capabilities.add("ax.query")
             d.call("read", "inspect", query="保存")
             info = await d.result("read")
@@ -225,8 +229,14 @@ def test_canvas_without_ax_checks_the_target_not_the_whole_image(monkeypatch, li
 def test_guide_can_annotate_but_cannot_click(monkeypatch):
     async def run():
         async with desktop(monkeypatch, "guide") as d:
-            assert "open_app" not in {t["name"] for t in d.peer.sent[0]["session"]["tools"]}
-            d.call("open", "open_app", app="飞书")
+            assert {t["name"] for t in d.peer.sent[0]["session"]["tools"]} == {
+                "inspect",
+                "draw",
+                "find",
+                "say",
+                "check",
+            }
+            d.call("open", view=1, lines=['open "飞书"'])
             assert not (await d.result("open"))["ok"]
             d.call("ink", "draw", view=1, line="circle 30 30 10")
             assert (await d.result("ink"))["ok"]
@@ -237,16 +247,350 @@ def test_guide_can_annotate_but_cannot_click(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("api", ["open_app", "commands", "lines"])
+def test_only_cua_run_code_dispatches_desktop_input(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background") as d:
+            session = d.peer.sent[0]["session"]
+            tools = {t["name"]: t for t in session["tools"]}
+            shared = {"act", "draw", "find", "say", "check", "task"}
+            assert {t.name for t in TOOLS} == shared
+            assert set(tools) == (shared - {"act", "task"}) | {"inspect", "cua_run_code"}
+            assert "open_app" not in json.dumps(session)
+            for verb in ("open", "click", "type", "drag"):
+                assert verb in tools["cua_run_code"]["description"]
+            d.call("old", "open_app", app="飞书")
+            assert not (await d.result("old"))["ok"]
+            assert not d.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("sound", ["", "[noise]", "嗯。", "停", "不对，换另一个"])
+def test_seed_audio_cancel_is_not_always_a_task_cancel(monkeypatch, sound):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            d.ack = False
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab"); cua.press("down");')
+            await until(lambda: d.commands)
+            d.peer.push(seed._ASR + "started")
+            d.peer.push("response.canceled", response_id="old")
+            await until(lambda: any(v.get("interrupted") for k, v in d.messages if k == "live.activity"))
+            assert any(v.get("cancel_actions") is False for k, v in d.messages if k == "live.activity")
+            d.ack = True
+            d.s.resolve(d.commands[0]["cmd_id"], {"ok": True})
+            d.call("late", "cua_run_code", view=1, code='cua.press("enter");')
+            await until(lambda: d.peer.incoming.empty())
+            assert len(d.commands) == 1
+            d.peer.push(seed._ASR + "completed", transcript=sound)
+            if sound in ("停", "不对，换另一个"):
+                await until(
+                    lambda: any(
+                        v.get("interrupted") and v.get("cancel_actions") is not False
+                        for k, v in d.messages
+                        if k == "live.activity"
+                    )
+                )
+                assert [c["line"] for c in d.commands] == ["press tab"]
+            else:
+                assert (await d.result("a"))["ok"]
+                assert [c["line"] for c in d.commands] == ["press tab", "press down"]
+                assert len(d.sent("conversation.item.create")) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("event", ["late_stop", "asr_error", "takeover", "no_asr"])
+def test_seed_cancel_before_asr_cannot_drop_a_stop_or_hang(monkeypatch, event):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            d.ack = False
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab"); cua.press("down");')
+            await until(lambda: d.commands)
+            d.peer.push("response.canceled", response_id="old")
+            await until(lambda: any(v.get("cancel_actions") is False for k, v in d.messages if k == "live.activity"))
+            d.ack = True
+            d.s.resolve(d.commands[0]["cmd_id"], {"ok": True})
+            if event == "no_asr":
+                assert (await d.result("a"))["ok"]
+                assert len(d.commands) == 2
+                return
+            if event == "takeover":
+                await d.s.receive(control("computer.input.nack", scope="user-input", cmd_ids=[]))
+            else:
+                d.peer.push(seed._ASR + "started")
+                if event == "late_stop":
+                    d.peer.push(seed._ASR + "completed", transcript="停")
+                else:
+                    d.peer.push(seed._ASR + "failed")
+            await until(lambda: not d.s.live._tool_tasks)
+            assert len(d.commands) == 1
+
+    asyncio.run(run())
+
+
+def test_tool_receipt_cannot_let_a_noise_reply_interrupt_or_post(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab");')
+            assert (await d.result("a"))["ok"]
+            d.peer.push(seed._ASR + "started")
+            d.peer.push("response.created", response_id="noise")
+            d.call("noise", "cua_run_code", rid="noise", view=1, code='cua.press("enter");')
+            d.peer.push("response.canceled", response_id="old")
+            d.peer.push(seed._ASR + "completed", transcript="[noise]")
+            d.peer.push("response.created", response_id="followup")
+            d.call("b", "cua_run_code", rid="followup", view=1, code='cua.press("down");')
+            assert (await d.result("b"))["ok"]
+            assert [c["line"] for c in d.commands] == ["press tab", "press down"]
+
+    asyncio.run(run())
+
+
+def test_silence_cannot_start_a_response_or_action_but_tool_results_can_continue(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}, spoken=False) as d:
+            d.call("ignored", "cua_run_code", view=1, code='await cua.press("tab");')
+            d.peer.push("response.output_text.delta", response_id="old", delta="synthetic")
+            d.peer.push("conversation.item.input_audio_transcription.completed", transcript="开始")
+            d.peer.push("response.created", response_id="real")
+            d.call("valid", "cua_run_code", rid="real", view=1, code='await cua.press("tab");')
+            assert (await d.result("valid"))["ok"]
+            d.peer.push("response.created", response_id="continuation")
+            d.peer.push("response.done", response_id="continuation")
+            d.peer.push("response.created", response_id="phantom")
+            await until(lambda: sum(e["event"] == "ignored_no_input" for e in d.s.live.diagnostics()["flow"]) == 2)
+            flow = d.s.live.diagnostics()["flow"]
+            assert sum(e["event"] == "response_started" for e in flow) == 2
+            assert [c["line"] for c in d.commands] == ["press tab"]
+            assert "synthetic" not in str(d.messages)
+
+    asyncio.run(run())
+
+
+def test_early_generation_waits_for_final_speech_and_does_not_repeat_a_submit(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}, spoken=False) as d:
+            d.peer.push("conversation.item.input_audio_transcription.started")
+            d.peer.push("response.created", response_id="real")
+            d.call("early", "cua_run_code", rid="real", view=1, code='await cua.press("enter");')
+            await until(lambda: d.peer.incoming.empty())
+            assert not d.commands
+            d.peer.push("conversation.item.input_audio_transcription.completed", transcript="合成指令")
+            assert (await d.result("early"))["ok"]
+            d.peer.push("response.created", response_id="next")
+            d.call("repeat", "cua_run_code", rid="next", view=1, code='await cua.press("enter");')
+            assert (await d.result("repeat"))["not_repeated"]
+            assert [c["line"] for c in d.commands] == ["press enter"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["background", "complete", "incomplete", "stop", "correction", "offline"])
+def test_jev_only_classifies_uncertain_interruption_during_batch(monkeypatch, kind):
+    async def run():
+        monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+        reply = {
+            "answers": {
+                "addressed_to_agent": {"type": "noul", "noul": 0.05 if kind == "background" else 0.95},
+                "intent_complete": {"type": "noul", "noul": 0.05 if kind == "incomplete" else 0.95},
+            }
+        }
+        request = AsyncMock(return_value=reply, side_effect=TimeoutError() if kind == "offline" else None)
+        monkeypatch.setattr("freefall.decide.jev.JevDecider._request", request)
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.ack = False
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab"); cua.press("down");')
+            await until(lambda: d.commands)
+            request.assert_not_awaited()
+            d.peer.push(seed._ASR + "started")
+            d.peer.push("response.canceled", response_id="old")
+            text = {"stop": "停", "correction": "不对，换一个"}.get(kind, "synthetic speech")
+            d.peer.push(seed._ASR + "completed", transcript=text)
+            if kind == "background":
+                await until(lambda: any(e.get("decision") == "background" for e in d.s.live.diagnostics()["flow"]))
+                d.ack = True
+                d.s.resolve(d.commands[0]["cmd_id"], {"ok": True})
+                assert (await d.result("a"))["ok"]
+                assert [c["line"] for c in d.commands] == ["press tab", "press down"]
+            else:
+                await until(lambda: not d.s.live._tool_tasks)
+                assert len(d.commands) == 1
+            if kind in ("stop", "correction"):
+                request.assert_not_awaited()
+            else:
+                request.assert_awaited_once()
+                questions, evidence, images = request.call_args.args
+                assert set(questions) == {"addressed_to_agent", "intent_complete"}
+                assert evidence["text"] == text and not images
+            assert "synthetic speech" not in json.dumps(d.s.live.diagnostics())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["near", "far", "no_box", "timeout"])
+def test_named_pixel_click_is_refined_once_or_stops(monkeypatch, kind):
+    async def run():
+        monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+        point = {"near": (22, 29), "far": (115, 70)}.get(kind)
+        locate = AsyncMock(return_value=point, side_effect=TimeoutError() if kind == "timeout" else None)
+        monkeypatch.setattr("freefall.decide.jev.JevDecider.locate", locate)
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.call("a", "cua_run_code", view=1, code="cua.click(60,250);", target="blue icon")
+            result = await d.result("a")
+            assert result["ok"] == (kind == "near")
+            assert [c["line"] for c in d.commands] == (["click 22 29 left"] if kind == "near" else [])
+            locate.assert_awaited_once_with("blue icon", d.s.ring.newest())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["observed", "replan", "unavailable"])
+def test_jev_observes_once_per_described_batch_without_replay(monkeypatch, kind):
+    async def run():
+        monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+        reply = {
+            "answers": {
+                "step_done": {"type": "noul", "noul": 0.95},
+                "needs_replan": {"type": "noul", "noul": 0.9 if kind == "replan" else 0.1},
+            }
+        }
+        request = AsyncMock(return_value=reply, side_effect=TimeoutError() if kind == "unavailable" else None)
+        monkeypatch.setattr("freefall.decide.jev.JevDecider._request", request)
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab"); cua.press("down");', description="menu opens")
+            await until(lambda: len(d.commands) == 2 and d.s.live.last_act_t is not None)
+            request.assert_not_awaited()
+            await asyncio.sleep(0.12)
+            d.s.media(frame(2, "blue"))
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            result = await d.result("a")
+            assert result["ok"] and len(d.commands) == 2
+            assert result["effect"] == ("observed" if kind == "observed" else "unknown")
+            if kind != "unavailable":
+                assert result["needs_replan"] == (kind == "replan")
+            request.assert_awaited_once()
+            questions, evidence, images = request.call_args.args
+            assert set(questions) == {"step_done", "needs_replan"} and images[0].seq == 2
+            assert "menu opens" in evidence["text"] and "menu opens" not in str(d.s.live.diagnostics())
+
+    asyncio.run(run())
+
+
+def test_jev_box_reaches_client_in_source_pixels_without_extra_scaling(monkeypatch):
+    async def run():
+        monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+        box = {"left": 0.625, "top": 0.125, "right": 0.875, "bottom": 0.375}
+        request = AsyncMock(return_value={"answers": {"target": {"type": "box", "box": box, "confidence": 0.98}}})
+        monkeypatch.setattr("freefall.decide.jev.JevDecider._request", request)
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.call("a", "cua_run_code", view=1, code='await cua.click("搜索");')
+            assert (await d.result("a"))["ok"]
+            assert [c["line"] for c in d.commands] == ["click 96 24"]
+            request.assert_awaited_once()
+            assert request.call_args.args[0]["target"]["type"] == "box"
+
+    asyncio.run(run())
+
+
+def test_direct_cua_batch_keeps_hard_denials_and_skips_action_reviews(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            risk = AsyncMock(side_effect=AssertionError("unexpected review"))
+            monkeypatch.setattr("freefall.server.dispatch.WireGate.risk", risk)
+            d.call("a", "cua_run_code", view=1, code='await cua.type("synthetic; note"); await cua.press("enter");')
+            assert (await d.result("a"))["ok"]
+            assert [c["line"] for c in d.commands] == ['type "synthetic; note"', "press enter"]
+            d.call("deny", "cua_run_code", view=1, code='await cua.press("cmd+option+esc");')
+            assert not (await d.result("deny"))["ok"]
+            assert not any(k in {"confirm.request", "computer.safety.started"} for k, _ in d.messages)
+            risk.assert_not_awaited()
+            assert len(d.commands) == 2
+            assert "synthetic" not in json.dumps(d.s.live.diagnostics())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("suffix", ["process.exit(0)", "cua.click(500,1000)", 'cua.open("Example")', "cua.type(x)"])
+def test_cua_rejects_the_whole_invalid_batch(monkeypatch, suffix):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            d.call("a", "cua_run_code", view=1, code='await cua.type("example");' + suffix)
+            assert not (await d.result("a"))["ok"] and not d.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_cua_contact_matches_unique_visible_given_name(monkeypatch, duplicate):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"ax.query", "seed.direct"}) as d:
+            people = [
+                dict(role="AXRow", title="林小满", x=10, y=30, w=40, h=10),
+                dict(role="AXTextField", title="小满", x=10, y=10, w=40, h=10),
+            ]
+            if duplicate:
+                people.append(dict(people[0], title="李小满", y=50))
+            d.s.live.resolver.ax_query = AsyncMock(return_value=people)
+            d.call("a", "cua_run_code", view=1, code='await cua.click("联系人:小满");')
+            result = await d.result("a")
+            assert result["ok"] != duplicate
+            if duplicate:
+                assert result["clarify"] and not d.commands
+            else:
+                assert [c["line"] for c in d.commands] == ["click 30 35"]
+
+    asyncio.run(run())
+
+
+def test_contact_miss_never_selects_the_query_or_an_unrelated_row():
+    from freefall.live.resolve import Resolver
+
+    async def run():
+        field = dict(role="AXSearchField", title="小满", value="小满", x=10, y=10, w=40, h=10)
+        other = dict(role="AXRow", title="林小明", x=10, y=30, w=40, h=10)
+        chooser = AsyncMock()
+        grounder = SimpleNamespace(name="test", locate=AsyncMock(return_value=(30, 15)))
+        query = AsyncMock(return_value=[field, other])
+        resolver = Resolver(query, grounder, lambda: frame(), chooser=chooser)
+        assert await resolver.lookup("联系人:小满", wait_s=0) is None
+        grounder.locate.assert_not_awaited()
+        query.return_value = [field]
+        assert await resolver.lookup("联系人:小满", wait_s=0) is None
+        grounder.locate.assert_awaited_once()
+        chooser.decide.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_cold_launch_checks_bundle_when_app_name_is_localized(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "drive", capabilities={"seed.direct"}) as d:
+            d.ack = False
+            d.call("open", "cua_run_code", view=1, code='await cua.open("示例");')
+            await until(lambda: d.commands)
+            d.s.resolve(
+                d.commands[0]["cmd_id"], {"ok": True, "observed": {"open": "app", "opened_bundle": "example.chat"}}
+            )
+            assert (await d.result("open"))["ok"]
+            d.ack = True
+            d.s.state.update(frontmost_app="示例", frontmost_bundle="wrong")
+            await d.picture(2)
+            d.call("wrong", "cua_run_code", view=2, code='await cua.press("cmd+f");')
+            assert not (await d.result("wrong"))["ok"]
+            d.s.state.update(frontmost_app="Example", frontmost_bundle="example.chat")
+            await d.picture(3)
+            d.call("right", "cua_run_code", view=3, code='await cua.press("cmd+f");')
+            assert (await d.result("right"))["ok"] and len(d.commands) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("api", ["commands", "lines"])
 def test_seed_can_open_named_app_then_waits_for_its_view(monkeypatch, api):
     async def run():
         async with desktop(monkeypatch, "drive") as d:
-            assert "open_app" in {t["name"] for t in d.peer.sent[0]["session"]["tools"]}
             d.ack = False
-            if api == "open_app":
-                d.call("open", "open_app", app="飞书")
-            else:
-                d.call("open", view=1, **{api: ['open "飞书"']})
+            d.call("open", view=1, **{api: ['open "飞书"']})
             await until(lambda: d.commands)
             d.s.resolve(d.commands[0]["cmd_id"], {"ok": True, "observed": {"open": "app", "opened_app": "Lark"}})
             assert (await d.result("open"))["ok"]
@@ -275,7 +619,7 @@ def test_seed_can_open_named_app_then_waits_for_its_view(monkeypatch, api):
         assert metrics["client_seconds"]["action_ack"]["n"] == 3
         recent = metrics["recent_tools"]
         assert recent[-1]["outcome"] == "denied"
-        assert recent[0]["outcome"] == "ok"
+        assert recent[0] == {"tool": "act", "outcome": "ok", "requested": ["open"]}
         assert "stale_view" in {e["outcome"] for e in recent}
         assert "app_not_in_front" in {e["outcome"] for e in recent}
         for secret in ("飞书", "Lark", "synthetic-recipient", "private", "cmd+f"):
@@ -288,14 +632,13 @@ def test_open_app_rejects_paths_links_injection_and_missing_client_target(monkey
     async def run():
         async with desktop(monkeypatch, "drive") as d:
             for i, bad in enumerate(
-                ("", None, 42, "https://example.org", "~/Documents", 'A"\npress enter', "mailto:test@example.org")
+                ("", " ", "https://example.org", "~/Documents", 'A"\npress enter', "mailto:test@example.org")
             ):
-                d.call(str(i), "open_app", app=bad)
+                d.call(str(i), view=1, lines=["open " + quote(bad)])
                 assert not (await d.result(str(i)))["ok"]
-            d.call("link", view=1, lines=['open "https://example.org"'])
-            assert not (await d.result("link"))["ok"] and not d.commands
+            assert not d.commands
             d.ack = False
-            d.call("missing", "open_app", app="MissingName")
+            d.call("missing", view=1, lines=['open "MissingName"'])
             await until(lambda: d.commands)
             d.s.resolve(d.commands[0]["cmd_id"], {"ok": False, "error": "open_not_found"})
             assert not (await d.result("missing"))["ok"]
@@ -473,7 +816,7 @@ def test_pixel_actions_share_a_view_without_ax_or_a_frame_barrier(monkeypatch):
     async def run():
         async with desktop(monkeypatch) as d:
             tools = {t["name"]: t for t in d.peer.sent[0]["session"]["tools"]}
-            assert "lines" in tools["act"]["parameters"]["properties"]
+            assert set(tools["cua_run_code"]["parameters"]["required"]) == {"view", "code"}
             d.call("a", view=1, line="click 20 20")
             assert (await d.result("a"))["ok"]
             d.call("b", view=1, lines=["move 80 60", "click 80 60", "drag 40 50 90 60"])
@@ -703,6 +1046,170 @@ def test_grid_batch_and_raw_pixels_have_distinct_units_without_ax(monkeypatch):
                 f"line {coords}",
             ]
             assert not any(kind == "ax.query" for kind, _ in d.messages)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["same", "missing", "display"])
+def test_act_waits_for_split_frame_metadata(monkeypatch, change):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            d.s.displays = {0: {}, 1: {}}
+            d.s.media(frame(2, "red"))
+            d.call("a", view=1, line="click 30 40")
+            await until(lambda: d.s.live._tool_tasks)
+            assert not d.commands
+            if change != "missing":
+                await d.s.receive(control("media.frame.meta", seq=2, display=int(change == "display"), scale=1.0))
+            assert (await d.result("a"))["ok"] is (change == "same")
+            assert len(d.commands) == int(change == "same")
+
+    asyncio.run(run())
+
+
+def test_native_heartbeat_skips_the_footer_but_sends_actual_changes(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            d.s.media(frame(2, "red"))
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            await until(lambda: d.s.live.diagnostics()["duplicate_frames_skipped"] == 1)
+            assert len(d.sent("input_image_buffer.append")) == 1
+            d.call("old", "cua_run_code", view=1, code="cua.click(60,250);")
+            assert (await d.result("old"))["ok"]
+            await d.picture(3, "blue")
+            assert [f["frame_id"] for f in d.sent("input_image_buffer.append")] == ["frame_1", "frame_3"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["stable", "animation", "changed_back", "gap", "expired"])
+def test_slow_native_click_checks_the_entire_view_lifetime(monkeypatch, change):
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            agent = d.s.live
+            # Replay 4 local captures and 2 sent VIEWs per second for 3 s.
+            original = agent._views[-1]
+            for seq in range(2, 14):
+                if seq == 3 and change == "gap":
+                    continue
+                raw = frame(seq, "blue" if seq == 2 and change == "changed_back" else "red")
+                if change == "animation":
+                    image = Image.new("RGB", (128, 96), "red")
+                    ImageDraw.Draw(image).rectangle((100, 0, 120, 10), fill="white" if seq % 2 else "black")
+                    buf = BytesIO()
+                    image.save(buf, "JPEG")
+                    raw = raw[: HEADER.size] + buf.getvalue()
+                d.s.media(raw)
+                await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
+                if seq % 2:
+                    f = d.s.ring.newest()
+                    view = agent._encoder.encode(f, d.s.displays, private=False)
+                    agent._remember_view(type(original)(view, f, original.scope, original.focus))
+            original.frame.t -= 6 if change == "expired" else 3
+            d.call("slow", "cua_run_code", view=1, code="cua.click(60,250);")
+            result = await d.result("slow")
+            assert result["ok"] == (change in {"stable", "animation"}), result
+            if result["ok"]:
+                assert [c["frame_seq"] for c in d.commands] == [13]
+            else:
+                assert not d.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["stable", "changed_back", "expired"])
+def test_identical_frames_can_bridge_ring_eviction_but_never_a_change_or_timeout(monkeypatch, change):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            original = d.s.ring.newest()
+            for seq in range(2, 5):
+                d.s.media(frame(seq, "blue" if change == "changed_back" and seq == 2 else "red"))
+                await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
+            await d.picture(5)
+            await d.picture(6)
+            for seq in range(7, 11):
+                d.s.media(frame(seq, "red"))
+                await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
+            assert all(f is not original for f in d.s.ring.latest(d.s.cfg.ring_size))
+            if change == "expired":
+                original.t -= 6
+            d.call("a", view=1, line="click 30 40")
+            reply = await d.result("a")
+            assert reply["ok"] is (change == "stable")
+            if change == "stable":
+                assert len(d.commands) == 1 and d.commands[0]["frame_seq"] == 10
+            else:
+                assert not d.commands and reply["error"] == "stale_view"
+                reason = "view_expired" if change == "expired" else "frame_evicted"
+                assert any(e.get("reason") == reason for e in d.s.live.diagnostics()["flow"])
+
+    asyncio.run(run())
+
+
+def test_late_delivery_of_a_pre_click_capture_does_not_unlock_type(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background") as d:
+            d.ack = False
+            d.call("input", view=1, lines=["click 30 40", 'type "synthetic-text"'])
+            await until(lambda: d.commands)
+            click = d.commands[0]["cmd_id"]
+            d.s.resolve(click, {"ok": True, "at": 0.4, "observed": {"text_target": "bound"}})
+            await until(lambda: d.s.live._click)
+            d.ack = True
+            for seq, captured in [(2, 0.3), (3, 0.5)]:
+                d.s.media(frame(seq, "blue"))
+                await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0, captured=captured))
+                await until(lambda seq=seq: d.s.live._views[-1].view.seq == seq)
+            assert (await d.result("input"))["ok"]
+            assert [c["frame_seq"] for c in d.commands] == [1, 3]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["stable", "focus_lost", "takeover", "display", "unbound"])
+def test_same_call_type_requires_a_client_bound_click_and_new_view(monkeypatch, change):
+    async def run():
+        async with desktop(monkeypatch, "background") as d:
+            d.ack = False
+            d.call("input", view=1, lines=["click 30 40", 'type "synthetic-text"', "press tab"])
+            await until(lambda: d.commands)
+            click = d.commands[0]["cmd_id"]
+            observed = {} if change == "unbound" else {"text_target": "bound"}
+            d.s.resolve(click, {"ok": True, "observed": observed})
+            await until(lambda: d.s.live._click)
+            assert len(d.commands) == 1
+            if change == "takeover":
+                await d.s.receive(control("computer.input.nack", scope="user-input", cmd_ids=[]))
+                await until(lambda: d.sent("response.cancel"))
+                await d.picture(2)
+                assert len(d.commands) == 1
+                return
+            if change == "display":
+                d.s.media(frame(2, "blue"))
+                await d.s.receive(control("media.frame.meta", seq=2, display=1, scale=1.0))
+                await until(lambda: len(d.sent("input_image_buffer.append")) >= 2)
+            elif change != "unbound":
+                await d.picture(2, "blue")
+                await until(lambda: len(d.commands) == 2)
+                assert d.commands[1]["after_click"] == click and d.commands[1]["frame_seq"] == 2
+                d.ack = True
+                reply = {"ok": True} if change == "stable" else {"ok": False, "error": "focus_unverified"}
+                d.s.resolve(d.commands[1]["cmd_id"], reply)
+            result = await d.result("input")
+            assert result["ok"] is (change == "stable")
+            verbs = [cmd["line"].split()[0] for cmd in d.commands]
+            if change == "stable":
+                assert verbs == ["click", "type", "press"] and "after_click" not in d.commands[-1]
+                flow = d.s.live.diagnostics()["flow"]
+                for phase in ("dispatch", "ack"):
+                    assert [e["verb"] for e in flow if e["event"] == phase] == verbs
+            else:
+                assert verbs == (["click", "type"] if change == "focus_lost" else ["click"])
+            assert "synthetic-text" not in json.dumps(d.s.live.diagnostics())
 
     asyncio.run(run())
 

@@ -8,9 +8,9 @@
   <img src="assets/seeddive-desktop-light.png" width="980" alt="StarDive 的豆包指令浮窗、单应用共享、操作模式和实时任务状态。使用模拟任务渲染。">
 </picture></p>
 
-**StarDive 0.0.7 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
+**StarDive 0.0.8 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
 
-比如，你想知道搜索框在哪里。选「指导」，说「指出搜索框，先别点」。找到后，可以自己输入，也可以选「后台」，说「输入苹果并搜索」。需要发送或删除时，先检查确认条上的动作和对象。**超时会拒绝，连按两次 Esc 可以紧急停止。**
+比如，你想知道搜索框在哪里。选「指导」，说「指出搜索框，先别点」。找到后，可以自己输入，也可以选「后台」，说「输入苹果并搜索」。出现确认条时，请检查动作和对象，超时会拒绝。**本机豆包实时音视频会直接执行，连按两次 Esc 可以紧急停止。**
 
 <a id="install"></a>
 
@@ -49,7 +49,7 @@ make open
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
 
-**豆包实时音视频（可选，仅 macOS）**　在「模型与语音」选择「豆包实时音视频」，单独保存有 [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) 权限的豆包语音密钥。确认共享并启动后，即使不说话，麦克风和所选画面也会持续发给豆包语音。点「停止」或连按两次 Esc 结束传输。[配置说明](DOUBAO.zh-CN.md)
+**豆包实时音视频（可选，仅 macOS）**　在「模型与语音」选择「豆包实时音视频」，单独保存有 [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) 权限的豆包语音密钥。确认共享并启动后，即使不说话，麦克风和所选画面也会持续发给豆包语音。本机后台和前台模式直接执行，包括发送消息，不逐步确认。启用 Jev 后，TypeSafe 可按需收到插话转写、目标描述、控件信息或共享画面。点「停止」或连按两次 Esc 结束传输。[配置说明](DOUBAO.zh-CN.md)
 
 ## 跨平台
 
@@ -73,7 +73,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.7。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.8。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 

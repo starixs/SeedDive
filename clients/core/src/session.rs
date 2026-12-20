@@ -544,6 +544,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.after_click.is_some() {
+            // This backend cannot prove which AX field received the click.
+            return Err("focus_unverified".into());
+        }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }

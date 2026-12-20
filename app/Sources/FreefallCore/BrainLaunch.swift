@@ -85,11 +85,12 @@ public enum BrainLaunch {
     }
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey] }
+    public static let jevKey = "TYPESAFE_API_KEY"
+    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey] }
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey]
+        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -126,6 +127,7 @@ public enum BrainLaunch {
         return upper.hasSuffix("_API_KEY")
             || keyAccounts.contains(upper)
             || upper == "RAIXIS_ACCESS_TOKEN"
+            || upper == "FREEFALL_RAIXIS_TEST"
             || upper.hasPrefix("STARDIVE_RAIXIS_")
             || upper.hasPrefix("SEEDDIVE_RAIXIS_")
     }
@@ -156,6 +158,7 @@ public enum BrainLaunch {
         }
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
+        if RaixisAccount.testGateway { env["FREEFALL_RAIXIS_TEST"] = "1" }
         env["FREEFALL_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return env

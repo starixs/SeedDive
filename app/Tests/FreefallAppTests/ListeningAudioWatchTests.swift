@@ -992,7 +992,7 @@ func seedRealtimeNameInPlannerFieldExplainsTheMismatchBeforeRecording() {
     state.applyBrainSettings = { [weak state] in configured = state?.keyAccountsForBrain ?? [] }
     state.restoreSeedPlannerForLive()
     #expect(state.providerSpec == LiveProviders.doubao && state.selectedLiveProvider == LiveProviders.seedRealtime)
-    #expect(configured == [Doubao.key, Doubao.realtimeKey])
+    #expect(configured == [Doubao.key, Doubao.realtimeKey, BrainLaunch.jevKey])
     #expect(state.consent == consent && !state.live && mic.starts == 0)
     state.session?.events.connected(SessionCreated(session: "restored", provider: LiveProviders.doubao,
                                                    decider: "local", stt: LiveProviders.doubao, voice_local: false))
@@ -1017,10 +1017,21 @@ func seedRealtimeChecksItsOwnKeyBeforeOpeningTheMic() throws {
     #expect(!state.live && mic.starts == 0)
     #expect(state.answerIsProblem && state.answer?.contains("Seed-Realtime") == true)
     #expect(state.missingSeedVoiceKey && state.seedPlannerIssue == nil)
-    state.keyIsSaved = { _ in true }
+    state.keyIsSaved = { $0 == Doubao.key || $0 == Doubao.realtimeKey }
     #expect(!state.missingSeedVoiceKey)
     island.send(.invoke)
     #expect(state.live && !state.listening && mic.starts == 1)
+}
+
+@MainActor @Test func jevGroundingIsDisclosedOnlyWithItsSavedKeyAndSeed() {
+    let state = doubaoIsland(FakeMic()).state
+    state.keyIsSaved = { _ in true }
+    #expect(!state.keyAccountsForBrain.contains(BrainLaunch.jevKey))
+    state.seedRealtime = true
+    #expect(state.keyAccountsForBrain.contains(BrainLaunch.jevKey))
+    #expect(state.recipients(includeLive: true).contains("TypeSafe"))
+    #expect(!state.recipients(includeLive: false).contains("TypeSafe"))
+    #expect(state.seedRealtimeNote.contains("TypeSafe"))
 }
 
 @MainActor @Test
@@ -1031,6 +1042,7 @@ func seedRealtimeNeedsSeparateConsentAndMatchingState() async throws {
     let client = try #require(state.session)
     state.seedRealtime = true
     state.showDisclosure = {}
+    state.keyIsSaved = { $0 != BrainLaunch.jevKey }
     #expect(state.keyAccountsForBrain == ["ARK_API_KEY", "SEED_REALTIME_API_KEY"])
     #expect(state.doubaoLiveRefusal != nil) // unknown planner
     client.events.connected(SessionCreated(session: "seed", provider: LiveProviders.doubao,

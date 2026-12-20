@@ -114,6 +114,9 @@ make_app() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
   cp "$plist" "$app/Contents/Info.plist"
+  if [ "$name" = StarDive ] && [ "${STARDIVE_TEST_GATEWAY:-0}" = 1 ]; then
+    plutil -insert StarDiveTestGateway -bool true "$app/Contents/Info.plist"
+  fi
   if [ -n "$icon" ]; then
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
