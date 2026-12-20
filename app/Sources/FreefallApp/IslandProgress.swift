@@ -11,7 +11,7 @@ enum TurnProgress: Equatable {
 extension AppState {
     var automaticIslandVoice: Bool {
         guard !voiceKeptLocal, !voiceStaysLocal, provider != "Demo" else { return false }
-        return usesArk ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
+        return usesSeedModel ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
     }
 
     func progress(_ next: TurnProgress) {

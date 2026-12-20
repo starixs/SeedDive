@@ -63,8 +63,11 @@ extension SettingsView {
                       "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")
         }
         if state.usesDoubaoLive {
-            return tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
-                      "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
+            return state.usesRaixis
+                ? tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
+                : tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
         }
         return tr("共享时，当前显示器上所有可见窗口和前台应用文字都可能发给模型。语音按当前转写设置处理。",
                   "Screen sharing streams the visible windows and current app text to the model. Audio follows your speech settings.")

@@ -25,6 +25,7 @@ VENDORS: dict[str, str] = {
     "gemini-computer-use": "gemini_computer_use",
     "openrouter": "openrouter",
     "ark": "ark",
+    "raixis": "raixis",
     "bailian": "bailian",
     "deepseek": "deepseek",
     "vercel": "vercel",

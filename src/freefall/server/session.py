@@ -36,7 +36,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.ark import ArkConversation
-from ..providers import get_provider
+from ..providers import ProviderError, get_provider
 from ..providers.openrouter import OpenRouterProvider, ReasoningHint
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -826,16 +826,24 @@ class Session:
             if not self.guard_tripped():
                 await self.start(text, user=True, **({"selection": selection} if selection else {}))
         except MissingSTTKey as exc:
-            await self.audio_error(
-                _fit(
-                    f"No key for {exc.vendor_label} speech. See Settings.",
-                    f"No {exc.vendor_label} speech key. See Settings.",
-                    "No speech key. See Settings.",
-                ),
-                f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
-                "a speech model on this Mac in Settings > Voice. You can still type.",
-                fallback=True,
-            )
+            if exc.vendor_label == "Raixis":
+                await self.audio_error(
+                    _fit("Not signed in to Raixis. See Settings.", "Sign in to Raixis. See Settings."),
+                    "Not signed in to Raixis for speech to text. Sign in in Settings > Models or run `stardive login`, "
+                    "or pick a speech model on this Mac in Settings > Voice. You can still type.",
+                    fallback=True,
+                )
+            else:
+                await self.audio_error(
+                    _fit(
+                        f"No key for {exc.vendor_label} speech. See Settings.",
+                        f"No {exc.vendor_label} speech key. See Settings.",
+                        "No speech key. See Settings.",
+                    ),
+                    f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+                    "a speech model on this Mac in Settings > Voice. You can still type.",
+                    fallback=True,
+                )
         except SpeechOff:
             # public #1220: a local planner sends no voice to a hosted service.
             await self.audio_error(
@@ -1335,13 +1343,26 @@ class Session:
             CONTROL_CALLER.reset(token)
 
     def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
-        from ..cli import _key_vendor
+        """Raise MissingKey when `spec` needs an API key or Raixis sign-in that is not available."""
+        from .. import raixis_auth
+        from ..cli import _is_raixis_spec, _key_vendor
 
+        if _is_raixis_spec(spec):
+            if not raixis_auth.is_logged_in():
+                raise MissingKey("raixis", "", self.platform)
+            return
         vendor = _key_vendor(spec)
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
+
+    async def _require_key_async(self, spec):
+        from ..cli import _is_raixis_spec
+
+        if _is_raixis_spec(spec):
+            await asyncio.to_thread(self.require_key, spec)
+        else:
+            self.require_key(spec)
 
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None):
         """user=True only for tasks the user started in the app (typed, spoken,
@@ -1381,7 +1402,7 @@ class Session:
                 and resolve_platform(self.platform) == "linux"
             ):
                 return self.start_instant(text, intent, mode, decider, user=user)
-        self.require_key(provider or self.cfg.provider)
+        await self._require_key_async(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -1837,7 +1858,8 @@ class Session:
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
             if is_ark_live_spec(spec):
                 why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else '"Voice stays on this Mac" is on'
-                error = f"{why}. Doubao Live would send a voice clip to Volcengine Ark after you pause."
+                target = "Raixis" if split_spec(spec)[0] == "raixis" else "Volcengine Ark"
+                error = f"{why}. Doubao Live would send a voice clip to {target} after you pause."
                 await self.emit("live.state", on=False, provider=spec, error=error)
                 raise LiveStartError("Doubao Live is off while voice stays on this Mac")
             # Live streams the microphone to its model; "voice stays on this
@@ -1867,8 +1889,20 @@ class Session:
         for n, candidate in enumerate(candidates):
             backend = None
             try:
-                if split_spec(candidate)[0] == "ark":
-                    agent = ArkConversation(self, candidate, speak=speak)
+                cand_vendor = split_spec(candidate)[0]
+                if cand_vendor in ("ark", "raixis"):
+                    verified = False
+                    if cand_vendor == "raixis" and is_ark_live_spec(candidate) and candidate == self.cfg.provider:
+                        from .. import raixis_auth
+
+                        if not await asyncio.to_thread(raixis_auth.is_logged_in):
+                            raise ProviderError(
+                                "尚未登录锐识账号，请先执行 stardive login 登录后再使用连续语音。",
+                                status=401,
+                                vendor="raixis",
+                            )
+                        verified = True
+                    agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
                     break
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
                 grounder = None

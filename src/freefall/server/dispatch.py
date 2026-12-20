@@ -223,6 +223,8 @@ VENDOR_NAMES = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "gemini": "Gemini",
+    "ark": "Doubao",
+    "raixis": "Raixis",
     "deepseek": "DeepSeek",
     "vercel": "Vercel AI Gateway",
     "typesafe": "Typesafe",
@@ -230,7 +232,7 @@ VENDOR_NAMES = {
 
 
 class MissingKey(ValueError):
-    """The chosen model needs an API key that is not set (code `missing_key`).
+    """The chosen model needs an API key (or Raixis sign-in) that is not set (code `missing_key`).
 
     The message leads with "No key for <provider>." so it survives the Mac
     overlay's 40 characters."""
@@ -238,6 +240,12 @@ class MissingKey(ValueError):
     def __init__(self, vendor: str, env: str, platform: str | None = None):
         """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
+        if vendor == "raixis":
+            if os.environ.get("FREEFALL_APP_KEYS") is not None:
+                super().__init__("Not signed in to Raixis. Sign in in Settings > Models or run `stardive login`.")
+            else:
+                super().__init__("Not signed in to Raixis. Run `stardive login` to sign in.")
+            return
         name = VENDOR_NAMES.get(vendor, vendor)
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
             # StarDive.app started this brain (cli.APP_KEYS_ENV) and strips

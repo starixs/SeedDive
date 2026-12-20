@@ -20,7 +20,10 @@ extension OnboardingView {
     }
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider, edition: state.edition) }
-    var hasKey: Bool { chosen.keyAccount.map { state.keyIsSaved($0) } ?? true }
+    var hasKey: Bool {
+        if state.usesRaixis { return state.raixisStatus.isSignedIn }
+        return chosen.keyAccount.map { state.keyIsSaved($0) } ?? true
+    }
 
     var checkingAccounts: Bool { state.agentAccounts.isEmpty || state.agentAccounts.values.contains(.checking) }
     var signedInCLIs: [AgentCLI] { AgentAccounts.signedIn(state.agentAccounts) }
@@ -28,7 +31,7 @@ extension OnboardingView {
     /// A selected provider must always expose its missing credential.
     var showManual: Bool {
         let manual = availableManualProviders.contains { $0.value == state.provider }
-        return manualOpen ?? (manual && !state.usesArk)
+        return manualOpen ?? (manual && !state.usesSeedModel)
     }
 
     /// Who receives data with this provider, from the same rule as the
@@ -36,7 +39,7 @@ extension OnboardingView {
     func dataLine(_ provider: String) -> String {
         let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider, edition: state.edition)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
-                                      openAIKey: state.edition.supportsOpenAI && ![Doubao.name, Bailian.name].contains(provider) && state.keyIsSaved("OPENAI_API_KEY"),
+                                      openAIKey: state.edition.supportsOpenAI && ![Doubao.name, Bailian.name, RaixisAccount.providerName].contains(provider) && state.keyIsSaved("OPENAI_API_KEY"),
                                       localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
         return r.isEmpty ? tr("仅在本机处理","Data stays on this Mac") : tr("接收方为\(r.map(AppState.recipientLabel).joined(separator: "、"))","Data goes to \(Disclosure.list(r))")
     }
@@ -57,56 +60,59 @@ extension OnboardingView {
 
     @ViewBuilder var agentStep: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 12) {
-                SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
-                            line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
-                            selected: state.usesArk) { pick(Doubao.name) }
-                    .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
-                               hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
-                if state.usesArk {
-                    VStack(alignment: .leading, spacing: 8) {
-                        keyRow
-                        Button {
-                            showArkModel.toggle()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
-                                Text(tr("模型选项", "Model options"))
-                                if state.model != Doubao.model {
-                                    Text(state.model).lineLimit(1).truncationMode(.middle)
-                                }
-                            }.font(T.callout)
+            RaixisSignInCard(state: state)
+            if !RaixisAccount.officialRaixisOnly {
+                VStack(alignment: .leading, spacing: 12) {
+                    SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
+                                line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
+                                selected: state.usesArk) { pick(Doubao.name) }
+                        .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
+                                   hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
+                    if state.usesArk {
+                        VStack(alignment: .leading, spacing: 8) {
+                            keyRow
+                            Button {
+                                showArkModel.toggle()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
+                                    Text(tr("模型选项", "Model options"))
+                                    if state.model != Doubao.model {
+                                        Text(state.model).lineLimit(1).truncationMode(.middle)
+                                    }
+                                }.font(T.callout)
+                            }
+                            .buttonStyle(.plain).foregroundStyle(P.ink2)
+                            .obControl(tr("模型选项", "Model options"),
+                                       hint: tr("查看或更改模型 ID", "Show or change the model ID"))
+                            if showArkModel { modelRow }
                         }
-                        .buttonStyle(.plain).foregroundStyle(P.ink2)
-                        .obControl(tr("模型选项", "Model options"),
-                                   hint: tr("查看或更改模型 ID", "Show or change the model ID"))
-                        if showArkModel { modelRow }
                     }
                 }
-            }
-            Divider()
-            if state.edition.supportsLocalAgentAccounts,
-               !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
-                if state.usesArk && state.chatgptSigningIn == .idle {
-                    DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
-                        signedInSection.padding(.top, 8)
-                    }.font(T.headline)
-                } else {
-                    signedInSection
+                Divider()
+                if state.edition.supportsLocalAgentAccounts,
+                   !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+                    if state.usesSeedModel && state.chatgptSigningIn == .idle {
+                        DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
+                            signedInSection.padding(.top, 8)
+                        }.font(T.headline)
+                    } else {
+                        signedInSection
+                    }
                 }
-            }
-            manualSection
-            if state.provider == "Demo" {
-                SetupStatus(on: true, onText: tr("已选择离线演示模型", "Offline demo selected"))
-            } else {
-                Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
-                    .buttonStyle(SetupTextButton(accent: true))
-                    .obControl(tr("使用离线演示模型", "Use offline demo model"),
-                               hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                manualSection
+                if state.provider == "Demo" {
+                    SetupStatus(on: true, onText: tr("已选择离线演示模型", "Offline demo selected"))
+                } else {
+                    Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
+                        .buttonStyle(SetupTextButton(accent: true))
+                        .obControl(tr("使用离线演示模型", "Use offline demo model"),
+                                   hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                }
             }
         }
         .onAppear {
-            if state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
+            if !RaixisAccount.officialRaixisOnly && state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
                 state.checkAgentAccounts()
             }
         }

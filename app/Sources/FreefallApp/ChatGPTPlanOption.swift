@@ -37,8 +37,9 @@ extension AppState {
     /// (the Demo model, or a provider with no key): the ChatGPT plan when the
     /// Codex CLI is signed in, else a provider whose key is saved, else Settings.
     var modelOffer: ModelChoice.Offer? {
-        ModelChoice.offer(provider: provider, chatgpt: edition.supportsChatGPTPlan ? chatgptSignIn : .missing,
-                          keySaved: keyIsSaved, edition: edition)
+        if RaixisAccount.officialRaixisOnly { return nil }
+        return ModelChoice.offer(provider: provider, chatgpt: edition.supportsChatGPTPlan ? chatgptSignIn : .missing,
+                                 keySaved: keyIsSaved, edition: edition)
     }
 
     /// The offer's button. Returns false when there is nothing to switch to
@@ -73,7 +74,7 @@ extension AppState {
     /// `codex login status`; its output becomes a category and is dropped.
     /// Codex's own credential files are never opened.
     func checkChatGPTPlan(then done: (() -> Void)? = nil) {
-        guard edition.supportsChatGPTPlan else {
+        guard edition.supportsChatGPTPlan && !RaixisAccount.officialRaixisOnly else {
             chatgptSignIn = .missing
             done?()
             return
@@ -249,7 +250,7 @@ extension AppState {
     /// each with its own deadline. Only categories are kept; no credential
     /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
     func checkAgentAccounts() {
-        guard edition.supportsLocalAgentAccounts else {
+        guard edition.supportsLocalAgentAccounts && !RaixisAccount.officialRaixisOnly else {
             agentAccounts = [:]
             return
         }
