@@ -172,6 +172,7 @@ public final class ClientSession {
     }
     var capturer: ScreenCapturer?
     var linkedCapture: LinkedDisplayCapture?
+    private var waitingForDisplay: UUID?
     var inventory: () -> DisplayTopology? = Displays.inventory
     var beginLinkedCapture: (LinkedDisplayCapture) -> Void = { $0.start() }
     var linkedSelection: LinkedDisplays? {
@@ -533,7 +534,13 @@ public final class ClientSession {
             }
             self.heldFrames(why, since: since)
         }
-        group.onMatches = { [weak self] ids in self?.events.displayMatches(ids) }
+        group.onMatches = { [weak self, weak group] ids in
+            if group?.needsScreenChoice == true { self?.events.displayMatches(ids) }
+        }
+        group.onTargetReady = { [weak self, weak group] in
+            guard let self, let group, self.linkedCapture === group, self.waitingForDisplay != nil else { return }
+            self.pump()
+        }
         group.onFailure = { [weak self] code in self?.endDisplaySharing(code) }
         capturing = true
         beginLinkedCapture(group)
@@ -798,7 +805,6 @@ public final class ClientSession {
         var request = InputTextAppend(text: text, replay: replay ? true : nil)
         request.guide_points = references
         resumeManualInput()
-        if !replay { linkedCapture?.prioritize(text) }
         send(EventType.inputTextAppend, request)
         return true
     }
@@ -1348,6 +1354,7 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
+                    if t.startedByUser, t.task_id != activeTaskID { linkedCapture?.prioritize(t.title) }
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
                     activeTaskID = nil
@@ -1747,10 +1754,33 @@ public final class ClientSession {
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
+        // Let speech and read-only answers flow. A fast planner's first
+        // desktop input must not beat an outstanding screen disambiguation.
+        var refuseTarget = false
+        if let group = linkedCapture, let next = queue.first,
+           let action = CommandParser.parse(next.line)?.command,
+           action.isMutating || action.point != nil || action.isShow {
+            if let waitingForDisplay, waitingForDisplay != group.requestID {
+                refuseTarget = true
+            } else if group.awaitingTarget {
+                waitingForDisplay = group.requestID
+                busy = true
+                return
+            } else {
+                refuseTarget = group.needsScreenChoice
+            }
+        }
+        waitingForDisplay = nil
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
         events.commandBegan(cmd)
+        if refuseTarget {
+            var out = ExecOutcome(ok: false, error: "read_only_display", via: "none")
+            out.localNote = tr("请指定操作屏。参考屏只能读取。", "Choose the input display. Reference screens are read-only.")
+            finish(cmd, out)
+            return
+        }
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
@@ -1957,6 +1987,7 @@ public final class ClientSession {
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
+        waitingForDisplay = nil
         insertPending = false
         if scope == .escape {
             if let group = linkedCapture {

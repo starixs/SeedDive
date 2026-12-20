@@ -337,7 +337,7 @@ class WireSink(Executor):
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
         if self.display_read_only and cmd.verb in MUTATING | COORD_VERBS | draw.ALL_DRAW_VERBS:
-            return ExecResult(cmd, error="read_only_display: ask the user to select the input screen")
+            return ExecResult(cmd, error="read_only_display")
         if cmd.verb in MUTATING and cmd.verb != "scroll":
             # "again" repeats a scroll only while nothing else has gone out
             # since: after a click, key or typed text (even one that failed)
@@ -686,6 +686,14 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if error == "read_only_display" and getattr(s, "display_inbox", None):
+            # No input went out. Do not let the model retry a different
+            # coordinate on the wrong screen or finish this as a success.
+            self._done_summary = None
+            self._refused_turn = True
+            self.interrupt("display choice required")
+            self.killswitch.trigger("read_only_display")
+            return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:

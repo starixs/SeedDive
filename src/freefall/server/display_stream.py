@@ -11,7 +11,7 @@ import struct
 from dataclasses import dataclass, field
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from ..types import Frame
 
@@ -320,3 +320,32 @@ class DisplayInbox:
             source in self.references and self.references[source].meta["revision"] == revision
             for source, revision in versions.items()
         )
+
+
+def overview(frames: list[Frame]) -> Frame:
+    """A bounded read-only index for finding a target on a large desktop.
+    No command sequence, click geometry or OCR text is attached to this image.
+    """
+    if not 1 <= len(frames) < 64:
+        raise ValueError("invalid overview size")
+    columns = math.ceil(math.sqrt(len(frames)))
+    rows = math.ceil(len(frames) / columns)
+    w, h = min(480, 1600 // columns), min(330, 1280 // rows)
+    canvas = Image.new("RGB", (w * columns, h * rows), "#121c28")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=14)
+    for i, frame in enumerate(frames):
+        x, y = (i % columns) * w, (i // columns) * h
+        with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as image:
+            image.thumbnail((w - 6, h - 28), Image.Resampling.BILINEAR)
+            canvas.paste(image, (x + (w - image.width) // 2, y + (h - 24 - image.height) // 2))
+        draw.text((x + 6, y + h - 21), f"SCREEN {frame.meta['ordinal']}  READ ONLY", fill="white", font=font)
+    out = BytesIO()
+    canvas.save(out, "JPEG", quality=76)
+    return Frame(
+        out.getvalue(),
+        canvas.width,
+        canvas.height,
+        min(f.t for f in frames),
+        meta={"overview": [f.meta["ordinal"] for f in frames]},
+    )

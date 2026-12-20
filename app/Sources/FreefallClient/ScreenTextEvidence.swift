@@ -13,6 +13,7 @@ public struct ScreenTextEvidence: Codable, Sendable {
     public let confidence: Float
     /// Normalized top-left x, y, width and height in this exact source crop.
     public let box: [Double]
+    var repeatedInCrop: Bool? = nil
   }
   public let source: UInt32
   public let epoch: UInt64
@@ -58,23 +59,45 @@ public struct ScreenTextEvidence: Codable, Sendable {
       try VNImageRequestHandler(cgImage: image, orientation: .up).perform([read])
       return (read.results ?? []).prefix(256).compactMap { o -> Span? in
         guard let candidate = o.topCandidates(1).first else { return nil }
-        let b = o.boundingBox
         return Span(
           text: candidate.string, confidence: candidate.confidence,
-          box: [b.minX, 1 - b.maxY, b.width, b.height])
+          box: normalizedBox(o.boundingBox, in: region))
       }
     }
     var spans = try lines(in: CGRect(x: 0, y: 0, width: 1, height: 1))
     // Repeated decoration can make Vision interpret an entire desktop
-    // upside down. Retry one isolated line on the same masked pixels. Keep
-    // the normal confidence threshold, even for a unique-looking match.
+    // upside down. Retry one isolated line on the same masked pixels.
+    // A medium-confidence label needs agreement from both reads.
     if let region = retryRegion(spans), let retry = try? lines(in: region) {
-      spans += retry.filter { $0.confidence >= 0.65 }
+      spans += confirmed(retry, against: spans)
     }
     return ScreenTextEvidence(
       source: display, epoch: lease.epoch, issuance: lease.issuance, sequence: sequence,
       digest: hash(bytes), spans: spans,
       revision: VNRecognizeTextRequest.defaultRevision)
+  }
+
+  /// Vision returns a bottom-left box relative to the recognition region.
+  /// Keep all reported spans in the same top-left, full-image space.
+  static func normalizedBox(_ box: CGRect, in region: CGRect) -> [Double] {
+    [region.minX + region.width * box.minX, 1 - (region.minY + region.height * box.maxY),
+     box.width * region.width, box.height * region.height]
+  }
+
+  static func confirmed(_ retry: [Span], against first: [Span]) -> [Span] {
+    retry.compactMap { line in
+      if line.confidence >= 0.65 { return line }
+      guard line.confidence >= 0.5, line.text.count >= 3, line.box.count == 4,
+        first.contains(where: { original in
+          guard original.text == line.text, original.confidence >= 0.5, original.box.count == 4 else { return false }
+          let r = original.box
+          return CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).contains(
+            CGPoint(x: line.box[0] + line.box[2] / 2, y: line.box[1] + line.box[3] / 2))
+      }) else { return nil }
+      var checked = line
+      checked.repeatedInCrop = true
+      return checked
+    }
   }
 
   static func retryRegion(_ spans: [Span]) -> CGRect? {
@@ -84,11 +107,18 @@ public struct ScreenTextEvidence: Codable, Sendable {
       guard b.count == 4, b.allSatisfy(\.isFinite), b[2] >= 0.04, b[3] >= 0.012 else { return nil }
       return CGRect(x: b[0], y: 1 - b[1] - b[3], width: b[2], height: b[3])
     }
-    func score(_ r: CGRect) -> Double {
-      let neighbors = rows.filter { abs($0.midY - r.midY) < max(0.06, r.height * 1.5) }.count
-      return r.height / Double(max(1, neighbors))
+    func score(_ index: Int) -> Double {
+      let r = rows[index]
+      var gap = min(0.2, r.minY, 1 - r.maxY)
+      for j in rows.indices where j != index {
+        let other = rows[j]
+        let separation = max(r.minY - other.maxY, other.minY - r.maxY)
+        gap = min(gap, max(0, separation))
+      }
+      return r.height * (0.02 + gap)
     }
-    guard let best = rows.max(by: { score($0) < score($1) }) else { return nil }
+    guard let index = rows.indices.max(by: { score($0) < score($1) }) else { return nil }
+    let best = rows[index]
     let region = best.insetBy(dx: -0.12, dy: -max(0.06, best.height))
       .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     return region.isEmpty ? nil : region

@@ -6,6 +6,7 @@ import hashlib
 import json
 import struct
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -295,10 +296,10 @@ def test_live_fairness_no_reference_control_and_freshness(monkeypatch):
             d.call("good", view=6, line="move 10 20")
             assert (await d.result("good"))["ok"] and d.commands[-1]["target"]["display"] == 7
             d.s.note_frames_held("cannot verify password fields")
-            assert not d.s.display_inbox.references and d.s.display_context() == []
+            assert not d.s.display_inbox.references and await d.s.display_context() == []
             d.s.media(segments(7, 3)[0])
             d.s.note_frames_held(None)
-            assert not d.s.display_context()
+            assert not await d.s.display_context()
         finally:
             d.peer.push("session.closed")
             await d.s.live_stop()
@@ -365,7 +366,7 @@ def test_request_for_reference_only_cannot_become_a_foreground_click(monkeypatch
 
             cmd = parse_line("click 10 20", width=128, height=96)
             res = await b.executor.execute(cmd, s.ring.newest())
-            captured.append((res.error, b.display_context()[0].meta["display"]))
+            captured.append((res.error, (await b.display_context())[0].meta["display"]))
 
         monkeypatch.setattr(s, "plan", plan)
         await s.start("点一下第三屏里的图标", user=True)
@@ -415,7 +416,7 @@ def test_change_at_last_dispatch_await_cancels_a_write(monkeypatch):
         target = s.ring.newest()
         sink = WireSink(s)
         request = s.display_inbox.route("Compare screen 1 with screen 2")
-        assert len(s.display_context(request, sink=sink)) == 1
+        assert len(await s.display_context(request, sink=sink)) == 1
         assert sink.display_versions == {3: 2}
 
         async def change(_):
@@ -480,3 +481,96 @@ def test_full_selection_rotates_while_only_primary_can_be_a_command_frame():
     assert inbox.route("屏幕21").sources == {21}
     assert inbox.route("第一屏到第六十屏").sources == {1, 60}
     assert inbox.route("第九十九屏").unresolved
+
+
+@pytest.mark.parametrize("count", [5, 8, 64])
+def test_a_one_turn_request_includes_every_shared_display_but_only_individuals_can_back_a_write(count):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "a" * 64
+        config = create()
+        config["displays"] = [dict(displays()[0], id=i, origin=[(i - 1) * 1280, 0]) for i in range(1, count + 1)]
+        await s.create(config)
+        for i in range(1, count + 1):
+            s.media(segments(i, i, priority=2 if i == 1 else 4)[0])
+        inbox = s.display_inbox
+        request = inbox.route(f"compare screen 1 with screen {count}")
+        sink = SimpleNamespace()
+        refs = await s.display_context(request, sink=sink)
+        assert len(refs) == 3 and refs[0].meta["display"] == count
+        supplement = refs[-1]
+        assert supplement.seq == 0 and set(supplement.meta) == {"overview"}
+        assert sorted([f.meta["ordinal"] for f in refs[:-1]] + supplement.meta["overview"]) == list(range(2, count + 1))
+        assert list(sink.display_versions) == [count]
+        with Image.open(BytesIO(supplement.jpeg)) as picture:
+            picture.load()
+            assert picture.size == (supplement.width, supplement.height)
+            assert picture.width <= 1600 and picture.height <= 1280
+        assert s.ring.seq == 1 and len(s.ring.latest(64)) == 1
+        request = inbox.route("read screen 2 screen 3 screen 4 screen 5 and enter on screen 1")
+        refs = await s.display_context(request, sink=sink)
+        assert refs[-1].meta.get("overview") and not inbox.still_current(sink.display_versions, s.clock.now())
+        await s.close()
+
+    asyncio.run(run())
+
+
+def test_an_overview_cannot_escape_a_hold_during_encoding(monkeypatch):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "e" * 64
+        config = create()
+        config["displays"] = [dict(displays()[0], id=i, origin=[(i - 1) * 1280, 0]) for i in range(1, 7)]
+        await s.create(config)
+        for i in range(1, 7):
+            s.media(segments(i, i, priority=2 if i == 1 else 4)[0])
+        real = asyncio.to_thread
+
+        async def reading(fn, *args, **kwargs):
+            result = await real(fn, *args, **kwargs)
+            s.note_frames_held("privacy")
+            s.note_frames_held(None)
+            return result
+
+        monkeypatch.setattr(asyncio, "to_thread", reading)
+        assert not await s.display_context()
+        assert not s.display_inbox.references
+        await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["client", "brain"])
+def test_refused_display_is_a_question_and_cannot_report_success(monkeypatch, source):
+    class Planner(FakeProvider):
+        async def stream(self, messages, *, images=(), **kwargs):
+            yield 'click 40 48\nclick 60 70\ndone "should never succeed"'
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", stt_language="zh"), owner_token=APP_OWNER_TOKEN)
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
+                await send(ws, "session.create", **create(), **owner_fields())
+                await event(ws, "session.created", display_segments=True)
+                await event(ws, "computer.label.updated", label="Listening")
+                s = next(iter(hub.sessions))
+                for seq, display in enumerate([3, 12, 7], 1):
+                    await ws.send(segments(seq, display)[0])
+                await send(ws, "input.text.append", text="打开报价单" if source == "client" else "点第二屏的报价单")
+                if source == "client":
+                    c = (await event(ws, "computer.commands"))["cmds"][0]
+                    await send(
+                        ws,
+                        "computer.command.results",
+                        results=[dict(cmd_id=c["cmd_id"], ok=False, error="read_only_display")],
+                    )
+                response = await event(ws, "say")
+                assert "操作屏" in response["text"]
+                updated = await event(ws, "task.updated", state="done", needs_input=True)
+                assert "should never succeed" not in str(updated)
+                assert s.describe_mcp(s.tasks.get(updated["task_id"]))["outcome"] == "needs_input"
+                assert not s.acted
+
+    asyncio.run(run())

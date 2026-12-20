@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Awaitable, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -481,7 +481,7 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
-        self.display_context: Callable[[], list[Frame]] | None = None
+        self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -1796,7 +1796,9 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
-        references = self.display_context() if self.display_context else []
+        references = await self.display_context() if self.display_context else []
+        if self.display_context and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
         coordinate_image = len(references) + len(frames)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
@@ -1809,7 +1811,9 @@ class Brain:
             )
         if references:
             labels = ", ".join(
-                f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
+                f"image {i} = thumbnail index for screens {f.meta['overview']}. Ask for the screen number if details are too small"
+                if "overview" in f.meta
+                else f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
                 for i, f in enumerate(references, 1)
             )
             self.feedback.append(

@@ -27,6 +27,10 @@ final class LinkedDisplayCapture {
     private var reading = false
     var isRecognizing: Bool { reading || lookup != nil }
     private var lookup: Lookup?
+    private(set) var requestID = UUID()
+    private(set) var needsScreenChoice = false
+    var awaitingTarget: Bool { lookup != nil }
+    var onTargetReady: () -> Void = {}
     private var latest = [UInt32: Sample]()
     private var cachedBytes = 0
     private let ocr = DispatchQueue(label: "com.starixs.StarDive.reference-text", qos: .userInitiated)
@@ -97,6 +101,8 @@ final class LinkedDisplayCapture {
     }
 
     func reset(stop: Bool = false) {
+        requestID = UUID()
+        needsScreenChoice = false
         lookup = nil
         latest.removeAll()
         cachedBytes = 0
@@ -154,6 +160,7 @@ final class LinkedDisplayCapture {
                 cachedBytes += sample.jpeg.count
             }
         }
+        if lookup != nil && !reading { readNext() }
         pump()
     }
 
@@ -178,21 +185,32 @@ final class LinkedDisplayCapture {
         }
     }
 
-    /// Recognition is only a priority hint. Never forward OCR strings or
-    /// switch the input display. Each result is tied to one masked frame.
+    /// A match can prioritize a view or veto ambiguous input. It never
+    /// grants input authority, forwards OCR strings or switches displays.
     func prioritize(_ text: String) {
         guard !stream.stopped, !paused, held.isEmpty, !text.isEmpty else { return }
+        requestID = UUID()
+        needsScreenChoice = false
         lookup = nil
         let selection = stream.selection
         let query = String(text.prefix(512))
         let explicit = selection.mentioned(in: query)
         stream.prioritize(explicit, at: clock.now())
         if !explicit.isEmpty {
+            needsScreenChoice = !explicit.contains(selection.foreground)
             onMatches(explicit)
+            onTargetReady()
             return
         }
-        guard query.count >= 2 else { return }
+        guard query.count >= 2 else { return onTargetReady() }
         lookup = Lookup(query: query, deadline: clock.now() + 4, remaining: selection.sources)
+        let request = requestID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.requestID == request, self.lookup != nil else { return }
+            self.lookup = nil
+            self.needsScreenChoice = true
+            self.onTargetReady()
+        }
         readNext()
     }
 
@@ -202,17 +220,24 @@ final class LinkedDisplayCapture {
         guard !reading, var job = lookup else { return }
         guard !stream.stopped, !paused, held.isEmpty, clock.now() <= job.deadline else {
             lookup = nil
+            needsScreenChoice = true
+            onTargetReady()
             return
         }
         let grants = stream.grants
+        if job.remaining.isEmpty {
+            lookup = nil
+            finish(job, grants: grants)
+            onTargetReady()
+            return
+        }
+        // On startup, a slower reference can arrive after its foreground.
+        // Wait for a fresh sample or the existing timeout rather than
+        // declaring a unique match from an incomplete set of screens.
         guard let index = job.remaining.firstIndex(where: {
             guard let sample = latest[$0] else { return false }
             return clock.now() - sample.verified <= 2
-        }) else {
-            lookup = nil
-            finish(job, grants: grants)
-            return
-        }
+        }) else { return }
         let id = job.remaining.remove(at: index)
         lookup = job
         guard let sample = latest[id], let lease = grants.issue(id) else { return }
@@ -228,8 +253,11 @@ final class LinkedDisplayCapture {
                 guard var current = self.lookup, current.id == token, self.stream.grants.admits(lease) else { return }
                 if self.latest[id]?.frame.seq != sample.frame.seq {
                     if current.retried.insert(id).inserted { current.remaining.append(id) }
-                } else if let result, result.matches(current.query) {
-                    current.matches.append(result)
+                    else { self.needsScreenChoice = true }
+                } else if let result {
+                    if result.matches(current.query) { current.matches.append(result) }
+                } else {
+                    self.needsScreenChoice = true
                 }
                 self.lookup = current
             }
@@ -248,9 +276,15 @@ final class LinkedDisplayCapture {
         let plan = ObservationPlan(topology: selection.layout, grants: grants)
         let ids: [UInt32]
         switch plan.route(job.query, hints: hints, focus: selection.foreground, grants: grants) {
-        case .exact(let lease): ids = [lease.source]
-        case .ask(let choices): ids = choices.map(\.source)
-        case .unavailable: return
+        case .exact(let lease):
+            ids = [lease.source]
+            needsScreenChoice = needsScreenChoice || lease.source != selection.foreground
+        case .ask(let choices):
+            ids = choices.map(\.source)
+            needsScreenChoice = true
+        case .unavailable:
+            needsScreenChoice = true
+            return
         }
         stream.prioritize(ids, at: clock.now())
         onMatches(ids)
@@ -299,7 +333,8 @@ extension ScreenTextEvidence {
         let query = text.lowercased()
         return spans.contains { span in
             let name = span.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return span.confidence >= 0.65 && (2...64).contains(name.count) && query.contains(name)
+            return (span.confidence >= 0.65 || span.repeatedInCrop == true)
+                && (2...64).contains(name.count) && query.contains(name)
         }
     }
 }

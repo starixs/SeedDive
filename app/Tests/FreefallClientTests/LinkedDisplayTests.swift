@@ -98,6 +98,23 @@ import Testing
         #expect(ScreenTextEvidence.retryRegion([]) == nil)
     }
 
+    @Test func isolatedTitleIsPreferredToAHighContrastGrid() {
+        typealias Line = ScreenTextEvidence.Span
+        let title = Line(text: "预算明细", confidence: 0.5, box: [0.13, 0.44, 0.22, 0.085])
+        let decoration = [0.92, 0.80, 0.67].map { Line(text: "?", confidence: 0.3, box: [0.14, $0, 0.5, 0.09]) }
+        let region = ScreenTextEvidence.retryRegion(decoration + [title])
+        #expect(region?.contains(CGPoint(x: 0.24, y: 0.52)) == true)
+        #expect(ScreenTextEvidence.confirmed([title], against: decoration).isEmpty)
+        let other = Line(text: "预算总表", confidence: 0.5, box: title.box)
+        #expect(ScreenTextEvidence.confirmed([other], against: [title]).isEmpty)
+        let differentRow = Line(text: title.text, confidence: 0.5, box: [0.1, 0.2, 0.2, 0.06])
+        #expect(ScreenTextEvidence.confirmed([differentRow], against: [title]).isEmpty)
+        #expect(ScreenTextEvidence.confirmed([title], against: [title]).first?.repeatedInCrop == true)
+        let local = CGRect(x: 0.25, y: 0.125, width: 0.5, height: 0.25)
+        let crop = CGRect(x: 0.125, y: 0.5, width: 0.5, height: 0.25)
+        #expect(ScreenTextEvidence.normalizedBox(local, in: crop) == [0.25, 0.40625, 0.25, 0.0625])
+    }
+
     @Test func foregroundPreemptsThumbnailsWithoutMixingPacketsOrHistory() throws {
         let stream = DisplayStream(Self.selection, bitsPerSecond: 500_000)
         let g = stream.grants
@@ -267,6 +284,56 @@ import Testing
         }
     }
 
+    @MainActor @Test func fastInputCannotBeatAmbiguityAndAnExplicitNewRequestCanResume() async throws {
+        var cfg = SessionConfig()
+        cfg.captureMode = .screen
+        cfg.mode = .dryRun
+        cfg.sharedDisplayID = 7
+        cfg.linkedDisplays = Self.selection
+        cfg.ownerToken = BrainLaunch.newOwnerToken()
+        let s = ClientSession(config: cfg)
+        s.brainVerified = true
+        s.inventory = { Self.layout }
+        s.beginLinkedCapture = { _ in }
+        s.startLinkedCapture(Self.selection)
+        defer { s.close() }
+        let group = try #require(s.linkedCapture)
+        group.write = { _, done in done(true) }
+        group.recognize = { frame, lease, _ in
+            let digest = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
+            let span = ScreenTextEvidence.Span(text: "报价单", confidence: 1, box: [0, 0, 0.3, 0.2])
+            return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
+                                      sequence: frame.seq, digest: digest, spans: [span], revision: 1)
+        }
+        for source in Self.selection.sources {
+            group.receive(Self.frame(source, size: 400, t: s.clock.now()), from: source)
+        }
+        for _ in 0..<50 where s.lastFrameSeq == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(s.lastFrameSeq == 1)
+        var replies = [ExecOutcome]()
+        s.events.commandDone = { _, out in replies.append(out) }
+        func ask(_ id: String, _ text: String) throws {
+            let task = TaskUpdated(taskID: id, state: "active", title: text, origin: "user")
+            s.handle(Envelope(type: EventType.taskUpdated, ts: s.clock.now(), data: try JSONValue.from(task)))
+            let command = WireCommand(cmdID: id, line: "click 10 20", frameSeq: 1, mode: "dry-run")
+            let payload = try JSONValue.from(CommandsEvent(cmds: [command]))
+            s.handle(Envelope(type: EventType.commands, ts: s.clock.now(), data: payload))
+        }
+        try ask("a", "请打开报价单")
+        #expect(s.inputUnfinished && replies.isEmpty)
+        for _ in 0..<100 where replies.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let rejected = try #require(replies.first)
+        #expect(!rejected.ok && rejected.via == "none" && rejected.planned.isEmpty)
+        #expect(rejected.error == "read_only_display")
+        try ask("b", "请在第1屏打开报价单")
+        for _ in 0..<100 where replies.count == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(replies.count == 2 && replies.last?.ok == true)
+        try ask("c", "请打开报价单")
+        s.userStop()
+        for _ in 0..<100 where group.isRecognizing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(replies.count == 2 && !s.inputUnfinished && s.stopped)
+    }
+
     @Test func fullAndPreviewUseTheSameRedaction() throws {
         var opt = CaptureOptions()
         opt.mode = .screen
@@ -309,15 +376,18 @@ import Testing
                     entered.signal()
                     _ = resume.wait(timeout: .now() + 3)
                 }
-                guard frame.jpeg.first == 0x42 else { return nil }
                 let digest = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
                 let span = ScreenTextEvidence.Span(text: "报价单", confidence: 0.97, box: [0, 0, 0.2, 0.1])
                 return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
-                                          sequence: frame.seq, digest: digest, spans: [span], revision: 1)
+                                          sequence: frame.seq, digest: digest, spans: frame.jpeg.first == 0x42 ? [span] : [], revision: 1)
             }
             var sample = Self.frame(3, size: 500, t: group.clock.now())
             group.receive(sample, from: 3)
-            if scenario == "duplicate" { group.receive(Self.frame(12, size: 500, t: group.clock.now()), from: 12) }
+            for id: UInt32 in [7, 12] {
+                var other = Self.frame(id, size: 500, t: group.clock.now())
+                if scenario != "duplicate" || id == 7 { other.jpeg[0] = 0x41 }
+                group.receive(other, from: id)
+            }
             group.prioritize("帮我看报价单")
             let ready = await withCheckedContinuation { continuation in
                 DispatchQueue.global().async {
@@ -342,5 +412,27 @@ import Testing
             }
             group.stop()
         }
+    }
+
+    @MainActor @Test func aSlowSecondScreenCanStillMakeTheFirstMatchAmbiguous() async throws {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        group.inventory = { Self.layout }
+        group.write = { _, done in done(true) }
+        var matches = [[UInt32]]()
+        group.onMatches = { matches.append($0) }
+        group.recognize = { frame, lease, _ in
+            let hash = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
+            let label = ScreenTextEvidence.Span(text: "草稿", confidence: 1, box: [0, 0, 0.1, 0.2])
+            return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
+                                      sequence: frame.seq, digest: hash, spans: [label], revision: 1)
+        }
+        group.receive(Self.frame(7, size: 300, t: group.clock.now()), from: 7)
+        group.prioritize("打开草稿")
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(matches.isEmpty && group.awaitingTarget)
+        for id: UInt32 in [3, 12] { group.receive(Self.frame(id, size: 300, t: group.clock.now()), from: id) }
+        for _ in 0..<100 where group.awaitingTarget { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(group.needsScreenChoice && matches == [[7, 3, 12]])
+        group.stop()
     }
 }

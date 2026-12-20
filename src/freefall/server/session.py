@@ -50,7 +50,7 @@ from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
-from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox
+from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, overview
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -1503,18 +1503,33 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
-    def display_context(self, request=NO_REQUEST, *, sink=None):
+    async def display_context(self, request=NO_REQUEST, *, sink=None):
         inbox = self.display_inbox
         if not inbox or self._closed or self.stopping or self.frames_held or self.guard_tripped():
             return []
         frames = [
             f for f in inbox.candidates(self.clock.now(), request=request) if self._frame_ready(f, self._fresh_cutoff)
-        ][:3]
+        ]
+        # A fixed top-three list would hide the fourth reference on every
+        # one-turn question. Preserve the named sources first and show the
+        # rest once as a numbered, explicitly non-actionable overview.
+        individual = 3 if len(frames) <= 3 or len(request.sources - {inbox.foreground}) >= 3 else 2
+        details, extra = frames[:individual], frames[individual:]
+        summary = None
+        if extra:
+            versions = {f.meta["display"]: f.meta["revision"] for f in extra}
+            summary = await asyncio.to_thread(overview, extra)
+            if self._closed or self.stopping or self.frames_held or self.guard_tripped():
+                return []
+            now = self.clock.now()
+            if not inbox.still_current(versions, now):
+                summary = None
+            details = [f for f in details if inbox.still_current({f.meta["display"]: f.meta["revision"]}, now)]
         if sink is not None:
-            sink.display_versions = inbox.read_set(request, frames)
-        for frame in frames:
+            sink.display_versions = inbox.read_set(request, details)
+        for frame in details:
             inbox.served(frame)
-        return frames
+        return details + ([summary] if summary is not None else [])
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1722,6 +1737,19 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+            if (
+                self.display_inbox
+                and result.status == "stopped"
+                and b.killswitch.reason == "read_only_display"
+                and not self.stopping
+            ):
+                question = (
+                    "Which display should receive input? Choose it in Privacy and repeat your request."
+                    if self.cfg.stt_language.lower().startswith("en")
+                    else "要操作哪块屏幕？请在「隐私与共享」里确认操作屏，再告诉我。"
+                )
+                result = replace(result, status="asked", summary=question)
+                await self.emit("say", text=question)
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
