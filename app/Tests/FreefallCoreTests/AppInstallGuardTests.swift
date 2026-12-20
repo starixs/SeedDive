@@ -3,16 +3,19 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct AppInstallGuardTests {
+    private let userHome = "/tmp/seeddive-test-home"
+    private var userApps: String { "\(userHome)/Applications" }
+
     @Test func installedInApplicationsPasses() {
         #expect(AppInstallGuard.evaluateInstall(
             bundlePath: "/Applications/SeedDive.app",
-            userApplicationsDir: "/Users/alice/Applications",
+            userApplicationsDir: userApps,
             environment: [:]
         ) == .ok)
 
         #expect(AppInstallGuard.evaluateInstall(
-            bundlePath: "/Users/alice/Applications/SeedDive.app",
-            userApplicationsDir: "/Users/alice/Applications",
+            bundlePath: "\(userApps)/SeedDive.app",
+            userApplicationsDir: userApps,
             environment: [:]
         ) == .ok)
     }
@@ -20,29 +23,29 @@ import Testing
     @Test func dmgTranslocationAndDownloadsPromptToMove() {
         #expect(AppInstallGuard.evaluateInstall(
             bundlePath: "/Volumes/SeedDive/SeedDive.app",
-            userApplicationsDir: "/Users/alice/Applications",
+            userApplicationsDir: userApps,
             isReadOnlyVolume: true,
             environment: [:]
         ) == .needsMoveToApplications(reason: .diskImage, targetPath: "/Applications/SeedDive.app"))
 
         #expect(AppInstallGuard.evaluateInstall(
             bundlePath: "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/SeedDive.app",
-            userApplicationsDir: "/Users/alice/Applications",
+            userApplicationsDir: userApps,
             isReadOnlyVolume: true,
             environment: [:]
         ) == .needsMoveToApplications(reason: .translocated, targetPath: "/Applications/SeedDive.app"))
 
         #expect(AppInstallGuard.evaluateInstall(
-            bundlePath: "/Users/alice/Downloads/SeedDive.app",
-            userApplicationsDir: "/Users/alice/Applications",
+            bundlePath: "\(userHome)/Downloads/SeedDive.app",
+            userApplicationsDir: userApps,
             applicationsWritable: false,
             environment: [:]
-        ) == .needsMoveToApplications(reason: .outsideApplications, targetPath: "/Users/alice/Applications/SeedDive.app"))
+        ) == .needsMoveToApplications(reason: .outsideApplications, targetPath: "\(userApps)/SeedDive.app"))
     }
 
     @Test func developerBuildAndSkipEnvDoNotInterruptNormalDevelopment() {
         #expect(AppInstallGuard.evaluateInstall(
-            bundlePath: "/Users/alice/SeedDive/app/build/SeedDive.app",
+            bundlePath: "\(userHome)/SeedDive/app/build/SeedDive.app",
             environment: [:]
         ) == .ok)
 
@@ -52,7 +55,7 @@ import Testing
         ) == .ok)
 
         #expect(AppInstallGuard.evaluateInstall(
-            bundlePath: "/Users/alice/Downloads/SeedDive.app",
+            bundlePath: "\(userHome)/Downloads/SeedDive.app",
             environment: [:],
             isDebugBuild: true
         ) == .ok)
@@ -65,7 +68,7 @@ import Testing
 
     @Test func sourceTrashingProtectsDiskImagesAndDevBuilds() {
         #expect(AppInstallGuard.shouldTrashSourceAfterInstall(
-            sourcePath: "/Users/alice/Downloads/SeedDive.app",
+            sourcePath: "\(userHome)/Downloads/SeedDive.app",
             targetPath: "/Applications/SeedDive.app",
             isReadOnlyVolume: false
         ))
@@ -80,7 +83,7 @@ import Testing
             isReadOnlyVolume: false
         ))
         #expect(!AppInstallGuard.shouldTrashSourceAfterInstall(
-            sourcePath: "/Users/alice/SeedDive/app/build/SeedDive.app",
+            sourcePath: "\(userHome)/SeedDive/app/build/SeedDive.app",
             targetPath: "/Applications/SeedDive.app",
             isReadOnlyVolume: false
         ))
@@ -106,12 +109,12 @@ import Testing
             currentPID: 83453,
             currentBundlePath: "/Volumes/SeedDive/SeedDive.app",
             peers: [
-                .init(pid: 83446, bundlePath: "/Users/alice/SeedDive/app/build/SeedDive.app"),
+                .init(pid: 83446, bundlePath: "\(userHome)/SeedDive/app/build/SeedDive.app"),
                 .init(pid: 83453, bundlePath: "/Volumes/SeedDive/SeedDive.app"),
             ]
         )
         #expect(conflict == .differentInstall(peers: [
-            .init(pid: 83446, bundlePath: "/Users/alice/SeedDive/app/build/SeedDive.app"),
+            .init(pid: 83446, bundlePath: "\(userHome)/SeedDive/app/build/SeedDive.app"),
         ]))
     }
 }
