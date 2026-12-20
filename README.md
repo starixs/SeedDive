@@ -1,16 +1,11 @@
-<h1 align="center"><img src="assets/stardive-mark.png" alt="" width="42" align="absmiddle"> StarDive · 豆包桌面助手</h1>
+<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · 豆包桌面助手"></h1>
 
-<p align="center">用语音或文字告诉它你想做什么。先看指引，再决定是否让它操作。</p>
+<p align="center">用中文语音操作 Mac。先让它指给你看，再决定哪一步交给它。</p>
 <p align="center"><a href="README.en.md">English</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
-<p align="center"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/seeddive-desktop-dark.png">
-  <img src="assets/seeddive-desktop-light.png" width="980" alt="StarDive 的豆包指令浮窗、单应用共享、操作模式和实时任务状态。使用模拟任务渲染。">
-</picture></p>
+**StarDive 0.0.3 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
 
-**StarDive 0.0.3 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。上图是旧版浮窗的模拟画面，新版将指令、语音状态和审批集中在 Agent Island。
-
-比如，你想知道搜索框在哪里。选「指导」，说「指出搜索框，先别点」。找到后，可以自己输入，也可以选「后台」，说「输入苹果并搜索」。需要发送或删除时，先检查确认条上的动作和对象。**超时会拒绝，连按两次 Esc 可以紧急停止。**
+在「指导」模式下说 **「搜索框在哪儿？指给我看，先别点。」** StarDive 会在共享画面上标出位置。你可以自己输入，也可以切到「后台」，说「输入苹果并搜索」。需要发送或删除时，先在 Agent Island 核对操作和对象。**超时会拒绝，连按两次 Esc 可以紧急停止。**
 
 <a id="install"></a>
 
@@ -45,7 +40,9 @@ make open
 
 连续语音开启后，豆包会在停顿时收到录音片段。识别为请求后，再使用当前画面和控件文字规划。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。使用外接服务、其他模型或语音引擎时，重新核对共享对象。[了解数据去向](SECURITY.md)
 
-豆包连续语音交办的任务，只有审批卡给出口令时才能单独说「允许本次」或「拒绝」。每次只决定当前一步。语音识别无法核验说话人，请留意周围人声和外放。
+<p align="center"><img src="assets/stardive-approval-zh.jpg" width="100%" alt="发不发，听你的。Agent Island 询问是否将设计评审纪要发送给林小满，30 秒后自动拒绝。图中使用示例数据。"></p>
+
+比如你说「把设计评审纪要发给林小满」。在上图的示例中，StarDive 会在发送前停下来，等你核对内容和收件人。使用豆包连续语音时，只有审批卡显示语音口令，才能单独说「允许本次」或「拒绝」。每次只决定当前一步。语音识别无法核验说话人，请留意周围人声和外放。
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
 

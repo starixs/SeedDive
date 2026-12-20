@@ -1,14 +1,9 @@
-<h1 align="center"><img src="assets/stardive-mark.png" alt="" width="40" align="absmiddle"> StarDive</h1>
+<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Voice control for Mac"></h1>
 
 <p align="center">Ask by voice or text. See the next step, decide who clicks, and take over whenever you need to.</p>
 <p align="center"><a href="README.md">中文</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
 
-<p align="center"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/seeddive-desktop-en-dark.png">
-  <img src="assets/seeddive-desktop-en-light.png" width="980" alt="StarDive showing a desktop command, scope, mode and progress using sample data.">
-</picture></p>
-
-**StarDive 0.0.3** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images show the earlier desktop interface with sample data. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
+**StarDive 0.0.3** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
 
 ## Start on a Mac
 
