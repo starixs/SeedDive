@@ -271,7 +271,8 @@ def test_bad_function_arguments_never_execute(socket, arguments):
     asyncio.run(run())
 
 
-def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socket):
+@pytest.mark.parametrize("outcome", ["completed", "needs_input", "stopped", None])
+def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socket, outcome):
     async def run():
         s = Session(config(provider="fake:demo"))
 
@@ -281,8 +282,15 @@ def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socke
 
             async def complete():
                 await asyncio.sleep(0)
-                s.tasks.note("本机检查通过", t.id)
+                # The words alone do not distinguish a question from a summary.
+                s.tasks.note("选择哪个文件夹？", t.id)
+                if outcome == "needs_input":
+                    s.asked.add(t.id)
+                elif outcome == "stopped":
+                    s.stopped.add(t.id)
                 s.tasks.done(t.id)
+                if outcome is None:
+                    s.tasks.activate(t.id)  # A stale note must not reach the new run.
 
             s.job = asyncio.create_task(complete())
             return s.describe(t)
@@ -291,7 +299,12 @@ def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socke
         b = make_backend(SPEC, s.cfg)
         agent = LiveAgent(s, b, None, None)
         result = await agent.tool_task("delegate", "验证本机测试")
-        assert result["ok"] and result["state"] == "done" and result["note"] == "本机检查通过"
+        assert result["outcome"] == outcome and result["ok"] is (outcome == "completed")
+        if outcome is None:
+            assert result["state"] == "active" and result["note"] == ""
+        else:
+            assert result["state"] == ("stopped" if outcome == "stopped" else "done")
+            assert result["note"] == "选择哪个文件夹？"
         assert not agent.tasks
         await s.close()
 

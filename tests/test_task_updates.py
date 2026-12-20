@@ -9,7 +9,10 @@ import pytest
 
 from freefall.config import Config
 from freefall.live.agent import LiveAgent
+from freefall.live.fake import FakeLiveBackend
+from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
+from freefall.types import Frame
 
 
 def app_fields(mcp):
@@ -139,10 +142,56 @@ def test_live_status_reads_notes_only_for_the_last_eight_in_task_order():
             for i in range(12):
                 t = s.tasks.add(str(i))
                 s.tasks.note(str(i), t.id)
-            expected = app_fields(await s.call("tasks"))[-8:]
+            expected = (await s.call("tasks"))[-8:]
             with patch.object(s.tasks, "notes", wraps=s.tasks.notes) as notes:
                 assert await agent.tool_task() == {"ok": True, "tasks": expected}
                 assert notes.call_count == len(expected)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("verb", "outcome", "ending"),
+    [("say", "needs_input", "needs user input"), ("done", "completed", "ended (done)"), ("say", None, None)],
+)
+def test_live_reports_the_outcome_of_a_delegated_task(monkeypatch, verb, outcome, ending):
+    # The same text can be a question or a completed task's summary.
+    planner = FakeProvider(script=f'{verb} "Which folder?"\n')
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with session() as s:
+            s.request = AsyncMock(return_value={"ok": True})
+            s.ring.push(Frame(b"test", 80, 60, s.clock.now()))
+            backend = FakeLiveBackend()
+            backend.send_text = AsyncMock()
+            agent = LiveAgent(s, backend, None, None)
+            reply = await agent.tool_task("delegate", "Prepare the draft")
+            key = reply["task_id"]
+            if outcome is None:
+                # The client reactivates the task before the old watcher wakes up.
+                s.job.add_done_callback(lambda _: s.tasks.activate(key))
+            await asyncio.gather(s.job, *agent.tasks)
+
+            expected = await s.call("task_status", id=key)
+            assert expected["outcome"] == outcome
+            update = take_updates(s)[-1]
+            assert update == {
+                **app_fields(expected),
+                "state": "done",
+                **({"needs_input": True} if verb == "say" else {}),
+            }
+            assert await agent.tool_task("status") == {"ok": True, "tasks": [expected]}
+            if ending is None:
+                assert expected["state"] == "active"
+                backend.send_text.assert_not_awaited()
+            else:
+                backend.send_text.assert_awaited_once_with(
+                    f"[SeedDive note] Delegated task #{key} {ending}: Which folder?"
+                )
+
+            await s.receive(json.dumps({"type": "task.dismiss", "data": {"task_id": key}}))
+            assert (await agent.tool_task("status"))["tasks"][0]["outcome"] == "stopped"
 
     asyncio.run(run())
 

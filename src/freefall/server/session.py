@@ -1080,11 +1080,11 @@ class Session:
         )
 
     def describe_mcp(self, t):
-        """`describe` plus `outcome`, for MCP clients only: how a finished task ended.
-        "needs_input" when its last run ended on a question to the user (a
-        say line, public #1164): the caller should bring the question back,
-        not read the task as done. "completed", "stopped", and None while it
-        is active or queued. state, notes and task_id are unchanged."""
+        """MCP and Live share an outcome field for the last planner run.
+        A say line (Freefall issue 1164) ends the run with "needs_input" so
+        callers can relay the question. Other outcomes are "completed",
+        "stopped", and None while active or queued. The app keeps its own
+        task.updated fields."""
         d = self.describe(t)
         if d["state"] == "stopped":
             d["outcome"] = "stopped"
