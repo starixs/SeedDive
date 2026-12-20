@@ -135,7 +135,7 @@ def _extract_xy(
         return None
     try:
         return denormalize_point(args[x_key], args[y_key], width, height)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -229,6 +229,8 @@ def action_to_lines(
         return [f"drag {start[0]} {start[1]} {end[0]} {end[1]}"]
 
     if action in {"scroll", "scroll_at", "scroll_document"}:
+        if not isinstance(args, Mapping):
+            return [_unsupported_say(action, data, "invalid scroll arguments")]
         if action != "scroll_at" and "x" not in data and "y" not in data:
             # Only untargeted scrolling may default to the document center.
             pt = denormalize_point(500, 500, width, height)
@@ -249,6 +251,8 @@ def action_to_lines(
                 dx, dy = -denormalize_magnitude(raw_mag, width), 0
             else:
                 return [_unsupported_say(action, data, f"unknown scroll direction {direction!r}")]
+        except OverflowError:
+            return [_unsupported_say(action, data, "invalid scroll magnitude")]
         except ValueError as exc:
             return [_unsupported_say(action, data, str(exc))]
         return [f"scroll {pt[0]} {pt[1]} {dx} {dy}"]

@@ -273,6 +273,7 @@ def test_unsupported_and_unknown_actions_become_say_lines(action, args):
         {"x": True, "y": 300},
         {"x": float("nan"), "y": 300},
         {"x": 200, "y": float("inf")},
+        {"x": 10**400, "y": 300},
     ],
 )
 def test_scroll_with_an_invalid_target_does_not_scroll_the_center(action, args):
@@ -282,6 +283,15 @@ def test_scroll_with_an_invalid_target_does_not_scroll_the_center(action, args):
     assert isinstance(parsed, Command)
     assert parsed.verb == "say"
     assert "invalid scroll coordinates" in parsed.args["text"]
+
+
+@pytest.mark.parametrize("action", ["scroll", "scroll_at", "scroll_document"])
+@pytest.mark.parametrize("args", [None, ["x", 100], "down", {"x": 100, "y": 200, "magnitude": 10**400}])
+def test_malformed_scroll_arguments_do_not_produce_input(action, args):
+    lines = action_to_lines(action, args, width=1280, height=800)
+    assert len(lines) == 1
+    parsed = parse_line(lines[0], width=1280, height=800)
+    assert isinstance(parsed, Command) and parsed.verb == "say"
 
 
 def test_scroll_at_without_coordinates_is_not_a_document_scroll():
