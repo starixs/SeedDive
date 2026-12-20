@@ -26,6 +26,10 @@ final class UpdateController: NSObject {
     private(set) var phase: Phase = .idle { didSet { DispatchQueue.main.async { self.changed() } } }
     /// The menu item to keep current (title and action), set by the app delegate.
     var changed: () -> Void = {}
+    /// Currently visible update alert window, if any; clicking the menu item brings it back to front.
+    weak var activeAlertWindow: NSWindow?
+    /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
+    var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
     private var timer: Timer?
     private let work = DispatchQueue(label: "com.starixs.SeedDive.update")
 
@@ -110,12 +114,22 @@ final class UpdateController: NSObject {
 
     /// The menu item's action: what the next step is depends on the phase.
     @objc func menuAction() {
+        if focusActiveAlert() { return }
         switch phase {
         case .idle: check(.user)
         case .available(let o): askToDownload(o)
         case .ready(let o, let s): askToRestart(o, s)
         default: break
         }
+    }
+
+    @discardableResult
+    func focusActiveAlert() -> Bool {
+        guard let window = activeAlertWindow, window.isVisible else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        return true
     }
 
     @objc func rollbackAction() { askToRollback() }
@@ -166,14 +180,15 @@ final class UpdateController: NSObject {
 
     func askToDownload(_ o: UpdateCheck.Offer) {
         state.updateNote = nil
-        let a = alert(tr("下载 SeedDive \(o.version)？当前版本为 \(o.current)。", "SeedDive \(o.version) is available (you have \(o.current)). Download?"),
-                      tr("将从 GitHub 下载 \(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file))。", "\(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)) from GitHub. ")
-                      + tr("安装前会验证更新签名。", "SeedDive checks its signature before anything is installed."),
-                      buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")])
-        switch a {
-        case .alertFirstButtonReturn: download(o)
-        case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
-        default: break  // Later: stays in the menu as "Download SeedDive X…"
+        presentAlert(tr("下载 SeedDive \(o.version)？当前版本为 \(o.current)。", "SeedDive \(o.version) is available (you have \(o.current)). Download?"),
+                     tr("将从 GitHub 下载 \(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file))。", "\(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)) from GitHub. ")
+                     + tr("安装前会验证更新签名。", "SeedDive checks its signature before anything is installed."),
+                     buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
+            switch a {
+            case .alertFirstButtonReturn: self?.download(o)
+            case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
+            default: break  // Later: stays in the menu as "Download SeedDive X…"
+            }
         }
     }
 
@@ -219,13 +234,14 @@ final class UpdateController: NSObject {
     func askToRestart(_ o: UpdateCheck.Offer, _ s: UpdateInstaller.Staged) {
         var info = tr("SeedDive \(o.version) 已下载并验证。应用将退出并重新打开。", "SeedDive \(o.version) is downloaded and verified. SeedDive quits and opens again.")
         if let note = s.note { info += "\n\n" + note }
-        let a = alert(tr("重启并安装更新？", "Ready. Restart and install?"), info, buttons: [tr("重启", "Restart"), tr("稍后", "Later")], safeDefault: 1)
-        guard a == .alertFirstButtonReturn else { return }
-        if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: taskRunning) {
-            tell(why, releases: nil)
-            return
+        presentAlert(tr("重启并安装更新？", "Ready. Restart and install?"), info, buttons: [tr("重启", "Restart"), tr("稍后", "Later")], safeDefault: 1) { [weak self] a in
+            guard let self, a == .alertFirstButtonReturn else { return }
+            if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) {
+                self.tell(why, releases: nil)
+                return
+            }
+            self.install(s)
         }
-        install(s)
     }
 
     func install(_ s: UpdateInstaller.Staged) {
@@ -268,35 +284,62 @@ final class UpdateController: NSObject {
 
     func askToRollback() {
         guard let old = installer.rollbackVersion else { return }
-        let a = alert(tr("返回 SeedDive \(old)？", "Go back to SeedDive \(old)?"),
-                      tr("SeedDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."), buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1)
-        guard a == .alertFirstButtonReturn else { return }
-        if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: taskRunning) { return tell(why, releases: nil) }
-        state.session?.close()
-        state.brain.stop()
-        do {
-            try installer.rollback(runningApp: appURL)
-        } catch {
-            state.connect()
-            return fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+        presentAlert(tr("返回 SeedDive \(old)？", "Go back to SeedDive \(old)?"),
+                     tr("SeedDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."),
+                     buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1) { [weak self] a in
+            guard let self, a == .alertFirstButtonReturn else { return }
+            if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) { return self.tell(why, releases: nil) }
+            self.state.session?.close()
+            self.state.brain.stop()
+            do {
+                try self.installer.rollback(runningApp: self.appURL)
+            } catch {
+                self.state.connect()
+                return self.fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+            }
+            self.relaunch()
         }
-        relaunch()
     }
 
     // MARK: - Words
 
     func fail(_ words: String, releases: URL?) {
-        if alert(tr("SeedDive 更新失败", "SeedDive could not update"), words, buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")])
-            == .alertSecondButtonReturn, let releases {
-            NSWorkspace.shared.open(releases)
+        presentAlert(tr("SeedDive 更新失败", "SeedDive could not update"), words, buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
+            if response == .alertSecondButtonReturn, let releases {
+                NSWorkspace.shared.open(releases)
+            }
         }
     }
 
     func tell(_ words: String, releases: URL?) {
-        if alert(words, "", buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) == .alertSecondButtonReturn,
-           let releases {
-            NSWorkspace.shared.open(releases)
+        presentAlert(words, "", buttons: releases == nil ? [tr("好", "OK")] : [tr("好", "OK"), tr("查看发布记录", "View releases")]) { response in
+            if response == .alertSecondButtonReturn, let releases {
+                NSWorkspace.shared.open(releases)
+            }
         }
+    }
+
+    /// Configures an update dialog so an accessory menu-bar app's alert cannot be buried behind normal windows
+    /// or stranded on another Space.
+    static func configureAlertWindow(_ window: NSWindow) {
+        window.level = .floating
+        window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
+    }
+
+    /// Schedules the modal alert on the main RunLoop outside `DispatchQueue.main` draining.
+    /// Running `NSAlert.runModal()` synchronously inside `DispatchQueue.main.async` locks the serial main GCD queue
+    /// for the lifetime of the modal loop, stalling every subsequent `DispatchQueue.main.async` callback (such as
+    /// later update checks) if the dialog sits behind another window.
+    func presentAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                      completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            guard let self else { return }
+            if self.focusActiveAlert() { return }
+            let response = self.alertRunner?(title, info, buttons, safeDefault)
+                ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault)
+            completion(response)
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     @discardableResult
@@ -304,7 +347,7 @@ final class UpdateController: NSObject {
     /// Restart and Go back dialogs open on their own, so a stray Return must
     /// answer Later / Keep, never the action. Later / Keep also has focus, so Space
     /// presses it too: the action needs a click.
-    func alert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil) -> NSApplication.ModalResponse {
+    func runFloatingAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil) -> NSApplication.ModalResponse {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.icon = NSApp.applicationIconImage
@@ -316,6 +359,9 @@ final class UpdateController: NSObject {
             a.buttons[i].keyEquivalent = "\r"
             a.window.initialFirstResponder = a.buttons[i]
         }
+        Self.configureAlertWindow(a.window)
+        activeAlertWindow = a.window
+        defer { activeAlertWindow = nil }
         return a.runModal()
     }
 }

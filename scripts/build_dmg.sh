@@ -70,6 +70,7 @@ step "SeedDive.app (release build, edition=$EDITION)"
 # Never a local identity in a DMG for other Macs: ad hoc, or FREEFALL_SIGN_ID.
 SEEDDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
+: > "$WORK/.metadata_never_index"
 STAGE="$WORK/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -118,7 +119,7 @@ mkdir -p "$ROOTDIR"
 ditto "$APP" "$ROOTDIR/SeedDive.app"
 ln -s /Applications "$ROOTDIR/Applications"
 hdiutil create -quiet -volname SeedDive -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
-rm -rf "$ROOTDIR"
+rm -rf "$ROOTDIR" "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 fi

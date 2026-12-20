@@ -150,6 +150,7 @@ make_app() {
 }
 
 mkdir -p "$OUT"
+: > "$OUT/.metadata_never_index"
 make_app "SeedDive" FreefallApp Resources/SeedDive-Info.plist Resources/SeedDive.entitlements Resources/AppIcon.icns
 make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements
 # Headless client next to the apps, same signature.

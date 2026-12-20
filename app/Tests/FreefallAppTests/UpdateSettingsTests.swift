@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 @testable import FreefallClient
 import FreefallCore
@@ -205,4 +206,52 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     state.stop()  // Stop releases it, and Restart goes through
     #expect(s.executor.held.isEmpty)
     #expect(!u.taskRunning)
+}
+
+@MainActor
+@Test func updateAlertWindowFloatsOnActiveSpace() {
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    UpdateController.configureAlertWindow(window)
+    #expect(window.level == .floating)
+    #expect(window.collectionBehavior.contains(.moveToActiveSpace))
+    #expect(window.collectionBehavior.contains(.fullScreenAuxiliary))
+}
+
+@MainActor
+@Test func menuActionFocusesActiveAlertWithoutStartingAnotherCheck() throws {
+    let suite = "com.starixs.SeedDive.update-focus-alert-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.orderFront(nil)
+    defer { window.orderOut(nil) }
+    u.activeAlertWindow = window
+    #expect(u.focusActiveAlert())
+    u.menuAction()
+    #expect(u.phase == .idle)
+    #expect(state.defaults.object(forKey: "updateLastCheck") == nil)
+}
+
+@MainActor
+@Test func tellAlertSchedulesOutsideMainQueueWithoutBlocking() throws {
+    let suite = "com.starixs.SeedDive.update-tell-tests"
+    let (_, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    var presented: [(String, [String])] = []
+    u.alertRunner = { title, _, buttons, _ in
+        presented.append((title, buttons))
+        return .alertFirstButtonReturn
+    }
+    u.tell("SeedDive 0.0.2 is up to date.", releases: nil)
+    #expect(presented.isEmpty)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented.count == 1)
+    #expect(presented[0].0 == "SeedDive 0.0.2 is up to date.")
+    #expect(presented[0].1 == [tr("好", "OK")])
 }
