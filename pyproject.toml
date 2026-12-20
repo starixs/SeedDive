@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardive"
-version = "0.0.3"
+version = "0.0.4"
 description = "StarDive by Starixs brings Doubao Seed desktop control to macOS, with Windows and Linux preview clients"
 maintainers = [{ name = "Starixs" }]
 keywords = [

@@ -8,7 +8,7 @@
   <img src="assets/seeddive-desktop-en-light.png" width="980" alt="StarDive showing a desktop command, scope, mode and progress using sample data.">
 </picture></p>
 
-**StarDive 0.0.3** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images show the earlier desktop interface with sample data. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
+**StarDive 0.0.4** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images show the earlier desktop interface with sample data. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
 
 ## Start on a Mac
 
