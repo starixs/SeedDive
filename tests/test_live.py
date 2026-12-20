@@ -1156,6 +1156,36 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("previous", [None, 7.0])
+def test_denied_act_does_not_reset_the_screen_check_wait(monkeypatch, previous):
+    async def run():
+        s, sent = live_confirm_session(monkeypatch)
+        decider = Mock(decide=AsyncMock(return_value=[Mock(probability=0.9)]))
+        s.clock.now = Mock(return_value=10.0)
+        agent = LiveAgent(s, FakeLiveBackend(), None, decider)
+        agent.last_act_t = previous
+        try:
+            async with asyncio.timeout(3):
+                action = asyncio.create_task(agent.tool_act(["press tab"]))
+                ask = await next_of(sent, "confirm.request")
+                await s.receive(
+                    json.dumps(dict(type="confirm.reply", data=dict(confirm_id=ask["confirm_id"], approved=False)))
+                )
+                assert not (await action)["ok"] and agent.denials == 1
+                assert not s.acted
+                s.ring.wait_for = AsyncMock()
+                assert (await agent.tool_check("Is the label visible?"))["answer"] == "yes"
+                if previous is None:
+                    s.ring.wait_for.assert_not_awaited()
+                else:
+                    ready = s.ring.wait_for.await_args.args[0]
+                    assert not ready(Mock(t=7.1)) and ready(Mock(t=7.2))
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch):
     async def run():
         s, sent = live_confirm_session(monkeypatch)
