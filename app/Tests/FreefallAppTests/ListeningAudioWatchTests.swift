@@ -943,11 +943,11 @@ func automaticVoiceWakeFallsBackToTypingWhenMicrophoneDisappearsAtStart(deferred
     #expect(state.overlay.model.state != .error)
 }
 
-@MainActor @Test(arguments: [false, true])
-func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLive: Bool) {
+@MainActor @Test(arguments: [false, true], [MicStreamer.StartError.noInputDevice, .unavailable])
+func explicitSpeechActionsOfferTypingWhenTheMicrophoneCannotStart(useLive: Bool, error: MicStreamer.StartError) {
     let mic = FakeMic()
-    mic.hasInputDevice = false
-    mic.startError = MicStreamer.StartError.noInputDevice
+    mic.hasInputDevice = error != .noInputDevice
+    mic.startError = error
     let island = doubaoIsland(mic)
     let state = island.state
     var now: TimeInterval = 0
@@ -957,7 +957,9 @@ func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLiv
     } else {
         island.send(.beginSpeech)
     }
-    let expected = tr("未检测到麦克风，可直接打字。", "No microphone found. Type your request instead.")
+    let expected = error == .noInputDevice
+        ? tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
+        : tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type instead.")
     #expect(island.phase == .problem)
     #expect(!state.live && !state.listening)
     #expect(state.overlay.model.state == .error)
