@@ -85,8 +85,17 @@ public enum InputReadiness {
     }
 
     public static func accessibility(controlName: String = ControlPermission.name()) -> Problem {
-        Problem(id: "accessibility",
-                short: controlName == "Accessibility" ? "Allow Accessibility for SeedDive" : "Allow SeedDive in Protection Override",
+        let short: String
+        switch controlName {
+        case "Accessibility":
+            short = "Allow Accessibility for SeedDive"
+        case ControlPermission.overrideName:
+            short = "Allow SeedDive in Protection Override"
+        default:
+            short = "Allow SeedDive in \(controlName)"
+        }
+        return Problem(id: "accessibility",
+                short: short,
                 full: "SeedDive cannot read or use other apps: \(controlName) is off for SeedDive, so no screen is sent "
                     + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on SeedDive "
                     + "(not your terminal). If it is already on, turn it off and on again, or remove SeedDive with - "

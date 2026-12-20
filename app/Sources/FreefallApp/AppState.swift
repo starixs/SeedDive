@@ -398,7 +398,7 @@ final class AppState: ObservableObject {
         let message: String
         switch problem.id {
         case "screen-recording": message = "请在「系统设置 → 隐私与安全」中允许 SeedDive 录制屏幕，然后重新打开 SeedDive。"
-        case "accessibility": message = "请在「系统设置 → 隐私与安全」中允许 SeedDive 使用辅助功能。指令未发送。"
+        case "accessibility": message = "请在「系统设置 → 隐私与安全 → \(ControlPermission.chineseName())」中允许 SeedDive。指令未发送。"
         case "microphone": message = "麦克风不可用。可以直接打字，或在「系统设置 → 隐私与安全」中检查麦克风权限。"
         default: return answer
         }
@@ -2376,22 +2376,7 @@ final class PermissionsModel: ObservableObject {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String) {
-        // macOS lists an app under a privacy setting only after the app has asked for it.
-        switch pane {
-        case "Privacy_Microphone":
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { _ in }
-                return
-            }
-        case "Privacy_ScreenCapture":
-            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-        case "Privacy_Accessibility":
-            if !AXIsProcessTrusted() {
-                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            }
-        default: break
-        }
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    static func open(_ pane: String, forcePrompt: Bool = false) {
+        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt)
     }
 }
