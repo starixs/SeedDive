@@ -34,6 +34,10 @@ the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (needs the app's consent flow, so the
 headless binaries refuse it).
 
+Both clients accept up to 256 Unicode characters for `--private`, the
+limit for `target_app` in `session.create`. A longer value fails before
+the client connects. The client never shortens the target name.
+
 With `--text`, the Windows and Linux clients wait up to 30 seconds for the
 task by default. A local vision model can take longer to read the first
 frame. Set `--seconds 120` on the client to allow two minutes for the task.
