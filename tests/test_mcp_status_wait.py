@@ -40,6 +40,7 @@ def test_status_names_the_mode_and_models_without_a_screenshot():
             assert status["busy"] is False and status["screen_held"] is False
             assert status["provider"] == "fake" and status["decider"] == "fake"
             assert "fake" in status["providers"] and "fake" in status["deciders"]
+            assert status["raixis_logged_in"] is False
             assert not any("key" in name.lower() for name in status)
 
     asyncio.run(run())
@@ -174,7 +175,7 @@ def test_wait_never_returns_another_tasks_result_after_the_local_session_is_repl
                 assert asyncio.get_running_loop().time() < deadline, "no first lookup within 5 s"
                 await asyncio.sleep(0.01)
             server = await app_answers(path)
-            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run"}
+            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run", "raixis_logged_in": False}
             server.close()
             await server.wait_closed()
             path.unlink(missing_ok=True)

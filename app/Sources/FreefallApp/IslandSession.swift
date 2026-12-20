@@ -335,6 +335,14 @@ final class IslandSession: ObservableObject {
             }
             return
         }
+        if state.needsRaixisSignIn, [.invoke, .edit, .beginSpeech, .tapSpeech].contains(input) {
+            invitation = false
+            presented = true
+            editing = false
+            finishEditing()
+            refresh()
+            return
+        }
         switch input {
         case .biasLeft, .biasRight, .clearBias:
             decisionBias = .none
@@ -426,6 +434,11 @@ final class IslandSession: ObservableObject {
     func toggleLive() {
         if state.live {
             state.setLive(false)
+        } else if state.needsRaixisSignIn {
+            invitation = false
+            presented = true
+            editing = false
+            finishEditing()
         } else {
             guard state.onboarded, !state.listening, !state.waitingForDecision, !state.wantsLive else { return }
             clearPoints()
@@ -590,6 +603,19 @@ final class IslandSession: ObservableObject {
         }
         wasBusy = busy
         guard presented else { set(.hidden); return }
+        if state.needsRaixisSignIn && !running && !thinking {
+            let prompt: String
+            switch state.raixisStatus {
+            case .signingIn:
+                prompt = tr("请在浏览器中完成锐识账号登录授权…", "Finish signing in to Raixis in your browser…")
+            case .failed(let why):
+                prompt = why
+            case .signedOut, .unchecked, .signedIn:
+                prompt = tr("请先登录锐识账号后再使用豆包 Seed。", "Sign in with your Raixis account to use Doubao Seed.")
+            }
+            set(.problem, .text(prompt))
+            return
+        }
         if invitation { set(.invitation); return }
         if state.listening || state.awaitingLiveStart { set(.listening); return }
         if editing && !running && !thinking { set(.typing); return }

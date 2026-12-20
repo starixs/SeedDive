@@ -292,6 +292,10 @@ def _url_end(url: str) -> int:
     return end
 
 
+# Static official URLs with no user/secret params that must stay clickable in error messages.
+_SAFE_STATIC_URLS = frozenset({"https://www.raixis.com/recharge?tab=credits&from=seeddive"})
+
+
 def _url_origin(match: re.Match[str]) -> str:
     """A URL cut to scheme://host[:port]: no user, password, path or query.
     Text after the URL's real end (a ")" it did not open) is kept as is."""
@@ -303,6 +307,8 @@ def _url_origin(match: re.Match[str]) -> str:
     if tail:
         # The tail is outside the URL but may hold another one after a ")".
         tail = _URL.sub(_url_origin, tail) if "://" in tail else tail
+    if url in _SAFE_STATIC_URLS:
+        return url + tail
     scheme_end = url.find("://")
     at = url.rfind("@")
     if at > scheme_end:  # user:password@ (already scrubbed by redact) is dropped

@@ -72,6 +72,8 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+        Provider(name: RaixisAccount.providerName, vendor: "raixis", keyAccount: nil,
+                 defaultModel: RaixisAccount.defaultModel, keyHint: "Sign in with your Raixis account (raixis.com)"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
@@ -98,6 +100,7 @@ public enum BrainLaunch {
     public static func brainKeyAccounts(provider name: String, liveProvider: String,
                                         edition: AppEdition = .openSource) -> [String] {
         let selected = provider(named: name, edition: edition)
+        if selected.vendor == "raixis" { return [] }
         if selected.vendor == "bailian" { return [Bailian.key] }
         if selected.vendor == "ark", liveProvider == LiveProviders.seedRealtime { return [Doubao.key, Doubao.realtimeKey] }
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
@@ -120,7 +123,11 @@ public enum BrainLaunch {
     /// and every Keychain account name, in any case (public #1220).
     static func isInheritedAPIKeyEnv(_ name: String) -> Bool {
         let upper = name.uppercased()
-        return upper.hasSuffix("_API_KEY") || keyAccounts.contains(upper)
+        return upper.hasSuffix("_API_KEY")
+            || keyAccounts.contains(upper)
+            || upper == "RAIXIS_ACCESS_TOKEN"
+            || upper.hasPrefix("STARDIVE_RAIXIS_")
+            || upper.hasPrefix("SEEDDIVE_RAIXIS_")
     }
 
     /// Environment for the brain the app starts: the app's own environment
@@ -137,12 +144,12 @@ public enum BrainLaunch {
                                         extraEnv: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
-        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") {
+        if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
             let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             env = env.filter { allowed.contains($0.key) }
             if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         }
-        let given = keys.filter { !$0.value.isEmpty }
+        let given = providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
             env[k] = v

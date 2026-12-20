@@ -147,8 +147,12 @@ public enum LiveProviders {
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
 
     public static func isDoubao(_ spec: String?) -> Bool {
-        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("ark:") else { return false }
-        let model = String(s.dropFirst(4))
+        guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let colon = s.firstIndex(of: ":") else { return false }
+        let vendor = s[..<colon].lowercased()
+        guard vendor == "ark" || vendor == "raixis" else { return false }
+        let model = String(s[s.index(after: colon)...])
+        guard !model.isEmpty else { return false }
         return s == doubao || model.hasPrefix("coze-") || model.hasPrefix("doubao-seed-") || model.hasPrefix("ep-")
     }
 

@@ -5,7 +5,10 @@ import SwiftUI
 extension OnboardingTab {
     var titleForSetup: String {
         switch self {
-        case .agent: return tr("模型与密钥", "Model & API key")
+        case .agent:
+            return RaixisAccount.officialRaixisOnly
+                ? tr("登录锐识账号", "Sign in to Raixis")
+                : tr("模型与密钥", "Model & API key")
         case .permissions: return tr("权限与共享范围", "Permissions & sharing")
         }
     }
@@ -20,7 +23,9 @@ extension OnboardingView {
                 if tab == .permissions {
                     Image(systemName: "chevron.right").font(T.caption).foregroundStyle(P.ink3)
                 }
-                let label = tab == .agent ? tr("模型", "Model") : tr("权限", "Permissions")
+                let label = tab == .agent
+                    ? (RaixisAccount.officialRaixisOnly ? tr("账号", "Account") : tr("模型", "Model"))
+                    : tr("权限", "Permissions")
                 Text("\(tab.number)  \(label)")
                     .foregroundStyle(flow.step.tab == tab ? P.accent : P.ink2)
             }

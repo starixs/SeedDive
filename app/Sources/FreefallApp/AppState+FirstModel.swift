@@ -19,6 +19,7 @@ extension AppState {
     /// `done` on the main queue. Does nothing to a provider the user chose,
     /// or to one no check could beat.
     func pickFirstModel(then done: @escaping () -> Void) {
+        if RaixisAccount.officialRaixisOnly { done(); return }
         guard providerPickedForMe else { done(); return }
         let fromKeys = ModelChoice.firstWorking(keySaved: keyIsSaved, chatgpt: .unchecked, ollamaModels: [], edition: edition)
         applyFirstModel(fromKeys)

@@ -117,7 +117,7 @@ public sealed partial class Desktop {
         if(shape=="clear"){ClearLayer();return true;}
         int seq=Convert.ToInt32(msg["seq"]);
         object[] blocked=null;
-        if(Choice("Target").Text!=All && !masks.TryGetValue(seq,out blocked))return false;
+        if(CurrentTarget!=All && !masks.TryGetValue(seq,out blocked))return false;
         var r=((object[])msg["region"]).Select(v=>Convert.ToDouble(v)).ToArray();
         if(r.Length!=4||r[2]<=0||r[3]<=0)return false;
         CanvasReady();

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
+from typing import Any
 
 import httpx
 
@@ -78,6 +79,14 @@ def _matches_final(response: dict, digest: bytes, *, allow_missing: bool) -> boo
     return has_text_part and final.digest() == digest
 
 
+class _UpstreamProviderError(Exception):
+    """Internal wrapper distinguishing upstream `sse_json` ProviderErrors from stream integrity errors."""
+
+    def __init__(self, error: ProviderError) -> None:
+        super().__init__()
+        self.error = error
+
+
 class ArkProvider:
     supports_images = True
     supports_audio_in = False  # Audio clips use the separate STT path.
@@ -115,31 +124,23 @@ class ArkProvider:
     ) -> AsyncIterator[str]:
         return self.responses(inputs(messages, images), max_tokens, json_object=True)
 
-    async def responses(
-        self, items: list[dict], max_tokens: int, *, transcript: bool = False, json_object: bool = False
+    async def _stream_responses_once(
+        self,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        buffered: list[str] | None,
+        timing: StreamTiming,
+        error_prefix: str,
+        transcript: bool = False,
+        vendor: str | None = None,
+        sse: Callable[..., AsyncIterator[dict[str, Any]]] | None = None,
     ) -> AsyncIterator[str]:
-        if self.key_missing:
-            raise ProviderError("missing ARK_API_KEY for Doubao")
-        # The structured decider can have several risk checks in flight.
-        timing = self.timing = StreamTiming()
-        # Only the planner streams early. A missing delta can leave a valid
-        # last command, so check any final text before the brain flushes it.
-        buffered: list[str] | None = [] if transcript or json_object else None
         received = sha256()
         part = _TextPart()
-        payload = {
-            "model": self.model,
-            "input": items,
-            "stream": True,
-            "store": False,
-            "max_output_tokens": max_tokens,
-            "reasoning": {"effort": "minimal"},
-        }
-        if json_object:
-            payload["text"] = {"format": {"type": "json_object"}}
-        events = sse_json(
+        events = (sse or sse_json)(
             f"{self.base_url}/responses",
-            headers={"Authorization": f"Bearer {self._key}"},
+            headers=headers,
             payload=payload,
             timing=timing,
             base_url=self.base_url,
@@ -207,18 +208,55 @@ class ArkProvider:
                 ):
                     break
         except ProviderError as exc:
-            # Even a short error from an upstream gateway can echo part of the input.
-            message = f"Ark HTTP {exc.status}" if exc.status is not None else "Ark request failed"
-            raise ProviderError(message, status=exc.status, retry_after=exc.retry_after) from None
+            raise _UpstreamProviderError(exc) from None
         except UnicodeEncodeError:
-            raise ProviderError("Ark returned invalid text") from None
+            raise ProviderError(f"{error_prefix} returned invalid text", vendor=vendor) from None
         except httpx.HTTPError:
-            raise ProviderError("Ark transport failed") from None
+            raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None
         finally:
             # Stop or replan can close the planner halfway through a reply.
             if close := getattr(events, "aclose", None):
                 await close()
-        raise ProviderError("Ark did not return a complete response")
+        raise ProviderError(f"{error_prefix} did not return a complete response", vendor=vendor)
+
+    async def responses(
+        self, items: list[dict], max_tokens: int, *, transcript: bool = False, json_object: bool = False
+    ) -> AsyncIterator[str]:
+        if self.key_missing:
+            raise ProviderError("missing ARK_API_KEY for Doubao")
+        # The structured decider can have several risk checks in flight.
+        timing = self.timing = StreamTiming()
+        # Only the planner streams early. A missing delta can leave a valid
+        # last command, so check any final text before the brain flushes it.
+        buffered: list[str] | None = [] if transcript or json_object else None
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": items,
+            "stream": True,
+            "store": False,
+            "max_output_tokens": max_tokens,
+            "reasoning": {"effort": "minimal"},
+        }
+        if json_object:
+            payload["text"] = {"format": {"type": "json_object"}}
+        stream = self._stream_responses_once(
+            headers={"Authorization": f"Bearer {self._key}"},
+            payload=payload,
+            buffered=buffered,
+            timing=timing,
+            error_prefix="Ark",
+            transcript=transcript,
+        )
+        try:
+            async for chunk in stream:
+                yield chunk
+        except _UpstreamProviderError as wrapped:
+            exc = wrapped.error
+            # Even a short error from an upstream gateway can echo part of the input.
+            message = f"Ark HTTP {exc.status}" if exc.status is not None else "Ark request failed"
+            raise ProviderError(message, status=exc.status, retry_after=exc.retry_after) from None
+        finally:
+            await stream.aclose()
 
 
 def create(model: str, config: Config) -> ArkProvider:

@@ -56,6 +56,7 @@ enum SelfTest {
         state.brainKeys = { _ in [:] }
         state.savedKeyAccounts = { [] }
         state.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.missing) })
+        state.raixisStatus = .signedOut
         state.quietSessions = true
         state.brain.logURL = out.appendingPathComponent("brain.log")
         result = ["bundle": Bundle.main.bundlePath, "port": port, "ok": false]

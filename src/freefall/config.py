@@ -24,15 +24,16 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
+RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 
 
 def is_ark_live_spec(spec: str) -> bool:
-    """True for Doubao Seed / Coze models and Volcengine Ark endpoints (`ep-*`) that use Ark Responses voice clips."""
+    """True for Doubao Seed / Coze models and Volcengine Ark / Raixis endpoints (`ep-*`) using Responses voice clips."""
     vendor, model = split_spec(spec)
-    if vendor != "ark" or not model:
+    if vendor not in ("ark", "raixis") or not model:
         return False
-    return spec == ARK_SEED or model.startswith(("coze-", "doubao-seed-", "ep-"))
+    return spec in (ARK_SEED, RAIXIS_SEED) or model.startswith(("coze-", "doubao-seed-", "ep-"))
 
 
 def bailian_host(workspace: str) -> str:
@@ -72,6 +73,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "ark": "https://ark.cn-beijing.volces.com/api/v3",
+    "raixis": "https://api.raixis.com/api/seeddive/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
@@ -359,6 +361,14 @@ class Config:
         return None
 
     def base_url(self, vendor: str) -> str:
+        if vendor == "raixis":
+            from . import raixis_auth
+
+            url = self.base_url_unchecked(vendor)
+            try:
+                return raixis_auth.validate_base_url(url, label="base URL for 'raixis'")
+            except raixis_auth.RaixisAuthError as exc:
+                raise ValueError(str(exc)) from None
         url = self.base_url_unchecked(vendor)
         if url:
             check_base_url(vendor, url)
@@ -372,6 +382,26 @@ class Config:
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
             return DEFAULT_BASE_URLS["ark"]
+        if vendor == "raixis":
+            if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+                return DEFAULT_BASE_URLS["raixis"]
+            env = (os.environ.get("FREEFALL_RAIXIS_BASE_URL") or "").strip()
+            if env:
+                return env.rstrip("/")
+            api_env_name = "STARDIVE_RAIXIS_API_BASE"
+            api_env = (os.environ.get("STARDIVE_RAIXIS_API_BASE") or "").strip().rstrip("/")
+            if not api_env:
+                api_env_name = "SEEDDIVE_RAIXIS_API_BASE"
+                api_env = (os.environ.get("SEEDDIVE_RAIXIS_API_BASE") or "").strip().rstrip("/")
+            if api_env:
+                try:
+                    parts = urlsplit(api_env)
+                except ValueError:
+                    return api_env
+                if parts.query or parts.fragment:
+                    raise ValueError(f"{api_env_name} must not contain a query string or fragment")
+                return f"{api_env}/api/seeddive/v1"
+            return (self.base_urls.get("raixis") or "").rstrip("/")
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         return (env or self.base_urls.get(vendor) or "").rstrip("/")
 

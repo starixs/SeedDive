@@ -26,6 +26,11 @@
 #                                      official: stamp StarDiveEdition=official into the
 #                                      signed Info.plist to hide ChatGPT/OpenAI entries and
 #                                      third-party CLI probing in official release packages.
+#   STARDIVE_OFFICIAL_RAIXIS_ONLY=1    compile with -DSTARDIVE_OFFICIAL_RAIXIS_ONLY
+#                                      (and -DSEEDDIVE_OFFICIAL_RAIXIS_ONLY) so official
+#                                      packaged builds expose only Raixis sign-in
+#                                      (falls back to SEEDDIVE_OFFICIAL_RAIXIS_ONLY;
+#                                      open-source source builds default to 0).
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -109,11 +114,25 @@ sign() {
   if [ -n "$SIGN_KC" ]; then codesign --keychain "$SIGN_KC" "$@"; else codesign "$@"; fi
 }
 
-echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
-swift build -c "$CONFIG" --product FreefallApp
-swift build -c "$CONFIG" --product FixtureApp
-swift build -c "$CONFIG" --product stardive-client
-BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+OFFICIAL_RAIXIS_ONLY="${STARDIVE_OFFICIAL_RAIXIS_ONLY:-${SEEDDIVE_OFFICIAL_RAIXIS_ONLY:-0}}"
+
+swift_build() {
+  if [ "$OFFICIAL_RAIXIS_ONLY" = 1 ]; then
+    swift build -c "$CONFIG" -Xswiftc -DSTARDIVE_OFFICIAL_RAIXIS_ONLY -Xswiftc -DSEEDDIVE_OFFICIAL_RAIXIS_ONLY "$@"
+  else
+    swift build -c "$CONFIG" "$@"
+  fi
+}
+
+if [ "$OFFICIAL_RAIXIS_ONLY" = 1 ]; then
+  echo "==> swift build -c $CONFIG [official Raixis-only] (FreefallApp, FixtureApp, stardive-client)"
+else
+  echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
+fi
+swift_build --product FreefallApp
+swift_build --product FixtureApp
+swift_build --product stardive-client
+BIN="$(swift_build --show-bin-path)"
 
 make_app() {
   name="$1"; exe="$2"; plist="$3"; ents="$4"; icon="${5:-}"
