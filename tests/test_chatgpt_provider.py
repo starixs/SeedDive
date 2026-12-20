@@ -258,7 +258,10 @@ def test_doctor_reports_presence_and_sign_in_without_tokens(codex):
     assert "signed in with ChatGPT" in line and codex.exe in line and fix is None
     codex.mode("api-key")
     line, _ = chatgpt_plan_check(cfg)
-    assert "API key" in line and "sk-" not in line and "1234" not in line  # the CLI's masked key is never echoed
+    # A temporary directory may contain "sk-" or "1234". Exclude only the known stub path.
+    status = line.replace(codex.exe, "<codex>", 1)
+    assert codex.exe in line and "API key" in status
+    assert "sk-" not in status and "1234" not in status
     codex.mode("signed-out")
     line, fix = chatgpt_plan_check(cfg)
     assert "not signed in" in line and "codex login" in fix
