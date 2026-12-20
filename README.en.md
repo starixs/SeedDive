@@ -25,7 +25,7 @@ make open
 The build creates `app/build/SeedDive.app`. The ad hoc signature can require new permissions on each rebuild. For recurring local builds, `make app` uses the stable-signing flow and can create a dedicated local signing keychain.
 
 1. **Try an offline preview.** Choose “Use offline demo model” during setup to preview a plan without a model key.
-2. **Choose Doubao Seed.** Open [Volcengine Ark](https://ark.volcengine.com/region:cn-beijing/apiKey) in the Beijing region. Save your own API key to the local Keychain and check access to `coze-2-2-turbo-261215`. This profile works without an OpenAI key. Other provider profiles have different requirements.
+2. **Choose Raixis Dive.** Open [Volcengine Ark](https://ark.volcengine.com/region:cn-beijing/apiKey) in the Beijing region. Save your own API key to the local Keychain and check access to `coze-2-2-turbo-261215`. This profile works without an OpenAI key. Other provider profiles have different requirements.
 3. **Share one app.** Choose FixtureApp, read the recipient list, then confirm. With full-screen sharing, the model may receive any visible window. Guide and Dry run can also use real screen data.
 4. **Check permissions.** Grant screen recording, Accessibility and microphone access to SeedDive as needed. Follow the macOS relaunch request if one appears.
 5. **Find the search field.** In Guide, ask “Where is Search? Point to it.” Then try “Type apple and search” in Background. The test window should show `Results for apple`. Verify the result before retrying a task.

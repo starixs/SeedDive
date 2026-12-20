@@ -1379,7 +1379,7 @@ final class AppState: ObservableObject {
                 self.audioWatchLock.unlock()
             }
             if l.on && LiveProviders.isDoubao(l.provider) {
-                self.liveDetail = tr("豆包 Seed 正在按句听写", "Doubao: speak, then pause")
+                self.liveDetail = tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
@@ -1823,8 +1823,8 @@ final class AppState: ObservableObject {
         guard usesDoubaoLive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
-                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一豆包 Seed 模型或方舟接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
-                                            "The connected service uses another model. Doubao Live needs the same Doubao Seed model or Ark endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
+                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一锐识 Dive 模型或方舟接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
+                                            "The connected service uses another model. Doubao Live needs the same Raixis Dive model or Ark endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
         }
         guard voiceKeptLocal || voiceStaysLocal else { return nil }
         let short: String

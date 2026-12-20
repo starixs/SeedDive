@@ -12,7 +12,7 @@ enum KeyCheckPhase: Equatable {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("Doubao", "Doubao"), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
+        ("OpenRouter", "OpenRouter"), ("Doubao", tr("锐识 Dive 模型", "Raixis Dive")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -54,11 +54,11 @@ extension OnboardingView {
     @ViewBuilder var agentStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 12) {
-                SetupChoice(title: tr("豆包 Seed 2.2 Turbo", "Doubao Seed 2.2 Turbo"),
+                SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
                             line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
                             selected: state.usesArk) { pick(Doubao.name) }
-                    .obControl(tr("模型服务商，豆包", "Provider: Doubao"),
-                               hint: tr("选择火山方舟的豆包 Seed", "Use Doubao Seed through Volcengine Ark"))
+                    .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
+                               hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
                 if state.usesArk {
                     VStack(alignment: .leading, spacing: 8) {
                         keyRow
@@ -122,7 +122,7 @@ extension OnboardingView {
                     Text(tr("正在检查登录状态…", "Checking local accounts…")).font(T.callout)
                 }.foregroundStyle(P.ink2)
             } else if signedInCLIs.isEmpty {
-                Text(tr("没有找到已登录的账号，可以选择豆包或手动配置其他服务。", "No signed-in agent found on this Mac. Set one up below."))
+                Text(tr("没有找到已登录的账号，可以选择锐识 Dive 模型或手动配置其他服务。", "No signed-in agent found on this Mac. Set one up below."))
                     .font(T.callout).foregroundStyle(P.ink2)
                     .obLabel(tr("未找到已登录账号", "No signed-in agent found on this Mac. Set one up below."))
             } else {

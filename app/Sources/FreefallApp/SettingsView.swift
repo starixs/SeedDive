@@ -327,7 +327,7 @@ struct SettingsView: View {
             HStack(spacing: 13) {
                 SeedMark(size: 33)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(state.usesArk ? tr("豆包 Seed", "Doubao Seed") : state.provider == "Local" ? tr("本地模型", "Local") : state.provider)
+                    Text(state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型", "Local") : state.provider)
                         .font(.system(size: 16, weight: .semibold))
                     Text(state.recipientNames.isEmpty ? tr("仅本机处理", "On this Mac") : state.recipientNames)
                         .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
@@ -335,9 +335,9 @@ struct SettingsView: View {
                 Spacer()
                 Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
                     ForEach(BrainLaunch.providers.sorted { $0.vendor == "ark" && $1.vendor != "ark" }, id: \.name) { item in
-                        Text(item.vendor == "ark" ? tr("豆包 Seed","Doubao Seed") : item.name == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : item.name).tag(item.name)
+                        Text(item.vendor == "ark" ? tr("锐识 Dive 模型", "Raixis Dive") : item.name == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : item.name).tag(item.name)
                     }
-                }.seedPicker(tr("选择服务商", "Provider"), value: state.usesArk ? tr("豆包 Seed", "Doubao Seed") : state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : state.provider)
+                }.seedPicker(tr("选择服务商", "Provider"), value: state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : state.provider)
                     .frame(width: 180)
             }
             PreferenceRow(tr("模型 ID", "Model ID")) {
@@ -357,7 +357,7 @@ struct SettingsView: View {
                                   "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
             }
             if state.usesArk {
-                PreferenceHint(tr("默认使用 Seed 2.2 Turbo；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Seed 2.2 Turbo and Ark endpoints (ep-*) support planning and Doubao voice clips."))
+                PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
             } else { ModelPicksNote(provider: state.provider, model: state.model) }
         }
         PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
