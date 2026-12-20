@@ -321,6 +321,9 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
         self.live_action = None
+        self.display_read_only = False
+        self.display_request = None
+        self.display_versions: dict[int, int] = {}
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -330,6 +333,8 @@ class WireSink(Executor):
         self._type_retry = None
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
+        if self.display_read_only and cmd.verb in MUTATING | COORD_VERBS | draw.ALL_DRAW_VERBS:
+            return ExecResult(cmd, error="read_only_display: ask the user to select the input screen")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
@@ -415,6 +420,12 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if (
+            self.display_versions
+            and cmd.verb in MUTATING
+            and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
+        ):
+            return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
         s.sent_cmd_id = s.cmd_id
         if action:
             sent_at = s.clock.now()

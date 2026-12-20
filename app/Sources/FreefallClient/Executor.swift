@@ -55,6 +55,22 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
+    var linkedDisplay: DisplayGeometry?
+    var focusedBounds: (pid_t) -> CGRect? = { pid in
+        let root = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        guard let focused = root.focused, focused.pid == pid else { return nil }
+        return focused.frame ?? root.node(kAXFocusedWindowAttribute)?.frame
+    }
+
+    /// Frame coordinates cannot constrain a keystroke. Check its actual
+    /// destination on each chunk, including two windows of the same app.
+    func acceptsLinkedKey(_ pid: pid_t?) -> Bool {
+        guard let display = linkedDisplay else { return true }
+        guard let pid, pid != ownPID, let rect = focusedBounds(pid),
+              !rect.isEmpty, !rect.isInfinite, !rect.isNull else { return false }
+        return CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt).contains(rect)
+    }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
     public let poster: EventPoster
@@ -291,6 +307,13 @@ public final class Executor {
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
         if mode != .dryRun && mode != .guide {
+            if case .holdMouse = cmd, let display = linkedDisplay {
+                let current = pointerLocation()
+                let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
+                guard let p, display.contains(p.x, p.y) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            }
             if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
                 return ExecOutcome(ok: false, error: why, via: "none")
             }
@@ -401,6 +424,14 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
+                    let pid: pid_t?
+                    switch keysTo ?? target {
+                    case .system: pid = frontmostPID()
+                    case .process(let id): pid = id
+                    }
+                    guard acceptsLinkedKey(pid) else { throw TargetLeftFront() }
+                }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -490,12 +521,17 @@ public final class Executor {
         }
         lastPID = pid
         launchingPath = nil  // a click on another app names where keys go now
-        if let selection, case .type(let text) = cmd {
+        if linkedDisplay != nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }),
+           !acceptsLinkedKey(pid) {
+            releaseAll()
+            return fail("off_target_window")
+        }
+        if linkedDisplay == nil, let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         lazy var app = AXNode.application(pid: pid)
 
-        switch preferAX && !directPixels ? cmd : .wait(ms: 0) {
+        switch preferAX && !directPixels && linkedDisplay == nil ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }

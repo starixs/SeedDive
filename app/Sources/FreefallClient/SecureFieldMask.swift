@@ -75,7 +75,11 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// A check of one web page (by `identity`) for password fields.
     var checkPage: (Int) -> PageCheck = { SecureFieldMask.checkRememberedPage($0) }
     /// Local log lines (the client log, never the brain).
-    public var onLog: ((String) -> Void)?
+    private var logger: ((String) -> Void)?
+    public var onLog: ((String) -> Void)? {
+        get { lock.withLock { logger } }
+        set { lock.withLock { logger = newValue } }
+    }
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }

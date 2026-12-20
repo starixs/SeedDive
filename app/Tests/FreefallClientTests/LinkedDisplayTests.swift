@@ -1,0 +1,346 @@
+import AppKit
+import CryptoKit
+import CoreVideo
+import Foundation
+import Testing
+@testable import FreefallClient
+@testable import FreefallCore
+
+@Suite struct LinkedDisplayTests {
+    static func panel(_ id: UInt32, parent: UInt32? = nil, x: CGFloat = 0, rotation: Double = 0) -> ScreenEndpoint {
+        ScreenEndpoint(id: id, parent: parent, active: parent == nil, rect: CGRect(x: x, y: 0, width: 800, height: 500),
+                       scale: 1, rotation: rotation)
+    }
+
+    static let layout = DisplayTopology([panel(7), panel(3, x: -800), panel(4, parent: 3), panel(12, x: 800),
+                                         panel(14, x: 1600)], main: 7)!
+    static let selection = LinkedDisplays(layout: layout, foreground: 7, references: [4, 3, 12])!
+
+    static func frame(_ id: UInt32, size: Int = 24_000, t: Double = 0) -> CapturedFrame {
+        CapturedFrame(jpeg: Data(repeating: 0x42, count: size), seq: 1, ts: t, width: 800, height: 500,
+                      display: layout.members[id]!.geometry, changedRect: [], captured: t)
+    }
+
+    @Test func mirrorsAreNeverExtraGrants() {
+        let shared = Self.selection
+        #expect(shared.sources == [7, 3, 12])
+        #expect(shared.grants().issue(4) == nil)
+        #expect(shared.grants().issue(14) == nil)
+        #expect(LinkedDisplays(layout: Self.layout, foreground: 4, references: [3]) == nil)
+        #expect(LinkedDisplays(layout: Self.layout, foreground: 4, references: [98]) == nil)
+        #expect(LinkedDisplays(layout: Self.layout, foreground: 4, references: [7, 12])?.sources == [3, 7, 12])
+        #expect(shared.mentioned(in: "请比较左屏和右屏的内容") == [3, 12])
+        #expect(shared.mentioned(in: "第二块屏幕有几行") == [3])
+        #expect(shared.mentioned(in: "read display 12") == [12])
+        #expect(shared.mentioned(in: "显示器 14") == [])
+        #expect(shared.mentioned(in: "显示器 123") == [])
+        #expect(shared.mentioned(in: "第1屏，第三屏") == [7, 12])
+        #expect(shared.mentioned(in: "read screen 2 and the input screen") == [7, 3])
+        #expect(shared.mentioned(in: "11号屏，屏幕21") == [])
+    }
+
+    @Test func freshGrantRequiredForTheSamePixelsAfterRotationOrNewMirror() {
+        var grants = Self.selection.grants()
+        let old = grants.issue(3)!
+        let current = grants.issue(7)!
+        let rotated = DisplayTopology([Self.panel(7), Self.panel(3, x: -800), Self.panel(4, parent: 3, rotation: 180)], main: 7)
+        grants.update(rotated, grants: [7: "foreground", 3: "reference"])
+        #expect(!grants.admits(old))
+        #expect(grants.admits(current))
+        grants.update(nil, grants: [:])
+        #expect(!grants.admits(current))
+    }
+
+    @Test func sameGeometryAfterAnUnplugCannotRestoreAPriorSelection() {
+        let first = DisplayTopology([Self.panel(7), Self.panel(3, x: -800)], main: 7, generation: 10)
+        let second = DisplayTopology([Self.panel(7), Self.panel(3, x: -800)], main: 7, generation: 12)
+        var grants = CaptureEpochs()
+        grants.update(first, grants: [7: "input", 3: "reader"])
+        let read = grants.issue(3)!
+        grants.update(second, grants: [7: "input", 3: "reader"])
+        #expect(!grants.admits(read))
+    }
+
+    @Test func onlyUnchangedForegroundHeartbeatsRefreshSlowRequests() throws {
+        var config = SessionConfig()
+        config.linkedDisplays = Self.selection
+        config.sharedDisplayID = 7
+        config.ownerToken = BrainLaunch.newOwnerToken()
+        let s = ClientSession(config: config)
+        let stream = DisplayStream(Self.selection)
+        let lease = stream.grants.issue(7)!
+        func add(_ t: Double, size: Int = 500, send: Bool = true) throws {
+            #expect(stream.enqueue(Self.frame(7, size: size, t: t), lease: lease, at: t))
+            if send {
+                let next = try #require(stream.next(at: t)?.foreground)
+                s.recordFrame(next)
+            }
+        }
+        try add(0)
+        try add(1)
+        try add(2)
+        #expect(s.verifiedTime(1) == 2)
+        try add(3, size: 505, send: false)
+        try add(3.1)
+        #expect(s.verifiedTime(1) == 0 && s.verifiedTime(5) == 3.1)
+        #expect(s.verifiedTime(4) == nil)
+        s.close()
+    }
+
+    @Test func clutteredLinesCanOnlyTriggerOneBoundedLocalRetry() {
+        let clutter = ScreenTextEvidence.Span(text: "?", confidence: 0.3, box: [0.2, 0.7, 0.5, 0.08])
+        let row = ScreenTextEvidence.Span(text: "ABC", confidence: 0.3, box: [0.1, 0.4, 0.2, 0.06])
+        let ok = ScreenTextEvidence.Span(text: "ABC", confidence: 1, box: [0, 0, 1, 1])
+        let rect = ScreenTextEvidence.retryRegion([clutter, row, clutter, clutter])
+        #expect(rect?.contains(CGPoint(x: 0.2, y: 0.57)) == true)
+        #expect(rect?.contains(CGPoint(x: 0.2, y: 0.25)) == false)
+        #expect(ScreenTextEvidence.retryRegion([ok, clutter]) == nil)
+        #expect(ScreenTextEvidence.retryRegion([]) == nil)
+    }
+
+    @Test func foregroundPreemptsThumbnailsWithoutMixingPacketsOrHistory() throws {
+        let stream = DisplayStream(Self.selection, bitsPerSecond: 500_000)
+        let g = stream.grants
+        let front = g.issue(7)!
+        let side = g.issue(3)!
+        var compressed = Self.frame(12)
+        compressed.preview = (Data(repeating: 8, count: 400), 400, 250)
+        #expect(stream.enqueue(Self.frame(3), lease: side, at: 0))
+        let first = try #require(stream.next(at: 0))
+        #expect(first.media.seq == 1 && first.media.payload.count == 8192 + 45)
+        #expect(first.foreground == nil)
+        #expect(stream.enqueue(Self.frame(7), lease: front, at: 0.001))
+        #expect(stream.enqueue(compressed, lease: g.issue(12)!, at: 0.001))
+        var seqs: [UInt32] = []
+        var published: [UInt32] = []
+        var bodies = [UInt32: Data]()
+        var digests = [UInt32: Data]()
+        var output: DisplayStream.Output? = first
+        while let part = output {
+            let frame = try MediaFrame.decode(part.media.encoded())
+            #expect(frame.kind == .displaySegment)
+            let payload = frame.payload
+            let offset = payload[4..<8].reduce(0) { $0 * 256 + Int($1) }
+            #expect(bodies[frame.seq, default: Data()].count == offset)
+            if offset == 0 { digests[frame.seq] = payload[13..<45] }
+            bodies[frame.seq, default: Data()].append(payload.dropFirst(offset == 0 ? 45 : 13))
+            if let active = part.foreground { published.append(active.seq) }
+            seqs.append(frame.seq)
+            output = stream.next(at: 0.01)
+        }
+        #expect(seqs == [1, 2, 2, 2, 1, 1, 3])
+        #expect(published == [2] && stream.pending == 0)
+        for (seq, body) in bodies {
+            #expect(digests[seq] == Data(SHA256.hash(data: body)))
+            let n = body.prefix(2).reduce(0) { $0 * 256 + Int($1) }
+            let meta = try JSONDecoder().decode(FrameMeta.self, from: body[2..<(2+n)])
+            #expect(meta.seq == seq)
+            #expect(meta.width == (seq == 3 ? 400 : 800))
+        }
+    }
+
+    @Test func markedScreenRetainsFullDetailEvenUnderPressure() throws {
+        let stream = DisplayStream(Self.selection, bitsPerSecond: 100_000)
+        stream.prioritize([12], at: 0)
+        var sample = Self.frame(12)
+        sample.preview = (Data([1, 2]), 1, 1)
+        #expect(stream.enqueue(sample, lease: stream.grants.issue(12)!, at: 0))
+        let head = try #require(stream.next(at: 0))
+        #expect(head.media.payload[12] == 3 && head.media.payload.count == 8192 + 45)
+        let stale = stream.grants.issue(12)!
+        stream.reset(at: 0.2)
+        #expect(stream.pending == 0 && stream.next(at: 0.3) == nil)
+        #expect(!stream.enqueue(Self.frame(12, t: 0.4), lease: stale, at: 0.4))
+        #expect(!stream.enqueue(sample, lease: stream.grants.issue(12)!, at: 0.4))
+        #expect(stream.enqueue(Self.frame(12, t: 0.5), lease: stream.grants.issue(12)!, at: 0.5))
+        #expect(stream.next(at: 2.0) == nil)
+        stream.reset(at: 2, stop: true)
+        #expect(!stream.enqueue(Self.frame(12, t: 3), lease: stale, at: 3))
+    }
+
+    @Test func latestForegroundAndBackgroundOnlyUnderBackpressure() throws {
+        let stream = DisplayStream(Self.selection)
+        for i in 0..<150 {
+            let id: UInt32 = i.isMultiple(of: 2) ? 7 : 3
+            let t = Double(i) / 1000
+            #expect(stream.enqueue(Self.frame(id, size: 500, t: t), lease: stream.grants.issue(id)!, at: t))
+            #expect(stream.pending <= 2)
+        }
+        let active = try #require(stream.next(at: 0.2))
+        #expect(active.foreground?.seq == 149)
+        #expect(stream.next(at: 0.2)?.media.seq == 150)
+        #expect(stream.next(at: 0.2) == nil)
+    }
+
+    @Test func firstForegroundAfterTheRequestIsNotCoalescedAway() {
+        let stream = DisplayStream(Self.selection)
+        let lease = stream.grants.issue(7)!
+        stream.prioritize([3], at: 0)
+        for index in 0..<6 {
+            let t = Double(index) / 10
+            #expect(stream.enqueue(Self.frame(7, size: 600, t: t), lease: lease, at: t))
+        }
+        #expect(stream.pending == 2)
+        #expect(stream.next(at: 0.7)?.foreground?.seq == 1)
+        #expect(stream.next(at: 0.8)?.foreground?.seq == 6)
+    }
+
+    @MainActor @Test func streamsAreNeverInferredFromTheDeviceList() throws {
+        var cfg = SessionConfig()
+        cfg.sharedDisplayID = 7
+        cfg.ownerToken = BrainLaunch.newOwnerToken()
+        #expect(!ClientSession(config: cfg).capabilities.contains("live.shared-displays"))
+        cfg.linkedDisplays = Self.selection
+        let s = ClientSession(config: cfg)
+        s.inventory = { Self.layout }
+        var messages: [Envelope] = []
+        s.connection.sentTap = { messages.append($0) }
+        s.opened()
+        let envelope = try #require(messages.first)
+        let create = try envelope.payload(SessionCreate.self)
+        #expect(create.displays.map(\.id) == [7, 3, 12])
+        #expect(create.capabilities?.contains("screen.segments.v1") == true)
+        var failure = ""
+        s.events.sharingEnded = { failure = $0 }
+        var hello = SessionCreated(session: "no-support")
+        hello.owner_proof = s.expectedBrainProof
+        #expect(!s.created(hello))
+        #expect(failure == "display_handshake" && s.stopped && s.linkedCapture == nil)
+        cfg.ownerToken = nil
+        #expect(ClientSession(config: cfg).linkedSelection == nil)
+        cfg.ownerToken = BrainLaunch.newOwnerToken()
+        cfg.captureEnabled = false
+        #expect(ClientSession(config: cfg).linkedSelection == nil)
+        cfg.captureEnabled = true
+        cfg.captureMode = .app
+        cfg.targetApp = "Private"
+        #expect(ClientSession(config: cfg).linkedSelection == nil)
+    }
+
+    @MainActor @Test func privacyHoldStopAndLayoutChangeDiscardInflightCallbacks() async throws {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        var topology: DisplayTopology? = Self.layout
+        group.inventory = { topology }
+        var callbacks = [(Bool) -> Void]()
+        var published = [UInt32]()
+        var ended = 0
+        var holds = [Bool]()
+        group.foreground = { published.append($0.seq) }
+        group.onHold = { why, _ in holds.append(why != nil) }
+        group.onFailure = { _ in ended += 1 }
+        group.write = { _, completion in callbacks.append(completion) }
+        group.receive(Self.frame(14, size: 10), from: 14)
+        group.receive(Self.frame(3, size: 10), from: 7)
+        #expect(callbacks.isEmpty)
+        group.receive(Self.frame(7, size: 10), from: 7)
+        #expect(callbacks.count == 1)
+        group.maskChanged(3, why: .noAccess, since: 0)
+        group.maskChanged(12, why: .noAccess, since: 0)
+        group.maskChanged(3, why: nil, since: 0)
+        callbacks.removeFirst()(true)
+        await Task.yield()
+        #expect(published.isEmpty && holds == [true])
+        group.maskChanged(12, why: nil, since: 0)
+        #expect(holds == [true, false])
+        group.receive(Self.frame(7, size: 10, t: group.clock.now()), from: 7)
+        for _ in 0..<20 where callbacks.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let finish = try #require(callbacks.first)
+        topology = nil
+        finish(true)
+        for _ in 0..<20 where ended == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(ended == 1 && group.stream.stopped && published.isEmpty)
+        group.stop()
+        #expect(!group.checkLayout() && ended == 1)
+    }
+
+    @Test func keysNeedAnIdentifiedFieldWhollyInsideTheInputDisplay() {
+        let executor = Executor(mode: .drive)
+        executor.linkedDisplay = Self.selection.geometries.first
+        executor.focusedBounds = { _ in CGRect(x: 10, y: 10, width: 120, height: 40) }
+        #expect(executor.acceptsLinkedKey(19))
+        #expect(!executor.acceptsLinkedKey(nil))
+        #expect(!executor.acceptsLinkedKey(getpid()))
+        for rect: CGRect? in [nil, .zero, CGRect(x: -20, y: 10, width: 120, height: 40),
+                              CGRect(x: 850, y: 20, width: 120, height: 40)] {
+            executor.focusedBounds = { _ in rect }
+            #expect(!executor.acceptsLinkedKey(19))
+        }
+    }
+
+    @Test func fullAndPreviewUseTheSameRedaction() throws {
+        var opt = CaptureOptions()
+        opt.mode = .screen
+        opt.makePreview = true
+        var frames = [CapturedFrame]()
+        let capturer = ScreenCapturer(options: opt, clock: SessionClock()) { frames.append($0) }
+        let display = Self.selection.geometries[1]
+        capturer.secureFields = { _ in .mask([CGRect(x: -500, y: 150, width: 200, height: 200)]) }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 800, 500, kCVPixelFormatType_32BGRA, nil, &buffer)
+        let pb = try #require(buffer)
+        CVPixelBufferLockBaseAddress(pb, [])
+        memset(CVPixelBufferGetBaseAddress(pb), 255, CVPixelBufferGetBytesPerRow(pb) * 500)
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        capturer.emit(pb, width: 800, height: 500, changed: [], area: display)
+        let full = try #require(frames.first)
+        let small = try #require(full.preview)
+        #expect(small.width == 480 && small.height == 300)
+        for (bytes, width, height) in [(full.jpeg, 800, 500), (small.jpeg, 480, 300)] {
+            let luma = MaskTests.luma(bytes)
+            #expect(luma.px[(height / 2) * width + width / 2] < 10)
+            #expect(luma.px[width * 10 + 10] > 240)
+        }
+        capturer.secureFields = { _ in .hold(.noAccess) }
+        capturer.emit(pb, width: 800, height: 500, changed: [], area: display)
+        #expect(frames.count == 1)
+    }
+
+    @MainActor @Test func identicalHeartbeatKeepsAReadingButAnotherImageOrRegrantDoesNot() async throws {
+        for scenario in ["heartbeat", "change", "reset", "duplicate", "correction"] {
+            let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+            group.inventory = { Self.layout }
+            group.write = { _, done in done(true) }
+            var matches = [[UInt32]]()
+            group.onMatches = { matches.append($0) }
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            group.recognize = { frame, lease, _ in
+                if frame.seq == 1 && frame.display.id == 3 {
+                    entered.signal()
+                    _ = resume.wait(timeout: .now() + 3)
+                }
+                guard frame.jpeg.first == 0x42 else { return nil }
+                let digest = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
+                let span = ScreenTextEvidence.Span(text: "报价单", confidence: 0.97, box: [0, 0, 0.2, 0.1])
+                return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
+                                          sequence: frame.seq, digest: digest, spans: [span], revision: 1)
+            }
+            var sample = Self.frame(3, size: 500, t: group.clock.now())
+            group.receive(sample, from: 3)
+            if scenario == "duplicate" { group.receive(Self.frame(12, size: 500, t: group.clock.now()), from: 12) }
+            group.prioritize("帮我看报价单")
+            let ready = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(returning: entered.wait(timeout: .now() + 2) == .success)
+                }
+            }
+            try #require(ready)
+            sample.ts = group.clock.now()
+            sample.seq += 1
+            if scenario == "change" { sample.jpeg[0] = 0x41 }
+            if scenario == "reset" { group.reset() }
+            if scenario == "correction" { group.prioritize("我说的是第三屏") }
+            group.receive(sample, from: 3)
+            resume.signal()
+            for _ in 0..<100 where group.isRecognizing { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!group.isRecognizing)
+            switch scenario {
+            case "heartbeat": #expect(matches == [[3]])
+            case "duplicate": #expect(matches == [[3, 12]])
+            case "correction": #expect(matches == [[12]])
+            default: #expect(matches.isEmpty)
+            }
+            group.stop()
+        }
+    }
+}

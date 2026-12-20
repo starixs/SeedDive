@@ -50,6 +50,7 @@ from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
+from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -370,6 +371,7 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self._openrouter_reasoning = ReasoningHint()
         self.display = 0
+        self.display_inbox: DisplayInbox | None = None
         self.live = None
         self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
@@ -555,6 +557,17 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
+        if DISPLAY_SEGMENTS in self.capabilities:
+            if (
+                not self.owner
+                or not self.owner_proof
+                or "live.shared-displays" not in self.capabilities
+                or capture != "screen"
+                or self.target_app
+                or self.frame_guard is not None
+            ):
+                raise ValueError("shared displays require an authenticated screen session")
+            self.display_inbox = DisplayInbox(displays)
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -586,6 +599,7 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             guide_points=True,
             discard_audio=True,
+            **({"display_segments": True} if self.display_inbox else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
@@ -611,6 +625,17 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if self.display_inbox is not None and kind != 2:
+            if kind != 4:
+                raise ValueError("expected a negotiated display segment")
+            if self.frames_held or self._closed or self.stopping or self.guard_tripped():
+                return
+            frame = self.display_inbox.receive(payload, seq, ts, self.clock.now(), self._frame_generation)
+            if frame is not None:
+                prev = self.ring.newest()
+                frame.changed = prev is None or frame.jpeg != prev.jpeg
+                self.ring.push(frame, seq=seq)
+            return
         if kind == 2 and self.live is not None:
             if isinstance(self.live, ArkConversation):
                 self.live.feed_audio(payload, seq)
@@ -924,6 +949,8 @@ class Session:
             raise ValueError("invalid event data")
         match event["type"]:
             case "media.frame.meta":
+                if self.display_inbox is not None:
+                    raise ValueError("linked frames already include metadata")
                 if type(d["seq"]) is not int or (
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
@@ -1026,6 +1053,11 @@ class Session:
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
                 self.state.update(d)
+                if self.display_inbox:
+                    if "frontmost_app" not in d:
+                        self.state.pop("frontmost_app", None)
+                    if not self.display_inbox.contains_pointer(d.get("pointer")):
+                        self.state.pop("pointer", None)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
@@ -1392,7 +1424,9 @@ class Session:
         else:
             self.require_key(spec)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None):
+    async def start(
+        self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, linked_voice=False
+    ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1403,6 +1437,7 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
         routine = None
         if selection is None and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
@@ -1413,7 +1448,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if selection is None and routine is None and key is None and provider is None:
+        if selection is None and routine is None and key is None and provider is None and not screen_request.read_only:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1452,10 +1487,34 @@ class Session:
         self.current = t.id
         if selection and user and not routine and b.cfg.guide:
             b.guide_selection = selection
+        if self.display_inbox and (user or linked_voice) and not selection and not routine:
+            request = screen_request
+            b.display_context = partial(self.display_context, request, sink=b.executor)
+            b.executor.display_request = request
+            b.executor.display_read_only = request.read_only
+            if request.unresolved:
+                b.hints.append("The named screen is ambiguous or outside the shared set. Ask which screen to use.")
+            elif request.read_only:
+                b.hints.append(
+                    "This request names read-only screens. To act, ask the user to switch the input display."
+                )
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    def display_context(self, request=NO_REQUEST, *, sink=None):
+        inbox = self.display_inbox
+        if not inbox or self._closed or self.stopping or self.frames_held or self.guard_tripped():
+            return []
+        frames = [
+            f for f in inbox.candidates(self.clock.now(), request=request) if self._frame_ready(f, self._fresh_cutoff)
+        ][:3]
+        if sink is not None:
+            sink.display_versions = inbox.read_set(request, frames)
+        for frame in frames:
+            inbox.served(frame)
+        return frames
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1469,6 +1528,8 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+            if self.display_inbox:
+                self.display_inbox.clear()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
@@ -1643,6 +1704,8 @@ class Session:
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
+                if self.display_inbox and b.display_context and not self.frames_held:
+                    await self.display_inbox.wait_for_references(b.executor.display_request)
                 self.planning = b
                 try:
                     if routine is None:
@@ -2132,6 +2195,8 @@ class Session:
     async def stop(self, notify=True):
         async with self._stop_lock:
             self.stopping = True
+            if self.display_inbox:
+                self.display_inbox.clear()
             try:
                 cancelled = []
                 tools = []

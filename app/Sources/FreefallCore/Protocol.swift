@@ -517,6 +517,7 @@ public struct GuidePoints: Codable, Equatable, Sendable {
 }
 
 public struct SessionCreated: Codable, Equatable, Sendable {
+    public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
     public var guide_points: Bool? = nil
     public var routines: Bool? = nil

@@ -481,6 +481,7 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
+        self.display_context: Callable[[], list[Frame]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -1795,14 +1796,27 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
+        references = self.display_context() if self.display_context else []
+        coordinate_image = len(references) + len(frames)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
-                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
+                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, coordinate_image + 1)
             )
             self.feedback.append(
-                f"Use image {len(frames)} for screen coordinates. "
+                f"Use image {coordinate_image} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
+            )
+        if references:
+            labels = ", ".join(
+                f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
+                for i, f in enumerate(references, 1)
+            )
+            self.feedback.append(
+                f"Use only image {coordinate_image} (screen 1, display {frame.meta['display']}, origin {frame.meta['origin']}) for input and coordinates. "
+                f"Other shared screens are read-only context ({labels}). Never click or type into them. "
+                "If the target is on another screen, ask the user to select it for input. "
+                "If more than one screen matches, ask which. Screens may have different capture times."
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
@@ -1832,7 +1846,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = references + list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,

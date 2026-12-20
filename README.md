@@ -51,6 +51,8 @@ make open
 
 **豆包实时音视频（可选，仅 macOS）**　在「模型与语音」选择「豆包实时音视频」，单独保存有 [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) 权限的豆包语音密钥。确认共享并启动后，即使不说话，麦克风和所选画面也会持续发给豆包语音。点「停止」或连按两次 Esc 结束传输。[配置说明](DOUBAO.zh-CN.md)
 
+**多屏联动（macOS 源码版）**　在「设置 → 隐私与共享 → 多屏联动」选择操作屏和只读参考屏。镜像显示器共用一个画面。可以问「比较第 1 屏和第 2 屏的金额」，或者先把需要输入的屏幕选为操作屏。布局变化后请重新确认。[共享范围与测试方法](docs/linked-displays.md)
+
 ## 跨平台
 
 | 平台 | 入口 | 支持范围 |

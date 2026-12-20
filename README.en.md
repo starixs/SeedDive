@@ -49,6 +49,8 @@ For a sensitive step, read the action before approving it. On Doubao Live, only 
 
 **Optional Doubao Live A/V on macOS** requires a separate Doubao Voice key with [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) access. Select it under Models & Voice. After confirmation, an active session continuously sends microphone audio and the selected view to Doubao Voice, even in silence. Click Stop or press Esc twice to end streaming.
 
+**Linked displays in the macOS source build.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
+
 ## Other platforms and integrations
 
 - [Windows x64](clients/windows/README.md) ships a preview client and MSI build. The Start menu launcher defaults to a dry run. [Linux x86_64](clients/README.md) includes an AppImage build with X11, Wayland and AT-SPI support. Both clients accept `--fake` to use synthetic backends.

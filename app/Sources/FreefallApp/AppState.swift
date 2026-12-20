@@ -271,11 +271,37 @@ final class AppState: ObservableObject {
     @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
-    @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
+    @Published var captureMode: CaptureMode {
+        didSet {
+            defaults.set(captureMode.rawValue, forKey: "captureMode")
+            if captureMode == .app { linkedDisplays = nil }
+            captureChanged(oldValue != captureMode)
+        }
+    }
     @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
     // Quartz display IDs can change across restarts.
     @Published var sharedDisplayID: UInt32? {
-        didSet { captureChanged(oldValue != sharedDisplayID && captureMode == .screen) }
+        didSet {
+            if oldValue != sharedDisplayID, linkedDisplays?.foreground != sharedDisplayID { linkedDisplays = nil }
+            captureChanged(oldValue != sharedDisplayID && captureMode == .screen)
+        }
+    }
+    @Published private(set) var linkedDisplays: LinkedDisplays?
+    @Published private(set) var reviewDisplays = false
+
+    /// One explicit confirmation applies the whole selection and reconnects
+    /// once. Pending input and Live consent never span a change of scope.
+    func selectDisplays(_ layout: DisplayTopology, active: UInt32, references: [UInt32]) {
+        guard captureMode == .screen, layout.roots[active] == active else { return }
+        let next = LinkedDisplays(layout: layout, foreground: active, references: references)
+        guard references.isEmpty || next != nil else { return }
+        let changed = next != linkedDisplays || reviewDisplays || active != sharedDisplayID
+        guard changed else { return }
+        cancelCaptureInput()
+        reviewDisplays = false
+        linkedDisplays = next
+        if sharedDisplayID != active { sharedDisplayID = active }
+        else { captureChanged(true) }
     }
     /// The companies the user accepted in the disclosure (what StarDive
     /// sends, and to whom). Stored as a set, so turning Live on or switching
@@ -571,7 +597,7 @@ final class AppState: ObservableObject {
         case .unchecked, .signedIn: return false
         }
     }
-    var needsTarget: Bool { captureMode == .app && sharedApp == nil }
+    var needsTarget: Bool { captureMode == .app ? sharedApp == nil : reviewDisplays }
     @Published var arkFrameReady = false
     @Published var arkCaptureIssue: String? { didSet { if arkCaptureIssue != nil { cancelLiveStart() } } }
     @Published var liveReady = false
@@ -1074,17 +1100,19 @@ final class AppState: ObservableObject {
 
     /// The streaming indicator line, while connected.
     var sendingText: String {
+        if captureMode == .screen, reviewDisplays { return tr("请重新确认共享显示器", "Review the shared displays") }
         if SeedLanguage.chinese {
             if needsTarget { return "请选择要共享的应用" }
-            let scope = captureMode == .screen ? (sharedDisplayID.map { "显示器 \($0)" } ?? "整个屏幕") : "仅共享「\(sharedApp ?? "")」"
+            let scope = sharingScope
             let recipients = recipients(includeLive: live)
             if recipients.isEmpty { return "\(scope)，仅在本机处理" }
             let target = recipients.map(Self.recipientLabel).joined(separator: "、")
             let when = menuBarActivity.isActive ? "正在发送给" : "请求时发送给"
             return "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
         }
-        return Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+        let indicator = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
                              active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
+        return linkedDisplays == nil ? indicator : "\(sharingScope) · \(indicator)"
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
@@ -1128,6 +1156,7 @@ final class AppState: ObservableObject {
     }
 
     var menuBarTitle: String {
+        if captureMode == .screen, reviewDisplays { return tr("共享已暂停", "Sharing paused") }
         if SeedLanguage.chinese {
             if needsTarget { return "未选择共享应用" }
             let scope = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
@@ -1212,6 +1241,7 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        if captureMode == .screen, reviewDisplays, !firstLook { return }
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
         arkFrameReady = false
@@ -1426,6 +1456,7 @@ final class AppState: ObservableObject {
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
         cfg.sharedDisplayID = sharedDisplayID
+        cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = confirmationWait
@@ -1542,6 +1573,32 @@ final class AppState: ObservableObject {
             self.cancelCaptureInput()
             self.arkFrameReady = false
             self.barDetail = "窗口已跨屏，上次任务已停止。请核对新画面后再下达指令。"
+        }
+        s.events.sharingEnded = { [weak self, weak s] reason in
+            guard let self, let s, self.session === s else { return }
+            self.retireCurrentSession()
+            self.session = nil
+            self.cancelCaptureInput()
+            self.arkFrameReady = false
+            self.linkedDisplays = nil
+            self.reviewDisplays = true
+            self.status = .off
+            self.barDetail = reason == "display_handshake"
+                ? tr("多屏联动需要新版内置服务。请检查设置后重新选择。", "Use the updated built-in service, then select displays again.")
+                : tr("显示器布局已变化或采集已中断。请在隐私设置中重新确认共享范围。",
+                     "The display layout changed or capture stopped. Review sharing in Privacy.")
+            self.showProblem(self.barDetail, pane: .privacy)
+        }
+        s.events.displayMatches = { [weak self, weak s] ids in
+            guard let self, let s, self.session === s, let selection = self.linkedDisplays else { return }
+            let names = ids.compactMap { id in selection.sources.firstIndex(of: id).map { String($0 + 1) } }
+            if names.count > 1 {
+                self.barDetail = tr("多块屏幕匹配，请指定屏号（\(names.joined(separator: "、"))）",
+                                    "Multiple matches. Specify a screen (\(names.joined(separator: ", "))).")
+            } else if let n = names.first, ids.first != selection.foreground {
+                self.barDetail = tr("第 \(n) 屏是只读参考屏。如需操作，请在隐私设置中切换操作屏。",
+                                    "Screen \(n) is read-only. Change the input screen in Privacy to act there.")
+            }
         }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -1814,6 +1871,7 @@ final class AppState: ObservableObject {
     /// show where it would act (the first look); the self-test draws nothing.
     static func withoutCapture(_ base: SessionConfig, drawOnScreen: Bool) -> SessionConfig {
         var cfg = base
+        cfg.linkedDisplays = nil
         cfg.captureEnabled = false
         cfg.blankFrames = true
         cfg.inputTap = false

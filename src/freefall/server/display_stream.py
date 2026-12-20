@@ -1,0 +1,322 @@
+"""Bounded receiver for explicitly shared displays on one authenticated socket."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import re
+import struct
+from dataclasses import dataclass, field
+from io import BytesIO
+
+from PIL import Image
+
+from ..types import Frame
+
+CAPABILITY = "screen.segments.v1"
+SEGMENT = struct.Struct(">IIIB")
+MAX_FRAME = 4 << 20
+MAX_BUFFER = 32 << 20
+FOREGROUND, REFERENCE, PREVIEW = 2, 3, 4
+TTL = 1.5
+_INDEX = re.compile(
+    r"第([0-9]+|[一二三四五六七八九十]{1,3})(?:个|块|台)?(?:屏|显示器)|"
+    r"([0-9]+)号屏|(?:屏幕|screen)([0-9]+)|(?:显示器|display)([0-9]+)"
+)
+_DIRECTIONS = (
+    (("左屏", "左侧屏", "左边的屏", "leftscreen", "leftdisplay"), 0, 1),
+    (("右屏", "右侧屏", "右边的屏", "rightscreen", "rightdisplay"), 0, -1),
+    (("上屏", "上方屏", "topscreen"), 1, 1),
+    (("下屏", "下方屏", "bottomscreen"), 1, -1),
+)
+
+
+def _ordinal(value):
+    if value.isascii():
+        return int(value)
+    digits = "一二三四五六七八九"
+    if value in digits and len(value) == 1:
+        return digits.index(value) + 1
+    tens, sep, ones = value.partition("十")
+    if not sep or len(tens) > 1 or len(ones) > 1 or tens not in digits or ones not in digits:
+        return 0
+    return 10 * (digits.index(tens) + 1 if tens else 1) + (digits.index(ones) + 1 if ones else 0)
+
+
+@dataclass(frozen=True)
+class DisplayRequest:
+    sources: frozenset[int] = frozenset()
+    read_only: bool = False
+    unresolved: bool = False
+
+
+NO_REQUEST = DisplayRequest()
+
+
+@dataclass
+class _Partial:
+    seq: int
+    stamp: float
+    length: int
+    priority: int
+    started: float
+    digest: bytes
+    body: bytearray = field(default_factory=bytearray)
+
+
+def _number(x):
+    return type(x) in (int, float) and math.isfinite(x) and abs(x) < 1e8
+
+
+def _valid_display(d):
+    if not isinstance(d, dict) or type(d.get("id")) is not int or not 0 < d["id"] <= 0xFFFFFFFF:
+        return False
+    origin = d.get("origin")
+    return (
+        isinstance(origin, list)
+        and len(origin) == 2
+        and all(_number(x) for x in origin)
+        and all(_number(d.get(k)) and d[k] > 0 for k in ("scale", "width_pt", "height_pt"))
+    )
+
+
+class DisplayInbox:
+    """Only complete foreground frames can enter FrameRing. Other screens
+    have one expiring read-only slot each and no command/element mapping.
+    """
+
+    def __init__(self, displays: list):
+        if not 2 <= len(displays) <= 64 or not all(map(_valid_display, displays)):
+            raise ValueError("invalid shared display set")
+        self.displays = {d["id"]: d for d in displays}
+        if len(self.displays) != len(displays):
+            raise ValueError("duplicate display")
+        self.foreground = displays[0]["id"]
+        self.pending: dict[int, _Partial] = {}
+        self.references: dict[int, Frame] = {}
+        self._seen: dict[int, int] = {}
+        self._high = 0
+        self._ids: set[int] = set()
+        self._served: dict[int, int] = {}
+        self._order = 0
+        self._live_sent: dict[int, tuple[int, float, int]] = {}
+        self._updated = asyncio.Event()
+        self.live_request = DisplayRequest()
+
+    def route(self, text: str) -> DisplayRequest:
+        """Screen N uses the selection order. Display N names a Quartz ID.
+        A location can narrow a request. It cannot grant control of a screen.
+        """
+        query = "".join(text[:512].casefold().split())
+        ids = list(self.displays)
+        found = set()
+        unresolved = False
+        for match in _INDEX.finditer(query):
+            ordinal, number, screen, fixed = match.groups()
+            source: int | None
+            if fixed:
+                source = int(fixed)
+            else:
+                value = ordinal or number or screen
+                index = _ordinal(value)
+                source = ids[index - 1] if 1 <= index <= len(ids) else None
+            if source is not None and source in self.displays:
+                found.add(source)
+            else:
+                unresolved = True
+        for names, axis, sign in _DIRECTIONS:
+            if not any(word in query for word in names):
+                continue
+            rank = {i: sign * d["origin"][axis] for i, d in self.displays.items()}
+            hits = {i for i, pos in rank.items() if pos == min(rank.values())}
+            if len(hits) > 1:
+                unresolved = True
+            found.update(hits)
+        if "操作屏" in query or "inputscreen" in query:
+            found.add(self.foreground)
+        return DisplayRequest(frozenset(found), unresolved or bool(found and self.foreground not in found), unresolved)
+
+    def contains_pointer(self, point):
+        if not isinstance(point, dict) or not all(_number(point.get(k)) for k in ("x", "y")):
+            return False
+        return any(
+            d["origin"][0] <= point["x"] < d["origin"][0] + d["width_pt"]
+            and d["origin"][1] <= point["y"] < d["origin"][1] + d["height_pt"]
+            for d in self.displays.values()
+        )
+
+    def clear(self):
+        self.pending.clear()
+        self.references.clear()
+        self._served.clear()
+        self._live_sent.clear()
+        self.live_request = DisplayRequest()
+        self._updated.set()
+        # Keep sequence fences. No late tail or old complete message can
+        # repopulate the cache just because a hold was lifted.
+
+    def _expire(self, now):
+        for source, p in list(self.pending.items()):
+            if now - p.started >= TTL:
+                del self.pending[source]
+        for source, frame in list(self.references.items()):
+            if not 0 <= self.age(frame, now) <= 5:
+                del self.references[source]
+
+    @staticmethod
+    def age(frame, now):
+        return now - frame.t + frame.meta["client_ts"] - frame.meta.get("captured", frame.meta["client_ts"])
+
+    def receive(self, payload: bytes, seq: int, stamp: float, now: float, generation: int) -> Frame | None:
+        """Reassemble contiguous fragments per source. Media/controls can interleave."""
+        self._expire(now)
+        if len(payload) < SEGMENT.size:
+            raise ValueError("missing display header")
+        source, offset, length, priority = SEGMENT.unpack_from(payload)
+        part = payload[SEGMENT.size :]
+        if (
+            source not in self.displays
+            or (source == self.foreground) != (priority == FOREGROUND)
+            or priority not in (FOREGROUND, REFERENCE, PREVIEW)
+            or not 0 < length <= MAX_FRAME
+        ):
+            self.pending.pop(source, None)
+            raise ValueError("invalid display or priority")
+        p: _Partial | None
+        if offset == 0:
+            if seq <= self._seen.get(source, 0) or seq in self._ids or seq <= self._high - 1024:
+                raise ValueError("repeated display frame")
+            self._seen[source] = seq
+            self._high = max(seq, self._high)
+            self._ids.add(seq)
+            if len(self._ids) > 2048:
+                self._ids = {i for i in self._ids if i > self._high - 1024}
+            self.pending.pop(source, None)
+            if sum(x.length for x in self.pending.values()) + length > MAX_BUFFER:
+                raise ValueError("display buffer full")
+            p = _Partial(seq, stamp, length, priority, now, part[:32])
+            part = part[32:]
+        else:
+            p = self.pending.pop(source, None)
+            if p is None:  # late tail after a hold, revocation or timeout
+                return None
+        if (
+            (p.seq, p.stamp, p.length, p.priority) != (seq, stamp, length, priority)
+            or offset != len(p.body)
+            or not 0 < len(part) <= min(8192, length - offset)
+        ):
+            raise ValueError("out of order display segment")
+        p.body.extend(part)
+        if len(p.body) < length:
+            self.pending[source] = p
+            return None
+        if hashlib.sha256(p.body).digest() != p.digest:
+            raise ValueError("damaged display payload")
+        frame = self._decode(p, source, generation)
+        if not 0 <= self.age(frame, now) <= TTL:
+            return None
+        if source == self.foreground:
+            return frame
+        prior = self.references.pop(source, None)
+        # ABA matters: a source changing away and back during a confirmation
+        # is different from receiving identical heartbeat frames throughout.
+        frame.meta["revision"] = prior.meta["revision"] if prior and prior.jpeg == frame.jpeg else seq
+        while sum(len(f.jpeg) for f in self.references.values()) + len(frame.jpeg) > MAX_BUFFER:
+            del self.references[next(iter(self.references))]
+        self.references[source] = frame
+        self._updated.set()
+        return None
+
+    def _decode(self, p: _Partial, source: int, generation: int) -> Frame:
+        n = int.from_bytes(p.body[:2], "big")
+        if not 0 < n <= 2048 or 2 + n >= p.length:
+            raise ValueError("invalid display metadata length")
+        meta = json.loads(p.body[2 : 2 + n])
+        if (
+            not isinstance(meta, dict)
+            or not meta.keys() <= {"seq", "display", "width", "height", "scale", "captured", "changed_rect"}
+            or any(type(meta.get(k)) is not int for k in ("seq", "display", "width", "height"))
+            or meta["seq"] != p.seq
+            or meta["display"] != source
+            or not _number(meta.get("scale"))
+            or meta["scale"] != self.displays[source]["scale"]
+            or ("captured" in meta and (not _number(meta["captured"]) or not 0 <= meta["captured"] <= p.stamp))
+        ):
+            raise ValueError("invalid display metadata")
+        w, h = meta["width"], meta["height"]
+        if w <= 0 or h <= 0 or w * h > 16_000_000:
+            raise ValueError("invalid display dimensions")
+        jpeg = bytes(p.body[n + 2 :])
+        try:
+            with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
+                if im.size != (w, h):
+                    raise ValueError("wrong display dimensions")
+                im.load()
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ValueError("invalid display image") from exc
+        # A dropped intermediate frame could have changed another area.
+        meta.pop("changed_rect", None)
+        meta.update(client_ts=p.stamp, meta_received=True, hold_generation=generation, priority=p.priority)
+        meta.update(ordinal=list(self.displays).index(source) + 1, origin=self.displays[source]["origin"])
+        return Frame(jpeg, w, h, p.started, seq=p.seq, meta=meta)
+
+    def candidates(self, now, *, after=0, request=NO_REQUEST) -> list[Frame]:
+        self._expire(now)
+        frames = [f for f in self.references.values() if f.seq > after]
+
+        def rank(f):
+            source = f.meta["display"]
+            return (source not in request.sources, f.meta["priority"], self._served.get(source, 0), f.seq)
+
+        return sorted(frames, key=rank)
+
+    def live_candidate(self, now, after) -> Frame | None:
+        for f in self.candidates(now, after=after, request=self.live_request):
+            previous = self._live_sent.get(f.meta["display"])
+            if previous is None:
+                return f
+            revision, sent_t, priority = previous
+            if f.t - sent_t >= 4 or f.meta["priority"] != priority or f.meta["revision"] != revision:
+                return f
+        return None
+
+    def sent_live(self, frame):
+        source = frame.meta["display"]
+        if self.references.get(source) is frame:
+            self._live_sent[source] = (frame.meta["revision"], frame.t, frame.meta["priority"])
+            self.served(frame)
+
+    def served(self, frame):
+        self._order += 1
+        self._served[frame.meta["display"]] = self._order
+
+    async def wait_for_references(self, request: DisplayRequest):
+        """Only an explicitly named source can delay the first planner turn."""
+        required = request.sources - {self.foreground}
+        try:
+            async with asyncio.timeout(TTL):
+                while not required.issubset(self.references):
+                    self._updated.clear()
+                    await self._updated.wait()
+        except TimeoutError:
+            pass  # The planner can ask. A missing source still prevents writes.
+
+    def read_set(self, request: DisplayRequest, frames: list[Frame]) -> dict[int, int]:
+        versions = {f.meta["display"]: f.meta["revision"] for f in frames}
+        return {source: versions.get(source, -1) for source in request.sources if source != self.foreground}
+
+    def live_read_set(self) -> dict[int, int]:
+        return {
+            source: self._live_sent.get(source, (-1, 0, 0))[0]
+            for source in self.live_request.sources
+            if source != self.foreground
+        }
+
+    def still_current(self, versions: dict[int, int], now: float) -> bool:
+        self._expire(now)
+        return all(
+            source in self.references and self.references[source].meta["revision"] == revision
+            for source, revision in versions.items()
+        )

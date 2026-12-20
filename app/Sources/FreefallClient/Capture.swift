@@ -24,6 +24,9 @@ public struct CapturedFrame: Sendable {
     /// When ScreenCaptureKit captured the pixels (session clock, at most `ts`);
     /// nil when unknown, e.g. the gray placeholder frame.
     public var captured: Double?
+    /// Derived from the already masked image on the capture worker. Never
+    /// used to map input or included in single-screen/app capture.
+    var preview: (jpeg: Data, width: Int, height: Int)?
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
@@ -57,6 +60,7 @@ public struct CaptureOptions: Sendable {
     /// targets for the model to point at. The window mask still applies.
     public var cropToTarget = true
     public var displayID: CGDirectDisplayID = CGMainDisplayID()
+    var makePreview = false
     public init() {}
 }
 
@@ -140,13 +144,18 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 ?? "Private mode needs an app to share; not capturing anything"
             throw NSError(domain: "StarDive", code: 2, userInfo: [NSLocalizedDescriptionKey: why])
         }
-        // With a target app, capture the display that holds its first
-        // on-screen window (it may live on a secondary display).
-        var displayID = options.displayID
-        if let app = targetApp, let w = content.windows.first(where: {
-            $0.owningApplication?.processID == app.processID && $0.isOnScreen && $0.windowLayer == 0
-        }), let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
-            displayID = d.displayID
+        // After a reconnect ScreenCaptureKit can briefly list a stale window.
+        // Check current Quartz windows and never substitute an unrelated screen.
+        guard let layout = Displays.inventory() else { throw Self.stoppedError }
+        let displayID: UInt32
+        if let app = targetApp {
+            guard let owner = Self.viewOwner(displays: layout.geometries, windows: Self.windowBounds(pid: app.processID)) else {
+                throw NSError(domain: "StarDive", code: 2, userInfo: [NSLocalizedDescriptionKey: "No display contains the target window"])
+            }
+            displayID = owner
+        } else {
+            guard layout.roots[options.displayID] == options.displayID else { throw Self.stoppedError }
+            displayID = options.displayID
         }
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
             throw NSError(domain: "StarDive", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display to capture"])
@@ -237,6 +246,22 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Private mode's filter: only the bound app's windows on `d`.
     static func appFilter(_ d: SCDisplay, app: SCRunningApplication) -> SCContentFilter {
         SCContentFilter(display: d, including: [app], exceptingWindows: [])
+    }
+
+    static func viewOwner(displays: [DisplayGeometry], windows: [(x: Double, y: Double, w: Double, h: Double)]) -> UInt32? {
+        for w in windows where w.w >= 8 && w.h >= 8 && [w.x, w.y, w.w, w.h].allSatisfy(\.isFinite) {
+            let hits = displays.filter { $0.contains(w.x + w.w / 2, w.y + w.h / 2) }
+            guard hits.count <= 1 else { return nil }
+            if let first = hits.first { return first.id }
+        }
+        return nil
+    }
+
+    static func validRegion(_ r: DisplayGeometry, capturedOn source: DisplayGeometry, active: [DisplayGeometry]) -> Bool {
+        guard r.id == source.id, r.scale == source.scale, active.contains(source),
+              r.widthPt > 0, r.heightPt > 0, [r.x, r.y, r.widthPt, r.heightPt].allSatisfy(\.isFinite) else { return false }
+        return CGRect(x: source.x, y: source.y, width: source.widthPt, height: source.heightPt)
+            .contains(CGRect(x: r.x, y: r.y, width: r.widthPt, height: r.heightPt))
     }
 
     /// The display the shared app moved to, or nil. A move only when every
@@ -657,6 +682,18 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
+            if options.makePreview, let jpeg, !stopped {
+                let ratio = min(1, 480 / Double(max(width, height)))
+                let small = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
+                var preview: (Data, Int, Int)?
+                if ratio < 1, let cg = ci.createCGImage(small, from: small.extent.integral),
+                   let data = Self.jpeg(cg, quality: 0.55), data.count < jpeg.count {
+                    preview = (data, cg.width, cg.height)
+                }
+                send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
+                     captured: captured, preview: preview)
+                return
+            }
         }
         guard let jpeg, !stopped else { return }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured)
@@ -722,13 +759,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return out
     }
 
-    func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil) {
+    func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
+              preview: (Data, Int, Int)? = nil) {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
         framesSent += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
-                              cropped: area != fullDisplay, windows: windows, captured: captured))
+                              cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

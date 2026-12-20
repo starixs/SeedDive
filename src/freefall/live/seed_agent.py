@@ -154,8 +154,17 @@ class SeedAction:
     needs_confirmation: bool = False
     verified_through: Frame | None = None
     invalidated: bool = False
+    display_versions: dict[int, int] | None = None
 
     def valid(self) -> bool:
+        inbox = getattr(self.agent.s, "display_inbox", None)
+        if inbox:
+            if inbox.live_request.read_only:
+                return False
+            if self.display_versions is None:
+                self.display_versions = inbox.live_read_set()
+            if not inbox.still_current(self.display_versions, self.agent.s.clock.now()):
+                return False
         return bool(
             self.reply
             and self.agent.backend.response_id == self.reply
@@ -302,10 +311,23 @@ class SeedRealtimeAgent(LiveAgent):
             )
         if self._multi_display():
             instructions += "\nREAD ONLY 是其他共享屏的只读上下文，只能操作带 CLICK AREA 的主画面。"
+        inbox = getattr(self.s, "display_inbox", None)
+        if inbox:
+            locations = "、".join(
+                f"第{i}屏 DISPLAY {d['id']} 原点{d['origin']} 宽{d['width_pt']} 高{d['height_pt']}"
+                for i, d in enumerate(inbox.displays.values(), 1)
+            )
+            instructions += (
+                f"\n共享范围按操作屏在前排序，坐标向右向下增大。{locations}。"
+                "根据屏号、左右位置、指针和可见文字辨认来源，比较时注明屏号。不同屏可能并非同时采集。"
+                "重名、看不清或缺少该屏画面时先询问。目标在只读屏时请用户先将其选为操作屏，禁止照搬坐标。"
+            )
         await self.backend.connect(instructions, tools)
         if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
             raise ValueError("Desktop session changed while starting Seed-Realtime")
         self.metrics.started_t = self.s.clock.now()
+        if inbox:
+            inbox.clear()
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
 
@@ -423,6 +445,8 @@ class SeedRealtimeAgent(LiveAgent):
         await self._mic_ready.wait()
         ring = self.s.ring
         seq = self._initial_seq
+        inbox = getattr(self.s, "display_inbox", None)
+        allow_context = False
         next_send = 0.0
         encode_s = 0.0
         while not self.closed:
@@ -439,9 +463,17 @@ class SeedRealtimeAgent(LiveAgent):
                 frame = ring.newest()
             previous = seq
             active = frame
-            frame = self._shared_batch(active, previous)[0]
+            if inbox:
+                # The two-fps provider budget is shared. Never let a flood of
+                # reference changes take two consecutive foreground slots.
+                if allow_context and self._ready(active):
+                    frame = inbox.live_candidate(self.s.clock.now(), self._initial_seq) or active
+                allow_context = False
+            else:
+                frame = self._shared_batch(active, previous)[0]
             context_only = frame is not active
-            seq = frame.seq
+            if not inbox or not context_only:
+                seq = frame.seq
             if not self._ready(frame):
                 self.metrics.frames_skipped += 1
                 continue
@@ -453,14 +485,22 @@ class SeedRealtimeAgent(LiveAgent):
                 frame,
                 self.s.displays.copy(),
                 private=self.s.capture_mode == "app",
-                cursor=None if context_only else shared_cursor(self.s, frame),
+                cursor=None if context_only and not inbox else shared_cursor(self.s, frame),
                 context_only=context_only,
             )
             encode_s = time.monotonic() - started
             self.timing.sample("encode", encode_s)
             await asyncio.sleep(max(0.0, next_send - time.monotonic()))
             sent = SentView(view, frame, scope, focus)
-            if context_only:
+            if context_only and inbox:
+                valid = (
+                    scope == self._scope()
+                    and inbox.references.get(frame.meta["display"]) is frame
+                    and self._ready(frame)
+                    and self._ready(active)
+                    and 0 <= self._age(frame) <= MAX_AGE_S
+                )
+            elif context_only:
                 valid = (
                     scope == self._scope()
                     and ring.newest() is active
@@ -476,6 +516,10 @@ class SeedRealtimeAgent(LiveAgent):
             next_send = time.monotonic() + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
+            if inbox and context_only:
+                inbox.sent_live(frame)
+            elif inbox:
+                allow_context = True
             if not context_only and self.current(sent):
                 if self._views and not self.current(self._views[-1]):
                     self.refs.clear()
@@ -508,6 +552,8 @@ class SeedRealtimeAgent(LiveAgent):
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
+        if inbox := getattr(self.s, "display_inbox", None):
+            inbox.clear()
         self._encoder = ViewEncoder()
         self._opening = None
         self._click = None
@@ -554,6 +600,8 @@ class SeedRealtimeAgent(LiveAgent):
                 return
         if ev.kind == "transcript_in":
             text = ev.text if ev.final or ev.replace else self.user_text + ev.text
+            if inbox := getattr(self.s, "display_inbox", None):
+                inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover()
             elif not self._superseded and self.backend.reply_predates_speech() and _CORRECTION.match(text.strip()):
@@ -621,6 +669,9 @@ class SeedRealtimeAgent(LiveAgent):
         return await self._command(True, view, commands, line, lines)
 
     async def _command(self, drawing, view, commands, line, lines):
+        inbox = getattr(self.s, "display_inbox", None)
+        if inbox and inbox.live_request.read_only:
+            return {"ok": False, "error": "read_only_display", "hint": "请先确认目标屏幕，并将它设为操作屏。"}
         if commands is not None and (line is not None or lines is not None):
             return {"ok": False, "error": "Choose commands (0–1000) or lines (pixels), never both."}
         batch = _command_lines(line, commands if commands is not None else lines)
