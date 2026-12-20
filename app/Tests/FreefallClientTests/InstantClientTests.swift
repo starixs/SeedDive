@@ -26,6 +26,55 @@ import Testing
         return e
     }
 
+    @Test(arguments: [false, true])
+    func backgroundOpenRefusesOurOwnProcess(late: Bool) {
+        final class UnexpectedPost: EventPoster {
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                Issue.record("Input reached the event fallback")
+                throw PostError.noPostAccess
+            }
+        }
+        let e = Executor(mode: .background, poster: UnexpectedPost())
+        e.preferAX = false
+        e.resolveOpen = { _ in .app(path: "/tmp/SeedDive.app") }
+        e.performOpen = { _, _ in nil }
+        let own = ProcessInfo.processInfo.processIdentifier
+        var ready = !late
+        e.runningPID = { _ in ready ? own : nil }
+        #expect(e.execute(.open(target: "SeedDive"), mapping: nil).ok)
+        ready = true
+        for cmd in [Command.press(keys: ["cmd", ","]), .type(text: "hello")] {
+            let result = e.execute(cmd, mapping: nil)
+            #expect(!result.ok && result.via == "none" && result.error?.hasPrefix("bad_command: ") == true)
+            #expect(result.error?.contains("SeedDive") == true)
+            #expect(e.lastPID == own)  // No fallback to another app for the next key.
+        }
+        #expect(e.postedCount == 0 && e.held.isEmpty)
+    }
+
+    @MainActor @Test func ownAXHitDoesNotFallBackToClick() {
+        let poster = RecordingPoster()
+        let e = Executor(mode: .background, poster: poster)
+        let own = AXNode.application(pid: ProcessInfo.processInfo.processIdentifier)
+        let result = e.axClick(own, planned: [], cursor: .zero)
+        #expect(result?.ok == false && result?.via == "none")
+        #expect(poster.log.isEmpty)
+    }
+
+    @MainActor @Test func refusingOwnAXReleasesOnlyThePreviousTargetsKeys() {
+        let poster = RecordingPoster()
+        let e = Executor(mode: .background, poster: poster)
+        let own = AXNode.application(pid: ProcessInfo.processInfo.processIdentifier)
+        let previous = own.pid + 1
+        e.lastPID = previous
+        e.held.keys = ["shift"]
+        let result = e.axClick(own, planned: [], cursor: .zero)
+        #expect(result?.error == "target_changed" && e.held.isEmpty)
+        #expect(poster.log.count == 1 && poster.log.first?.0.kind == .keyUp)
+        #expect(poster.log.first?.1 == .process(previous))
+        #expect(e.releaseAll().isEmpty && poster.log.count == 1)
+    }
+
     @Test func webAndDraftUseOnlyTheWorkspace() throws {
         let opens = Opens()
         for (address, kind) in [("https://example.com", "url"), ("http://example.com/a", "url"),
