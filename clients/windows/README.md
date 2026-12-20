@@ -109,6 +109,13 @@ a new session there. If the selected display moves, changes size or disappears
 during a capture, SeedDive stops before sending that frame. Retry the task
 after the display layout settles.
 
+A `window item` error means Windows could not create a capture item for
+one of the target's windows. The number counts the windows selected for
+that frame from back to front. Overlapping regions count once per window.
+With `--text`, an `initial capture` error means the request was never sent.
+A `capture refresh` error means it was sent. Check the app before retrying.
+With `--stay`, the client labels both stages separately and sends no task text of its own.
+
 ## Tests
 
 ```
