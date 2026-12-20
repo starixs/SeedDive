@@ -100,6 +100,14 @@ def test_with_nothing_on_this_computer_the_app_is_told_it_may_use_its_own(monkey
     assert err["code"] == "audio" and err["speech_fallback"] is True
 
 
+def test_custom_ark_planner_does_not_claim_to_run_on_this_mac(monkeypatch):
+    _route(monkeypatch, _Raises(SpeechOff()), downloaded=None)
+    err, detail = _listen(Config(provider="ark:SeedRealtime", stt="off"), monkeypatch)
+    assert err["speech_fallback"] is True
+    assert "Ark" in err["message"] and len(err["message"]) <= 40
+    assert "Seed-Realtime" in detail and "runs on this computer" not in detail
+
+
 def test_a_failing_downloaded_model_reports_the_configured_error(monkeypatch):
     _route(monkeypatch, _Raises(MissingSTTKey("openai:gpt-4o-mini-transcribe")), _Raises(RuntimeError("onnx")))
     err, _ = _listen(Config(stt="openai:gpt-4o-mini-transcribe"), monkeypatch)

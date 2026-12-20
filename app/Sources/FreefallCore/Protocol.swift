@@ -142,6 +142,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
 
@@ -255,6 +256,8 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var who: String  // user | agent
     public var active: Bool
     public var interrupted: Bool?
+    public var cancel_actions: Bool?
+    public var manual_input: Bool?
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {

@@ -3,6 +3,7 @@ import Foundation
 
 public enum Doubao {
     public static let key = "ARK_API_KEY"
+    public static let realtimeKey = "SEED_REALTIME_API_KEY"
     public static let name = "Doubao"
     public static let model = "coze-2-2-turbo-261215"
 }
@@ -82,11 +83,11 @@ public enum BrainLaunch {
     }
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) + [Doubao.realtimeKey] }
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount)
+        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected
@@ -98,6 +99,7 @@ public enum BrainLaunch {
                                         edition: AppEdition = .openSource) -> [String] {
         let selected = provider(named: name, edition: edition)
         if selected.vendor == "bailian" { return [Bailian.key] }
+        if selected.vendor == "ark", liveProvider == LiveProviders.seedRealtime { return [Doubao.key, Doubao.realtimeKey] }
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKeyMap: [String: String] = edition.supportsOpenAI
@@ -309,7 +311,7 @@ public enum BrainLaunch {
     /// another provider than the one selected now.
     public static func everyKeyAccount(stored: [String]) -> [String] {
         var out: [String] = []
-        let known = providers.compactMap(\.keyAccount) + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        let known = keyAccounts + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
         for a in known + stored where !a.isEmpty && !out.contains(a) { out.append(a) }
         return out
     }

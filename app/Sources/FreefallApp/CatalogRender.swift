@@ -59,6 +59,14 @@ enum CatalogRender {
                 state.label = .idle
                 state.arkFrameReady = true
                 state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: false)))
+                state.settingsPane = .models
+                state.model = "SeedRealtime"
+                try save("settings-voice-mismatch", SettingsView(state: state))
+                state.model = Doubao.model
+                state.settingsPane = .voice
+                state.seedRealtime = true
+                try save("settings-voice-realtime", SettingsView(state: state))
+                state.seedRealtime = false
                 try save("history-empty", HistoryView(state: state))
                 try save("sharing", DisclosureView(state: state))
                 state.keyIsSaved = { $0 == Doubao.key }

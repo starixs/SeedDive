@@ -166,3 +166,35 @@ import Testing
         #expect(decisions == ["one"])
     }
 }
+
+extension HeadlessLiveTests {
+    @Test func seedRealtimeInterruptFlushesVoiceAndRequiresManualConfirmation() {
+        final class Output: LiveVoiceOutput {
+            var queued: [Data] = []
+            func play(_ pcm: Data) { queued.append(pcm) }
+            func flush() { queued.removeAll() }
+        }
+        let s = session(sendsMicrophone: true)
+        let output = Output()
+        s.voice = output
+        s.speakLive = true
+        s.overlay?.islandMode = true
+        s.microphoneOpen = { true }
+        let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: Data([1, 0]))
+        s.startLive(provider: LiveProviders.seedRealtime)
+        s.receiveMedia(frame)
+        #expect(output.queued.isEmpty)
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
+        s.receiveMedia(frame)
+        #expect(output.queued == [frame.payload])
+        s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": false, "interrupted": true]))
+        #expect(output.queued.isEmpty)
+        s.handle(Envelope(type: EventType.confirmRequest, ts: 3, data: [
+            "confirm_id": "manual", "summary": "Send?", "countdown_s": 60, "voice": true
+        ]))
+        #expect(s.overlay?.model.confirm?.voice == false)
+        s.stopLive()
+        s.receiveMedia(frame)
+        #expect(output.queued.isEmpty)
+    }
+}

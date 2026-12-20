@@ -81,7 +81,7 @@ public enum EventPlanner {
     public enum PlanError: Error, Equatable { case noMapping }
 
     /// Translate one command into OS events. Mutates `held` for hold/release.
-    public static func plan(_ cmd: Command, mapping: Mapping?, held: inout HeldState) throws -> [OSEvent] {
+    public static func plan(_ cmd: Command, mapping: Mapping?, held: inout HeldState, backgroundPixels: Bool = false) throws -> [OSEvent] {
         let f = held.flags
         func g(_ x: Int, _ y: Int) throws -> (Double, Double) {
             guard let m = mapping else { throw PlanError.noMapping }
@@ -106,12 +106,15 @@ public enum EventPlanner {
         case .drag(let x1, let y1, let x2, let y2):
             let (ax, ay) = try g(x1, y1)
             let (bx, by) = try g(x2, y2)
-            var evs = [OSEvent(.mouseMove, x: ax, y: ay, flags: f), OSEvent(.mouseDown, x: ax, y: ay, flags: f), OSEvent(.sleep, ms: 50)]
+            // Window-bound background events don't move the system pointer.
+            // Preserve every waypoint and leave a display tick for mouseDown.
+            var evs = [OSEvent(.mouseMove, x: ax, y: ay, flags: f), OSEvent(.mouseDown, x: ax, y: ay, flags: f),
+                       OSEvent(.sleep, ms: backgroundPixels ? 17 : 50)]
             let steps = 8
             for i in 1...steps {
                 let t = Double(i) / Double(steps)
                 evs.append(OSEvent(.mouseDrag, x: ax + (bx - ax) * t, y: ay + (by - ay) * t, flags: f))
-                evs.append(OSEvent(.sleep, ms: 12))
+                evs.append(OSEvent(.sleep, ms: backgroundPixels ? 8 : 12))
             }
             evs.append(OSEvent(.mouseUp, x: bx, y: by, flags: f))
             return evs

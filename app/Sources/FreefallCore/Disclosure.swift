@@ -4,6 +4,7 @@ import Foundation
 /// the wording is tested and the same in onboarding, the popover and the
 /// menu bar.
 public enum Disclosure {
+    public static let seedRealtimeRecipient = "Doubao Voice (Seed-Realtime)"
     /// The company that receives data for a brain vendor prefix; nil when
     /// nothing leaves the Mac (a local model, the scripted Demo).
     public static func company(vendor: String) -> String? {
@@ -17,6 +18,7 @@ public enum Disclosure {
         case "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
         case "bailian", "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
+        case "seed-realtime": return seedRealtimeRecipient
         case "ark": return "Volcengine Ark (Doubao)"
         case "vercel": return "Vercel"
         case "groq": return "Groq"  // speech-to-text

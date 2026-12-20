@@ -132,6 +132,7 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.allowed_deciders = []
         if seed:
             cfg.key_envs["ark"] = ["ARK_API_KEY"]
+            cfg.key_envs["seed-realtime"] = ["SEED_REALTIME_API_KEY"]
         else:
             cfg.key_envs["bailian"] = cfg.key_envs["dashscope"] = ["DASHSCOPE_API_KEY"]
     if app or "decider" not in cfg.named:

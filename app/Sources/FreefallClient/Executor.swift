@@ -276,7 +276,7 @@ public final class Executor {
     /// the confirmation pill.
     var injected = InjectedInput.shared
 
-    public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+    public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false) -> ExecOutcome {
         cancelled = false
         injected.begin()
         defer { injected.end() }
@@ -307,7 +307,8 @@ public final class Executor {
         var planHeld = held
         let planned: [OSEvent]
         do {
-            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld)
+            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld,
+                                            backgroundPixels: mode == .background && directPixels)
         } catch {
             return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")
         }
@@ -388,7 +389,8 @@ public final class Executor {
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
+                              directPixels: directPixels && cursor != nil)
         }
     }
 
@@ -446,7 +448,8 @@ public final class Executor {
         return ExecOutcome(ok: false, error: "bad_command: " + why, via: "none", planned: planned, cursor: cursor)
     }
 
-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
+                    directPixels: Bool) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -463,7 +466,23 @@ public final class Executor {
             break
         }
 
-        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        let pid: pid_t
+        if directPixels, let cursor {
+            // A background pixel belongs to this capture, never the last app
+            // used for keyboard input or an AX ancestor of the point.
+            if targetApp != nil {
+                let target = restrictClicksToTarget ? boundTarget() : keyTarget()
+                guard let target, target.pid != ownPID, targetAlive(target) else { return fail("stale_target") }
+                pid = target.pid
+            } else {
+                guard let owner = Apps.pidAt(cursor, excluding: [ownPID]) else { return fail("no_target_app") }
+                pid = owner
+            }
+            lastFocused = nil
+        } else {
+            guard let target = targetPID(at: cursor) else { return fail("no_target_app") }
+            pid = target
+        }
         if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
@@ -474,10 +493,9 @@ public final class Executor {
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
-        let app = AXNode.application(pid: pid)
+        lazy var app = AXNode.application(pid: pid)
 
-        // AX first.
-        switch preferAX ? cmd : .wait(ms: 0) {
+        switch preferAX && !directPixels ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -500,7 +518,7 @@ public final class Executor {
             break
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Process events leave the real pointer in place.
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -510,7 +528,7 @@ public final class Executor {
             return fail("\(error)")
         }
         var observed: [String: String] = ["pid": String(pid)]
-        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if !directPixels, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 

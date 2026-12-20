@@ -144,6 +144,7 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.unverified_target: Command | None = None
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -194,6 +195,8 @@ class WireGate(SafetyGate):
 
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
+        if cmd is self.unverified_target and self.confirmations and v.action == "allow":
+            v.action, v.reason = "confirm", "target is unverified because the app's safety information is out of date"
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -309,6 +312,7 @@ class WireSink(Executor):
         # last await before a line is posted.
         self.stopping = lambda: False
         self.releasing = lambda: False
+        self.live_action = None
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -331,8 +335,12 @@ class WireSink(Executor):
         if cmd.verb == "task":
             await s.publish_tasks()
         if s.local:
+            if self.live_action and cmd.verb != "release" and not await self.live_action.check_target(cmd):
+                return ExecResult(cmd, error="stale_target")
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
+            if self.live_action and res.error is None:
+                self.live_action.acknowledged(cmd)
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
@@ -384,6 +392,14 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
         decided = s.clock.now()
         await s.label("Working")
+        action = self.live_action if cmd.verb != "release" and not self.releasing() else None
+        if action and not await action.check_target(cmd):
+            return ExecResult(cmd, error="stale_target")
+        if action and "target" in item and action.verified_through is not None:
+            # After confirmation, the Mac checks its own 1.5 s dispatch
+            # deadline from the last verified mapping. Coordinates and the
+            # model's source VIEW never move to an unchecked newer frame.
+            item["seq"] = item["frame_seq"] = action.verified_through.seq
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
@@ -392,7 +408,11 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
+        if action:
+            sent_at = s.clock.now()
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        if action and reply:
+            action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
@@ -439,6 +459,8 @@ class WireSink(Executor):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
+        if action:
+            action.acknowledged(cmd, opened_app=result.opened_app)
         return result
 
 
@@ -657,6 +679,8 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("command rejected")
             if error == "stale_target":
+                if self.executor.live_action:
+                    return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif error == "type_target_mismatch":
@@ -783,9 +807,12 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        # The table read for this frame, as a planner turn waits for it
-        # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        # Seed has already mapped view pixels into source pixels. No element
+        # IDs to parse. Only a real click or drop needs a table for the gate.
+        direct = self.executor.live_action is not None
+        table = None
+        if self.elements and not direct:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -795,7 +822,10 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements:
+                    if self.elements and (
+                        not direct
+                        or (self.executor.s.mode in ("drive", "background") and cmd.verb in ("click", "double", "drag"))
+                    ):
                         # The gate names what a pixel click lands on from this
                         # table (`_plan`, then the name and dialog floors). A
                         # direct command has no task words for the offline
@@ -805,6 +835,16 @@ class SessionBrain(Brain):
                         # the batch may have opened a dialog.
                         newest = self.ring.newest() or frame
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                        # On timeout wait_for may return the previous table.
+                        # Never clear a potential Send click using an old label.
+                        # A canvas that never provided tables still uses pixels.
+                        if (
+                            direct
+                            and self.elements.received
+                            and (self.table is None or self.table.frame_seq < newest.seq)
+                        ):
+                            self.table = None
+                            self.gate.unverified_target = cmd
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming.unplanned(1, i, cmd.raw, frame.t, t), frame)
                     last = self.timings[-1].extra

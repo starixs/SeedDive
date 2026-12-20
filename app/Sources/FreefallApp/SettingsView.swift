@@ -327,6 +327,10 @@ struct SettingsView: View {
         state.brainSettingsChanged()
     }
 
+    private func keyAccountLabel(_ account: String) -> String {
+        account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
+    }
+
     var savedKeyStatus: Bool? {
         state.startingLocalService ? nil : state.keyIsSaved(keyAccount)
     }
@@ -349,6 +353,17 @@ struct SettingsView: View {
                 }.seedPicker(tr("选择服务商", "Provider"), value: state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : state.provider)
                     .frame(width: 180)
             }
+            if let issue = state.seedPlannerIssue {
+                PreferenceHint(issue.full, color: P.hold)
+                Button(tr("恢复默认桌面模型并选择实时音视频", "Restore default planner and select Live A/V")) {
+                    state.restoreSeedPlannerForLive()
+                    keyDraft = KeychainDraft()
+                    keyAccount = Doubao.realtimeKey
+                }.buttonStyle(SeedActionLink())
+                    .disabled(state.listening || state.live || state.current != nil || state.status == .connecting)
+            } else if state.missingSeedVoiceKey {
+                PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
+            }
             PreferenceRow(tr("模型 ID", "Model ID")) {
                 TextField(tr("使用默认模型", "Default model"), text: $state.model)
                     .modifier(SeedField()).frame(width: 326)
@@ -370,11 +385,11 @@ struct SettingsView: View {
             } else { ModelPicksNote(provider: state.provider, model: state.model) }
         }
         PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
-            PreferenceRow(tr("钥匙串项目", "Keychain account")) {
+            PreferenceRow(tr("密钥归属", "Key for")) {
                 Picker(tr("密钥", "Key"), selection: $keyAccount) {
-                    ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text($0).font(T.mono).tag($0) }
+                    ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text(keyAccountLabel($0)).font(T.mono).tag($0) }
                 }
-                .seedPicker(tr("密钥", "Key"), value: keyAccount, monospaced: true).frame(width: 242)
+                .seedPicker(tr("密钥", "Key"), value: keyAccountLabel(keyAccount), monospaced: keyAccount != Doubao.realtimeKey).frame(width: 242)
                 .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
             }
             let saved = savedKeyStatus
