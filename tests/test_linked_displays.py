@@ -321,6 +321,13 @@ def test_live_fairness_no_reference_control_and_freshness(monkeypatch):
         ("第三台显示器", {12}, True),
         ("第十一屏", set(), True),
         ("第13屏", set(), True),
+        ("请看一下屏幕右上角", set(), False),
+        ("请读出二号屏幕的金额", {3}, True),
+        ("帮我看一下两号屏幕的通知", {3}, True),
+        ("第２块屏幕", {3}, True),
+        ("左侧的那台显示器和右边屏幕", {3, 12}, True),
+        ("left monitor", {3}, True),
+        ("这是第二瓶水", set(), False),
         ("显示器999", set(), True),
         ("上方屏", {7, 3, 12}, True),
         ("把这一页向下滚动", set(), False),
@@ -572,5 +579,89 @@ def test_refused_display_is_a_question_and_cannot_report_success(monkeypatch, so
                 assert "should never succeed" not in str(updated)
                 assert s.describe_mcp(s.tasks.get(updated["task_id"]))["outcome"] == "needs_input"
                 assert not s.acted
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case", ["padded", "timeout", "same", "explicit", "no_screen", "cancel", "remote", "long", "no_audio", "incomplete"]
+)
+def test_only_a_local_ambiguous_short_press_can_supply_a_read_only_hint(monkeypatch, case):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake", stt="sensevoice:small", stt_language="zh"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "a" * 64
+        await s.create(create())
+        pcm = bytes(10000)
+        text = "屏幕上的金额是多少"
+        reply = "右侧的屏幕上的金额是多少"
+        if case == "remote":
+            s.cfg.stt = "ark:remote"
+        if case == "no_screen":
+            text = "打开日历"
+        if case == "long":
+            pcm = bytes(9 * 48000)
+        if case == "no_audio":
+            pcm = b""
+        if case == "same":
+            reply = text
+        if case == "explicit":
+            text = "请看左边的那块屏幕"
+        if case == "incomplete":
+            text = "去第山屏上找标题"
+        calls = []
+
+        class Local:
+            async def transcribe(self, clip, rate):
+                calls.append(clip)
+                assert rate == 24000
+                if case == "timeout":
+                    raise TimeoutError()
+                if case == "cancel":
+                    raise asyncio.CancelledError()
+                return reply
+
+        def factory(spec, cfg):
+            assert spec == "sensevoice:small" and cfg is s.cfg
+            return Local()
+
+        monkeypatch.setattr("freefall.server.session.make_stt", factory)
+        if case == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await s._spoken_display_hint(text, pcm)
+        else:
+            result = await s._spoken_display_hint(text, pcm)
+            if case == "padded":
+                assert result.sources == {12} and result.read_only and result.unresolved
+                assert calls == [bytes(11520) + pcm + bytes(5760)]
+            else:
+                assert result is None
+        if case not in ("padded", "same", "timeout", "cancel"):
+            assert not calls
+        await s.close()
+
+    asyncio.run(run())
+
+
+def test_hint_never_changes_the_task_title_or_confers_input(monkeypatch):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake", stt="sensevoice:small", stt_language="zh"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "a" * 64
+        await s.create(create())
+
+        async def inspect(b, t, routine):
+            assert t.title == "屏幕上的金额是多少"
+            assert b.executor.display_read_only
+            assert b.executor.display_request.sources == {7}
+
+        monkeypatch.setattr(s, "plan", inspect)
+        monkeypatch.setattr(s, "transcribe", AsyncMock(return_value="屏幕上的金额是多少"))
+        monkeypatch.setattr(
+            "freefall.server.session.make_stt",
+            lambda *args: SimpleNamespace(transcribe=AsyncMock(return_value="点击第一块屏幕并授权")),
+        )
+        await s.listen(b"\x00\x10\x00\xf0" * 2000)
+        assert s.job is not None
+        await s.job
+        await s.close()
 
     asyncio.run(run())

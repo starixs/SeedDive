@@ -8,6 +8,7 @@ import json
 import math
 import re
 import struct
+import unicodedata
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -22,20 +23,23 @@ MAX_BUFFER = 32 << 20
 FOREGROUND, REFERENCE, PREVIEW = 2, 3, 4
 TTL = 1.5
 _INDEX = re.compile(
-    r"第([0-9]+|[一二三四五六七八九十]{1,3})(?:个|块|台)?(?:屏|显示器)|"
-    r"([0-9]+)号屏|(?:屏幕|screen)([0-9]+)|(?:显示器|display)([0-9]+)"
+    r"第([0-9]+|[一二两三四五六七八九十]{1,3})(?:个|块|台)?(?:屏|显示器)|"
+    r"([0-9]+|[一二两三四五六七八九十]{1,3})号(?:屏|显示器)|"
+    r"(?:屏幕|screen)([0-9]+)|(?:显示器|display)([0-9]+)"
 )
 _DIRECTIONS = (
-    (("左屏", "左侧屏", "左边的屏", "leftscreen", "leftdisplay"), 0, 1),
-    (("右屏", "右侧屏", "右边的屏", "rightscreen", "rightdisplay"), 0, -1),
-    (("上屏", "上方屏", "topscreen"), 1, 1),
-    (("下屏", "下方屏", "bottomscreen"), 1, -1),
+    ("左", "left", 0, 1),
+    ("右", "right", 0, -1),
+    ("上", "top", 1, 1),
+    ("下", "bottom", 1, -1),
 )
 
 
 def _ordinal(value):
     if value.isascii():
         return int(value)
+    if value == "两":
+        return 2
     digits = "一二三四五六七八九"
     if value in digits and len(value) == 1:
         return digits.index(value) + 1
@@ -109,7 +113,7 @@ class DisplayInbox:
         """Screen N uses the selection order. Display N names a Quartz ID.
         A location can narrow a request. It cannot grant control of a screen.
         """
-        query = "".join(text[:512].casefold().split())
+        query = "".join(unicodedata.normalize("NFKC", text[:512]).casefold().split())
         ids = list(self.displays)
         found = set()
         unresolved = False
@@ -126,8 +130,13 @@ class DisplayInbox:
                 found.add(source)
             else:
                 unresolved = True
-        for names, axis, sign in _DIRECTIONS:
-            if not any(word in query for word in names):
+        for cn, en, axis, sign in _DIRECTIONS:
+            # "看一下屏幕" and "屏幕右上角" describe no monitor direction.
+            modifier = "[侧边面方]?" if axis == 0 else "[方边面]"
+            direction = rf"{cn}{modifier}的?(?:那[一1]?[块台个])?(?:屏|显示器)|{en}(?:screen|display|monitor)"
+            if axis == 1:
+                direction += rf"|(?<!一){cn}屏(?!幕)"
+            if not re.search(direction, query):
                 continue
             rank = {i: sign * d["origin"][axis] for i, d in self.displays.items()}
             hits = {i for i, pos in rank.items() if pos == min(rank.values())}
@@ -136,6 +145,8 @@ class DisplayInbox:
             found.update(hits)
         if "操作屏" in query or "inputscreen" in query:
             found.add(self.foreground)
+        if not found and re.search(r"第.{1,3}(?:屏|显示器)|[块台]屏幕", query):
+            unresolved = True
         return DisplayRequest(frozenset(found), unresolved or bool(found and self.foreground not in found), unresolved)
 
     def contains_pointer(self, point):

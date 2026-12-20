@@ -7,6 +7,9 @@ import FreefallCore
 final class LinkedDisplayCapture {
     let stream: DisplayStream
     let clock: SessionClock
+    /// All freshness decisions are on the same monotonic session timeline.
+    /// Offline tests can drive acquisition and expiry without wall-clock sleeps.
+    var timestamp: () -> Double
     private let options: CaptureOptions
     private var sources = [UInt32: ScreenCapturer]()
     private var held = Set<UInt32>()
@@ -51,6 +54,7 @@ final class LinkedDisplayCapture {
     init(_ selection: LinkedDisplays, options: CaptureOptions, clock: SessionClock) {
         self.stream = DisplayStream(selection, fps: options.maxFPS)
         self.clock = clock
+        timestamp = clock.now
         self.options = options
     }
 
@@ -107,7 +111,7 @@ final class LinkedDisplayCapture {
         lookup = nil
         latest.removeAll()
         cachedBytes = 0
-        stream.reset(at: clock.now(), stop: stop)
+        stream.reset(at: timestamp(), stop: stop)
     }
 
     func maskChanged(_ id: UInt32, why: SecureFieldMask.Hold?, since: Double) {
@@ -147,7 +151,7 @@ final class LinkedDisplayCapture {
             fail("display_changed")
             return
         }
-        guard stream.enqueue(frame, lease: lease, at: clock.now()) else { return }
+        guard stream.enqueue(frame, lease: lease, at: timestamp()) else { return }
         // A byte-identical heartbeat verifies the same observation. Keep its
         // original sequence. A changed image, hold or regrant retires it.
         if latest[id]?.frame.jpeg == frame.jpeg {
@@ -166,7 +170,7 @@ final class LinkedDisplayCapture {
     }
 
     private func pump() {
-        let now = clock.now()
+        let now = timestamp()
         guard !writing, !paused, held.isEmpty, !stream.stopped else { return }
         let layout = stream.selection.layout
         let valid = layout.generation == nil ? inventory() == layout : Displays.configurationGeneration == layout.generation
@@ -179,7 +183,7 @@ final class LinkedDisplayCapture {
                 self.writing = false
                 guard ok else { return self.fail("display_transport") }
                 guard self.stream.grants.admits(output.lease) else { return self.pump() }
-                self.stream.observe(bytes: output.media.payload.count, elapsed: self.clock.now() - now)
+                self.stream.observe(bytes: output.media.payload.count, elapsed: self.timestamp() - now)
                 if let frame = output.foreground, self.checkLayout() { self.foreground(frame) }
                 self.pump()
             }
@@ -196,7 +200,7 @@ final class LinkedDisplayCapture {
         let selection = stream.selection
         let query = String(text.prefix(512))
         let explicit = selection.mentioned(in: query)
-        stream.prioritize(explicit, at: clock.now())
+        stream.prioritize(explicit, at: timestamp())
         if !explicit.isEmpty {
             needsScreenChoice = !explicit.contains(selection.foreground)
             onMatches(explicit)
@@ -204,22 +208,27 @@ final class LinkedDisplayCapture {
             return
         }
         guard query.count >= 2 else { return onTargetReady() }
-        lookup = Lookup(query: query, deadline: clock.now() + 4, remaining: selection.sources)
+        lookup = Lookup(query: query, deadline: timestamp() + 4, remaining: selection.sources)
         let request = requestID
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            guard let self, self.requestID == request, self.lookup != nil else { return }
-            self.lookup = nil
-            self.needsScreenChoice = true
-            self.onTargetReady()
+            guard let self, self.requestID == request else { return }
+            self.expireLookup()
         }
         readNext()
+    }
+
+    func expireLookup() {
+        guard let job = lookup, timestamp() >= job.deadline else { return }
+        lookup = nil
+        needsScreenChoice = true
+        onTargetReady()
     }
 
     /// Start each read from its current sample, including after a correction.
     /// No unbounded queue of obsolete requests or screen buffers.
     private func readNext() {
         guard !reading, var job = lookup else { return }
-        guard !stream.stopped, !paused, held.isEmpty, clock.now() <= job.deadline else {
+        guard !stream.stopped, !paused, held.isEmpty, timestamp() < job.deadline else {
             lookup = nil
             needsScreenChoice = true
             onTargetReady()
@@ -232,7 +241,7 @@ final class LinkedDisplayCapture {
         if job.remaining.isEmpty {
             for id in stream.selection.sources {
                 guard let seq = job.checked[id] else { continue }
-                guard latest[id]?.frame.seq != seq || clock.now() - (latest[id]?.verified ?? 0) > 2 else { continue }
+                guard latest[id]?.frame.seq != seq || timestamp() - (latest[id]?.verified ?? 0) > 2 else { continue }
                 job.matches.removeAll { $0.source == id }
                 job.checked[id] = nil
                 if job.retried.insert(id).inserted { job.remaining.append(id) }
@@ -251,7 +260,7 @@ final class LinkedDisplayCapture {
         // declaring a unique match from an incomplete set of screens.
         guard let index = job.remaining.firstIndex(where: {
             guard let sample = latest[$0] else { return false }
-            return clock.now() - sample.verified <= 2
+            return timestamp() - sample.verified <= 2
         }) else { return }
         let id = job.remaining.remove(at: index)
         lookup = job
@@ -284,7 +293,7 @@ final class LinkedDisplayCapture {
         guard !job.matches.isEmpty, checkLayout() else { return }
         let hints = job.matches.compactMap { hit -> ObservationPlan.Hint? in
             guard let sample = latest[hit.source], let lease = grants.issue(hit.source),
-                  clock.now() - sample.verified <= 2,
+                  timestamp() - sample.verified <= 2,
                   hit.current(in: grants, frame: sample.frame.jpeg, sequence: sample.frame.seq) else { return nil }
             return .init(job.query, lease: lease)
         }
@@ -302,7 +311,7 @@ final class LinkedDisplayCapture {
             needsScreenChoice = true
             return
         }
-        stream.prioritize(ids, at: clock.now())
+        stream.prioritize(ids, at: timestamp())
         onMatches(ids)
     }
 }
@@ -311,7 +320,7 @@ extension LinkedDisplays {
     /// Screen numbers are the stable UI order for this grant. Ties in a
     /// direction stay ambiguous. A mirror never gets a separate ordinal.
     func mentioned(in text: String) -> [UInt32] {
-        let query = text.lowercased().filter { !$0.isWhitespace }
+        let query = text.precomposedStringWithCompatibilityMapping.lowercased().filter { !$0.isWhitespace }
         let positions = geometries
         let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
         func ordinal(_ i: Int) -> String {
@@ -321,20 +330,26 @@ extension LinkedDisplays {
         var hits = Set<UInt32>()
         for (index, d) in positions.enumerated() {
             let n = index + 1
-            let number = "第(?:\(n)|\(ordinal(n)))(?:个|块|台)?(?:屏|显示器)"
-            let label = "(?<![0-9])\(n)号屏|(?:屏幕|screen)\(n)(?![0-9])"
+            let numeric = n == 2 ? "(?:2|二|两)" : "(?:\(n)|\(ordinal(n)))"
+            let number = "第\(numeric)(?:个|块|台)?(?:屏|显示器)"
+            let label = "(?<![0-9一二两三四五六七八九十])\(numeric)号(?:屏|显示器)|(?:屏幕|screen)\(n)(?![0-9])"
             let system = "(?:显示器|display)\(d.id)(?![0-9])"
             if query.range(of: "\(number)|\(label)|\(system)", options: .regularExpression) != nil {
                 hits.insert(d.id)
             }
         }
         if query.contains("操作屏") || query.contains("inputscreen") { hits.insert(foreground) }
-        for (words, key, sign) in [
-            (["左屏", "左边的屏", "左侧屏", "leftscreen", "leftdisplay"], \DisplayGeometry.x, 1.0),
-            (["右屏", "右边的屏", "右侧屏", "rightscreen", "rightdisplay"], \DisplayGeometry.x, -1.0),
-            (["上屏", "上方屏", "topscreen"], \DisplayGeometry.y, 1.0),
-            (["下屏", "下方屏", "bottomscreen"], \DisplayGeometry.y, -1.0)
-        ] where words.contains(where: query.contains) {
+        for (cn, en, key, sign) in [
+            ("左[侧边面方]?", "left", \DisplayGeometry.x, 1.0),
+            ("右[侧边面方]?", "right", \DisplayGeometry.x, -1.0),
+            ("上[方边面]", "top", \DisplayGeometry.y, 1.0),
+            ("下[方边面]", "bottom", \DisplayGeometry.y, -1.0)
+        ] {
+            var pattern = "\(cn)的?(?:那[一1]?[块台个])?(?:屏|显示器)|\(en)(?:screen|display|monitor)"
+            if let side = cn.first, side == "上" || side == "下" {
+                pattern += "|(?<!一)\(side)屏(?!幕)"
+            }
+            guard query.range(of: pattern, options: .regularExpression) != nil else { continue }
             let ranked = positions.map { $0[keyPath: key] * sign }
             if let min = ranked.min(), min != ranked.max() {
                 for (d, value) in zip(positions, ranked) where value == min { hits.insert(d.id) }

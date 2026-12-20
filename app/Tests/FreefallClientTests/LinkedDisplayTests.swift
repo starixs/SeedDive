@@ -37,6 +37,11 @@ import Testing
         #expect(shared.mentioned(in: "第1屏，第三屏") == [7, 12])
         #expect(shared.mentioned(in: "read screen 2 and the input screen") == [7, 3])
         #expect(shared.mentioned(in: "11号屏，屏幕21") == [])
+        #expect(shared.mentioned(in: "请查看二号屏幕") == [3])
+        #expect(shared.mentioned(in: "请查看两号屏幕") == [3])
+        #expect(shared.mentioned(in: "请查看第２块屏幕") == [3])
+        #expect(shared.mentioned(in: "左侧的那台显示器和右边屏幕") == [3, 12])
+        #expect(shared.mentioned(in: "请看一下屏幕右上角") == [])
     }
 
     @Test func freshGrantRequiredForTheSamePixelsAfterRotationOrNewMirror() {
@@ -259,7 +264,7 @@ import Testing
         #expect(published.isEmpty && holds == [true])
         group.maskChanged(12, why: nil, since: 0)
         #expect(holds == [true, false])
-        group.receive(Self.frame(7, size: 10, t: group.clock.now()), from: 7)
+        group.receive(Self.frame(7, size: 10, t: group.timestamp()), from: 7)
         for _ in 0..<20 where callbacks.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         let finish = try #require(callbacks.first)
         topology = nil
@@ -298,6 +303,7 @@ import Testing
         s.startLinkedCapture(Self.selection)
         defer { s.close() }
         let group = try #require(s.linkedCapture)
+        group.timestamp = { 0 }
         group.write = { _, done in done(true) }
         group.recognize = { frame, lease, _ in
             let digest = SHA256.hash(data: frame.jpeg).map { String(format: "%02x", $0) }.joined()
@@ -306,7 +312,7 @@ import Testing
                                       sequence: frame.seq, digest: digest, spans: [span], revision: 1)
         }
         for source in Self.selection.sources {
-            group.receive(Self.frame(source, size: 400, t: s.clock.now()), from: source)
+            group.receive(Self.frame(source, size: 400, t: group.timestamp()), from: source)
         }
         for _ in 0..<50 where s.lastFrameSeq == 0 { try await Task.sleep(for: .milliseconds(10)) }
         try #require(s.lastFrameSeq == 1)
@@ -315,7 +321,7 @@ import Testing
         func ask(_ id: String, _ text: String) throws {
             let task = TaskUpdated(taskID: id, state: "active", title: text, origin: "user")
             s.handle(Envelope(type: EventType.taskUpdated, ts: s.clock.now(), data: try JSONValue.from(task)))
-            let command = WireCommand(cmdID: id, line: "click 10 20", frameSeq: 1, mode: "dry-run")
+            let command = WireCommand(cmdID: id, line: "click 10 20", frameSeq: s.lastFrameSeq, mode: "dry-run")
             let payload = try JSONValue.from(CommandsEvent(cmds: [command]))
             s.handle(Envelope(type: EventType.commands, ts: s.clock.now(), data: payload))
         }
@@ -325,6 +331,10 @@ import Testing
         let rejected = try #require(replies.first)
         #expect(!rejected.ok && rejected.via == "none" && rejected.planned.isEmpty)
         #expect(rejected.error == "read_only_display")
+        // A fresh request gets its own current foreground, even on a busy CI machine.
+        var fresh = Self.frame(7, size: 400, t: s.clock.now())
+        fresh.seq = 4
+        s.recordFrame(fresh)
         try ask("b", "请在第1屏打开报价单")
         for _ in 0..<100 where replies.count == 1 { try await Task.sleep(for: .milliseconds(10)) }
         #expect(replies.count == 2 && replies.last?.ok == true)
@@ -365,6 +375,7 @@ import Testing
     @MainActor @Test func identicalHeartbeatKeepsAReadingButAnotherImageOrRegrantDoesNot() async throws {
         for scenario in ["heartbeat", "change", "reset", "duplicate", "correction"] {
             let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+            group.timestamp = { 0 }
             group.inventory = { Self.layout }
             group.write = { _, done in done(true) }
             var matches = [[UInt32]]()
@@ -381,10 +392,10 @@ import Testing
                 return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
                                           sequence: frame.seq, digest: digest, spans: frame.jpeg.first == 0x42 ? [span] : [], revision: 1)
             }
-            var sample = Self.frame(3, size: 500, t: group.clock.now())
+            var sample = Self.frame(3, size: 500, t: group.timestamp())
             group.receive(sample, from: 3)
             for id: UInt32 in [7, 12] {
-                var other = Self.frame(id, size: 500, t: group.clock.now())
+                var other = Self.frame(id, size: 500, t: group.timestamp())
                 if scenario != "duplicate" || id == 7 { other.jpeg[0] = 0x41 }
                 group.receive(other, from: id)
             }
@@ -395,7 +406,7 @@ import Testing
                 }
             }
             try #require(ready)
-            sample.ts = group.clock.now()
+            sample.ts = group.timestamp()
             sample.seq += 1
             if scenario == "change" { sample.jpeg[0] = 0x41 }
             if scenario == "reset" { group.reset() }
@@ -416,6 +427,7 @@ import Testing
 
     @MainActor @Test func aSlowSecondScreenCanStillMakeTheFirstMatchAmbiguous() async throws {
         let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        group.timestamp = { 0 }
         group.inventory = { Self.layout }
         group.write = { _, done in done(true) }
         var matches = [[UInt32]]()
@@ -426,11 +438,11 @@ import Testing
             return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
                                       sequence: frame.seq, digest: hash, spans: [label], revision: 1)
         }
-        group.receive(Self.frame(7, size: 300, t: group.clock.now()), from: 7)
+        group.receive(Self.frame(7, size: 300, t: group.timestamp()), from: 7)
         group.prioritize("打开草稿")
         try await Task.sleep(for: .milliseconds(20))
         #expect(matches.isEmpty && group.awaitingTarget)
-        for id: UInt32 in [3, 12] { group.receive(Self.frame(id, size: 300, t: group.clock.now()), from: id) }
+        for id: UInt32 in [3, 12] { group.receive(Self.frame(id, size: 300, t: group.timestamp()), from: id) }
         for _ in 0..<100 where group.awaitingTarget { try await Task.sleep(for: .milliseconds(10)) }
         #expect(group.needsScreenChoice && matches == [[7, 3, 12]])
         group.stop()
@@ -438,6 +450,7 @@ import Testing
 
     @MainActor @Test func recheckEarlierScreensThatChangeWhileTheLastOneIsBeingRead() async throws {
         let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        group.timestamp = { 0 }
         group.inventory = { Self.layout }
         group.write = { _, done in done(true) }
         var matches = [[UInt32]]()
@@ -446,7 +459,7 @@ import Testing
             if lease.source == 12 {
                 DispatchQueue.main.async {
                     guard let group else { return }
-                    var newer = Self.frame(3, size: 401, t: group.clock.now())
+                    var newer = Self.frame(3, size: 401, t: group.timestamp())
                     newer.seq = 2
                     group.receive(newer, from: 3)
                 }
@@ -457,10 +470,27 @@ import Testing
             return ScreenTextEvidence(source: lease.source, epoch: lease.epoch, issuance: lease.issuance,
                                       sequence: frame.seq, digest: hash, spans: present ? [label] : [], revision: 1)
         }
-        for id in Self.selection.sources { group.receive(Self.frame(id, size: 300, t: group.clock.now()), from: id) }
+        for id in Self.selection.sources { group.receive(Self.frame(id, size: 300, t: group.timestamp()), from: id) }
         group.prioritize("打开草稿")
         for _ in 0..<200 where group.awaitingTarget { try await Task.sleep(for: .milliseconds(10)) }
         #expect(group.needsScreenChoice && matches == [[7, 3]])
+        group.stop()
+    }
+
+    @MainActor @Test func theLookupDeadlineIsExactlyFourSecondsAndCannotReopenInput() {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        var now = 10.0
+        group.timestamp = { now }
+        var answers = 0
+        group.onTargetReady = { answers += 1 }
+        group.prioritize("显示报价单")
+        now = 13.999
+        group.expireLookup()
+        #expect(group.awaitingTarget && answers == 0)
+        now = 14
+        group.expireLookup()
+        group.expireLookup()
+        #expect(!group.awaitingTarget && group.needsScreenChoice && answers == 1)
         group.stop()
     }
 }

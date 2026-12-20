@@ -50,7 +50,7 @@ from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
-from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, overview
+from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
 
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
@@ -825,6 +825,34 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text)
 
+    async def _spoken_display_hint(self, text: str, pcm: bytes) -> DisplayRequest | None:
+        """Local SenseVoice can miss a leading direction. A second reading
+        may suggest a read-only source. Never change the transcript, approve
+        an action, retry a remote recognizer, or fetch a speech model.
+        """
+        inbox = self.display_inbox
+        if (
+            not inbox
+            or self.cfg.stt != "sensevoice:small"
+            or not pcm
+            or len(pcm) > 8 * 48000
+            or not ("屏" in text or "显示器" in text)
+            or inbox.route(text) != NO_REQUEST
+        ):
+            return None
+        try:
+            # 24 kHz mono PCM16. Give the recognizer quiet context at the
+            # boundaries of the same press without joining adjacent presses.
+            async with asyncio.timeout(0.75):
+                reader = make_stt("sensevoice:small", self.cfg)
+                alternate = await reader.transcribe(bytes(240 * 48) + pcm + bytes(120 * 48), 24000)
+        except Exception:
+            return None
+        location = inbox.route(clean_transcript(alternate))
+        if not location.sources or location.unresolved:
+            return None
+        return DisplayRequest(location.sources, read_only=True, unresolved=True)
+
     async def listen(self, pcm, early=None, transcript: str | None = None, *, selection=None):
         try:
             failure = None
@@ -852,7 +880,11 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True, **({"selection": selection} if selection else {}))
+                hint = await self._spoken_display_hint(text, pcm) if self.display_inbox and not selection else None
+                if hint is not None:
+                    await self.start(text, user=True, display_hint=hint)
+                else:
+                    await self.start(text, user=True, **({"selection": selection} if selection else {}))
         except MissingSTTKey as exc:
             if exc.vendor_label == "Raixis":
                 await self.audio_error(
@@ -1425,7 +1457,7 @@ class Session:
             self.require_key(spec)
 
     async def start(
-        self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, linked_voice=False
+        self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, display_hint=None
     ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1437,7 +1469,12 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        # Only an accepted utterance from the active Ark session qualifies.
+        # A control/MCP caller cannot self-declare a voice request.
+        linked_voice = isinstance(self.live, ArkConversation) and self.live.turn is asyncio.current_task()
         screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
+        if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
+            screen_request = DisplayRequest(display_hint.sources, read_only=True, unresolved=True)
         routine = None
         if selection is None and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
@@ -1719,7 +1756,12 @@ class Session:
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
-                if self.display_inbox and b.display_context and not self.frames_held:
+                if (
+                    self.display_inbox
+                    and b.display_context
+                    and not self.frames_held
+                    and not b.executor.display_request.unresolved
+                ):
                     await self.display_inbox.wait_for_references(b.executor.display_request)
                 self.planning = b
                 try:

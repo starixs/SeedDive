@@ -398,10 +398,7 @@ class ArkConversation:
                 return
             # A Live transcript is model output, not a typed request, shortcut
             # or saved routine. Give it the ordinary planner, gate and consent checks.
-            if getattr(s, "display_inbox", None):
-                await s.start(text, provider=self.backend.name, linked_voice=True)
-            else:
-                await s.start(text, provider=self.backend.name)
+            await s.start(text, provider=self.backend.name)
             self.job, self.task_id = s.job, s.current
             await asyncio.shield(self.job)
         except Exception:
