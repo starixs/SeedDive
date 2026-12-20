@@ -318,15 +318,14 @@ public struct DrawBoard: Equatable, Sendable {
 
     public var kept: Int { items.filter(\.keep).count }
 
-    /// Add (or replace the drawing with the same @id). Returns the ids of
-    /// drawings it pushed out (the oldest ones not kept).
+    /// Returns the internal ids removed by a named replacement or eviction.
     @discardableResult
     public mutating func add(_ item: DrawItem) throws -> [String] {
         if let name = item.name, let i = items.firstIndex(where: { $0.name == name }) {
-            let wasKept = items[i].keep
-            if item.keep && !wasKept && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings") }
+            let previous = items[i]
+            if item.keep && !previous.keep && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings") }
             items[i] = item
-            return []
+            return [previous.id]
         }
         if item.keep && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings; erase some first") }
         var evicted: [String] = []

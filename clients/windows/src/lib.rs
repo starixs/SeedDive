@@ -60,17 +60,28 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let request_drive = args.first().is_some_and(|arg| arg == "--desktop-drive");
+    if request_drive {
+        args.remove(0);
+    }
     if runner::local_help(&args, "stardive-windows", "Windows", None) {
         return 0;
     }
-    let a = match runner::parse_args(&args) {
+    let mut a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
+    if request_drive {
+        if !drive_allowed(&a) {
+            eprintln!("未授权本次前台操作。");
+            return 2;
+        }
+        a.mode = freefall_client_core::protocol::Mode::Drive;
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
@@ -83,9 +94,57 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
+#[cfg(any(windows, test))]
+fn drive_candidate(a: &Args, owned: bool) -> bool {
+    owned
+        && !a.fake
+        && a.yes
+        && a.text.is_some()
+        && a.mode == freefall_client_core::protocol::Mode::DryRun
+        && a.private.as_ref().is_some_and(|app| !app.trim().is_empty())
+}
+
+/// A system modal consent separate from the model and the sharing prompt.
+/// Neither --yes nor the ordinary headless command can enable Drive.
+#[cfg(windows)]
+fn drive_allowed(a: &Args) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::HSTRING;
+    let Some(app) = &a.private else { return false };
+    if !drive_candidate(a, desktop_launch(a)) {
+        return false;
+    }
+    let note = HSTRING::from(format!(
+        "是否仅允许这一次任务使用真实鼠标和键盘？\n目标应用：{app}\n请保持目标窗口在前。移动鼠标可接管，连按两次 Esc 可停止。\n已经执行的操作不会自动撤销。"
+    ));
+    // SAFETY: strings live for the synchronous dialog. Default is No.
+    unsafe {
+        MessageBoxW(
+            None,
+            &note,
+            &HSTRING::from("StarDive · 单次前台授权"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
+#[cfg(not(windows))]
+fn drive_allowed(_: &Args) -> bool {
+    false
+}
+
+fn desktop_launch(a: &Args) -> bool {
+    std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1")
+        && freefall_client_core::owner::from_env(&a.brain).is_some()
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+    if desktop_launch(a) {
+        // A vanished service must never fall back to a different provider.
+        return real(a, freefall_client_core::owner::from_env(&a.brain), print);
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -140,11 +199,26 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if desktop_launch(a) {
+        // Closing the launcher's pipe follows the same release path as Esc twice.
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            let _ = tx.send(());
+        });
+    }
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
+        user_events: Box::new(move || {
+            let mut events = monitor.drain();
+            if rx.try_recv().is_ok() {
+                events.extend(hooks::hooks_lost(0.0));
+            }
+            events
+        }),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
@@ -166,6 +240,37 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_drive_requires_an_owned_private_task_before_prompting() {
+        let args = ["--yes", "--private", "notepad", "--text", "edit"].map(str::to_string);
+        let a = runner::parse_args(&args).unwrap();
+        assert!(drive_candidate(&a, true));
+        assert!(!drive_candidate(&a, false));
+        assert!(!drive_candidate(
+            &Args {
+                private: None,
+                ..a.clone()
+            },
+            true
+        ));
+        assert!(!drive_candidate(
+            &Args {
+                yes: false,
+                ..a.clone()
+            },
+            true
+        ));
+        assert!(!drive_candidate(
+            &Args {
+                text: None,
+                ..a.clone()
+            },
+            true
+        ));
+        assert!(!drive_candidate(&Args { fake: true, ..a }, true));
+        assert!(runner::parse_args(&["--mode".into(), "drive".into()]).is_err());
+    }
 
     #[test]
     fn client_name_reports_the_package_release() {

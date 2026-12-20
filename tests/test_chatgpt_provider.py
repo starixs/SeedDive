@@ -258,7 +258,10 @@ def test_doctor_reports_presence_and_sign_in_without_tokens(codex):
     assert "signed in with ChatGPT" in line and codex.exe in line and fix is None
     codex.mode("api-key")
     line, _ = chatgpt_plan_check(cfg)
-    assert "API key" in line and "sk-" not in line and "1234" not in line  # the CLI's masked key is never echoed
+    # A temporary directory may contain "sk-" or "1234". Exclude only the known stub path.
+    status = line.replace(codex.exe, "<codex>", 1)
+    assert codex.exe in line and "API key" in status
+    assert "sk-" not in status and "1234" not in status
     codex.mode("signed-out")
     line, fix = chatgpt_plan_check(cfg)
     assert "not signed in" in line and "codex login" in fix
@@ -696,6 +699,29 @@ def test_codex_error_keeps_plain_messages_and_cut_json():
     # A body cut short is not JSON: the raw text stays, and the hint still comes.
     cut = chatgpt.codex_error("Codex error", {"message": PLAN_MODEL_ERROR[:200]}, None)
     assert cut.startswith('Codex error: {"type":"error"') and 'Set the model to "default"' in cut
+
+
+def test_stop_before_the_turn_id_arrives_interrupts_startup():
+    reader = None
+    interrupted = asyncio.Event()
+
+    async def turn(t):
+        # fake_codex queued the turn/start reply, but the reader has not resumed.
+        reader.cancel()
+        request = await t.to_codex.get()
+        await t.from_codex.put({"id": request["id"], "result": {}})
+        interrupted.set()
+
+    async def consume(p):
+        nonlocal reader
+        reader = asyncio.ensure_future(anext(p.stream(MSGS)))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, 2)
+        await asyncio.wait_for(interrupted.wait(), 2)
+
+    _, t = run_memory(turn, consume)
+    interrupts = [m["params"] for m in t.sent if m.get("method") == "turn/interrupt"]
+    assert interrupts == [{"threadId": "T", "turnId": ""}]
 
 
 def test_stopping_mid_turn_interrupts_codex():

@@ -136,6 +136,8 @@ public final class MicrophonePermission: ObservableObject {
 
 /// The microphone stream `AppState` drives. `MicStreamer` is the real one;
 /// tests substitute a fake that records calls and feeds synthetic PCM.
+/// Callbacks may run on a worker. Never synchronously wait for the main
+/// thread or call stop() from inside one.
 public protocol MicrophoneStreaming: AnyObject {
     var onChunk: ((Data) -> Void)? { get set }
     var onLevel: ((Double) -> Void)? { get set }
@@ -144,19 +146,124 @@ public protocol MicrophoneStreaming: AnyObject {
     func stop()
 }
 
-/// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
-/// prompt for permission); nothing starts it until the user holds the talk key.
+/// The audio input calls `MicStreamer` makes, so tests can drive the
+/// lifecycle offline without opening a microphone.
+protocol AudioInputBackend: AnyObject {
+    var permission: AVAuthorizationStatus { get }
+    func requestAccess()
+    func selectDevice(_ deviceID: UInt32?)
+    func tapFormat() -> AVAudioFormat
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void)
+    func start() throws
+    func stop()
+    func removeTap()
+}
+
+/// The real microphone input backed by `AVAudioEngine`.
+final class AVAudioEngineInputBackend: AudioInputBackend {
+    private let engine = AVAudioEngine()
+    var permission: AVAuthorizationStatus { MicStreamer.permission }
+    func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
+
+    func selectDevice(_ deviceID: UInt32?) {
+        if var id = deviceID, let unit = engine.inputNode.audioUnit {
+            // A device that vanished since Settings listed it: keep the default.
+            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                     &id, UInt32(MemoryLayout<UInt32>.size))
+        }
+    }
+
+    func tapFormat() -> AVAudioFormat {
+        let input = engine.inputNode
+        return MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+    }
+
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+    }
+
+    func start() throws { try engine.start() }
+
+    func stop() { engine.stop() }
+
+    func removeTap() { engine.inputNode.removeTap(onBus: 0) }
+}
+
+/// One recording owns one converter and one ordered stream of callbacks.
+/// Never retain a tap buffer after its handler returns. A slow UI or client
+/// callback must not hold up the audio engine's next tap.
+private final class MicRecording {
+    private let lock = NSLock()
+    private let output = DispatchQueue(label: "com.starixs.StarDive.mic-output")
+    private let onLevel: ((Double) -> Void)?
+    private let onChunk: ((Data) -> Void)?
+    private var converter: PCMConverter?
+    private var chunker = PCMChunker()
+
+    // An engine may deliver a buffer before start() returns. Hold its value
+    // until success, so a failed attempt never publishes audio on a retry.
+    private typealias Batch = (level: Double, packets: [Data])
+    private var starting: [Batch]? = []
+
+    init(format: AVAudioFormat, onLevel: ((Double) -> Void)?, onChunk: ((Data) -> Void)?) {
+        converter = PCMConverter(from: format)
+        self.onLevel = onLevel
+        self.onChunk = onChunk
+    }
+
+    func receive(_ buffer: AVAudioPCMBuffer) {
+        lock.withLock {
+            guard let converter else { return }
+            let samples = converter.convert(buffer)
+            guard !samples.isEmpty else { return }
+            let batch = (AudioLevel.level(samples), chunker.push(samples))
+            if starting != nil {
+                starting?.append(batch)
+            } else {
+                enqueue(batch)
+            }
+        }
+    }
+
+    func started() {
+        lock.withLock {
+            starting?.forEach(enqueue)
+            starting = nil
+        }
+    }
+
+    private func enqueue(_ batch: Batch) {
+        output.async { [onLevel, onChunk] in
+            onLevel?(batch.level)
+            for packet in batch.packets { onChunk?(packet) }
+        }
+    }
+
+    func finish() {
+        let tail = lock.withLock {
+            converter = nil
+            return chunker.flush()
+        }
+        // Never wait for the consumer with the capture lock held. AppState
+        // sends endAudio immediately after stop() returns.
+        output.sync {}
+        if let tail { onChunk?(tail) }
+    }
+}
+
+/// Microphone -> 24 kHz mono PCM16 chunks. Configure callbacks before start.
+/// Start and stop are serialized by the owner of this stream.
 public final class MicStreamer: MicrophoneStreaming {
-    let engine = AVAudioEngine()
-    var converter: PCMConverter?
-    var chunker = PCMChunker()
+    private let backend: any AudioInputBackend
+    private let state = NSLock()
+    private var recording: MicRecording?
+    public var running: Bool { state.withLock { recording != nil } }
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
-    public private(set) var running = false
-    /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
 
-    public init() {}
+    public convenience init() { self.init(backend: AVAudioEngineInputBackend()) }
+    init(backend: any AudioInputBackend) { self.backend = backend }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
@@ -185,27 +292,21 @@ public final class MicStreamer: MicrophoneStreaming {
 
     public func start() throws {
         guard !running else { return }
-        try Self.requireAccess(Self.permission) {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        }
-        let input = engine.inputNode
-        if var id = deviceID, let unit = input.audioUnit {
-            // A device that vanished since Settings listed it: keep the default.
-            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &id, UInt32(MemoryLayout<UInt32>.size))
-        }
-        let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
-        converter = PCMConverter(from: fmt)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+        try Self.requireAccess(backend.permission, request: backend.requestAccess)
+        backend.selectDevice(deviceID)
+        let format = backend.tapFormat()
+        let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
+        backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
-            try engine.start()
+            try backend.start()
         } catch {
-            // Left in place, this tap makes the next start install a second
-            // one on bus 0, and AVAudioEngine raises an uncaught exception.
-            input.removeTap(onBus: 0)
+            // No started() call, so any early samples are discarded along
+            // with this recording. Free bus 0 for a subsequent attempt.
+            backend.removeTap()
             throw error
         }
-        running = true
+        state.withLock { recording = current }
+        current.started()
     }
 
     /// The format the microphone tap is installed with: the input hardware's
@@ -219,13 +320,19 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func stop() {
-        guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        running = false
-        if let tail = chunker.flush() { onChunk?(tail) }
+        let current = state.withLock {
+            defer { recording = nil }
+            return recording
+        }
+        guard let current else { return }
+        backend.stop()
+        backend.removeTap()
+        current.finish()
     }
 
+    // Synthetic buffers are independent of any installed tap.
+    private var converter: PCMConverter?
+    private var chunker = PCMChunker()
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
         if converter == nil { converter = PCMConverter(from: buf.format) }

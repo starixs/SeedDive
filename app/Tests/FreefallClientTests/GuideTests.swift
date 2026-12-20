@@ -237,6 +237,53 @@ final class FakeSink: PCMSink {
         #expect(fake.stops == 2)
     }
 
+    @MainActor @Test func doubaoOnlyAdvertisesRepliesTheMacWillSpeak() throws {
+        func request(_ provider: String, speaker: SpeechEngine?, enabled: Bool = true) throws -> LiveStart {
+            let session = ClientSession(config: SessionConfig())
+            session.speakLive = enabled
+            session.speaker = speaker
+            var sent: Envelope?
+            session.connection.sentTap = { sent = $0 }
+            session.startLive(provider: provider)
+            let message = try #require(sent)
+            #expect(message.type == EventType.liveStart)
+            return try message.payload(LiveStart.self)
+        }
+
+        let local = FakeSpeech()
+        let cloud = OpenAISpeech(key: "fixture", voice: "nova", rate: 0.5, sink: FakeSink(),
+                                 fetch: Self.slowFetch([], requests: Box([])))
+        let fallback = Speech.make(SpeechSettings(enabled: true, engine: .openai), openAIKey: { nil })
+        let ark = LiveProviders.doubao
+        #expect(try request(ark, speaker: local) == LiveStart(provider: ark, speak: true))
+        #expect(try request(ark, speaker: local, enabled: false).speak == false)
+        #expect(try request(ark, speaker: nil).speak == false)
+        for spec in ["ark:doubao-seed-preview", "ark:coze-preview", "ark:ep-custom"] {
+            #expect(try request(spec, speaker: nil).speak == false)
+            #expect(try request(spec, speaker: local).speak == true)
+        }
+        #expect(try request(ark, speaker: cloud).speak == false)
+        #expect(try request(ark, speaker: fallback).speak == true)
+        #expect(try request(LiveProviders.appDefault, speaker: cloud).speak == true)
+    }
+
+    @MainActor @Test func doubaoDoesNotHandLateSpeechToTheNextVoice() {
+        let session = ClientSession(config: SessionConfig())
+        let next = FakeSpeech()
+        var displayed: [String] = []
+        session.events.say = { displayed.append($0) }
+        session.startLive(provider: LiveProviders.doubao)
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(LiveProviders.doubao)]))
+        session.stopLive()
+        session.speaker = next
+        session.handle(sayEnvelope("old reply"))
+        #expect(next.spoken.isEmpty)
+        session.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": false, "provider": .string(LiveProviders.doubao)]))
+        session.handle(sayEnvelope("ordinary reply"))
+        #expect(next.spoken == ["ordinary reply"])
+        #expect(displayed == ["old reply", "ordinary reply"])
+    }
+
     // MARK: Cloud voice, streamed
 
     /// A fetch that yields `chunks` one by one, waiting `gap` between them.

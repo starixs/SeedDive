@@ -5,6 +5,64 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct AXSearchTests {
+    @Test func restingOnAButtonDoesNotRepeatReportsOrProcessLookups() {
+        var reports = ClientStateReports()
+        let id = "c_000000000001"
+        let app = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        let button = ClientState(held: [], frontmostApp: "Fixture", pointerX: 0, pointerY: 0,
+                                 axFocus: ("AXButton", "Submit"), focusAfterCmd: id)
+        reports.finished(id, at: 1)
+        reports.last = button
+        reports.read(started: 3, app: app)
+        let sent = reports.shouldSend(button, focusApp: app)
+        #expect(!sent)
+        #expect(!reports.needsIdentity(at: 4))
+    }
+
+    @Test func aStableTextFieldGetsOneSettledFocusReport() {
+        let id = "c_000000000001"
+        let field = ClientState(held: [], frontmostApp: "Fixture", pointerX: 0, pointerY: 0,
+                                axFocus: ("AXTextField", "Name"), focusAfterCmd: id)
+        var reports = ClientStateReports()
+        let app = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        func sends() -> Bool { reports.shouldSend(field, focusApp: app) }
+        reports.finished(id, at: 10)
+        reports.read(started: 10.2, app: app)
+        #expect(sends())  // first change
+        #expect(!sends())  // no new read
+        reports.read(started: 11.1, app: app)  // even if this read finishes late
+        #expect(!sends())
+        reports.read(started: 11.3, app: app)
+        #expect(sends())
+        reports.read(started: 12, app: app)
+        #expect(!sends())
+    }
+
+    @Test func focusRefreshNeedsTheSameCommandAndApp() {
+        var reports = ClientStateReports()
+        let id = "c_000000000002"
+        reports.finished(id, at: 1)
+        var state = ClientState(held: [], frontmostApp: "Fixture", pointerX: 0, pointerY: 0,
+                                axFocus: ("AXTextArea", "Body"), focusAfterCmd: "c_000000000001")
+        let app = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        let reused = ProcessIdentity(pid: 42, startSec: 2, startUsec: 0)
+        func sends(_ current: ProcessIdentity?) -> Bool { reports.shouldSend(state, focusApp: current) }
+        #expect(sends(app))
+        reports.read(started: 3, app: app)
+        #expect(!sends(app))
+        state.ax_focus?.after_cmd = id
+        #expect(sends(app))
+        reports.read(started: 4, app: app)
+        #expect(!sends(reused))
+        #expect(!sends(app))
+        reports.read(started: 5, app: app)
+        #expect(!sends(nil))
+        reports.read(started: 6, app: app)
+        #expect(sends(app))
+        state.ax_focus = nil
+        #expect(sends(app))
+    }
+
     @Test func targetSetButNotFoundReadsNoApp() {
         // Whatever app is frontmost, a missing target never falls back to it.
         let missing = "freefall-no-such-app-\(UUID().uuidString)"

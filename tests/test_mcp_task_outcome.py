@@ -17,6 +17,7 @@ Offline: a Session with a fake run, no app, model, capture or input.
 
 import asyncio
 import json
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -124,33 +125,33 @@ def failing_id():
 
 
 def test_a_failed_id_leaves_the_active_task_and_database_unchanged():
-    store = TaskStore()
-    a = store.add("A", activate=True)
-    store.next_id = failing_id
-    with pytest.raises(PermissionError):
-        store.add("B", activate=True)
-    assert store.active().id == a.id and store.get(a.id).status == "active"
-    assert not store.db.in_transaction
-    assert [t.title for t in store.list()] == ["A"]  # B was never created
-    # A later note still goes to A, and is committed with A still active.
-    store.note("still here")
-    assert store.notes(a.id) == ["still here"]
-    assert store.get(a.id).status == "active"
+    with closing(TaskStore()) as store:
+        a = store.add("A", activate=True)
+        store.next_id = failing_id
+        with pytest.raises(PermissionError):
+            store.add("B", activate=True)
+        assert store.active().id == a.id and store.get(a.id).status == "active"
+        assert not store.db.in_transaction
+        assert [t.title for t in store.list()] == ["A"]  # B was never created
+        # A later note still goes to A, and is committed with A still active.
+        store.note("still here")
+        assert store.notes(a.id) == ["still here"]
+        assert store.get(a.id).status == "active"
 
 
 def test_adding_a_second_task_without_activating_leaves_the_first_alone():
-    store = TaskStore()
-    a = store.add("A", activate=True)
-    b = store.add("B")
-    assert store.get(a.id).status == "active" and store.get(b.id).status == "queued"
+    with closing(TaskStore()) as store:
+        a = store.add("A", activate=True)
+        b = store.add("B")
+        assert store.get(a.id).status == "active" and store.get(b.id).status == "queued"
 
 
 def test_activating_a_second_task_queues_the_first_in_one_step():
-    store = TaskStore()
-    a = store.add("A", activate=True)
-    b = store.add("B", activate=True)
-    assert store.get(a.id).status == "queued" and store.get(b.id).status == "active"
-    assert not store.db.in_transaction
+    with closing(TaskStore()) as store:
+        a = store.add("A", activate=True)
+        b = store.add("B", activate=True)
+        assert store.get(a.id).status == "queued" and store.get(b.id).status == "active"
+        assert not store.db.in_transaction
 
 
 # ------------------------------------------------ ids never 0

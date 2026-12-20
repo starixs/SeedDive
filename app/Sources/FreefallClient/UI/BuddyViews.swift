@@ -181,6 +181,7 @@ public struct DecisionBar: View {
                     .frame(width: 12, height: 12)
                     .accessibilityHidden(true)
                     Text(note).font(TypeScale.callout.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.8)
+                        .accessibilityHidden(true)  // The group reads the full countdown.
                 }
                 .foregroundStyle(Ink.ink2)
             }
@@ -197,7 +198,7 @@ public struct DecisionBar: View {
         .overlaySurface(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("StarDive, \(summary). \(note)")
+        .accessibilityLabel(BuddyModel.Confirm.spokenPrompt(summary, remaining: remaining, paused: hovering))
         .accessibilityAction(named: tr("拒绝", "Decline"), onCancel)
         .accessibilityAction(named: tr("允许本次", "Allow once")) { onApprove(.accessibility) }
     }

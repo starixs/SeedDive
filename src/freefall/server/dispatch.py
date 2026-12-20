@@ -1,10 +1,12 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import base64
+import asyncio
 import math
 import os
 import unicodedata
 import uuid
+from asyncio import CancelledError, current_task
 from contextlib import contextmanager, suppress
 from io import BytesIO
 
@@ -337,6 +339,12 @@ class WireSink(Executor):
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
+        if getattr(s, "desktop", None) and not self.stopping():
+            if cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"}:
+                shown = await s.desktop.show(s, cmd, frame)
+                return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
+            # Never send typed content, field values or raw command strings to the history.
+            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -406,6 +414,14 @@ class WireSink(Executor):
                     acked_t=acked,
                 )
             )
+            if (
+                getattr(s, "desktop", None)
+                and s.mode in {"background", "drive"}
+                and cmd.verb not in {"hold", "release"}
+            ):
+                delay = {"0": 0.65, "1": 0.2}.get(os.getenv("STARDIVE_PACE"), 0)
+                if delay:
+                    await asyncio.sleep(delay)
         if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True
@@ -493,6 +509,13 @@ class SessionBrain(Brain):
         finally:
             if isinstance(self.executor, WireSink):
                 self.executor._type_retry = None
+
+    def _task_cmd(self, cmd: Command) -> None:
+        super()._task_cmd(cmd)
+        if cmd.args["op"] == "done":
+            # A question already has state "done". Settle that ID before
+            # the next await so the app and MCP see the same outcome.
+            self.executor.s.asked.discard(cmd.args["id"])
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -790,7 +813,13 @@ class SessionBrain(Brain):
             finally:
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
+                task = current_task()
+                before = task.cancelling() if task is not None else 0
                 await self._let_go_bounded("direct commands ended")
+            # Cleanup catches cancellation to finish releasing input. Only a
+            # new cancellation during cleanup should turn success into Stop.
+            if task is not None and task.cancelling() > before:
+                raise CancelledError
         return self.confirmed
 
     async def _release_after_stalled_move(self):

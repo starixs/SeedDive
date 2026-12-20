@@ -56,8 +56,14 @@ struct SettingsView: View {
 
     @ObservedObject var state: AppState
     @Environment(\.onboardingStatic) var preview
+    @StateObject var perms = PermissionsModel()
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
+    @ViewState var resettingPermissions = false
+    @ViewState var permissionActionNote: String?
+    @ViewState var permissionActionIsError = false
+    @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
+    @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
     @ViewState var noteApp = ""
     @ViewState var noteText = ""
@@ -305,14 +311,16 @@ struct SettingsView: View {
     }
 
     private func syncKeyAccount() {
-        let key = BrainLaunch.provider(named: state.provider).keyAccount ?? Doubao.key
-        if key != keyAccount { keyDraft = KeychainDraft(); keyAccount = key }
+        let allowed = BrainLaunch.keyAccounts(for: state.edition)
+        let key = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount ?? Doubao.key
+        let resolved = allowed.contains(key) ? key : Doubao.key
+        if resolved != keyAccount { keyDraft = KeychainDraft(); keyAccount = resolved }
     }
     private func selectProvider(_ name: String) {
-        guard state.provider != name else { return }
+        guard state.edition.allows(providerName: name), state.provider != name else { return }
         state.providerPickedForMe = false
         state.provider = name
-        state.model = ModelChoice.preselectedModel(provider: name)
+        state.model = ModelChoice.preselectedModel(provider: name, edition: state.edition)
         if name == Doubao.name && state.defaults.object(forKey: "doubaoLive") == nil { state.doubaoLive = true }
         syncKeyAccount()
         state.brainSettingsChanged()
@@ -334,7 +342,7 @@ struct SettingsView: View {
                 }
                 Spacer()
                 Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
-                    ForEach(BrainLaunch.providers.sorted { $0.vendor == "ark" && $1.vendor != "ark" }, id: \.name) { item in
+                    ForEach(BrainLaunch.providers(for: state.edition).sorted { $0.vendor == "ark" && $1.vendor != "ark" }, id: \.name) { item in
                         Text(item.vendor == "ark" ? tr("锐识 Dive 模型", "Raixis Dive") : item.name == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : item.name).tag(item.name)
                     }
                 }.seedPicker(tr("选择服务商", "Provider"), value: state.usesArk ? tr("锐识 Dive 模型", "Raixis Dive") : state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : state.provider)
@@ -363,7 +371,7 @@ struct SettingsView: View {
         PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
             PreferenceRow(tr("钥匙串项目", "Keychain account")) {
                 Picker(tr("密钥", "Key"), selection: $keyAccount) {
-                    ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono).tag($0) }
+                    ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text($0).font(T.mono).tag($0) }
                 }
                 .seedPicker(tr("密钥", "Key"), value: keyAccount, monospaced: true).frame(width: 242)
                 .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
@@ -390,7 +398,9 @@ struct SettingsView: View {
             PreferenceHint(tr("更换模型或密钥会重启本机服务。密钥不写入项目文件，外接服务不会从本应用取得密钥。",
                               "Changing the model or key restarts the local service. Keys stay out of project files and are never sent to an external service process."))
         }
-        PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
+        if state.edition.supportsChatGPTPlan {
+            PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
+        }
     }
 }
 

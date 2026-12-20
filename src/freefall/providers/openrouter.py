@@ -8,11 +8,14 @@ gemini-3.8-flash and the Gemini 4 models, among others) and answer HTTP 400
 effort they all accept (`low`), its text excluded, and `max_tokens` raised by
 REASONING_HEADROOM: reasoning tokens count against `max_tokens`, so without it
 a 600-token turn can spend everything thinking and return no command. The
-provider remembers it for later turns.
+provider remembers it for later turns. Within a session, a complete reply
+also lets the next planner use low effort for the same model and endpoint
+without first resending the screen with reasoning disabled.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, ProviderError, ToolSpec
@@ -30,10 +33,24 @@ def reasoning_mandatory(exc: ProviderError) -> bool:
     return text.startswith("HTTP 400 from ") and "reasoning is mandatory" in text.lower()
 
 
+@dataclass(repr=False)
+class ReasoningHint:
+    # Last model that answered after requiring reasoning, in one session only.
+    route: tuple[str, str, int] | None = None
+
+
 class OpenRouterProvider(OpenAICompatibleProvider):
     vendor = "openrouter"
     # Set after OpenRouter said reasoning cannot be disabled for this model.
     reasoning_required = False
+    _hint: ReasoningHint | None = None
+
+    def use_session_hint(self, hint: ReasoningHint) -> None:
+        # Reuse only the requirement, never the provider, key or previous task.
+        self._route = self.base_url, self.model, hash(self._key)
+        self._hint = hint
+        self.reasoning_required = hint.route == self._route
+        hint.route = None  # only a completed reply renews the hint
 
     def headers(self) -> dict[str, str]:
         if not self._key:
@@ -62,16 +79,20 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         try:
+            answered = False
             async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+                answered = answered or bool(text.strip())
                 yield text
-            return
         except ProviderError as exc:
             # An HTTP 400 comes before any text, so nothing was yielded yet.
             if self.reasoning_required or not reasoning_mandatory(exc):
                 raise
-        self.reasoning_required = True
-        async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
-            yield text
+            self.reasoning_required = True
+            async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+                answered = answered or bool(text.strip())
+                yield text
+        if self._hint is not None and self.reasoning_required and answered and not self.timing.truncated:
+            self._hint.route = self._route
 
 
 async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[dict]:

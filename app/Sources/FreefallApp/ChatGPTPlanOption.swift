@@ -13,21 +13,22 @@ struct CodexLaunch: Equatable {
 /// "Use my ChatGPT plan" for Settings and onboarding. Off by default: it is
 /// on only while the provider is ChatGPT plan, which the user picks.
 extension AppState {
-    var useChatGPTPlan: Bool { provider == ChatGPTPlan.providerName }
+    var useChatGPTPlan: Bool { edition.supportsChatGPTPlan && provider == ChatGPTPlan.providerName }
 
     func setUseChatGPTPlan(_ on: Bool) {
+        if on && !edition.supportsChatGPTPlan { return }
         guard on != useChatGPTPlan else { return }
         if on {
             defaults.set(provider, forKey: "providerBeforeChatGPT")
             defaults.set(model, forKey: "modelBeforeChatGPT")
             provider = ChatGPTPlan.providerName
-            model = BrainLaunch.provider(named: provider).defaultModel
+            model = BrainLaunch.provider(named: provider, edition: edition).defaultModel
         } else {
             // Never back to the Demo model: the user already chose a real one.
             let before = defaults.string(forKey: "providerBeforeChatGPT")
-            provider = ModelChoice.providerAfterChatGPTOff(previous: before)
+            provider = ModelChoice.providerAfterChatGPTOff(previous: before, edition: edition)
             model = (provider == before ? defaults.string(forKey: "modelBeforeChatGPT") : nil)
-                ?? ModelChoice.preselectedModel(provider: provider)
+                ?? ModelChoice.preselectedModel(provider: provider, edition: edition)
         }
         brainSettingsChanged()
     }
@@ -36,7 +37,8 @@ extension AppState {
     /// (the Demo model, or a provider with no key): the ChatGPT plan when the
     /// Codex CLI is signed in, else a provider whose key is saved, else Settings.
     var modelOffer: ModelChoice.Offer? {
-        ModelChoice.offer(provider: provider, chatgpt: chatgptSignIn, keySaved: keyIsSaved)
+        ModelChoice.offer(provider: provider, chatgpt: edition.supportsChatGPTPlan ? chatgptSignIn : .missing,
+                          keySaved: keyIsSaved, edition: edition)
     }
 
     /// The offer's button. Returns false when there is nothing to switch to
@@ -49,7 +51,7 @@ extension AppState {
             setUseChatGPTPlan(true)
         } else {
             provider = name
-            model = ModelChoice.preselectedModel(provider: name)
+            model = ModelChoice.preselectedModel(provider: name, edition: edition)
             brainSettingsChanged()
         }
         if session == nil { connect() }
@@ -60,9 +62,9 @@ extension AppState {
     /// key's provider, so Demo never silently stays on; then the brain restarts.
     func keySaved(account: String) {
         AppState.keyPresence.clear()
-        if let name = ModelChoice.providerAfterSavingKey(current: provider, account: account) {
+        if let name = ModelChoice.providerAfterSavingKey(current: provider, account: account, edition: edition) {
             provider = name
-            model = ModelChoice.preselectedModel(provider: name)
+            model = ModelChoice.preselectedModel(provider: name, edition: edition)
         }
         brainSettingsChanged()
     }
@@ -71,6 +73,11 @@ extension AppState {
     /// `codex login status`; its output becomes a category and is dropped.
     /// Codex's own credential files are never opened.
     func checkChatGPTPlan(then done: (() -> Void)? = nil) {
+        guard edition.supportsChatGPTPlan else {
+            chatgptSignIn = .missing
+            done?()
+            return
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result: ChatGPTPlan.SignIn
             if let launch = Self.codexLaunch() {
@@ -106,6 +113,7 @@ extension AppState {
     /// sign-in the ChatGPT plan is selected, or, when it already was, the
     /// brain restarts so the next request uses the new sign-in at once.
     func signInToChatGPT() {
+        guard edition.supportsChatGPTPlan else { return }
         if case .waiting = chatgptSigningIn { return }
         guard let launch = findCodex() else {
             chatgptSignIn = .missing
@@ -241,6 +249,10 @@ extension AppState {
     /// each with its own deadline. Only categories are kept; no credential
     /// file of any of them is opened. Codex's answer also updates the ChatGPT plan state.
     func checkAgentAccounts() {
+        guard edition.supportsLocalAgentAccounts else {
+            agentAccounts = [:]
+            return
+        }
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })

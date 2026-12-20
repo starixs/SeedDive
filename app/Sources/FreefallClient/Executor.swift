@@ -434,6 +434,18 @@ public final class Executor {
         }
     }
 
+    // AX writes to our own UI can call AppKit on the input queue. Stop
+    // waits for that queue, so it cannot synchronously dispatch to main.
+    private func refuseOwnInput(_ planned: [OSEvent], cursor: CGPoint? = nil) -> ExecOutcome {
+        if !held.isEmpty && lastPID != ownPID {
+            releaseAll()
+            return ExecOutcome(ok: false, error: "target_changed", via: "none", planned: planned, cursor: cursor)
+        }
+        let why = tr("StarDive 无法操作自己的控件。请手动打开设置。",
+                     "StarDive cannot operate its own controls. Open Settings manually.")
+        return ExecOutcome(ok: false, error: "bad_command: " + why, via: "none", planned: planned, cursor: cursor)
+    }
+
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
@@ -452,6 +464,7 @@ public final class Executor {
         }
 
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
@@ -506,6 +519,7 @@ public final class Executor {
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
+            if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             if n.isText {
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
@@ -663,7 +677,7 @@ public final class Executor {
 
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
+        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.pid == app.pid && $0.isText }
         guard let node = candidates.first else { return nil }
         return axType(text, field: AXTextField(node), planned: planned)
     }
@@ -702,13 +716,14 @@ public final class Executor {
 
     /// Return confirms and Escape cancels the focused element when it supports it.
     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        guard let f = app.focused else { return nil }
         let action: String
         switch key {
         case "return": action = kAXConfirmAction
         case "escape": action = kAXCancelAction
         default: return nil
         }
+        guard let f = app.focused else { return nil }
+        if f.pid == ownPID { return refuseOwnInput(planned) }
         guard f.actions.contains(action) else { return nil }
         let t = clock.now()
         guard f.perform(action) else { return nil }
@@ -941,6 +956,7 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        if pid == ownPID, mode == .background || mode == .drive, !cmd.isShow { return refuseOwnInput([]) }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }

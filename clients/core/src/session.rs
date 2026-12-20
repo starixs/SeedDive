@@ -353,6 +353,20 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
+            fn masks(nodes: &[privacy::AxNode], out: &mut Vec<[i64; 4]>) {
+                for node in nodes {
+                    if node.secure {
+                        out.push(node.rect);
+                    } else {
+                        masks(&node.children, out);
+                    }
+                }
+            }
+            let mut secure = Vec::new();
+            masks(&tree, &mut secure);
+            eprintln!("SDMASK {}", json!({"seq":seq,"masks":secure,"pid":target.pid}));
+        }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
@@ -369,6 +383,15 @@ impl<T: Transport> Client<T> {
                     unchanged: Some(true),
                 },
             );
+        }
+        // Linux Background can act only on elements. A later frame may have them.
+        if self.tables.is_empty()
+            && elements.is_empty()
+            && self.cfg.mode == Mode::Background
+            && self.cfg.platform.as_deref() == Some("linux")
+        {
+            self.log
+                .push("first frame has no usable accessibility elements for Linux Background mode".into());
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);

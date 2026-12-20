@@ -85,8 +85,17 @@ public enum InputReadiness {
     }
 
     public static func accessibility(controlName: String = ControlPermission.name()) -> Problem {
-        Problem(id: "accessibility",
-                short: controlName == "Accessibility" ? "Allow Accessibility for StarDive" : "Allow StarDive in Protection Override",
+        let short: String
+        switch controlName {
+        case "Accessibility":
+            short = "Allow Accessibility for StarDive"
+        case ControlPermission.overrideName:
+            short = "Allow StarDive in Protection Override"
+        default:
+            short = "Allow StarDive in \(controlName)"
+        }
+        return Problem(id: "accessibility",
+                short: short,
                 full: "StarDive cannot read or use other apps: \(controlName) is off for StarDive, so no screen is sent "
                     + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on StarDive "
                     + "(not your terminal). If it is already on, turn it off and on again, or remove StarDive with - "

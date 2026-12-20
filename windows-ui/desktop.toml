@@ -1,0 +1,3 @@
+# Provider and mode are chosen in the desktop window.
+confirmations = true
+log_sessions = false

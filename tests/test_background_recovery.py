@@ -422,19 +422,59 @@ def test_copy_sends_the_region_of_the_frame_as_a_picture(monkeypatch):
 
     brain = asyncio.run(run())
     assert "copy X Y W H" in seen[0][0]
-    wait_change_after.assert_not_called()  # writing the clipboard posts no input to the app
-    # While the model keeps writing, a copy still gets the replan watch's grace period.
-    assert brain._last_action_t == brain.timings[0].dispatched_t is not None
+    # A clipboard preview can arrive after the acknowledgement. Wait for it before judging done.
+    wait_change_after.assert_any_await(brain.timings[0].dispatched_t, brain.cfg.app_response_timeout_s, client_t=1)
     assert any("step_done" in call["questions"] for call in decider.calls)
 
 
-@pytest.mark.parametrize(("changed", "score"), [(False, 0.62), (False, 0.95), (True, 0.95)])
-def test_copy_preserves_the_check_on_the_preceding_click(monkeypatch, changed, score):
-    """A successful copy does not say whether the click opened the board."""
+@pytest.mark.parametrize(
+    ("actions", "captured", "score", "status"),
+    [
+        ("click copy", None, 0.62, "unverified"),
+        ("click copy", None, 0.95, "unverified"),
+        ("copy click", None, 0.62, "unverified"),
+        ("copy click", None, 0.95, "unverified"),
+        ("click copy", 1.5, 0.95, "done"),  # the click took effect before the copy acknowledgement
+        ("copy click", 1.5, 0.95, "unverified"),  # a preview captured before the click cannot verify it
+        ("copy click", 2.5, 0.95, "done"),
+        ("copy", None, 0.2, "unverified"),  # a low score must not repeat the write either
+    ],
+)
+def test_copy_neither_confirms_a_click_nor_runs_again_on_failed_done(monkeypatch, actions, captured, score, status):
     as_brain_host(monkeypatch, "macos")
-    lines = ["click 10 10", "copy 10 20 50 40", 'done "opened and copied the board"']
-    planner(monkeypatch, [lines], [])
+    commands = {"click": "click 10 10", "copy": "copy 10 20 50 40"}
+    lines = [commands[a] for a in actions.split()] + ['done "finished"']
+    seen, sent = [], []
+    planner(monkeypatch, [lines], seen)  # an unwanted retry would send the same commands again
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0, "step_done": score}))
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+
+            async def request(key, kind, timeout, *, cmds):
+                sent.append(cmds[0]["line"])
+                if captured is not None and len(sent) == 2:
+                    s.media(frame(18, color="black"))
+                    s.ring.newest().meta.update(client_ts=captured + 0.25, captured=captured, meta_received=True)
+                return {"ok": True, "at": len(sent)}
+
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 3
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            return await s.brain(planning=True).run("copy the board")
+
+    result = asyncio.run(run())
+    assert sent == lines and len(seen) == 1
+    assert result.status == status
+    if status == "unverified":
+        assert "copied" in result.error
+
+
+def test_copy_alone_does_not_wait_for_a_preview_when_verification_is_off(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [["copy 10 20 50 40", 'done "copied the board"']], [])
+    wait = AsyncMock(return_value=None)
     sent = []
 
     async def run():
@@ -442,24 +482,18 @@ def test_copy_preserves_the_check_on_the_preceding_click(monkeypatch, changed, s
 
             async def request(key, kind, timeout, *, cmds):
                 sent.append(cmds[0]["line"])
-                if changed and len(sent) == 2:
-                    # Captured after the click (1) and before the copy acknowledgement (2).
-                    s.media(frame(18, color="black"))
-                    s.ring.newest().meta.update(client_ts=1.75, captured=1.5, meta_received=True)
                 return {"ok": True, "at": len(sent)}
 
             s.cfg.provider = "openrouter:test/planner"
-            s.cfg.max_turns = 3
-            s.cfg.app_response_timeout_s = 0.01
             monkeypatch.setattr(s, "request", request)
-            return await s.brain(planning=True).run("open and copy the board")
+            monkeypatch.setattr(s.ring, "wait_change_after", wait)
+            brain = s.brain(planning=True)
+            brain.cfg.verify_done = False
+            return await brain.run("copy the board")
 
-    result = asyncio.run(run())
-    assert sent == lines  # never repeat the click or overwrite the clipboard on a retry
-    if changed:
-        assert result.status == "done"
-    else:
-        assert result.status == "unverified" and "copied" in result.error
+    assert asyncio.run(run()).status == "done"
+    assert sent == ["copy 10 20 50 40", 'done "copied the board"']
+    wait.assert_not_awaited()
 
 
 def test_copy_grammar():

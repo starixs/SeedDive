@@ -41,18 +41,29 @@ StarDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
     .venv/bin/python scripts/dmg_brain.py preflight --expected-team 2AR7MGAGB6
   ```
 
-## 3. GitHub Actions 自动发版（`release` Environment Secrets）
+## 3. GitHub Actions 全自动发版与上传 OSS（`release` Environment Secrets）
 
-在仓库 **Settings → Environments → `release`** 中配置以下 5 项 Secret（同时兼容 `raixis-desktop` 命名）：
+`starixs/StarDive` 的 `release` Environment 已锁定为**仅允许 `v*` 标签触发**。具备仓库 `maintain` / `admin` 权限的团队成员只需升级版本号、合并 `main` 并推送 `v<X.Y.Z>` 标签（或在 Actions 页面选中 `v*` 标签手动运行 `Release` 工作流），GitHub Actions 即会自动完成：
+
+1. `macos-latest` 编译、Developer ID 签名、苹果公证装订与 Gatekeeper 验收（产出 `StarDive-macOS.dmg`）；
+2. `windows-latest` 编译与安装/卸载验收（产出 `StarDive-windows-x64.msi`）；
+3. `publish-oss` 合并双端产物、用 Ed25519 私钥签发并自校验 `stardive-update.json` + `.sig` + `SHA256SUMS`，按先安装包后清单的顺序上传至 `oss://starixs-downloads/stardive/`。
+
+> 未配齐全部 5 项 Apple 签名公证 Secret 时，`publish-oss` 会强制拒绝上传未公证 DMG 到官网自动更新源。
+
+在仓库 **Settings → Environments → `release`** 中配置以下 Secret（兼容 `raixis-desktop` 的 `desktop-build-prod` 命名）：
 
 | 用途 | StarDive 变量名 | 兼容 `raixis-desktop` 变量名 | 说明 |
 |---|---|---|---|
-| Developer ID `.p12` | `MACOS_CERT_P12` | `CSC_LINK` | `.p12` 的单行 base64 |
-| `.p12` 导入密码 | `MACOS_CERT_PASSWORD` | `CSC_KEY_PASSWORD` | 导出 `.p12` 时设置的密码 |
-| 公证私钥 `.p8` | `NOTARY_KEY` | `APPLE_API_KEY` | 支持原样 PEM 或单行 base64 |
+| Developer ID `.p12` | `MACOS_CERT_P12` | `CSC_LINK` / `MAC_CERT_P12_BASE64` | `.p12` 的单行 base64 |
+| `.p12` 导入密码 | `MACOS_CERT_PASSWORD` | `CSC_KEY_PASSWORD` / `MAC_CERT_PASSWORD` | 导出 `.p12` 时设置的密码 |
+| 公证私钥 `.p8` | `NOTARY_KEY` | `APPLE_API_KEY` / `APPLE_API_KEY_P8` | 支持原样 PEM 或单行 base64 |
 | 公证 Key ID | `NOTARY_KEY_ID` | `APPLE_API_KEY_ID` | 10 位 App Store Connect Key ID |
 | 公证 Issuer ID | `NOTARY_ISSUER` | `APPLE_API_ISSUER` | App Store Connect Issuer UUID |
-| 团队校验（可选） | `APPLE_TEAM_ID` | `APPLE_TEAM_ID` | 建议设为 `2AR7MGAGB6`，发版时强制校验 Team ID 与 Gatekeeper |
+| 团队校验 | `APPLE_TEAM_ID` | `APPLE_TEAM_ID` | 固定为 `2AR7MGAGB6`，发版时强制校验 Team ID 与 Gatekeeper |
+| Ed25519 更新私钥 | `STARDIVE_RELEASE_KEY` | — | `~/.stardive-release-keys/release-ed25519.pk8.pem`（原样 PEM 或 base64） |
+| 阿里云 OSS AccessKey ID | `OSS_ACCESS_KEY_ID` | — | 仅需具备 `oss://starixs-downloads/stardive/*` 写权限的 RAM 子账号 |
+| 阿里云 OSS AccessKey Secret | `OSS_ACCESS_KEY_SECRET` | — | 对应 AccessKey Secret |
 
 ## 4. 应用内自动更新密钥与官网直链发布
 

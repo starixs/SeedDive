@@ -44,6 +44,72 @@ private func freshState(suite: String = "com.starixs.StarDive.first-model-tests"
     #expect(s.providerPickedForMe, "still the app's pick, not the user's")
 }
 
+@MainActor @Test func aConfirmedChatGPTPlanDoesNotWaitForOllama() {
+    let (s, _) = freshState()
+    var codex: (() -> Void)?
+    var ollama: (([String]) -> Void)?
+    s.checkCodexSignIn = { codex = $0 }
+    s.listOllamaModels = { ollama = $0 }
+    var finished = 0, disclosures = 0
+    s.showDisclosure = { disclosures += 1 }
+    s.pickFirstModel {
+        finished += 1
+        if !s.disclosureAccepted && !s.firstLook { s.connect() }
+    }
+    #expect(finished == 0)
+    s.chatgptSignIn = .chatgpt
+    codex?()
+    #expect(finished == 1)
+    #expect(s.provider == ChatGPTPlan.providerName)
+    #expect(disclosures == 1 && s.session == nil)
+    ollama?(["qwen2.5vl:7b"])
+    #expect(finished == 1 && disclosures == 1)
+    #expect(s.provider == ChatGPTPlan.providerName)
+}
+
+@MainActor @Test func aUserChoiceWinsDuringEitherAutomaticCheck() {
+    for listFirst in [true, false] {
+        let (s, _) = freshState()
+        var codex: (() -> Void)?
+        var ollama: (([String]) -> Void)?
+        s.checkCodexSignIn = { codex = $0 }
+        s.listOllamaModels = { ollama = $0 }
+        var finished = 0
+        s.pickFirstModel { finished += 1 }
+        if listFirst {
+            ollama?(["qwen2.5vl:7b"])
+        } else {
+            s.chatgptSignIn = .apiKey
+            codex?()
+        }
+        #expect(finished == 0)
+        s.chooseModel("Anthropic")
+        if listFirst {
+            s.chatgptSignIn = .chatgpt
+            codex?()
+        } else {
+            ollama?(["qwen2.5vl:7b"])
+        }
+        #expect(finished == 1)
+        #expect(s.provider == "Anthropic" && !s.providerPickedForMe)
+    }
+}
+
+@MainActor @Test func anEarlierSignInDoesNotDecideWhileTheCurrentCheckIsPending() {
+    let (s, _) = freshState()
+    s.chatgptSignIn = .chatgpt
+    var codex: (() -> Void)?
+    s.checkCodexSignIn = { codex = $0 }
+    s.listOllamaModels = { done in done(["qwen2.5vl:7b"]) }
+    var finished = 0
+    s.pickFirstModel { finished += 1 }
+    #expect(finished == 0)
+    s.chatgptSignIn = .signedOut
+    codex?()
+    #expect(finished == 1)
+    #expect(s.provider == "Local" && s.model == "qwen2.5vl:7b")
+}
+
 @MainActor @Test func aPulledOllamaVisionModelIsUsedWhenNothingElseWorks() {
     let (s, _) = freshState()
     s.listOllamaModels = { done in done(["llama3:8b", "qwen2.5vl:7b"]) }

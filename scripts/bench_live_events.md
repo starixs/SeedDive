@@ -19,7 +19,11 @@ genuine retry from two independent requests with identical arguments.
 
 For cancellation, redelivery and a lost reply, phase 0 is before scheduling
 the tool body, 1 is after entering it, 2 is after the simulated state
-change and 3 is after the first result. A cancellation before the change
+change and 3 is after the first result. Retries in phases 0–2 must not
+send a reply while the original call is running. In phase 3 the first
+reply has already succeeded or been lost, and each retry must add one
+cached reply before the next retry. A simulated delivery failure must be
+recorded before replay begins. A cancellation before the change
 must leave zero effects. A cancellation after it cannot undo that effect
 and a resent call must not repeat it. Before cancellation, the wire must
 have received no replies in phases 0–2 and exactly one in phase 3.
@@ -33,6 +37,11 @@ bursts of synthetic JPEGs to the real frame pump. The phase varies the
 number of fragments or bursts. The seed varies call IDs, redelivery counts
 and burst sizes. A fresh client, agent and backend are created for every
 trial.
+
+Each trial has three seconds to run. Closing the agent and waiting for
+its workers share a separate three seconds, even after a trial timeout.
+If cleanup times out, the trial fails with `cleanup_timeout` and the
+matrix continues. An earlier `timeout` stays visible.
 
 The default matrix is five scenarios, four phases and three seeds. The
 JSON records per-trial counts, reply IDs, ordered fixture events and failures.

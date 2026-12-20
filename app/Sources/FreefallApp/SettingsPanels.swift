@@ -99,35 +99,150 @@ extension SettingsView {
     }
 
     func permissionRow(_ name: String, _ ok: Bool, request: Bool = false, action: @escaping () -> Void) -> some View {
-        PreferenceRow(name) {
-            StatusTag(text: ok ? tr("已授权", "Allowed") : tr("未授权", "Not granted"), color: ok ? P.success : P.hold)
-            Button(request ? tr("允许", "Allow") : tr("系统设置", "System Settings"), action: action)
-                .accessibilityLabel(name + " " + (request ? tr("允许", "Allow") : tr("系统设置", "System Settings")))
-        }
+        PermissionSettingRow(name: name, allowed: ok, request: request, action: action)
     }
 
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
+            let _ = (perms.accessibility, perms.screen)
             let granted = state.currentPermissions()
+            let controlName = ControlPermission.displayName()
+            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
+
+            if !preview, case .differentInstall(let peers) = runningConflict {
+                HStack(alignment: .center, spacing: 10) {
+                    PreferenceHint(
+                        tr("检测到另有 \(peers.count) 个其他位置的 StarDive 正在运行，可能导致系统权限开关不生效。",
+                           "Another copy of StarDive is running from a different location, which can stop permissions from taking effect."),
+                        color: P.hold
+                    )
+                    Spacer(minLength: 8)
+                    Button(tr("关闭旧副本", "Quit other copy")) {
+                        AppInstallLifecycle.terminateOtherCopies()
+                        runningConflict = AppInstallLifecycle.currentRunningConflict()
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                }
+            }
+
+            if !preview, case .needsMoveToApplications(_, let targetPath) = installStatus {
+                HStack(alignment: .center, spacing: 10) {
+                    PreferenceHint(
+                        tr("当前未从「应用程序」文件夹运行，可能导致权限无法持久保存。",
+                           "StarDive is not running from Applications, which can keep macOS permissions from sticking."),
+                        color: P.hold
+                    )
+                    Spacer(minLength: 8)
+                    Button(tr("移到应用程序并重启", "Move to Applications")) {
+                        AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                }
+            }
+
             permissionRow(tr("屏幕录制", "Screen Recording"), granted.screenRecordingWorks) {
                 PermissionsModel.open("Privacy_ScreenCapture")
             }
-            permissionRow(tr("辅助功能", ControlPermission.name()), granted.accessibility) {
+            permissionRow(controlName, granted.accessibility) {
                 PermissionsModel.open("Privacy_Accessibility")
             }
-            if !preview, let note = ControlPermission.note() {
-                PreferenceHint(tr("本系统可能在「\(ControlPermission.name())」中按应用管理控制权限。可只允许需要操作的应用。", note))
+            if !preview, let note = ControlPermission.displayNote() {
+                PreferenceHint(note)
             }
             if let stale = InputReadiness.staleGrantNote(granted) {
-                PreferenceHint(tr("如果系统设置已开启权限，可能仍指向旧的应用副本。核对应用位置，移除旧条目并添加当前的 StarDive，然后重新打开应用。", stale), color: P.hold)
+                PreferenceHint(
+                    tr("如果系统设置里「\(controlName)」或「屏幕录制」已经打开但仍显示未授权，通常是旧版本权限记录冲突。可点击下方按钮重置旧记录并重新打开系统设置。",
+                       stale),
+                    color: P.hold
+                )
+                if !preview && !missingResettable.isEmpty {
+                    HStack(spacing: 14) {
+                        Button(resettingPermissions
+                               ? tr("正在重置权限…", "Resetting permissions…")
+                               : tr("重置旧权限并重开设置", "Reset stale permission & open Settings")) {
+                            resetStalePermissions(missingResettable)
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(resettingPermissions)
+
+                        Button(tr("在访达中显示 StarDive", "Reveal StarDive in Finder")) {
+                            PermissionActions.revealAppInFinder()
+                        }
+                        .buttonStyle(SeedActionLink())
+                    }
+                }
+            }
+            if let note = permissionActionNote {
+                PreferenceHint(note, color: permissionActionIsError ? P.danger : P.ink2)
             }
             permissionRow(tr("麦克风", "Microphone"), mic.status == .authorized, request: mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
             }
             .disabled(mic.requesting)
-            .onAppear { if !preview { mic.refresh() } }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if !preview { mic.refresh() }
+        }
+        .onAppear {
+            guard !preview else { return }
+            perms.poll()
+            mic.refresh()
+            refreshInstallState()
+        }
+        .onDisappear {
+            guard !preview else { return }
+            perms.stopPolling()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard !preview else { return }
+            perms.refresh()
+            mic.refresh()
+            refreshInstallState()
+        }
+    }
+
+    private func refreshInstallState() {
+        installStatus = AppInstallLifecycle.currentInstallStatus()
+        runningConflict = AppInstallLifecycle.currentRunningConflict()
+    }
+
+    private func resetStalePermissions(_ kinds: [PermissionKind]) {
+        guard !resettingPermissions, !kinds.isEmpty else { return }
+        resettingPermissions = true
+        permissionActionNote = nil
+        permissionActionIsError = false
+        let firstName = kinds[0].displayName()
+        let includesScreen = kinds.contains(.screenRecording)
+        PermissionActions.resetPermissions(kinds, reopenPane: kinds[0].settingsPane) { outcome in
+            resettingPermissions = false
+            perms.refresh()
+            switch outcome {
+            case .succeeded:
+                permissionActionIsError = false
+                if includesScreen && kinds.count == 1 {
+                    permissionActionNote = tr(
+                        "已清除旧记录并重新打开「\(firstName)」，开启后请退出并重新打开 StarDive。",
+                        "Cleared the stale entry and reopened \(firstName). After turning it on, quit and reopen StarDive."
+                    )
+                } else {
+                    permissionActionNote = tr(
+                        "已清除旧记录并重新打开「\(firstName)」，请在列表中打开 StarDive 开关。",
+                        "Cleared the stale entry and reopened \(firstName). Turn on StarDive in the list."
+                    )
+                }
+            case .cancelled:
+                permissionActionIsError = false
+                permissionActionNote = tr("已取消重置权限。", "Permission reset was cancelled.")
+            case .invalidBundleID:
+                permissionActionIsError = true
+                permissionActionNote = tr(
+                    "无法识别当前应用包标识，请在访达中确认从「应用程序」里的 StarDive.app 启动。",
+                    "Could not read this app's bundle identifier. Launch StarDive.app from Applications and try again."
+                )
+            case .failed(let message):
+                permissionActionIsError = true
+                let detail = message.isEmpty ? "" : "（\(message)）"
+                permissionActionNote = tr(
+                    "未能自动重置旧记录\(detail)。请点击「在访达中显示 StarDive」，在系统设置中用左下角减号移除旧条目后重新拖入。",
+                    "Could not reset automatically\(message.isEmpty ? "" : " (\(message))"). Reveal StarDive in Finder, remove the old entry with -, and add this copy."
+                )
             }
         }
     }
@@ -228,6 +343,25 @@ extension SettingsView {
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
+        }
+    }
+}
+
+struct PermissionSettingRow: View {
+    let name: String
+    let allowed: Bool
+    let request: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let status = allowed ? tr("已授权", "Allowed") : tr("未授权", "Not granted")
+        let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
+        return PreferenceRow(name) {
+            StatusTag(text: status, color: allowed ? P.success : P.hold)
+                .accessibilityHidden(true)
+            Button(title, action: action)
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(status)
         }
     }
 }

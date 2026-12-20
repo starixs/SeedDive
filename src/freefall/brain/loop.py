@@ -65,9 +65,6 @@ from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
-# Copy changes the clipboard without sending input to the app. Waiting for
-# it to change the screen would also hide an earlier click we still have to check.
-SCREEN_ACTIONS = MUTATING - {"copy"}
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
@@ -495,16 +492,16 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
-        self._last_action_t: float | None = None  # every action gets the replan grace period
-        self._copied_last = False  # the last dispatched action was a successful copy
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        self._copied_this_turn = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        self._held_reply = False  # a fully parsed reply with no actions or task changes
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -1520,15 +1517,15 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
-            self._last_action_t = timing.dispatched_t
-            self._copied_last = cmd.verb == "copy" and res.error is None
-        if cmd.verb in SCREEN_ACTIONS:
-            # The settle wait is for the last line sent, failed or not; the
-            # no-change check is for the last line that succeeded (#263): its
+            # Wait for the last dispatch, including any clipboard preview.
+            # The no-change check tracks the last successful app input (#263): its
             # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
+                self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
+            # A clipboard write cannot confirm an earlier click.
+            if res.error is None and cmd.verb != "copy":
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
@@ -1868,6 +1865,7 @@ class Brain:
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
+        held_verbs: set[str] = set()
         watchers: list[asyncio.Task] = []
 
         async def dispatcher() -> None:
@@ -1883,7 +1881,8 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
-                if not self.cfg.dry_run and cmd.verb in SCREEN_ACTIONS:
+                # A clipboard preview can matter to verification, but is not an app response.
+                if not self.cfg.dry_run and cmd.verb in MUTATING and cmd.verb != "copy":
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)
@@ -1931,6 +1930,8 @@ class Brain:
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                if self._hold is not None:
+                    held_verbs.add(p.verb)
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -1981,6 +1982,7 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
+                truncated = getattr(getattr(self.provider, "timing", None), "truncated", False)
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
@@ -1990,7 +1992,7 @@ class Brain:
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                elif truncated and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
                     # command the model never meant. The finished lines ran.
@@ -2004,6 +2006,14 @@ class Brain:
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+                    if self._hold is not None and not truncated and not rejected:
+                        # A question needs the user. A final answer needs delivery.
+                        # A bare done or any other command can still be discarded.
+                        self._held_reply = held_verbs == {"say"} or (
+                            "done" in held_verbs
+                            and len(held_verbs) > 1
+                            and held_verbs <= {"answer", "el_answer", "say", "done"}
+                        )
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -2143,7 +2153,7 @@ class Brain:
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
-            if self._last_action_t is not None and f.t - self._last_action_t < 1.0:
+            if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
                 continue
             checked_seq = f.seq
             if self._small_change(f, base):
@@ -2465,6 +2475,7 @@ class Brain:
                 break
             turn += 1
             early = None
+            early_verified_p: float | None = None
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
@@ -2475,8 +2486,10 @@ class Brain:
             ):
                 # Overlap: the planner starts on the same frame while step_done
                 # judges it; the planner's commands wait for the answer.
+                self._held_reply = False
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
+            self._copied_this_turn = False
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._answer_refused = self._guide_reply = False
@@ -2500,14 +2513,21 @@ class Brain:
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
                 if p is not None and p >= self.cfg.early_done_threshold:
-                    turn_task.cancel()
-                    await asyncio.gather(turn_task, return_exceptions=True)
-                    self._hold = None
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                    turn -= 1  # that planner turn was abandoned before it acted
-                    break
+                    if not self._held_reply or self._stopping():
+                        turn_task.cancel()
+                        await asyncio.gather(turn_task, return_exceptions=True)
+                        self._hold = None
+                        if self.killswitch.stopped:
+                            result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                            break
+                        if self.interrupted.is_set():
+                            continue  # let the normal takeover path re-check the screen
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                        turn -= 1  # that planner turn was abandoned before it acted
+                        break
+                    early_verified_p = p
                 self._hold.set()
                 self._hold = None
             try:
@@ -2586,15 +2606,18 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                # A held answer did not change the frame that step_done just verified.
+                if self._turn_mutated:
+                    early_verified_p = None
+                if early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
-                    if self._copied_last:
-                        # The copy did run. Retrying could repeat the input and overwrite the clipboard.
+                    if self._copied_this_turn:
+                        # A retry could write the clipboard again, in either command order.
                         result.status, result.summary = "unverified", summary
-                        result.error = "the picture was copied, but the preceding action changed nothing on screen"
+                        result.error = "the picture was copied, but the last input changed nothing on screen"
                         break
                     self.feedback.append(
                         "You wrote done, but your last action changed nothing on screen, so it did not take "
@@ -2609,7 +2632,9 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                p = early_verified_p
+                if p is None and self.cfg.verify_done:
+                    p = await self._verify_done(summary)
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
@@ -2622,6 +2647,10 @@ class Brain:
                     )
                     break
                 if p is not None and p < self.cfg.done_threshold:
+                    if self._copied_this_turn:
+                        result.status, result.summary = "unverified", summary
+                        result.error = "the picture was copied, but the task could not be verified"
+                        break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):

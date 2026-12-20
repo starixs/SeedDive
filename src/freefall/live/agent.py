@@ -52,7 +52,7 @@ Tools:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
-- task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+- task(op, text): "delegate" hands long or multi-app jobs to the planner. "add" notes a task for later, "status" lists the last eight tasks, "stop" stops the delegated job. For a needs_input outcome, relay the planner's question and wait for the user's answer.
 
 If a tool returns clarify=true, ask the user which control they mean and wait for their answer. Never guess an ordinal.
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
@@ -803,12 +803,17 @@ class LiveAgent:
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
             return {"ok": False, "error": "no lines"}
+        # Iterating a JSON object would treat its keys as commands.
+        if not isinstance(lines, (list, tuple)):
+            return {"ok": False, "done": [], "error": "act expects a list of strings or multiline text. No lines ran."}
         # Refuse an oversized batch before taking the turn or sending a line.
         # Running only its first lines and reporting success would make the
         # model retry the whole batch and repeat the part that already ran.
         if len(lines) > ACT_LINE_LIMIT:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
+        if not all(isinstance(line, str) for line in batch):
+            return {"ok": False, "done": [], "error": "Each act line must be a string. No lines ran."}
         done: list[str] = []
         denials = self.denials
         async with self.act_lock:
@@ -847,10 +852,14 @@ class LiveAgent:
                         )
                         self._last_action = resolved if protected else None
                     done.append(status)
-                    self.last_act_t = self.s.clock.now()
-                    if act_failed(status):
-                        if act_denied(status):
-                            self.denials += 1
+                    failed = act_failed(status)
+                    if failed and act_denied(status):
+                        # Nothing was posted. A later check still belongs to
+                        # the previous action, if any.
+                        self.denials += 1
+                    else:
+                        self.last_act_t = self.s.clock.now()
+                    if failed:
                         return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 
@@ -925,12 +934,13 @@ class LiveAgent:
                         await asyncio.shield(s.job)
                     finally:
                         self._delegated_job = None
-                state = s.describe(s.tasks.get(t["task_id"]))
+                state = s.describe_mcp(s.tasks.get(t["task_id"]))
                 return {
-                    "ok": state["state"] == "done",
+                    "ok": state["outcome"] == "completed",
                     "task_id": t["task_id"],
                     "state": state["state"],
-                    "note": (state.get("notes") or [""])[-1][:500],
+                    "outcome": state["outcome"],
+                    "note": (state.get("notes") or [""])[-1][:500] if state["outcome"] else "",
                 }
             watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
             self.tasks.add(watcher)
@@ -939,7 +949,7 @@ class LiveAgent:
                 "ok": True,
                 "task_id": t["task_id"],
                 "state": t["state"],
-                "note": "the planner is working; you will get a note when it ends",
+                "note": "The planner is working. Task status lists recent outcomes.",
             }
         if op == "add":
             t = s.tasks.add(text)
@@ -948,15 +958,18 @@ class LiveAgent:
         if op == "stop":
             await s.stop()
             return {"ok": True}
-        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
+        return {"ok": True, "tasks": [s.describe_mcp(t) for t in s.tasks.recent(8)]}
 
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
-        d = self.s.describe(self.s.tasks.get(task_id))
+        d = self.s.describe_mcp(self.s.tasks.get(task_id))
+        if d["outcome"] is None:  # The task was activated again before this watcher woke up.
+            return
         note = (d.get("notes") or [""])[-1]
-        await self.backend.send_text(f"[StarDive note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+        ending = "needs user input" if d["outcome"] == "needs_input" else f"ended ({d['state']})"
+        await self.backend.send_text(f"[StarDive note] Delegated task #{task_id} {ending}: {note}"[:500])
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

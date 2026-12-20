@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        if AppInstallLifecycle.prepareLaunch() == .terminateNow { return }
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -116,7 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
-                if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
+                if self.state.edition.supportsChatGPTPlan, self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked {
+                    self.state.checkChatGPTPlan()
+                }
                 self.state.connect()
                 if !self.state.defaults.bool(forKey: "islandIntroduced") { self.showInvitation() }
             }

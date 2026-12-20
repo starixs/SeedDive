@@ -152,9 +152,13 @@ public enum LiveProviders {
     }
 
     /// `spec` when the app may use it, else the default.
-    public static func forApp(_ spec: String?) -> String {
-        guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
-              appVendors.contains(vendor.lowercased()) else { return appDefault }
+    public static func forApp(_ spec: String?, edition: AppEdition = .openSource) -> String {
+        guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init) else { return appDefault }
+        let lower = vendor.lowercased()
+        let allowed: Set<String> = edition.supportsOpenAI
+            ? appVendors
+            : ["gemini-live", "gemini", "gemini-duplex"]
+        guard allowed.contains(lower) else { return appDefault }
         return s
     }
 }
@@ -736,7 +740,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.2"
+    public static let version = "0.0.3"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

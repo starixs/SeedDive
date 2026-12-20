@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -72,7 +73,7 @@ MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        "676e7dfc730a954fba4463b3c03611ab513fa273",
         {
             "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -197,15 +198,37 @@ def python_supported() -> bool:
     return (3, 12) <= sys.version_info[:2] < (3, 14)
 
 
-def runtime_available() -> bool:
-    """Whether the `local-stt` extra is installed. pip and uv write INSTALLER
-    after a package's files, so an interrupted install does not count."""
+_runtime_lock = threading.Lock()
+
+
+@cache
+def _runtime_imports() -> bool:
+    """Check once per brain, without loading a model or retrying broken native imports on every utterance."""
     try:
-        return all(
+        for module in ("numpy", "onnx_asr", "onnxruntime"):
+            importlib.import_module(module)
+    except Exception:
+        # Native extensions can fail to load even after a complete install.
+        return False
+    return True
+
+
+def runtime_available() -> bool:
+    """Whether the local speech packages are installed and can load."""
+    if not python_supported():
+        return False
+    # pip and uv write INSTALLER last. Avoid importing a partial installation.
+    try:
+        if not all(
             importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
-        )
+        ):
+            return False
     except importlib.metadata.PackageNotFoundError:
         return False
+    # Concurrent cache misses can both run the imports. Keep this lock
+    # separate because _run already holds the model lock here.
+    with _runtime_lock:
+        return _runtime_imports()
 
 
 def problem(spec: str) -> str | None:
@@ -224,8 +247,9 @@ def downloaded(exclude: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
     push to talk's fallback when the configured speech-to-text cannot work."""
     for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
-            return spec
+        if spec != exclude and installed(spec):
+            # All four models use the same runtime. Skip imports if none are here.
+            return spec if runtime_available() else None
     return None
 
 
@@ -294,6 +318,10 @@ def install(
                     ) as resp:
                         resp.raise_for_status()
                         ok = save(resp.iter_bytes(CHUNK))
+            except httpx.HTTPStatusError as exc:
+                raise LocalSpeechError(
+                    f"Download failed for {name} (HTTP {exc.response.status_code} from Hugging Face)."
+                ) from exc
             except httpx.HTTPError as exc:
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."
@@ -381,10 +409,17 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
-def preload(spec: str) -> None:
-    """Load the model in the background, so the first request does not wait."""
-    if problem(spec) is None:
-        threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
+def preload(spec: str, *, report: Callable[[str], None] | None = None) -> None:
+    """Check native imports and load the model off the server startup path."""
+
+    def load():
+        try:
+            _run(spec, None)
+        except LocalSpeechError as exc:
+            if report:
+                report(str(exc))
+
+    threading.Thread(target=load, name="speech-model", daemon=True).start()
 
 
 class LocalTranscription:

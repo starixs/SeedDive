@@ -14,6 +14,9 @@ struct OnboardingView: View {
     @ViewState var showArkModel = false
     @ViewState var showAccounts = false
     @ViewState var apps: [String] = []
+    @ViewState var openedPanes: Set<String> = []
+    @ViewState var resettingPane: String?
+    @ViewState var permissionResetNote: [String: String] = [:]
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.onboardingStatic) var isStatic
     @ScaledMetric(relativeTo: .largeTitle) var titleSize: CGFloat = 24
@@ -24,11 +27,12 @@ struct OnboardingView: View {
     static let size = CGSize(width: 852, height: 640)
     init(state: AppState, flow: OnboardingFlow = OnboardingFlow(), guide: GuidePhase = .idle,
          previewGrants: [Bool]? = nil, speechPreview: SpeechInstall? = nil, keyCheck: KeyCheckPhase = .idle,
-         manualOpen: Bool? = nil, finish: @escaping () -> Void = {}) {
+         manualOpen: Bool? = nil, openedPanes: Set<String> = [], finish: @escaping () -> Void = {}) {
         self.state = state
         _flow = State(initialValue: flow.step > .share ? .walked(to: .share) : flow)
         _keyCheck = State(initialValue: keyCheck)
         _manualOpen = State(initialValue: manualOpen)
+        _openedPanes = State(initialValue: openedPanes)
         self.previewGrants = previewGrants
         self.finish = finish
     }
@@ -51,7 +55,7 @@ struct OnboardingView: View {
             perms.poll()
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
-            if flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
+            if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
             remember(flow.step)
         }
         .onDisappear {
@@ -107,7 +111,7 @@ struct OnboardingView: View {
 
     var modelReady: Bool {
         keyCheck != .checking && !keyDraft.canSave && hasKey
-            && (!state.useChatGPTPlan || state.chatgptSignIn.usable)
+            && (!state.edition.supportsChatGPTPlan || !state.useChatGPTPlan || state.chatgptSignIn.usable)
     }
 
     var primaryEnabled: Bool {
@@ -203,7 +207,9 @@ struct OnboardingView: View {
     var footerNote: String? {
         if flow.step == .agent {
             if keyDraft.canSave { return tr("请先保存或清空密钥", "Save or clear the key first") }
-            if state.useChatGPTPlan && !state.chatgptSignIn.usable { return tr("请先登录 ChatGPT", "Sign in to ChatGPT first") }
+            if state.edition.supportsChatGPTPlan && state.useChatGPTPlan && !state.chatgptSignIn.usable {
+                return tr("请先登录 ChatGPT", "Sign in to ChatGPT first")
+            }
             return hasKey ? nil : tr("请保存密钥，或选择其他模型", "Save a key or choose another model")
         }
         if !modelReady { return tr("请返回检查模型和密钥", "Go back to check your model and key") }
@@ -285,29 +291,33 @@ struct OnboardingView: View {
         let icon, name, why, pane: String
     }
 
-    static let permissionInfo = [
-        PermissionInfo(icon: "hand.tap.fill", name: tr("辅助功能", ControlPermission.name()),
-                       why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
-        PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
-                       why: tr("查看共享画面，重启后会回到这一步", "See the screen; setup resumes here after relaunch"), pane: "Privacy_ScreenCapture"),
-        PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
-                       why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
-    ]
+    static var permissionInfo: [PermissionInfo] {
+        [
+            PermissionInfo(icon: "hand.tap.fill", name: ControlPermission.displayName(),
+                           why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
+            PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
+                           why: tr("查看共享画面，重启后会回到这一步", "See the screen; setup resumes here after relaunch"), pane: "Privacy_ScreenCapture"),
+            PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
+                           why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
+        ]
+    }
 
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
+        let info = Self.permissionInfo
         VStack(spacing: 8) {
             ForEach(0..<3, id: \.self) { i in
                 if i > 0 { Divider() }
                 if focus[i] == .done {
-                    permissionDone(Self.permissionInfo[i])
+                    permissionDone(info[i])
                 } else {
-                    permissionRow(i, current: focus[i] == .current)
+                    permissionRow(i, info[i], current: focus[i] == .current)
                 }
             }
         }
         if !axGranted || !screenGranted {
-            Text(tr("看屏需要辅助功能和屏幕录制权限，可稍后在设置中开启。", "StarDive needs Accessibility and Screen Recording to see your screen. You can allow both later in Settings."))
+            Text(tr("看屏需要\(ControlPermission.chineseName())和屏幕录制权限，可稍后在设置中开启。",
+                    "StarDive needs \(ControlPermission.name()) and Screen Recording to see your screen. You can allow both later in Settings."))
                 .font(.callout).foregroundStyle(P.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -326,40 +336,91 @@ struct OnboardingView: View {
         .obLabel(tr("\(p.name)，已授权", "\(p.name): allowed"))
     }
 
-    func permissionRow(_ i: Int, current: Bool) -> some View {
-        let p = Self.permissionInfo[i]
+    func permissionRow(_ i: Int, _ p: PermissionInfo, current: Bool) -> some View {
         let isMic = i == 2
         let button = isMic && mic.status == .notDetermined ? tr("允许", "Allow") : tr("打开设置", "Open Settings")
-        return HStack(spacing: 12) {
-            Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(P.ink)
-                .frame(width: 28, height: 36)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(p.name).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink)
-                Text(p.why).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
-                if isMic, let note = micNote { Text(note).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink) }
-                if i == 0, let note = ControlPermission.note() {
-                    Text(tr("如系统名称有所变化，请查找 \(ControlPermission.name())。", note)).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+        let canRecover = !isMic && openedPanes.contains(p.pane)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(P.ink)
+                    .frame(width: 28, height: 36)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(p.name).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink)
+                    Text(p.why).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    if isMic, let note = micNote { Text(note).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink) }
+                    if i == 0, let note = ControlPermission.displayNote() {
+                        Text(note).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 8)
-            SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: current ? tr("下一项", "Next") : tr("未开启", "Not yet"))
-                .accessibilityElement(children: .ignore)
-                .obLabel(tr("\(p.name)，未授权", "\(p.name): not allowed yet"))
-            Button(button) {
-                if isMic {
-                    Task { await mic.resolve { PermissionsModel.open(p.pane) } }
-                } else {
-                    PermissionsModel.open(p.pane)
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 8)
+                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: current ? tr("下一项", "Next") : tr("未开启", "Not yet"))
+                    .accessibilityElement(children: .ignore)
+                    .obLabel(tr("\(p.name)，未授权", "\(p.name): not allowed yet"))
+                Button(button) {
+                    openedPanes.insert(p.pane)
+                    if isMic {
+                        Task { await mic.resolve { PermissionsModel.open(p.pane) } }
+                    } else {
+                        PermissionsModel.open(p.pane)
+                    }
                 }
+                .buttonStyle(SeedSecondaryButton())
+                .disabled(isMic && mic.requesting)
+                .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
+                           hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
             }
-            .buttonStyle(SeedSecondaryButton())
-            .disabled(isMic && mic.requesting)
-            .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
-                       hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
+            if canRecover, let kind = PermissionKind(settingsPane: p.pane) {
+                HStack(spacing: 12) {
+                    Text(tr("已打开但仍未生效？", "Already turned on?")).font(.caption).foregroundStyle(P.ink2)
+                    Button(resettingPane == p.pane ? tr("正在重置…", "Resetting…") : tr("重置旧权限并重开", "Reset stale permission")) {
+                        resetOnboardingPermission(kind, pane: p.pane, name: p.name)
+                    }
+                    .buttonStyle(SeedActionLink())
+                    .disabled(resettingPane != nil)
+                    .obControl(tr("重置\(p.name)旧权限", "Reset stale \(p.name) permission"),
+                               hint: tr("清除 StarDive 的旧权限记录并重新打开系统设置。", "Clears stale StarDive entries and reopens System Settings."))
+
+                    Button(tr("显示应用位置", "Reveal app")) {
+                        PermissionActions.revealAppInFinder()
+                    }
+                    .buttonStyle(SeedActionLink(color: P.ink2))
+                    .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
+                               hint: tr("打开访达并定位当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
+                }
+                .padding(.leading, 40)
+            }
+            if let note = permissionResetNote[p.pane] {
+                Text(note).font(.caption).foregroundStyle(P.ink2).padding(.leading, 40)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, 6)
+    }
+
+    func resetOnboardingPermission(_ kind: PermissionKind, pane: String, name: String) {
+        guard resettingPane == nil else { return }
+        resettingPane = pane
+        permissionResetNote[pane] = nil
+        PermissionActions.resetPermissions([kind], reopenPane: pane) { outcome in
+            resettingPane = nil
+            perms.refresh()
+            switch outcome {
+            case .succeeded:
+                permissionResetNote[pane] = tr(
+                    "已清除旧记录并重新打开「\(name)」，请在列表中打开 StarDive 开关。",
+                    "Cleared the stale entry and reopened \(name). Turn on StarDive in the list."
+                )
+            case .cancelled:
+                permissionResetNote[pane] = tr("已取消重置。", "Reset cancelled.")
+            case .invalidBundleID, .failed:
+                permissionResetNote[pane] = tr(
+                    "未能自动重置，请点「显示应用位置」，在系统设置中用减号移除旧条目后重新拖入。",
+                    "Could not reset automatically. Reveal the app, remove the old entry with -, and add this copy."
+                )
+            }
+        }
     }
 
     var micNote: String? {

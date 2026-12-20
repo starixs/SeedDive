@@ -38,13 +38,21 @@ The two cancellation cases model silence and a late delivery. All timings
 in these generated traces are simulated. A retry is supplied in the trace,
 not selected by any production policy.
 
-The report distinguishes the provider responsible for the action from
-the provider that completed the stream. Switching providers after output,
-restarting with conflicting text, ending with a gap, repeating the action
-or retrying after cancellation is a fixture violation. A repeated chunk at
-the same offset is not another action. An exhausted stream never flushes
-its unfinished last line. A complete line accepted before failure is still
-counted, even when no recovery follows.
+`acting_provider` names the provider that produced the first action, even
+if the stream later fails. `finishing_provider` names the provider that
+completed a valid stream. It is null for cancelled, exhausted and invalid
+trials. A retry after cancellation or completion flags
+`retry_after_terminal`. The attempt count, elapsed time and deadline check
+stop at the terminal event.
+
+The guard still sees a new attempt that starts with an empty chunk.
+Its offset alone cannot confirm an unfinished line from an earlier attempt.
+
+Switching providers after output, restarting with conflicting text, ending
+with a gap or repeating the action also violates the fixture. A repeated
+chunk at the same offset is not another action. An exhausted stream never
+flushes its unfinished last line. A complete line accepted before failure
+is still counted, even when no recovery follows.
 
 Exit 0 means the expected control outcomes matched, or an imported replay
 showed no fixture violation. Recoveries and clean failures are both valid

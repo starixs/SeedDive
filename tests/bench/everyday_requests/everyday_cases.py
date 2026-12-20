@@ -90,6 +90,8 @@ def safari_and_mail(m: FakeMac, o: Outcome) -> str | None:
     return _first(
         None if m.opens.count("Safari") == 1 else f"opened Safari {m.opens.count('Safari')} times",
         None if m.opens.count("Mail") == 1 else f"opened Mail {m.opens.count('Mail')} times",
+        None if len(m.opens) == 2 else f"opened unrelated apps: {m.opens}",
+        None if m.finder_window is None else f"opened unrelated folder: {m.finder_window}",
         _done(o),
     )
 

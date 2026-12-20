@@ -77,16 +77,14 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Headless arguments cannot grant Drive. The Windows GUI entry point
+    // asks separately for a single, owned, private task after parsing.
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    }
+    // session.create limits target_app to 256 Unicode characters.
+    if a.private.as_ref().is_some_and(|name| name.chars().count() > 256) {
+        return Err("--private needs an app name or path of at most 256 characters".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -264,6 +262,13 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        if !verified || a.private.is_none() || a.fake || cfg.platform.as_deref() != Some("windows") {
+            return Err("foreground control requires an authorized private desktop session".into());
+        }
+        // The Windows entry point obtains separate, native consent for this run.
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -309,7 +314,13 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
-    let sent = c.capture_once()?;
+    let sent = c.capture_once().map_err(|e| {
+        if a.text.is_some() {
+            format!("{e} (initial capture, task text not sent)")
+        } else {
+            format!("{e} (initial --stay capture)")
+        }
+    })?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
@@ -425,7 +436,8 @@ fn wait_for_task<T: Transport>(
             break;
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+            c.capture_once()
+                .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
             last_frame = elapsed();
         }
     }
@@ -462,7 +474,7 @@ fn stay_connected<T: Transport>(
         }
         let now = elapsed();
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+            c.capture_once().map_err(|e| format!("{e} (--stay refresh)"))?;
             last_frame = elapsed();
         }
     }
@@ -695,6 +707,42 @@ mod tests {
     }
 
     #[test]
+    fn linux_background_reports_an_empty_first_table_after_filtering() {
+        // Freefall #2418: a GTK 4 button at (0, 0) mapped into a frame starting at
+        // (47, 19). The tree contains a button, but its centre is off frame.
+        let outside = [-47, -19, 65, 44];
+        let linux = "stardive-linux/0.0.2";
+        for (client, mode, rect, warn) in [
+            (linux, "background", outside, true),
+            (linux, "background", [16, 401, 65, 44], false),
+            (linux, "dry-run", outside, false),
+            (linux, "guide", outside, false),
+            ("stardive-windows/0.0.2", "background", outside, false),
+        ] {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let mut args = parse_args(&s(&["--mode", mode, "--private", "Fixture"])).unwrap();
+            args.brain = url;
+            args.text = Some("test".into());
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            h.tree.borrow_mut().push(crate::privacy::AxNode {
+                owner: Some(FAKE_TARGET),
+                role: "button".into(),
+                enabled: true,
+                rect,
+                ..Default::default()
+            });
+            let lines = run(client, &args, backends).unwrap();
+            let got = brain.join().unwrap();
+            assert!(got.frames > 0);
+            assert!(got.kinds.iter().any(|k| k == "ax.elements"));
+            assert!(got.kinds.iter().any(|k| k == "input.text.append"));
+            let warning = "capture: first frame has no usable accessibility elements";
+            assert_eq!(lines.iter().any(|l| l.starts_with(warning)), warn, "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("sent no frame")));
+        }
+    }
+
+    #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
         // The Linux menu entry runs `freefall` with no arguments: it used to
         // send one full-screen frame before looking at --text.
@@ -759,6 +807,21 @@ mod tests {
     }
 
     #[test]
+    fn private_target_must_fit_the_session_create_limit() {
+        let path = |n| format!(r"C:\{}\App.exe", "界".repeat(n));
+        let (limit, over) = (path(245), path(246));
+        assert_eq!(limit.chars().count(), 256);
+        for mode in ["background", "dry-run", "guide"] {
+            let parse = |name| parse_args(&s(&["--mode", mode, "--private", name]));
+            assert_eq!(parse(&limit).unwrap().private, Some(limit.clone()));
+            assert_eq!(
+                parse(&over).unwrap_err(),
+                "--private needs an app name or path of at most 256 characters"
+            );
+        }
+    }
+
+    #[test]
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
@@ -803,6 +866,50 @@ mod tests {
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
             let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
+        }
+    }
+
+    #[test]
+    fn initial_capture_failure_sends_no_task_text() {
+        for (option, value, stage) in [
+            ("--text", "fixture task", "initial capture, task text not sent"),
+            ("--stay", "2", "initial --stay capture"),
+        ] {
+            let (url, brain) = stub_brain(anthropic_brain());
+            let args = parse_args(&s(&["--brain", &url, option, value])).unwrap();
+            let mut backends = fakes::backends(None).0;
+            let mut capture = fakes::FakeCapture::new();
+            capture.display.id = 2; // Display 1 is unavailable.
+            backends.capture = Box::new(capture);
+            let error = run("test", &args, backends).unwrap_err();
+            let got = brain.join().unwrap();
+            assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
+            assert_eq!(got.frames, 0);
+            assert_eq!(error, format!("unknown display ({stage})"));
+        }
+    }
+
+    #[test]
+    fn capture_refresh_failure_distinguishes_stay_from_a_sent_task() {
+        use crate::transport::mem_pair;
+
+        for stay in [false, true] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            assert!(c.capture_once().unwrap());
+            c.cfg.scope = CaptureScope::FullScreen { display: 2 };
+            brain.send_binary(Vec::new()).unwrap(); // Let the first read reach the refresh check.
+            let budget = Duration::from_secs(2);
+            let mut ticks = [0, 1].into_iter().map(Duration::from_secs);
+            let elapsed = || ticks.next().unwrap_or(budget);
+            if stay {
+                let error = stay_connected(&mut c, budget, elapsed).unwrap_err();
+                assert_eq!(error, "unknown display (--stay refresh)");
+            } else {
+                c.send_text("fixture task").unwrap();
+                let error = wait_for_task(&mut c, budget, elapsed).unwrap_err();
+                assert_eq!(error, "unknown display (capture refresh, task text already sent)");
+            }
         }
     }
 

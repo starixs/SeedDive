@@ -71,6 +71,7 @@ struct TaskRecord: Identifiable, Codable, Equatable {
 struct PendingText: Equatable, ExpressibleByStringLiteral {
     var text: String
     var replay = false
+    var originalDraft: String?
     init(text: String, replay: Bool = false) {
         self.text = text
         self.replay = replay
@@ -205,14 +206,14 @@ final class AppState: ObservableObject {
     }
     @Published var brainURL: String { didSet { if brainURL != oldValue { cancelLiveStart() }; defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String {
-        willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model)) } }
+        willSet { if provider != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition)) } }
         didSet {
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
         }
     }
     @Published var model: String {
-        willSet { if model != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: provider, model: newValue)) } }
+        willSet { if model != newValue { endDoubaoLive(next: BrainLaunch.spec(provider: provider, model: newValue, edition: edition)) } }
         didSet {
             defaults.set(model, forKey: "model")
             if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
@@ -327,8 +328,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    // Spoken replies (Settings > Voice). Applied to the next session.
-    @Published var voiceOn: Bool { didSet { defaults.set(voiceOn, forKey: "voiceOn"); speechChanged() } }
+    // Spoken replies (Settings > Voice).
+    @Published var voiceOn: Bool {
+        didSet {
+            defaults.set(voiceOn, forKey: "voiceOn")
+            speechChanged(wasEnabled: oldValue)
+        }
+    }
     @Published var voiceEngine: SpeechSettings.Engine { didSet { defaults.set(voiceEngine.rawValue, forKey: "voiceEngine"); speechChanged() } }
     @Published var voiceName: String { didSet { defaults.set(voiceName, forKey: "voiceName"); speechChanged() } }
     @Published var voiceRate: Double { didSet { defaults.set(voiceRate, forKey: "voiceRate"); speechChanged() } }
@@ -338,13 +344,32 @@ final class AppState: ObservableObject {
     var liveVoice: Bool { voiceOn && !quietSessions }
 
     var speechSettings: SpeechSettings {
-        SpeechSettings(enabled: voiceOn, engine: singlePlatform ? .system : voiceEngine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
+        let engine: SpeechSettings.Engine = (singlePlatform || !edition.supportsOpenAI) ? .system : voiceEngine
+        return SpeechSettings(enabled: voiceOn, engine: engine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
+    }
+
+    /// Ark learns whether to filter playback echoes at Live startup.
+    func speechChanged(wasEnabled: Bool? = nil) {
+        let wasSpeaking = session?.speaksDoubaoReplies
+        applySpeechSettings()
+        guard usesDoubaoLive, live || awaitingLiveStart || wantsLive else { return }
+        // No session yet while waiting for a connection. The Ark voice
+        // always uses the local engine, so only the toggle affects it.
+        let changed = session == nil ? (wasEnabled != nil && wasEnabled != voiceOn && !quietSessions)
+                                     : wasSpeaking != session?.speaksDoubaoReplies
+        guard changed else { return }
+        endDoubaoLive()
+        let note = tr("朗读设置已更改，连续语音已关闭。准备好后请重新开启。",
+                      "Spoken replies changed. Turn Live back on when ready.")
+        overlay.model.say(note)
+        if answer == nil && !waitingForDecision { showProblem(note) }
     }
 
     /// The running session keeps its engine; swap it for the new settings.
-    func speechChanged() {
+    private func applySpeechSettings() {
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        let allowOpenAI = edition.supportsOpenAI
+        session?.setSpeech(speechSettings, key: { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
@@ -357,7 +382,8 @@ final class AppState: ObservableObject {
         testVoice?.stop()
         var s = speechSettings
         s.enabled = true
-        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        let allowOpenAI = edition.supportsOpenAI
+        testVoice = Speech.make(s, openAIKey: { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil })
         testVoice?.speak(text)
     }
 
@@ -398,7 +424,7 @@ final class AppState: ObservableObject {
         let message: String
         switch problem.id {
         case "screen-recording": message = "请在「系统设置 → 隐私与安全」中允许 StarDive 录制屏幕，然后重新打开 StarDive。"
-        case "accessibility": message = "请在「系统设置 → 隐私与安全」中允许 StarDive 使用辅助功能。指令未发送。"
+        case "accessibility": message = "请在「系统设置 → 隐私与安全 → \(ControlPermission.chineseName())」中允许 StarDive。指令未发送。"
         case "microphone": message = "麦克风不可用。可以直接打字，或在「系统设置 → 隐私与安全」中检查麦克风权限。"
         default: return answer
         }
@@ -425,7 +451,13 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = [] {
         didSet { if awaitingLiveStart && current != nil { cancelLiveStart() } }
     }
-    @Published var draft = "" { didSet { if !draft.isEmpty { cancelLiveStart() } } }
+    private var editedWhilePending = false
+    @Published var draft = "" {
+        didSet {
+            if !draft.isEmpty { cancelLiveStart() }
+            if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
+        }
+    }
     @Published var listening = false
     @Published var turnProgress: TurnProgress = .idle
     var progressTimer: DispatchWorkItem?
@@ -457,7 +489,7 @@ final class AppState: ObservableObject {
     var usesDoubaoLive: Bool { doubaoLive && LiveProviders.isDoubao(providerSpec) }
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
-        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider)
+        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
     }
     var usesArk: Bool { provider == Doubao.name }
     var singlePlatform: Bool { usesArk || provider == Bailian.name }
@@ -528,11 +560,18 @@ final class AppState: ObservableObject {
         brainSession = nil
     }
 
+    private var canRestoreDraft: Bool {
+        // An empty binding can also mean the user cleared the field or is composing text.
+        draft.isEmpty && !editedWhilePending && (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
     /// A pending request belongs to one sharing scope. An invisible or stalled
     /// window must never cause it to run much later when that window returns.
     func expirePending(_ ticket: UUID) {
         guard pendingTicket == ticket, !pendingText.isEmpty, usesArk, !firstLook else { return }
-        if draft.isEmpty { draft = pendingText.first?.text ?? "" }
+        if canRestoreDraft, let first = pendingText.first, !first.replay {
+            draft = first.originalDraft ?? first.text
+        }
         pendingText.removeAll()
         arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
     }
@@ -578,6 +617,7 @@ final class AppState: ObservableObject {
     enum DemoState: Equatable { case idle, running, done(planned: Int, said: String), failed(String) }
 
     let defaults: UserDefaults
+    let edition: AppEdition
     let overlay = OverlayController()
     let brain = BrainProcess()
     /// Keychain read for the brain we start; `--self-test` reads nothing.
@@ -624,7 +664,10 @@ final class AppState: ObservableObject {
     private(set) var pendingTicket = UUID()
     @Published var pendingText: [PendingText] = [] {
         didSet {
-            if pendingText.isEmpty { pendingTicket = UUID() } else { cancelLiveStart() }
+            if pendingText.isEmpty {
+                pendingTicket = UUID()
+                editedWhilePending = false
+            } else { cancelLiveStart() }
         }
     }
     var forcedMode: InputMode?
@@ -656,8 +699,9 @@ final class AppState: ObservableObject {
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer()) {
+         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current) {
         self.defaults = store
+        self.edition = edition
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -679,24 +723,43 @@ final class AppState: ObservableObject {
         brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
         if let saved = d.string(forKey: "provider") {
-            provider = saved == "Doubao (Ark)" ? Doubao.name : saved
-            model = d.string(forKey: "model") ?? BrainLaunch.provider(named: saved).defaultModel
+            let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
+            if edition.allows(providerName: normalized) {
+                provider = normalized
+                model = d.string(forKey: "model") ?? BrainLaunch.provider(named: normalized, edition: edition).defaultModel
+            } else {
+                let fallback = edition.fallbackProvider
+                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
+                provider = fallback
+                model = fallbackModel
+                d.set(fallback, forKey: "provider")
+                d.set(fallbackModel, forKey: "model")
+            }
         } else if Self.existingInstall(d) {
-            // An install from before the first-model pick saved the provider
-            // only when it changed: its implicit choice was OpenAI. Keep it
-            // (and save it), so the consent it gave names the same company.
-            let kept = d.string(forKey: "model") ?? "gpt-6-luna"
-            provider = "OpenAI"
-            model = kept
-            d.set("OpenAI", forKey: "provider")
-            d.set(kept, forKey: "model")
+            if edition.supportsOpenAI {
+                // An install from before the first-model pick saved the provider
+                // only when it changed: its implicit choice was OpenAI. Keep it
+                // (and save it), so the consent it gave names the same company.
+                let kept = d.string(forKey: "model") ?? "gpt-6-luna"
+                provider = "OpenAI"
+                model = kept
+                d.set("OpenAI", forKey: "provider")
+                d.set(kept, forKey: "model")
+            } else {
+                let fallback = edition.fallbackProvider
+                let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
+                provider = fallback
+                model = fallbackModel
+                d.set(fallback, forKey: "provider")
+                d.set(fallbackModel, forKey: "model")
+            }
         } else {
             // Never chosen: the first model that works with what is already on
             // this Mac (saved keys now; the Codex and Ollama checks refine it
             // in pickFirstModel). Nothing is sent before the disclosure names
             // this provider's company.
             let first = ModelChoice.firstWorking(keySaved: { AppState.keyPresence.has($0) }, chatgpt: .unchecked,
-                                                 ollamaModels: [])
+                                                 ollamaModels: [], edition: edition)
             provider = first.provider
             model = first.model
             // didSet does not run in init: save the pick, or the next launch
@@ -721,7 +784,7 @@ final class AppState: ObservableObject {
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
-        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         doubaoLive = d.bool(forKey: "doubaoLive")
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
@@ -730,7 +793,8 @@ final class AppState: ObservableObject {
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
-        voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        let storedEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        voiceEngine = (!edition.supportsOpenAI && storedEngine == .openai) ? .system : storedEngine
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
@@ -766,7 +830,7 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model, edition: edition) }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
@@ -804,7 +868,7 @@ final class AppState: ObservableObject {
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
-                              openAIKey: !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs,
                               baseURL: { self.brainBaseURL(vendor: $0) })
@@ -984,12 +1048,12 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider)
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
     }
 
     /// What to say when the app uses a brain it did not start.
     var externalBrainNote: String {
-        let account = BrainLaunch.provider(named: provider).keyAccount
+        let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         return BrainLaunch.externalBrainNote(brainURL: brainURL, provider: provider,
                                              keySaved: account.map { KeychainStore.has(account: $0) } ?? false)
     }
@@ -1024,7 +1088,7 @@ final class AppState: ObservableObject {
     func recordStatus(_ permissions: InputReadiness.Permissions? = nil) {
         // Until the worker returns, keep the last truthful snapshot.
         guard !startingLocalService else { return }
-        let account = BrainLaunch.provider(named: provider).keyAccount
+        let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
         let key = account.map { keyIsSaved($0) ? "saved" : "missing" } ?? "not-needed"
         recordReadiness(InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
                                               permissions: permissions ?? currentPermissions(), provider: provider,
@@ -1033,7 +1097,7 @@ final class AppState: ObservableObject {
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
-        let p = BrainLaunch.provider(named: provider)
+        let p = BrainLaunch.provider(named: provider, edition: edition)
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
@@ -1195,6 +1259,7 @@ final class AppState: ObservableObject {
     /// one; on a first run nothing is connected yet and nothing else happens.
     /// ChatGPT plan restarts through `setUseChatGPTPlan`.
     func chooseModel(_ name: String) {
+        guard edition.allows(providerName: name) else { return }
         providerPickedForMe = false  // the user chose, even the card the app had picked
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
         guard provider != name else { return }
@@ -1203,13 +1268,14 @@ final class AppState: ObservableObject {
         } else {
             provider = name
             if name == Doubao.name && defaults.object(forKey: "doubaoLive") == nil { doubaoLive = true }
-            model = ModelChoice.preselectedModel(provider: name)
+            model = ModelChoice.preselectedModel(provider: name, edition: edition)
         }
         applyBrainSettings()
     }
 
     func failPending(_ why: String) {
         let unsent = pendingText.filter { !$0.replay }
+        let restore = canRestoreDraft
         pendingText.removeAll()
         if firstLook {
             firstLookState = .failed(why)
@@ -1220,7 +1286,7 @@ final class AppState: ObservableObject {
             demo = .failed(why)
             forcedMode = nil  // the next session uses the mode the user picked
         } else if !unsent.isEmpty {
-            if draft.isEmpty { draft = unsent.map(\.text).joined(separator: "\n") }
+            if restore { draft = unsent.map { $0.originalDraft ?? $0.text }.joined(separator: "\n") }
             showProblem(tr("指令未发送。", "Request not sent. ") + why)
         }
     }
@@ -1262,7 +1328,8 @@ final class AppState: ObservableObject {
         cfg.speakLive = liveVoice
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
-        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
+        let allowOpenAI = edition.supportsOpenAI
+        cfg.speechKey = { allowOpenAI ? KeychainStore.read(account: "OPENAI_API_KEY") : nil }
         // Push to talk's last path: Apple's speech, on this Mac only.
         cfg.onDeviceSpeech = AppleOnDeviceSpeech()
         cfg.speechLocale = SpeechFallback.locale(voiceLanguage: voiceLanguage)
@@ -1520,8 +1587,13 @@ final class AppState: ObservableObject {
             }
             // Connection may fail synchronously. Clear before connecting so
             // failPending can restore an unsent request without losing new edits.
-            if !replay { draft = "" }
-            pendingText.append(PendingText(text: t, replay: replay))
+            var request = PendingText(text: t, replay: replay)
+            if !replay {
+                if text == draft && text != t { request.originalDraft = text }
+                draft = ""
+                editedWhilePending = false
+            }
+            pendingText.append(request)
             if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
         }
     }
@@ -2376,22 +2448,7 @@ final class PermissionsModel: ObservableObject {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String) {
-        // macOS lists an app under a privacy setting only after the app has asked for it.
-        switch pane {
-        case "Privacy_Microphone":
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { _ in }
-                return
-            }
-        case "Privacy_ScreenCapture":
-            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-        case "Privacy_Accessibility":
-            if !AXIsProcessTrusted() {
-                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            }
-        default: break
-        }
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    static func open(_ pane: String, forcePrompt: Bool = false) {
+        PermissionActions.openSettings(for: pane, forcePrompt: forcePrompt)
     }
 }

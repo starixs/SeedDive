@@ -1,0 +1,271 @@
+"""Upload verified StarDive release artifacts to Starixs's Aliyun OSS mirror.
+
+Zero third-party dependencies (Python stdlib only) so CI runners do not need
+unpinned external CLIs. Credentials are read strictly from environment
+variables (`OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`) and never logged.
+
+Upload order is intentional:
+  1. Re-verify `stardive-update.json`, `.sig`, and every listed asset's SHA-256.
+  2. Upload immutable versioned installers (`<prefix>/<tag>/<asset>`) first,
+     then flat latest installers (`<prefix>/<asset>`) and `SHA256SUMS`.
+  3. Upload `.sig` and `stardive-update.json` LAST so auto-update clients never
+     observe a manifest ahead of its binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import http.client
+import importlib.util
+import json
+import os
+import ssl
+import sys
+import time
+from email.utils import formatdate
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BUCKET = "starixs-downloads"
+DEFAULT_ENDPOINT = "oss-cn-hangzhou.aliyuncs.com"
+DEFAULT_PREFIX = "stardive"
+CHUNK_BYTES = 1 << 20
+TIMEOUT_S = 120.0
+MAX_RETRIES = 3
+
+CONTENT_TYPES = {
+    ".dmg": "application/x-apple-diskimage",
+    ".msi": "application/x-msi",
+    ".appimage": "application/octet-stream",
+    ".json": "application/json; charset=utf-8",
+    ".sig": "text/plain; charset=utf-8",
+}
+
+
+def _load_signer():
+    spec = importlib.util.spec_from_file_location("sign_update_manifest", ROOT / "scripts" / "sign_update_manifest.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def content_type_for(name: str) -> str:
+    if name == "SHA256SUMS":
+        return "text/plain; charset=utf-8"
+    return CONTENT_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
+
+
+def file_md5_b64(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(CHUNK_BYTES), b""):
+            h.update(chunk)
+    return base64.b64encode(h.digest()).decode("ascii")
+
+
+def sign_v1(
+    *,
+    method: str,
+    content_md5: str,
+    content_type: str,
+    date_gmt: str,
+    bucket: str,
+    key: str,
+    access_key_id: str,
+    access_key_secret: str,
+) -> str:
+    """Aliyun OSS V1 Authorization header for requests without x-oss-* headers."""
+    canonical_resource = f"/{bucket}/{key.lstrip('/')}"
+    string_to_sign = f"{method}\n{content_md5}\n{content_type}\n{date_gmt}\n{canonical_resource}"
+    sig = hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+    return f"OSS {access_key_id}:{base64.b64encode(sig).decode('ascii')}"
+
+
+def upload_plan(dist_dir: Path, prefix: str = DEFAULT_PREFIX) -> tuple[str, list[tuple[Path, str, str, str]]]:
+    """Return `(tag, [(local_path, object_key, content_type, cache_control), ...])`."""
+    manifest_path = dist_dir / "stardive-update.json"
+    sig_path = dist_dir / "stardive-update.json.sig"
+    sums_path = dist_dir / "SHA256SUMS"
+    for req in (manifest_path, sig_path, sums_path):
+        if not req.is_file():
+            raise SystemExit(f"error: missing required release file: {req}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tag = manifest["tag"]
+    clean_prefix = prefix.strip("/")
+    asset_names = [asset["name"] for _, asset in sorted(manifest["assets"].items())]
+
+    plan: list[tuple[Path, str, str, str]] = []
+    # 1. Versioned immutable installers, then flat latest installers.
+    for name in asset_names:
+        art = dist_dir / name
+        ct = content_type_for(name)
+        plan.append((art, f"{clean_prefix}/{tag}/{name}", ct, "public, max-age=31536000, immutable"))
+        plan.append((art, f"{clean_prefix}/{name}", ct, "no-cache"))
+
+    # 2. Checksums.
+    plan.append((sums_path, f"{clean_prefix}/SHA256SUMS", content_type_for("SHA256SUMS"), "no-cache"))
+
+    # 3. Manifest signature and manifest LAST (versioned then latest).
+    sig_ct = content_type_for(sig_path.name)
+    man_ct = content_type_for(manifest_path.name)
+    no_stale = "no-cache, must-revalidate"
+    plan.append((sig_path, f"{clean_prefix}/{tag}/{sig_path.name}", sig_ct, no_stale))
+    plan.append((manifest_path, f"{clean_prefix}/{tag}/{manifest_path.name}", man_ct, no_stale))
+    plan.append((sig_path, f"{clean_prefix}/{sig_path.name}", sig_ct, no_stale))
+    plan.append((manifest_path, f"{clean_prefix}/{manifest_path.name}", man_ct, no_stale))
+    return tag, plan
+
+
+def put_object(
+    *,
+    host: str,
+    bucket: str,
+    key: str,
+    path: Path,
+    content_type: str,
+    cache_control: str,
+    access_key_id: str,
+    access_key_secret: str,
+    scheme: str = "https",
+    port: int | None = None,
+    timeout: float = TIMEOUT_S,
+) -> None:
+    size = path.stat().st_size
+    md5_b64 = file_md5_b64(path)
+    last_err: Exception | None = None
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        date_gmt = formatdate(usegmt=True)
+        auth = sign_v1(
+            method="PUT",
+            content_md5=md5_b64,
+            content_type=content_type,
+            date_gmt=date_gmt,
+            bucket=bucket,
+            key=key,
+            access_key_id=access_key_id,
+            access_key_secret=access_key_secret,
+        )
+        conn: http.client.HTTPConnection
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.putrequest("PUT", "/" + key.lstrip("/"), skip_accept_encoding=True)
+            conn.putheader("Host", host if port is None else f"{host}:{port}")
+            conn.putheader("Date", date_gmt)
+            conn.putheader("Content-Type", content_type)
+            conn.putheader("Content-MD5", md5_b64)
+            conn.putheader("Content-Length", str(size))
+            conn.putheader("Cache-Control", cache_control)
+            conn.putheader("Authorization", auth)
+            conn.endheaders()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(CHUNK_BYTES), b""):
+                    conn.send(chunk)
+            resp = conn.getresponse()
+            body = resp.read(4096)
+            if 200 <= resp.status < 300:
+                return
+            snippet = body.decode("utf-8", errors="replace").strip().replace("\n", " ")[:240]
+            err = RuntimeError(f"OSS PUT /{key} failed with HTTP {resp.status}: {snippet}")
+            if resp.status < 500:
+                raise err
+            last_err = err
+        except (OSError, http.client.HTTPException) as exc:
+            last_err = exc
+        finally:
+            conn.close()
+        if attempt < MAX_RETRIES:
+            time.sleep(min(2 * attempt, 5))
+
+    raise SystemExit(f"error: failed to upload {key} after {MAX_RETRIES} attempts: {last_err}")
+
+
+def publish_dir(
+    dist_dir: Path,
+    *,
+    bucket: str = DEFAULT_BUCKET,
+    endpoint: str = DEFAULT_ENDPOINT,
+    prefix: str = DEFAULT_PREFIX,
+    access_key_id: str,
+    access_key_secret: str,
+    keys_file: Path | None = None,
+    host_override: str | None = None,
+    scheme: str = "https",
+    port: int | None = None,
+    dry_run: bool = False,
+) -> dict:
+    signer = _load_signer()
+    verified = signer.verify_dir(dist_dir, keys_file=keys_file)
+    tag, plan = upload_plan(dist_dir, prefix=prefix)
+    host = host_override or f"{bucket}.{endpoint}"
+
+    uploaded: list[str] = []
+    for local_path, key, ct, cc in plan:
+        if dry_run:
+            print(f"[dry-run] PUT {scheme}://{host}/{key} ({local_path.stat().st_size} B, {ct}, {cc})")
+        else:
+            print(f"==> Uploading {key} ({local_path.stat().st_size} B)")
+            put_object(
+                host=host,
+                bucket=bucket,
+                key=key,
+                path=local_path,
+                content_type=ct,
+                cache_control=cc,
+                access_key_id=access_key_id,
+                access_key_secret=access_key_secret,
+                scheme=scheme,
+                port=port,
+            )
+        uploaded.append(key)
+    return {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dir", type=Path, default=ROOT / "dist")
+    ap.add_argument(
+        "--bucket",
+        default=os.environ.get("STARDIVE_OSS_BUCKET") or os.environ.get("SEEDDIVE_OSS_BUCKET") or DEFAULT_BUCKET,
+    )
+    ap.add_argument(
+        "--endpoint",
+        default=os.environ.get("STARDIVE_OSS_ENDPOINT") or os.environ.get("SEEDDIVE_OSS_ENDPOINT") or DEFAULT_ENDPOINT,
+    )
+    ap.add_argument(
+        "--prefix",
+        default=os.environ.get("STARDIVE_OSS_PREFIX") or os.environ.get("SEEDDIVE_OSS_PREFIX") or DEFAULT_PREFIX,
+    )
+    ap.add_argument("--keys-file", type=Path, default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+
+    ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "").strip()
+    ak_secret = os.environ.get("OSS_ACCESS_KEY_SECRET", "").strip()
+    if not args.dry_run and (not ak_id or not ak_secret):
+        raise SystemExit("error: OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET must be set in the environment")
+
+    res = publish_dir(
+        args.dir,
+        bucket=args.bucket,
+        endpoint=args.endpoint,
+        prefix=args.prefix,
+        access_key_id=ak_id,
+        access_key_secret=ak_secret,
+        keys_file=args.keys_file,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -219,20 +219,16 @@ def test_signer_resolves_new_key_path_and_falls_back_to_legacy_seeddive_key(tmp_
     legacy = home / ".seeddive-release-keys" / "release-ed25519.pk8.pem"
     primary = home / ".stardive-release-keys" / "release-ed25519.pk8.pem"
 
-    # Neither exists -> prefers the new StarDive path
     assert signer.resolve_default_key_path({}, home=home) == primary
 
-    # Only legacy SeedDive path exists -> automatically falls back to it
     legacy.parent.mkdir(parents=True)
     legacy.write_text("legacy", encoding="utf-8")
     assert signer.resolve_default_key_path({}, home=home) == legacy
 
-    # Both exist -> prefers the new StarDive path
     primary.parent.mkdir(parents=True)
     primary.write_text("primary", encoding="utf-8")
     assert signer.resolve_default_key_path({}, home=home) == primary
 
-    # Explicit env var overrides both, with STARDIVE_RELEASE_KEY taking priority over legacy SEEDDIVE_RELEASE_KEY
     assert signer.resolve_default_key_path({"SEEDDIVE_RELEASE_KEY": "/tmp/old.pem"}, home=home) == Path("/tmp/old.pem")
     assert signer.resolve_default_key_path(
         {"SEEDDIVE_RELEASE_KEY": "/tmp/old.pem", "STARDIVE_RELEASE_KEY": "/tmp/new.pem"}, home=home

@@ -161,6 +161,34 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
         .collect()
 }
 
+/// Count the windows selected for this frame, in paint order. A window
+/// can contribute several clips where the target's windows overlap.
+#[cfg(any(windows, test))]
+pub(crate) fn window_item_error(
+    live: &[isize],
+    failed: isize,
+    foreground: isize,
+    error: impl std::fmt::Display,
+) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut position = None;
+    for &window in live {
+        if seen.insert(window) && window == failed {
+            position = Some(seen.len());
+        }
+    }
+    let foreground = match foreground {
+        0 => "unknown",
+        h if h == failed => "yes",
+        _ => "no",
+    };
+    let window = match position {
+        Some(i) => format!("target window {i} of {} for this frame, back to front", seen.len()),
+        None => "target window".into(),
+    };
+    format!("capture: window item: {error} ({window}, foreground just after failure={foreground})")
+}
+
 /// The target's windows to capture in Private mode, bottom first (paint
 /// order), so where two of its windows overlap the upper one wins.
 pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> Vec<(isize, [f64; 4])> {
@@ -621,6 +649,27 @@ mod tests {
         assert_eq!(
             paint_order(&list, me),
             vec![(4, [4.0, 0.0, 10.0, 10.0]), (1, [1.0, 0.0, 10.0, 10.0])]
+        );
+    }
+
+    #[test]
+    fn window_item_failure_counts_windows_and_checks_the_exact_foreground_window() {
+        let clips = [301, 301, 514, 514, 818];
+        let error = "参数错误。 (0x80070057)";
+        // A different window of the same target still means "no".
+        for (foreground, status) in [(514, "yes"), (301, "no"), (0, "unknown")] {
+            assert_eq!(
+                window_item_error(&clips, 514, foreground, error),
+                format!(
+                    "capture: window item: {error} (target window 2 of 3 for this frame, back to front, \
+                     foreground just after failure={status})"
+                )
+            );
+        }
+        assert!(window_item_error(&[301, 301], 301, 0, error).contains("target window 1 of 1"));
+        assert_eq!(
+            window_item_error(&clips, 999, 0, error),
+            format!("capture: window item: {error} (target window, foreground just after failure=unknown)")
         );
     }
 

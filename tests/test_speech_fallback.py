@@ -137,11 +137,43 @@ def test_silence_never_asks_for_a_fallback(monkeypatch):
 
 def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatch):
     ready = {"canary:180m-flash", "whisper:small"}
-    monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec in ready else "not downloaded")
+    monkeypatch.setattr(local_speech, "installed", lambda spec: spec in ready)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
     assert local_speech.downloaded() == "canary:180m-flash"
     assert local_speech.downloaded(exclude="canary:180m-flash") == "whisper:small"
-    monkeypatch.setattr(local_speech, "problem", lambda spec: "not downloaded")
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: False)
     assert local_speech.downloaded() is None
+
+
+def test_fallback_does_not_load_libraries_without_a_download(monkeypatch):
+    monkeypatch.setattr(local_speech, "installed", lambda spec: False)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: pytest.fail("no candidate to check"))
+    assert local_speech.downloaded() is None
+
+
+def test_a_cold_speech_probe_does_not_run_on_the_event_loop(monkeypatch):
+    from threading import current_thread
+
+    caller = current_thread()
+    workers = []
+
+    def downloaded(exclude):
+        workers.append(current_thread())
+        return None
+
+    monkeypatch.setattr(local_speech, "downloaded", downloaded)
+    monkeypatch.setattr(session_mod, "make_stt", lambda *_: _Raises(SpeechOff()))
+
+    async def run():
+        s = Session(Config(stt="off"))
+        try:
+            with pytest.raises(SpeechOff):
+                await s.transcribe(VOICED)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+    assert len(workers) == 1 and workers[0] is not caller
 
 
 def test_the_app_side_contract_is_in_the_protocol_doc():

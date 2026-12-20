@@ -2,12 +2,16 @@
 
 import ast
 import asyncio
+import dataclasses
 import hashlib
 import os
 import re
 import subprocess
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -43,6 +47,49 @@ def web(data, seen=None):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+def test_install_retries_only_the_file_interrupted_mid_download(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    first, second = files["a.onnx"], files["vocab.txt"]
+    prefix = second[: len(second) // 2]
+    # Force httpx to deliver some bytes to the installer before the timeout.
+    monkeypatch.setattr(local_speech, "CHUNK", len(prefix))
+    progress, seen, events = [], [], []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield prefix
+            assert list(folder.glob("*.part"))
+            events.append("timeout")
+            raise httpx.ReadTimeout("transfer interrupted")
+
+        def close(self):
+            events.append("closed")
+
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/a.onnx"):
+            return httpx.Response(200, content=first)
+        return httpx.Response(200, stream=Interrupted())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(local_speech.LocalSpeechError):
+            local_speech.install(SPEC, progress.append, copies=[], http=client)
+        assert events == ["timeout", "closed"]
+    assert progress[-1] == pytest.approx((len(first) + len(prefix)) / (len(first) + len(second)))
+
+    assert seen == ["/org/tiny/resolve/abc123/onnx/a.onnx", "/org/tiny/resolve/abc123/vocab.txt"]
+    assert (folder / "a.onnx").read_bytes() == first
+    assert not (folder / "vocab.txt").exists() and not local_speech.installed(SPEC)
+    assert not list(folder.glob("*.part"))
+
+    seen.clear()
+    with web(files, seen) as client:
+        local_speech.install(SPEC, copies=[], http=client)
+    assert seen == ["https://huggingface.co/org/tiny/resolve/abc123/vocab.txt"]
+    assert local_speech.installed(SPEC) and not list(folder.glob("*.part"))
+    assert all((folder / name).read_bytes() == data for name, data in files.items())
+
+
 def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     seen, steps = [], []
     assert not local_speech.installed(SPEC)
@@ -52,6 +99,51 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert steps == sorted(steps) and steps[-1] == 1.0
     local_speech.remove(SPEC)
     assert not local_speech.installed(SPEC)
+
+
+@pytest.mark.parametrize("failed, corrupt", [("a.onnx", False), ("vocab.txt", False), ("vocab.txt", True)])
+def test_interrupted_upgrade_retries_only_the_files_still_needed(files, monkeypatch, failed, corrupt):
+    # Two files change in place, as in the Canary update. Different sizes distinguish the catalogs.
+    old = local_speech.MODELS[SPEC]
+    with web(files) as client:
+        folder = local_speech.install(SPEC, copies=[], http=client)
+    assert local_speech.installed(SPEC)
+
+    updated = {name: content + b"!" for name, content in files.items()}
+    catalog = {
+        name: (old.files[name][0], len(content), hashlib.sha256(content).hexdigest())
+        for name, content in updated.items()
+    }
+    monkeypatch.setitem(local_speech.MODELS, SPEC, dataclasses.replace(old, revision="def456", files=catalog))
+    available = updated.copy()
+    if corrupt:
+        available[failed] = b"?" * len(updated[failed])
+    else:
+        del available[failed]
+    seen = []
+    urls = [f"https://huggingface.co/org/tiny/resolve/def456/{path}" for path, _, _ in catalog.values()]
+    with web(available, seen) as client, pytest.raises(local_speech.LocalSpeechError):
+        local_speech.install(SPEC, copies=[], http=client)
+
+    # A failure before the first replacement leaves the old install usable.
+    # A failure after it leaves a mix that satisfies neither catalog.
+    intact = failed == "a.onnx"
+    assert seen == (urls[:1] if intact else urls)
+    assert (folder / "a.onnx").read_bytes() == (files if intact else updated)["a.onnx"]
+    assert (folder / "vocab.txt").read_bytes() == files["vocab.txt"]
+    assert not list(folder.glob("*.part"))
+    assert not local_speech.installed(SPEC)
+    with monkeypatch.context() as previous:
+        previous.setitem(local_speech.MODELS, SPEC, old)
+        assert local_speech.installed(SPEC) is intact
+
+    seen.clear()
+    with web(updated, seen) as client:
+        local_speech.install(SPEC, copies=[], http=client)
+    assert seen == (urls if intact else urls[1:])
+    assert not list(folder.glob("*.part"))
+    assert local_speech.installed(SPEC)
+    assert all((folder / name).read_bytes() == data for name, data in updated.items())
 
 
 def test_overlapping_speech_installs_keep_each_download_intact(files):
@@ -75,7 +167,9 @@ def test_overlapping_speech_installs_keep_each_download_intact(files):
 def test_a_wrong_or_failed_download_never_looks_installed(files):
     with pytest.raises(local_speech.LocalSpeechError, match="not the expected"):
         local_speech.install(SPEC, http=web({**files, "a.onnx": b"x" * 5000}))
-    with pytest.raises(local_speech.LocalSpeechError, match="Download failed"):
+    with pytest.raises(
+        local_speech.LocalSpeechError, match=r"Download failed for vocab\.txt \(HTTP 404 from Hugging Face\)"
+    ):
         local_speech.install(SPEC, http=web({"a.onnx": files["a.onnx"]}))
     assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
 
@@ -110,6 +204,84 @@ def test_speech_model_command(files, monkeypatch, capsys):
 
 
 @pytest.fixture
+def speech_packages(monkeypatch):
+    """Simulate complete package metadata independently of native loading."""
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "installed", lambda spec: spec == SPEC)
+    package = SimpleNamespace(read_text=lambda name: "pip")
+    metadata = SimpleNamespace(distribution=lambda name: package)
+    calls = []
+    monkeypatch.setattr(local_speech, "importlib", SimpleNamespace(metadata=metadata, import_module=calls.append))
+    local_speech._runtime_imports.cache_clear()
+    yield package, calls
+    local_speech._runtime_imports.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("module", "error"),
+    [("numpy", ImportError), ("onnx_asr", RuntimeError), ("onnxruntime", OSError)],
+)
+def test_unloadable_runtime_is_neither_ready_nor_a_fallback(speech_packages, module, error, capsys):
+    _, calls = speech_packages
+
+    def load(name):
+        calls.append(name)
+        if name == module:
+            raise error("private native library path")
+
+    local_speech.importlib.import_module = load
+    assert main(["speech-model", "status"]) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("needs-runtime\n") and f"{SPEC} missing\n" in out
+    assert "private native library path" not in out + err
+    assert local_speech.installed(SPEC)
+    assert local_speech.problem(SPEC) == local_speech.NO_RUNTIME
+    assert local_speech.downloaded() is None
+    assert calls.count(module) == 1
+
+
+def test_runtime_imports_only_after_installation_and_only_once(speech_packages, capsys):
+    package, calls = speech_packages
+    package.read_text = lambda name: None
+    assert not local_speech.runtime_available()
+    assert calls == []
+    package.read_text = lambda name: "pip"
+    assert main(["speech-model", "status"]) == 0
+    assert f"{SPEC} ready\n" in capsys.readouterr().out
+    assert local_speech.downloaded() == SPEC
+    assert local_speech.problem(SPEC) is None
+    assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_overlapping_runtime_checks_share_the_first_result(speech_packages, works):
+    package, calls = speech_packages
+    ready = Barrier(2)
+    duplicate = Event()
+
+    def distribution(name):
+        if name == "numpy":  # Both callers have reached the last metadata check.
+            ready.wait(timeout=5)
+        return package
+
+    def load(name):
+        calls.append(name)
+        if name == "numpy":
+            if len(calls) > 1:
+                duplicate.set()
+            duplicate.wait(timeout=0.25)  # Keep the first import in flight during the other check.
+            if not works:
+                raise ImportError("broken runtime")
+
+    local_speech.importlib.metadata.distribution = distribution
+    local_speech.importlib.import_module = load
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(local_speech.runtime_available) for _ in range(2)]
+        assert [check.result(timeout=5) for check in checks] == [works, works]
+    assert calls == (["numpy", "onnx_asr", "onnxruntime"] if works else ["numpy"])
+
+
+@pytest.fixture
 def no_extra(monkeypatch):
     """A brain without the local-stt extra. Any attempt to install Python
     packages at runtime fails the test: the extra ships with the brain."""
@@ -133,6 +305,37 @@ def test_without_the_extra_install_says_so_and_installs_nothing(files, no_extra,
     assert main(["speech-model", "install", SPEC]) == 1
     out = capsys.readouterr().out
     assert out.startswith("error On-device speech is not part of this brain") and "make app" in out
+
+
+def test_preload_checks_the_runtime_in_the_background(monkeypatch):
+    from threading import Event, current_thread
+    from types import SimpleNamespace
+
+    from freefall import cli, server
+
+    caller = current_thread()
+    checked, warned = [], Event()
+
+    def problem(spec):
+        checked.append(current_thread())
+        return local_speech.NO_RUNTIME
+
+    def output(line, **kwargs):
+        if local_speech.NO_RUNTIME in line:
+            warned.set()
+
+    async def serve(*args):
+        pass
+
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setattr(local_speech, "problem", problem)
+    monkeypatch.setattr(local_speech, "_model", None)
+    monkeypatch.setattr(cli, "print", output, raising=False)
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(stt=SPEC, provider="fake:demo", decider="fake"))
+    monkeypatch.setattr(server, "serve", serve)
+    cli.cmd_serve(SimpleNamespace(host="127.0.0.1", port=0))
+    assert warned.wait(timeout=3)
+    assert len(checked) == 1 and checked[0] is not caller
 
 
 def test_nothing_installs_python_packages_at_runtime():

@@ -126,8 +126,8 @@ class FakeMac:
         self.lines.append(line)
         verb, _, rest = line.partition(" ")
         observed: dict = {"via": "pid-events" if self.mode == "background" else "hid-events"}
-        if verb == "open":
-            name = shlex.split(rest)[0]
+        if opening := re.fullmatch(r"open\s+(\S.*)", line, re.IGNORECASE):
+            name = shlex.split(opening[1])[0]
             if name in FOLDERS or name.lower() in {f.lower() for f in FOLDERS}:
                 self.finder_window = name.capitalize()
                 self.running.add("Finder")
