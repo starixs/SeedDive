@@ -160,12 +160,15 @@ class DisplayInbox:
             for d in self.displays.values()
         )
 
-    def clear(self):
+    def clear(self, *, new_session=False):
         self.pending.clear()
         self.references.clear()
         self._served.clear()
         self._live_sent.clear()
-        self.live_request = DisplayRequest()
+        # Forget the pixels, not a pending user's screen restriction. A
+        # correction, private-field hold or app switch can interrupt a reply.
+        if new_session:
+            self.live_request = DisplayRequest()
         self._updated.set()
         # Keep sequence fences. No late tail or old complete message can
         # repopulate the cache just because a hold was lifted.
@@ -242,7 +245,8 @@ class DisplayInbox:
         prior = self.references.pop(source, None)
         # ABA matters: a source changing away and back during a confirmation
         # is different from receiving identical heartbeat frames throughout.
-        frame.meta["revision"] = prior.meta["revision"] if prior and prior.jpeg == frame.jpeg else seq
+        continuous = prior is not None and prior.meta["source_seq"] + 1 == p.source_seq
+        frame.meta["revision"] = prior.meta["revision"] if prior and continuous and prior.jpeg == frame.jpeg else seq
         while sum(len(f.jpeg) for f in self.references.values()) + len(frame.jpeg) > MAX_BUFFER:
             del self.references[next(iter(self.references))]
         self.references[source] = frame
@@ -333,12 +337,14 @@ class DisplayInbox:
         versions = {f.meta["display"]: f.meta["revision"] for f in frames}
         return {source: versions.get(source, -1) for source in request.sources if source != self.foreground}
 
-    def live_read_set(self) -> dict[int, int]:
-        return {
-            source: self._live_sent.get(source, (-1, 0, 0))[0]
-            for source in self.live_request.sources
-            if source != self.foreground
-        }
+    def live_snapshot(self) -> dict[int, int]:
+        """Pin what was visible when the model began a response, before any tool calls."""
+        return {source: value[0] for source, value in self._live_sent.items()}
+
+    def live_read_set(self, snapshot: dict[int, int] | None = None) -> dict[int, int]:
+        if snapshot is None:
+            snapshot = self.live_snapshot()
+        return {source: snapshot.get(source, -1) for source in self.live_request.sources if source != self.foreground}
 
     def still_current(self, versions: dict[int, int], now: float) -> bool:
         self._expire(now)

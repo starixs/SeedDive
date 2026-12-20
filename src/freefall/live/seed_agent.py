@@ -183,9 +183,10 @@ class SeedAction:
         if inbox:
             if inbox.live_request.read_only:
                 return False
+            required = inbox.live_read_set(self.agent._response_displays)
             if self.display_versions is None:
-                self.display_versions = inbox.live_read_set()
-            if not inbox.still_current(self.display_versions, self.agent.s.clock.now()):
+                self.display_versions = required
+            if self.display_versions != required or not inbox.still_current(required, self.agent.s.clock.now()):
                 return False
         return bool(
             self.reply
@@ -330,6 +331,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._history: deque[Frame] = deque(maxlen=24)
         self._duplicate_frames = 0
         self._response_view: SentView | None = None
+        self._response_displays: dict[int, int] = {}
         self._opening: tuple[str, str | None] | None = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._flow: deque[dict] = deque(maxlen=96)
@@ -395,7 +397,7 @@ class SeedRealtimeAgent(LiveAgent):
             raise ValueError("Desktop session changed while starting Seed-Realtime")
         self.metrics.started_t = self.s.clock.now()
         if inbox:
-            inbox.clear()
+            inbox.clear(new_session=True)
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
 
@@ -700,6 +702,7 @@ class SeedRealtimeAgent(LiveAgent):
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
+        self._response_displays = {}
         if inbox := getattr(self.s, "display_inbox", None):
             inbox.clear()
         self._encoder = ViewEncoder()
@@ -757,6 +760,8 @@ class SeedRealtimeAgent(LiveAgent):
             self._record(ev.kind)
         if ev.kind == "response_started":
             self._superseded = False
+            if inbox := getattr(self.s, "display_inbox", None):
+                self._response_displays = inbox.live_snapshot()
             job = self._delegated_job
             self.cancel_tools()
             if job is not None and job is self.s.job and not job.done():

@@ -1741,7 +1741,9 @@ public final class ClientSession {
     func verifiedTime(_ seq: UInt32) -> Double? {
         let entries = history.entries
         guard let index = entries.firstIndex(where: { $0.seq == seq }) else { return nil }
-        if linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
+        // A native live action retains the original VIEW deadline. Only
+        // ordinary planning can use an uninterrupted identical heartbeat.
+        if !seedLive && linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
             return entries.last?.ts
         }
         return entries[index].ts

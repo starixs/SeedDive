@@ -85,6 +85,12 @@ import Testing
         try add(1)
         try add(2)
         #expect(s.verifiedTime(1) == 2)
+        s.brainVerified = true
+        s.startLive(provider: LiveProviders.seedRealtime)
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
+        #expect(s.verifiedTime(1) == 0)
+        s.stopLive()
+        #expect(s.verifiedTime(1) == 2)
         try add(3, size: 505, send: false)
         try add(3.1)
         #expect(s.verifiedTime(1) == 0 && s.verifiedTime(5) == 3.1)

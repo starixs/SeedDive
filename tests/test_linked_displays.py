@@ -353,7 +353,7 @@ def test_newest_requested_display_preempts_unrelated_previews():
         assert candidate.seq == seq
         inbox.sent_live(candidate)
     assert inbox.live_candidate(1, 0) is None
-    feed(inbox, segments(4, 3)[0], 2)
+    feed(inbox, segments(4, 3, source_seq=3)[0], 2)
     assert inbox.live_candidate(2, 0) is None
     feed(inbox, segments(5, 3, priority=3)[0], 2)
     assert inbox.live_candidate(2, 0).seq == 5
@@ -410,6 +410,19 @@ def test_reference_version_survives_heartbeats_but_not_change_restore_or_expiry(
     new = inbox.read_set(request, inbox.candidates(2.2))
     assert inbox.still_current(new, 2.2)
     assert not inbox.still_current(new, 8)
+
+
+def test_unseen_reference_gap_cannot_refresh_a_read_or_erase_a_screen_constraint():
+    inbox = DisplayInbox(displays())
+    inbox.live_request = inbox.route("把左屏合计填到操作屏")
+    feed(inbox, segments(1, 3)[0])
+    inbox.sent_live(inbox.references[3])
+    before = inbox.live_read_set()
+    feed(inbox, segments(3, 3)[0], 2)
+    assert not inbox.still_current(before, 2)
+    inbox.live_request = inbox.route("改一下，点第二屏")
+    inbox.clear()
+    assert inbox.live_request.read_only and inbox.live_request.sources == {3}
 
 
 def test_change_at_last_dispatch_await_cancels_a_write(monkeypatch):
@@ -670,7 +683,8 @@ def test_hint_never_changes_the_task_title_or_confers_input(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "change", ["between", "gap", "reference_target", "reference_changed", "voice_ref", "early_hold"]
+    "change",
+    ["between", "gap", "reference_target", "reference_changed", "resent", "voice_ref", "early_hold", "jev", "jev_ref"],
 )
 def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foreground(monkeypatch, change):
     async def run():
@@ -682,6 +696,11 @@ def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foregrou
         monkeypatch.setattr(seed.SeedRealtimeBackend, "max_fps", 30.0)
         cfg = create()
         cfg["capabilities"].append("seed.direct")
+        if change.startswith("jev"):
+            monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+            cfg["capabilities"].append("seed.jev")
+            locate = AsyncMock(return_value=(22, 29))
+            monkeypatch.setattr("freefall.decide.jev.JevDecider.locate", locate)
         await d.s.create(cfg)
         d.peer.push("session.created")
         await d.s.receive(control("live.start", provider=SEED_REALTIME))
@@ -696,18 +715,32 @@ def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foregrou
             assert [e["frame_id"] for e in d.sent(images)] == ["frame_1", "frame_2", "frame_3"]
             assert [f.seq for f in d.s.ring.latest(10)] == [1, 3]
             assert [v.view.seq for v in d.s.live._views] == [1, 3]
-            spoken = "请点击第2屏" if change == "voice_ref" else "核对第二屏后点击第一屏"
+            spoken = "请点击第2屏" if change in ("voice_ref", "jev_ref") else "核对第二屏后点击第一屏"
             d.peer.push("conversation.item.input_audio_transcription.completed", transcript=spoken)
             d.peer.push("response.created", response_id="old")
             await until(lambda: d.s.live.backend.response_id == "old")
-            if change == "reference_changed":
+            if change in ("reference_changed", "resent"):
                 d.s.media(segments(4, 3, source_seq=2, jpeg=frame(4, "orange")[HEADER.size :])[0])
+                if change == "resent":
+                    d.s.media(segments(5, 7, source_seq=3)[0])
+                    await until(lambda: len(d.sent(images)) >= 5)
             if change == "early_hold":
                 d.s.note_frames_held("privacy")
                 d.s.note_frames_held(None)
-            d.call("linked", "cua_run_code", view=2 if change == "reference_target" else 1, code="cua.click(60,250);")
+            options = {"target": "blue icon"} if change.startswith("jev") else {}
+            d.call(
+                "linked",
+                "cua_run_code",
+                view=2 if change == "reference_target" else 1,
+                code="cua.click(60,250);",
+                **options,
+            )
             result = await d.result("linked")
-            if change == "between":
+            if change == "jev":
+                locate.assert_awaited_once_with("blue icon", d.s.ring.latest(2)[0])
+            elif change == "jev_ref":
+                locate.assert_not_awaited()
+            if change in ("between", "jev"):
                 assert result["ok"] and len(d.commands) == 1, result
                 assert d.commands[0]["target"]["display"] == 7 and d.commands[0]["frame_seq"] == 3
             else:
