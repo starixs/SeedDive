@@ -36,17 +36,36 @@ public final class BuddyModel: ObservableObject {
             let per = min(0.022, 0.9 / Double(max(1, text.count)))
             return min(text.count, max(0, Int((time - start) / per)))
         }
+        /// Reading duration (seconds) tailored for both space-delimited languages and CJK scripts.
+        public static func readingSeconds(for text: String) -> Double {
+            var cjkCount = 0
+            var nonCJK = ""
+            for scalar in text.unicodeScalars {
+                let v = scalar.value
+                let isCJK = (0x2E80...0x9FFF).contains(v)
+                    || (0xF900...0xFAFF).contains(v)
+                    || (0x3040...0x30FF).contains(v)
+                    || (0xAC00...0xD7AF).contains(v)
+                if isCJK {
+                    cjkCount += 1
+                    nonCJK.append(" ")
+                } else {
+                    nonCJK.unicodeScalars.append(scalar)
+                }
+            }
+            let words = Double(nonCJK.split(whereSeparator: \.isWhitespace).count)
+            let hold = 3.0 + Double(cjkCount) * 0.16 + words * 0.04
+            return min(12.0, hold)
+        }
         public func expired(at time: Double) -> Bool {
             guard style == .say else { return false }
             let typed = min(0.9, 0.022 * Double(text.count))
-            let words = Double(text.split(separator: " ").count)
-            return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
+            return time > start + typed + Self.readingSeconds(for: text) + Theme.Duration.slow
         }
         public func opacity(at time: Double) -> Double {
             guard style == .say else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
-            let words = Double(text.split(separator: " ").count)
-            let fadeStart = start + typed + 3 + 0.04 * words
+            let fadeStart = start + typed + Self.readingSeconds(for: text)
             return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
         }
     }
@@ -108,6 +127,21 @@ public final class BuddyModel: ObservableObject {
     public var pillRect: CGRect?
     public var onStop: (() -> Void)?
     public var onConfirm: ((String, Bool) -> Void)?
+    /// Notifies the overlay controller when animation must wake from low-power idle polling.
+    public var onNeedsDisplay: (() -> Void)?
+
+    /// True when no animation, countdown, bubble, ink or pointer motion requires 60 Hz redraws.
+    public var isIdleStatic: Bool {
+        if flight != nil || tracePath != nil || !landing.isEmpty { return false }
+        if confirm != nil || bubble != nil || !ink.isEmpty || ripple != nil || burstStart != nil { return false }
+        if errorStart != nil || stateReset != nil || rawLevel > 0.002 || micLevel > 0.002 { return false }
+        if state != .idle { return false }
+        if visible && !Theme.Motion.reduce {
+            // When visible and idle with motion enabled, pointer spring must be settled.
+            return abs(velocity.x) < 0.5 && abs(velocity.y) < 0.5
+        }
+        return true
+    }
 
     var flight: Flight?
     var landing: [(Double, () -> Void)] = []
@@ -133,6 +167,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func set(state s: BuddyState, text: String? = nil) {
+        onNeedsDisplay?()
         let changed = s != state
         state = s
         labelText = text ?? s.word
@@ -156,8 +191,8 @@ public final class BuddyModel: ObservableObject {
     /// A few plain words on the pill: 40 characters at most, never cut mid-word.
     public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
-    public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
-    public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
+    public func say(_ text: String) { onNeedsDisplay?(); bubble = Bubble(text: text, style: .say, start: Self.now) }
+    public func transcript(_ text: String) { onNeedsDisplay?(); bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
     /// Who answered the confirmation pill; logged with every approval.
     public enum ConfirmSource: String, Sendable {
@@ -191,6 +226,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func requestConfirm(id: String, summary: String, countdown: Double) {
+        onNeedsDisplay?()
         confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
         Announcer.shared.announce(tr("SeedDive 请求确认。\(summary)。\(Int(countdown)) 秒后自动拒绝。",
@@ -222,9 +258,14 @@ public final class BuddyModel: ObservableObject {
         confirm = c
     }
 
-    public func setMicLevel(_ level: Double) { rawLevel = min(1, max(0, level)) }
+    public func setMicLevel(_ level: Double) {
+        let next = min(1, max(0, level))
+        if abs(next - rawLevel) > 0.002 { onNeedsDisplay?() }
+        rawLevel = next
+    }
 
     public func draw(_ i: Ink) {
+        onNeedsDisplay?()
         ink.append(i)
         if ink.count > 24 { ink.removeFirst(ink.count - 24) }
     }
@@ -286,6 +327,7 @@ public final class BuddyModel: ObservableObject {
 
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
+        onNeedsDisplay?()
         let t = Self.now
         holdUntil = nil
         previewing = false
@@ -393,7 +435,17 @@ public final class BuddyModel: ObservableObject {
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
-        pose = p
+        let timeDriven = flight != nil || tracePath != nil || confirm != nil || bubble != nil
+            || !ink.isEmpty || ripple != nil || burstStart != nil || errorStart != nil
+            || stateReset != nil || micLevel > 0.002 || rawLevel > 0.002
+            || (visible && state != .idle)
+        let moved = abs(p.tip.x - pose.tip.x) > 0.05 || abs(p.tip.y - pose.tip.y) > 0.05
+            || abs(p.tilt - pose.tilt) > 0.05 || abs(p.scale - pose.scale) > 0.002
+            || abs(p.shake - pose.shake) > 0.05 || p.trail != pose.trail
+        let breathChanged = visible && abs(p.breath - pose.breath) > 0.01
+        if timeDriven || moved || breathChanged || pose.time == 0 {
+            pose = p
+        }
     }
 }
 

@@ -218,7 +218,7 @@ extension OnboardingView {
                     Image(systemName: "square.stack.3d.up").foregroundStyle(P.ink2)
                     Text(tr("其他模型", "Configure manually")).font(T.headline)
                     if !state.usesArk, Self.manualProviders.contains(where: { $0.value == state.provider }) {
-                        Text(state.provider).font(T.callout).foregroundStyle(P.accent)
+                        Text(state.provider == "Local" ? tr("本地模型", "Ollama / Local") : state.provider).font(T.callout).foregroundStyle(P.accent)
                     }
                     Spacer()
                     Image(systemName: showManual ? "chevron.up" : "chevron.down").font(T.caption).foregroundStyle(P.ink2)
@@ -234,8 +234,9 @@ extension OnboardingView {
                                   selection: Binding(get: { state.provider }, set: { pick($0) }))
                     if !state.usesArk, Self.manualProviders.contains(where: { $0.value == state.provider }) {
                         if state.provider == "Local" {
-                            Text(BrainLaunch.localPullHint(model: state.model))
+                            Text(localSetupHint)
                                 .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                            localBaseURLRow
                         } else { keyRow }
                         modelRow
                         ModelPicksNote(provider: state.provider, model: state.model)
@@ -304,6 +305,37 @@ extension OnboardingView {
                 Text(tr("密钥将保存在本机钥匙串。", "Get one at \(chosen.keyHint). Kept as \(account) in your login Keychain."))
                     .font(.callout).foregroundStyle(SetupTheme.ink2)
             }
+        }
+    }
+
+    var localSetupHint: String {
+        guard SeedLanguage.chinese else {
+            return BrainLaunch.localPullHint(model: state.model)
+                + " Or point Base URL to any local OpenAI-compatible server (llama-server, LM Studio, vLLM)."
+        }
+        let m = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = m.isEmpty ? BrainLaunch.provider(named: "Local").defaultModel : m
+        let size = name == BrainLaunch.provider(named: "Local").defaultModel ? "（约 3.3 GB）" : ""
+        return "在本机运行，无需密钥、不上传云端。使用 Ollama 时请先在终端运行 ollama pull \(name)\(size)；也可直接填写本地 llama-server / LM Studio 的服务地址。"
+    }
+
+    var localBaseURLRow: some View {
+        HStack(spacing: 10) {
+            Text(tr("服务地址", "Base URL")).font(.system(.callout, weight: .semibold)).foregroundStyle(SetupTheme.ink2)
+            Group {
+                if isStatic {
+                    SetupField(text: state.localModelBaseURL.isEmpty ? "http://127.0.0.1:11434/v1" : state.localModelBaseURL, mono: true)
+                } else {
+                    TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL)
+                        .font(.system(.body, design: .monospaced))
+                        .modifier(SeedField())
+                        .onSubmit { state.applyBrainSettings() }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .obControl(tr("本地模型服务地址", "Local server base URL"),
+                       hint: tr("留空默认连接本机 Ollama（11434）；可填 llama-server 等 OpenAI 兼容地址。",
+                                "Leave blank for Ollama on 11434, or enter a local OpenAI-compatible URL."))
         }
     }
 

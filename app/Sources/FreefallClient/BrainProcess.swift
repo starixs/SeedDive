@@ -17,9 +17,14 @@ public final class BrainProcess {
         case failed(String)  // plain words for the UI
     }
 
-    public private(set) var process: Process?
+    private var _process: Process?
+    public var process: Process? {
+        get { tokenLock.withLock { _process } }
+        set { tokenLock.withLock { _process = newValue } }
+    }
     public private(set) var spec: String?
     public private(set) var args: [String] = []
+    private var extraEnv: [String: String] = [:]
     /// The command of the brain this object started last (nil before the first start).
     public private(set) var lastCommand: BrainLaunch.Command?
     private(set) var keysPrint: Int?
@@ -75,7 +80,7 @@ public final class BrainProcess {
 
     public init() {}
 
-    public var running: Bool { process?.isRunning == true }
+    public var running: Bool { tokenLock.withLock { _process?.isRunning == true } }
 
     /// The owner token for a session to `brainURL`, only when that is the
     /// brain this object started and it still runs; never for a remote brain
@@ -105,7 +110,7 @@ public final class BrainProcess {
     public var listeningPort: Int? {
         tokenLock.lock()
         defer { tokenLock.unlock() }
-        return running ? owner?.port : nil
+        return _process?.isRunning == true ? owner?.port : nil
     }
 
     /// The brain URL's port is held by another program and our brain listens
@@ -113,7 +118,7 @@ public final class BrainProcess {
     public var movedNote: String? {
         tokenLock.lock()
         defer { tokenLock.unlock() }
-        guard running, let o = owner, o.port != o.requested else { return nil }
+        guard _process?.isRunning == true, let o = owner, o.port != o.requested else { return nil }
         return "Port \(o.requested) is used by another program (not a SeedDive brain), so SeedDive's brain "
             + "listens on \(o.port) this time."
     }
@@ -124,19 +129,29 @@ public final class BrainProcess {
         tokenLock.unlock()
     }
 
-    /// True when something accepts TCP connections on host:port.
+    /// True when something accepts TCP connections on host:port (IPv4 and IPv6).
     public static func listening(host: String, port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr.s_addr = inet_addr(host == "::1" ? "127.0.0.1" : host)
-        let r = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        guard (1...65535).contains(port) else { return false }
+        let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        guard !cleanHost.isEmpty else { return false }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = IPPROTO_TCP
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(cleanHost, String(port), &hints, &res) == 0, let head = res else { return false }
+        defer { freeaddrinfo(head) }
+        var cur: UnsafeMutablePointer<addrinfo>? = head
+        while let info = cur {
+            let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            if fd >= 0 {
+                let r = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
+                close(fd)
+                if r == 0 { return true }
+            }
+            cur = info.pointee.ai_next
         }
-        return r == 0
+        return false
     }
 
     /// Make sure a brain answers at `brainURL`. Starts one with `providerSpec`
@@ -145,6 +160,7 @@ public final class BrainProcess {
     /// a brain this object starts or already owns. Calls `done` on the main queue.
     /// `arguments`: extra `serve` flags (voice settings); a change restarts our child too.
     public func ensure(brainURL: String, providerSpec: String, arguments: [String] = [],
+                       environment: [String: String] = [:],
                        keys: @escaping () -> [String: String], done: @escaping (Outcome) -> Void) {
         guard let ep = BrainLaunch.localEndpoint(brainURL) else {
             DispatchQueue.main.async { done(.alreadyRunning) }  // remote brain: not ours to start
@@ -155,7 +171,7 @@ public final class BrainProcess {
             if running {
                 let k = keys()
                 current = k
-                if spec != providerSpec || args != arguments || keysPrint != BrainLaunch.fingerprint(k) { stopNow() }
+                if spec != providerSpec || args != arguments || extraEnv != environment || keysPrint != BrainLaunch.fingerprint(k) { stopNow() }
             }
             // The brain URL changed (another port) while our brain runs, maybe
             // on the port it moved to: it is not the brain for this URL, and a
@@ -186,7 +202,7 @@ public final class BrainProcess {
                 port = next
             }
             let outcome = start(host: ep.host, port: port, requested: ep.port, providerSpec: providerSpec,
-                                arguments: arguments, keys: current ?? keys())
+                                arguments: arguments, environment: environment, keys: current ?? keys())
             DispatchQueue.main.async { done(outcome) }
         }
     }
@@ -228,7 +244,7 @@ public final class BrainProcess {
     }
 
     func start(host: String, port: Int, requested: Int? = nil, providerSpec: String, arguments: [String] = [],
-               keys: [String: String]) -> Outcome {
+               environment: [String: String] = [:], keys: [String: String]) -> Outcome {
         let cmd: BrainLaunch.Command
         do {
             cmd = try BrainLaunch.command(
@@ -243,7 +259,8 @@ public final class BrainProcess {
         p.executableURL = URL(fileURLWithPath: cmd.executable)
         p.arguments = cmd.arguments
         let token = BrainLaunch.newOwnerToken()
-        p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token, providerSpec: providerSpec)
+        p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token,
+                                                     providerSpec: providerSpec, extraEnv: environment)
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         // The last run's log moves to brain.1.log first, so a restart after the
@@ -264,6 +281,7 @@ public final class BrainProcess {
         setOwner((token, host, port, requested ?? port))
         spec = providerSpec
         args = arguments
+        extraEnv = environment
         keysPrint = BrainLaunch.fingerprint(keys)
         stdinPipe = pipe
         let deadline = Date().addingTimeInterval(startTimeout)
@@ -303,6 +321,7 @@ public final class BrainProcess {
         setOwner(nil)
         spec = nil
         args = []
+        extraEnv = [:]
         keysPrint = nil
     }
 

@@ -62,6 +62,9 @@ import Testing
     #expect(!saved.live && saved.usesDoubaoLive)
     saved.live = true
     saved.model = "ep-other"
+    #expect(saved.usesDoubaoLive && saved.selectedLiveProvider == "ark:ep-other")
+    saved.live = true
+    saved.model = "doubao-pro-32k"
     #expect(!saved.live && !saved.usesDoubaoLive)
     #expect(saved.selectedLiveProvider == "openai-realtime:gpt-realtime-2.1")
 }
@@ -158,6 +161,8 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     #expect(settings.captureNote.contains(tr("只发送所选应用", "Only that app")))
     state.captureMode = .screen
     state.model = "ep-other"
+    #expect(state.usesDoubaoLive)
+    state.model = "doubao-pro-32k"
     #expect(section.note.contains(tr("传输音频", "stream")) && !section.note.contains(tr("方舟", "Ark")))
     #expect(settings.captureNote.contains(tr("共享时", "streams")) && !settings.captureNote.contains(tr("方舟", "Ark")))
     #expect(!settings.cloudSpeechNote.contains(tr("豆包", "Doubao")))

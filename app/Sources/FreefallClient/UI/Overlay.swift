@@ -303,6 +303,10 @@ public final class OverlayController {
     var panels: [OverlayPanel] = []
     var timer: Timer?
     var observer: NSObjectProtocol?
+    private var timerInterval: TimeInterval = 0
+    private var lastPointer: CGPoint = .zero
+    private var lastPointerMovedAt: Double = 0
+    private var lastPublishedPill: CGRect?
 
     public init(model: BuddyModel = BuddyModel()) {
         self.model = model
@@ -311,10 +315,10 @@ public final class OverlayController {
     public func show() {
         drawing.show()
         rebuild()
-        timer?.invalidate()
-        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.step() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        model.onNeedsDisplay = { [weak self] in self?.schedule(interval: 1.0 / 60) }
+        lastPointer = Displays.pointer
+        lastPointerMovedAt = BuddyModel.now
+        schedule(interval: 1.0 / 60)
         if observer == nil {
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -325,9 +329,21 @@ public final class OverlayController {
         }
     }
 
+    private func schedule(interval: TimeInterval) {
+        guard timer == nil || abs(timerInterval - interval) > 0.001 else { return }
+        timer?.invalidate()
+        timerInterval = interval
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.step() }
+        t.tolerance = interval >= 0.1 ? 0.05 : 0.002
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
     public func hide() {
         timer?.invalidate()
         timer = nil
+        timerInterval = 0
+        lastPublishedPill = nil
         panels.forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
         drawing.hide()
@@ -372,18 +388,38 @@ public final class OverlayController {
     }
 
     func step() {
+        let now = BuddyModel.now
         let pointer = Displays.pointer
-        model.advance(pointer: pointer)
-        drawing.step(pointer: pointer, now: model.pose.time)
+        let pointerMoved = abs(pointer.x - lastPointer.x) > 0.5 || abs(pointer.y - lastPointer.y) > 0.5
+        if pointerMoved {
+            lastPointer = pointer
+            lastPointerMovedAt = now
+        }
+        let idle = model.isIdleStatic && drawing.store.items.isEmpty && model.pillRect == nil
+        if !idle || pointerMoved || now - lastPointerMovedAt < 0.6 {
+            model.advance(pointer: pointer, now: now)
+            if !drawing.store.items.isEmpty { drawing.step(pointer: pointer, now: now) }
+            schedule(interval: 1.0 / 60)
+        } else {
+            // Keep idle polling light so an unused overlay does not burn 60 Hz CPU/SwiftUI redraws.
+            let restingRate: TimeInterval = model.visible && !Theme.Motion.reduce ? 1.0 / 12 : 0.25
+            if model.visible && !Theme.Motion.reduce { model.advance(pointer: pointer, now: now) }
+            schedule(interval: restingRate)
+        }
         // Clicks pass through except over a pill.
         let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
-        // The pill takes clicks once the pointer reaches it, so drive mode
-        // treats it as a window on top even while the panel lets clicks through.
-        OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
+        if pill != lastPublishedPill {
+            lastPublishedPill = pill
+            // The pill takes clicks once the pointer reaches it, so drive mode
+            // treats it as a window on top even while the panel lets clicks through.
+            OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
+        }
         let overPill = pill?.contains(pointer) ?? false
-        for panel in panels {
-            let take = overPill && CGDisplayBounds(panel.displayID).contains(pointer)
-            if panel.ignoresMouseEvents == take { panel.ignoresMouseEvents = !take }
+        if overPill || panels.contains(where: { !$0.ignoresMouseEvents }) {
+            for panel in panels {
+                let take = overPill && CGDisplayBounds(panel.displayID).contains(pointer)
+                if panel.ignoresMouseEvents == take { panel.ignoresMouseEvents = !take }
+            }
         }
     }
 }

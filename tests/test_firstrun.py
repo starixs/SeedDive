@@ -433,10 +433,14 @@ def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(mon
     cfg = Config(provider=seed, stt="gemini:other")
     serve_notes(cfg)
     assert cfg.stt == "gemini:other"
-    for planner in ("fake:demo", "ark:deepseek-example", "ark:ep-custom", "ark:doubao-seed-unknown"):
+    for planner in ("fake:demo", "ark:deepseek-example", "ark:doubao-pro-32k"):
         cfg = Config(provider=planner)
         serve_notes(cfg)
         assert cfg.stt == "off"
+    for planner in ("ark:ep-custom", "ark:doubao-seed-2-3-turbo-261230"):
+        cfg = Config(provider=planner)
+        serve_notes(cfg)
+        assert cfg.stt == planner
     cfg = Config(provider=seed, stt="ark:ep-explicit")
     serve_notes(cfg)
     assert cfg.stt == "ark:ep-explicit"

@@ -49,6 +49,16 @@ enum CatalogRender {
                     state.settingsPane = pane
                     try save("settings-" + pane.rawValue.lowercased(), SettingsView(state: state))
                 }
+                state.provider = "Local"
+                state.model = "qwen4-local"
+                state.localModelBaseURL = "http://127.0.0.1:18080/v1"
+                state.settingsPane = .models
+                try save("settings-models-local", SettingsView(state: state))
+                OnboardingRender.reset(state)
+                state.status = .connected
+                state.label = .idle
+                state.arkFrameReady = true
+                state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: false)))
                 try save("history-empty", HistoryView(state: state))
                 try save("sharing", DisclosureView(state: state))
                 state.keyIsSaved = { $0 == Doubao.key }

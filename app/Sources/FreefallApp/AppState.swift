@@ -202,6 +202,11 @@ final class AppState: ObservableObject {
             if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
         }
     }
+    /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
+    /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/seeddive/config.toml / http://127.0.0.1:11434/v1.
+    @Published var localModelBaseURL: String {
+        didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
+    }
     /// The provider came from `ModelChoice.firstWorking`, not from the user,
     /// so a better one found later (a Codex sign-in, a pulled Ollama model)
     /// may replace it. Any choice the user makes clears it.
@@ -397,10 +402,10 @@ final class AppState: ObservableObject {
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// Keep the previous realtime choice when leaving the Doubao planner.
     @Published var doubaoLive: Bool { didSet { defaults.set(doubaoLive, forKey: "doubaoLive") } }
-    var usesDoubaoLive: Bool { doubaoLive && providerSpec == LiveProviders.doubao }
+    var usesDoubaoLive: Bool { doubaoLive && LiveProviders.isDoubao(providerSpec) }
     var selectedLiveProvider: String {
         if provider == Bailian.name { return Bailian.live }
-        return usesDoubaoLive ? LiveProviders.doubao : LiveProviders.forApp(liveProvider)
+        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider)
     }
     var usesArk: Bool { provider == Doubao.name }
     var singlePlatform: Bool { usesArk || provider == Bailian.name }
@@ -574,6 +579,7 @@ final class AppState: ObservableObject {
         }
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? SeedDive.defaultBrainURL
+        localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
         if let saved = d.string(forKey: "provider") {
             provider = saved == "Doubao (Ark)" ? Doubao.name : saved
             model = d.string(forKey: "model") ?? BrainLaunch.provider(named: saved).defaultModel
@@ -699,8 +705,26 @@ final class AppState: ObservableObject {
                               baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
-    /// Where the Local (Ollama) model runs, as the brain will read it.
-    var localBaseURL: String? { brainBaseURL(vendor: "ollama") }
+    /// Normalized custom local model base URL from UI settings, or nil when blank/invalid.
+    var configuredLocalModelBaseURL: String? {
+        let trimmed = localModelBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let u = URL(string: trimmed),
+              let scheme = u.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = u.host, !host.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// Extra non-secret environment variables passed to the brain this app starts.
+    var brainEnvironment: [String: String] {
+        var env: [String: String] = [:]
+        if provider == "Local", let url = configuredLocalModelBaseURL {
+            env["FREEFALL_OLLAMA_BASE_URL"] = url
+        }
+        return env
+    }
+
+    /// Where the Local (Ollama / llama-server / LM Studio) model runs, as the brain will read it.
+    var localBaseURL: String? { configuredLocalModelBaseURL ?? brainBaseURL(vendor: "ollama") }
 
     /// What the connected brain says its safety checker is
     /// (`session.created.decider`); nil before it says so.
@@ -938,7 +962,8 @@ final class AppState: ObservableObject {
             if needsTarget { status = .off; return }
         }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
-            let why = "Enter a valid ws:// or wss:// address in Settings > Brain."
+            let why = tr("请在「设置 → 运行服务」填写有效的地址：本机支持 ws://，远程服务必须使用加密的 wss://。",
+                         "Enter a valid ws:// (local) or wss:// (remote) address in Settings > Brain.")
             status = .unreachable(why)
             brainNote = why
             failPending(why)
@@ -995,7 +1020,7 @@ final class AppState: ObservableObject {
         let accounts = self.brainAccounts
         let read = self.brainKeys
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
-                          keys: { read(accounts) }, done: done)
+                          environment: self.brainEnvironment, keys: { read(accounts) }, done: done)
     }
 
     /// No session can open (the brain did not start, for example after a
@@ -1624,10 +1649,10 @@ final class AppState: ObservableObject {
     /// or keep speech local even when both app settings are off.
     var doubaoLiveRefusal: CompanionNotice? {
         guard usesDoubaoLive else { return nil }
-        if status == .connected, let reportedPlanner, reportedPlanner != LiveProviders.doubao {
+        if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
-                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音都用 Seed 2.2 Turbo。请检查 config.toml 或 FREEFALL_PROVIDER。",
-                                            "The connected service uses another model. Doubao Live needs Seed 2.2 Turbo for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
+                                   full: tr("服务当前使用了其他模型。豆包连续语音要求规划和语音使用同一豆包 Seed 模型或方舟接入点。请检查 config.toml 或 FREEFALL_PROVIDER。",
+                                            "The connected service uses another model. Doubao Live needs the same Doubao Seed model or Ark endpoint for both planning and voice. Check config.toml or FREEFALL_PROVIDER."))
         }
         guard voiceKeptLocal || voiceStaysLocal else { return nil }
         let short: String
@@ -1662,7 +1687,7 @@ final class AppState: ObservableObject {
 
     private func endDoubaoLive(next: String? = nil) {
         // Never switch an open mic into or out of the clip route on a settings change.
-        guard usesDoubaoLive || (doubaoLive && next == LiveProviders.doubao) else { return }
+        guard usesDoubaoLive || (doubaoLive && LiveProviders.isDoubao(next)) else { return }
         wantsLive = false
         if live { endLive(notify: true) }
     }

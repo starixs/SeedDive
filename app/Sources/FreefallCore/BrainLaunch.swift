@@ -86,7 +86,7 @@ public enum BrainLaunch {
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
         let selected = provider(named: name)
         if selected.vendor == "bailian" { return [Bailian.key] }
-        if selected.vendor == "ark", liveProvider == LiveProviders.doubao { return [Doubao.key] }
+        if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
                        "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
@@ -116,7 +116,8 @@ public enum BrainLaunch {
     /// leaves a brain with stale keys behind. A brain started by hand keeps
     /// its own environment; this is only the app's launch.
     public static func childEnvironment(base: [String: String], keys: [String: String],
-                                        ownerToken: String? = nil, providerSpec: String = "") -> [String: String] {
+                                        ownerToken: String? = nil, providerSpec: String = "",
+                                        extraEnv: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") {
@@ -126,6 +127,9 @@ public enum BrainLaunch {
         }
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
+        for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
+            env[k] = v
+        }
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
         env["FREEFALL_EXIT_WITH_APP"] = "1"
@@ -320,6 +324,8 @@ public enum BrainLaunch {
     }
 
     /// An absolute WebSocket endpoint from the app's Brain settings.
+    /// Plain `ws://` is allowed only for loopback addresses on this Mac; remote
+    /// brains must use TLS (`wss://`) so frames, text and audio are never sent in cleartext.
     public static func sessionURL(_ value: String) -> URL? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: trimmed),
@@ -328,6 +334,10 @@ public enum BrainLaunch {
               components.fragment == nil,
               components.port.map({ (1...65535).contains($0) }) ?? true
         else { return nil }
+        if scheme == "ws" {
+            let bare = host.hasSuffix(".") ? String(host.dropLast()) : host
+            guard Disclosure.isLoopback(host: bare) else { return nil }
+        }
         return components.url
     }
 

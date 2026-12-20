@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__, app_status
-from .config import ARK_SEED, Config, ConfigError, load_config, split_spec
+from .config import ARK_SEED, Config, ConfigError, is_ark_live_spec, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -140,9 +140,9 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.grounder = spec
     if app or "live_provider" not in cfg.named:
         cfg.live_provider = spec if seed else "qwen:qwen3.8-omni-flash-realtime"
-    # A local-voice selection always wins. Only Seed 2.2 Turbo is verified for audio.
+    # A local-voice selection always wins. Doubao Seed models and Ark endpoints (`ep-*`) support voice clips.
     if "stt" not in cfg.named or (app and not overrides["stt"] and _key_vendor(cfg.stt) is not None):
-        cfg.stt = (spec if spec == ARK_SEED else "off") if seed else "bailian:qwen3-asr-flash"
+        cfg.stt = (spec if is_ark_live_spec(spec) else "off") if seed else "bailian:qwen3-asr-flash"
     if "live_silence_ms" not in cfg.named:
         cfg.live_silence_ms = 700
     if "risk_timeout_s" not in cfg.named and cfg.decider.startswith("structured:"):
@@ -1764,14 +1764,13 @@ def serve_notes(cfg: Config) -> list[str]:
         notes.append(f"speech-to-text {cfg.stt} has no key, using deepseek:asr")
         cfg.stt = "deepseek:asr"
     if (
-        cfg.provider == ARK_SEED
+        is_ark_live_spec(cfg.provider)
         and _vendor_has_key(cfg, cfg.provider)
         and "stt" not in cfg.named
         and cfg.stt == Config().stt
         and not _vendor_has_key(cfg, cfg.stt)
     ):
-        # Only this Seed model has been checked for audio input. Never infer
-        # that an arbitrary Ark endpoint accepts voice from its API key alone.
+        # Doubao Seed models and Ark endpoints share the configured Ark key for audio input.
         notes.append(f"speech-to-text {cfg.stt} has no key, using {cfg.provider}")
         cfg.stt = cfg.provider
     if not _vendor_has_key(cfg, cfg.stt):

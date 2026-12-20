@@ -35,13 +35,16 @@ def test_desktop_seed_roles_and_destinations(tmp_path, monkeypatch):
     assert local.stt == "parakeet:v3"
 
 
-def test_manual_seed_keeps_explicit_choices_and_does_not_guess_endpoint_audio(tmp_path, monkeypatch):
+def test_manual_seed_keeps_explicit_choices_and_supports_endpoint_audio(tmp_path, monkeypatch):
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     config = tmp_path / "config.toml"
     config.write_text('decider = "local"\n')
     args = ["serve", "--provider", "ark:ep-custom", "--config", str(config)]
     cfg = _config_from_args(build_parser().parse_args(args))
-    assert cfg.stt == "off" and cfg.decider == "local"
+    assert cfg.stt == "ark:ep-custom" and cfg.decider == "local"
+    other_args = ["serve", "--provider", "ark:doubao-pro-32k", "--config", str(config)]
+    other_cfg = _config_from_args(build_parser().parse_args(other_args))
+    assert other_cfg.stt == "off" and other_cfg.decider == "local"
     cfg = _config_from_args(build_parser().parse_args(args + ["--stt", "whisper-local"]))
     assert cfg.stt == "whisper-local"
 

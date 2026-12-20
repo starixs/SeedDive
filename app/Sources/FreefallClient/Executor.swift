@@ -59,16 +59,36 @@ public final class Executor {
     public var targetApp: String?
     public let poster: EventPoster
     public let clock: SessionClock
-    public private(set) var held = HeldState()
+    private let stateLock = NSLock()
+    private var _held = HeldState()
+    public var held: HeldState {
+        get { stateLock.withLock { _held } }
+        set { stateLock.withLock { _held = newValue } }
+    }
+    private var _cancelled = false
+    /// Set by `cancel()` on stop/takeover so polling loops abort immediately.
+    public var cancelled: Bool {
+        get { stateLock.withLock { _cancelled } }
+        set { stateLock.withLock { _cancelled = newValue } }
+    }
+    public func cancel() { cancelled = true }
     /// Where the last posted pointer event went, and where the held mouse
     /// button went down (global points). A stop lets go there, not over
     /// whatever the pointer was dragged onto.
     var lastPoint: CGPoint?
-    public private(set) var pressedAt: CGPoint?
+    private var _pressedAt: CGPoint?
+    public var pressedAt: CGPoint? {
+        get { stateLock.withLock { _pressedAt } }
+        set { stateLock.withLock { _pressedAt = newValue } }
+    }
     /// Our own pid, never targeted.
     let ownPID = ProcessInfo.processInfo.processIdentifier
     /// Where the last pid-targeted command went (keyboard follows the last click).
-    public private(set) var lastPID: pid_t?
+    private var _lastPID: pid_t?
+    public var lastPID: pid_t? {
+        get { stateLock.withLock { _lastPID } }
+        set { stateLock.withLock { _lastPID = newValue } }
+    }
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
@@ -195,7 +215,11 @@ public final class Executor {
     var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
     static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
     /// Private Drive: the shared app's pid once keys went to it.
-    private(set) var keyPID: pid_t?
+    private var _keyPID: pid_t?
+    var keyPID: pid_t? {
+        get { stateLock.withLock { _keyPID } }
+        set { stateLock.withLock { _keyPID = newValue } }
+    }
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
@@ -253,6 +277,7 @@ public final class Executor {
     var injected = InjectedInput.shared
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        cancelled = false
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -629,6 +654,7 @@ public final class Executor {
         let stepUs: useconds_t = 10_000  // 10 ms
         let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
         for attempt in 0...maxPolls {
+            if cancelled { return nil }
             if let after = field.readValue(), accept(after) { return after }
             if attempt < maxPolls { axTypeSleep(stepUs) }
         }
@@ -873,7 +899,11 @@ public final class Executor {
 
     /// The app a Background `open` launched that was not in the running list
     /// yet (bundle path); nil once found, or after a click names another app.
-    public private(set) var launchingPath: String?
+    private var _launchingPath: String?
+    public var launchingPath: String? {
+        get { stateLock.withLock { _launchingPath } }
+        set { stateLock.withLock { _launchingPath = newValue } }
+    }
     /// How long a key line waits for that app to appear. Replaceable in tests.
     public var launchWait: TimeInterval = 2.0
 
@@ -1020,6 +1050,7 @@ public final class Executor {
     func waitFrontmost(_ pid: pid_t) -> Bool {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
+            if cancelled { return false }
             if frontmostPID() == pid { return true }
             if !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
@@ -1029,24 +1060,29 @@ public final class Executor {
     // MARK: - Stop
 
     /// Release every held key and button. Returns the names released
-    /// (for `computer.input.nack.released`).
+    /// (for `computer.input.nack.released`). Thread-safe: takes and clears
+    /// held state atomically under `stateLock` before posting events outside the lock.
     @discardableResult
     public func releaseAll() -> [String] {
         selectedAll = nil
-        let names = held.names
+        let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
+            let names = _held.names
+            guard !names.isEmpty else { return ([], [], nil, nil) }
+            // Esc twice, a takeover, a closed connection or a crash: the button
+            // goes back to where it went down before it is let go.
+            let evs = EventPlanner.releaseAll(&_held, at: _pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
+            _pressedAt = nil
+            return (names, evs, _keyPID, _lastPID)
+        }
         guard !names.isEmpty else { return [] }
-        // Esc twice, a takeover, a closed connection or a crash: the button
-        // goes back to where it went down before it is let go.
-        let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
-        pressedAt = nil
         switch mode {
         case .dryRun, .guide: break
         case .drive:
             // Private Drive posted keys to the shared app: release them there.
-            let keys: PostTarget = keyPID.map { .process($0) } ?? .system
+            let keys: PostTarget = keysPID.map { .process($0) } ?? .system
             for e in evs { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
         case .background:
-            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
+            if let pid = bgPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }
         return names
     }

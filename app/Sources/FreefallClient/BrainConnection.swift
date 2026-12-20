@@ -14,8 +14,17 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     var session: URLSession?
     private var _isOpen = false
     public var isOpen: Bool { lock.withLock { _isOpen } }
-    public private(set) var sentFrames = 0
-    public private(set) var sentEvents = 0
+    private var _sentFrames = 0
+    public var sentFrames: Int { lock.withLock { _sentFrames } }
+    private var _sentEvents = 0
+    public var sentEvents: Int { lock.withLock { _sentEvents } }
+    private var _droppedFrames = 0
+    public var droppedFrames: Int { lock.withLock { _droppedFrames } }
+    private var _inFlightVideo = 0
+    private var _inFlightAudio = 0
+    /// Backpressure caps so a stalled socket cannot accumulate unbounded media buffers.
+    public var maxInFlightVideo = 16
+    public var maxInFlightAudio = 64
 
     public init(url: URL) { self.url = url }
 
@@ -34,10 +43,18 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func connect() {
+        guard BrainLaunch.sessionURL(url.absoluteString) != nil else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onClose?("Remote brain connections must use wss:// (cleartext ws:// is allowed on loopback only)")
+            }
+            return
+        }
         let (oldTask, oldSession, newTask) = lock.withLock { () -> (URLSessionWebSocketTask?, URLSession?, URLSessionWebSocketTask) in
             let oldTask = task
             let oldSession = session
             _isOpen = false
+            _inFlightVideo = 0
+            _inFlightAudio = 0
             let s = URLSession(configuration: Self.sessionConfiguration(for: url), delegate: self, delegateQueue: nil)
             let t = s.webSocketTask(with: url)
             t.maximumMessageSize = 16 << 20
@@ -69,19 +86,48 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public func send(_ env: Envelope) {
         guard let text = try? env.encoded() else { return }
-        sentEvents += 1
+        let t: URLSessionWebSocketTask? = lock.withLock {
+            _sentEvents += 1
+            return task
+        }
         sentTap?(env)
-        guard let t = lock.withLock({ task }) else { return }
+        guard let t else { return }
         t.send(.string(text)) { [weak self] err in
             if let err { self?.closed("send failed: \(err.localizedDescription)", for: t) }
         }
     }
 
     public func send(media: MediaFrame) {
-        sentFrames += 1
-        guard let t = lock.withLock({ task }) else { return }
+        let isVideo = media.kind == .jpeg
+        let t: URLSessionWebSocketTask? = lock.withLock {
+            if isVideo {
+                guard _inFlightVideo < maxInFlightVideo else {
+                    _droppedFrames += 1
+                    return nil
+                }
+                _sentFrames += 1
+                if task != nil { _inFlightVideo += 1 }
+            } else {
+                guard _inFlightAudio < maxInFlightAudio else {
+                    _droppedFrames += 1
+                    return nil
+                }
+                _sentFrames += 1
+                if task != nil { _inFlightAudio += 1 }
+            }
+            return task
+        }
+        guard let t else { return }
         t.send(.data(media.encoded())) { [weak self] err in
-            if let err { self?.closed("send failed: \(err.localizedDescription)", for: t) }
+            if let self {
+                self.lock.withLock {
+                    if self.task === t {
+                        if isVideo { self._inFlightVideo = max(0, self._inFlightVideo - 1) }
+                        else { self._inFlightAudio = max(0, self._inFlightAudio - 1) }
+                    }
+                }
+                if let err { self.closed("send failed: \(err.localizedDescription)", for: t) }
+            }
         }
     }
 

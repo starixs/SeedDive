@@ -67,6 +67,13 @@ enum OnboardingRender {
             s.provider = "Anthropic"
             s.model = BrainLaunch.provider(named: "Anthropic").defaultModel
         },
+        Shot(name: "1-agent-local", step: .agent, manualOpen: true) { s in
+            s.agentAccounts = accounts([.codex])
+            s.chatgptSignIn = .chatgpt
+            s.provider = "Local"
+            s.model = "qwen4-local"
+            s.localModelBaseURL = "http://127.0.0.1:18080/v1"
+        },
         Shot(name: "1-agent-checking", step: .agent) { s in
             s.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
         },

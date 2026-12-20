@@ -328,6 +328,7 @@ public final class ClientSession {
         captureEpoch = UUID()
         tableEpoch = UUID()
         stopped = true
+        Self.clearCurrentIf(self)
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -673,7 +674,7 @@ public final class ClientSession {
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
         resumeInput()
-        if provider == LiveProviders.doubao && mayTalk { doubaoRequested = true }
+        if LiveProviders.isDoubao(provider) && mayTalk { doubaoRequested = true }
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
@@ -682,7 +683,7 @@ public final class ClientSession {
             doubaoRequested = false
             pendingDoubaoStops += 1
         }
-        if live?.provider == LiveProviders.doubao {
+        if LiveProviders.isDoubao(live?.provider) {
             stopSpeaking()
             live = nil
         }
@@ -1006,7 +1007,7 @@ public final class ClientSession {
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
-                if l.provider == LiveProviders.doubao {
+                if LiveProviders.isDoubao(l.provider) {
                     // A quick restart can precede the old on/off pair. Neither
                     // reply may enable audio for the new run or close its mic.
                     if pendingDoubaoStops > 0 {
@@ -1015,7 +1016,7 @@ public final class ClientSession {
                     }
                     if !l.on { doubaoRequested = false }
                 }
-                if !l.on && live?.provider == LiveProviders.doubao { stopSpeaking() }
+                if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
@@ -1030,7 +1031,7 @@ public final class ClientSession {
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
-                if a.interrupted == true, live?.provider == LiveProviders.doubao { stopSpeaking() }
+                if a.interrupted == true, LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 if a.interrupted == true { voice.flush() }
                 if a.who == "user", a.active, !busy, microphoneCapturing { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
@@ -1110,7 +1111,7 @@ public final class ClientSession {
     func say(_ text: String) {
         overlay?.model.say(text)
         // Doubao Live returns text. Use only the opted-in local voice here.
-        let localReply = live?.provider == LiveProviders.doubao && speakLive && !(speaker is OpenAISpeech)
+        let localReply = LiveProviders.isDoubao(live?.provider) && speakLive && !(speaker is OpenAISpeech)
         if !stopped && (live == nil || localReply) { speaker?.speak(text) }
         events.say(text)
     }
@@ -1435,6 +1436,8 @@ public final class ClientSession {
     }
 
     /// Cancel pending work, release held input, tell the brain.
+    /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
+    /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?) {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
@@ -1451,9 +1454,26 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
-        let released = work.sync {
-            simulation.releaseAll()
-            return executor.releaseAll()
+        simulation.cancel()
+        executor.cancel()
+        let sem = DispatchSemaphore(value: 0)
+        let releaseBox = ReleaseResultBox()
+        let sim = simulation
+        let exec = executor
+        work.async {
+            sim.releaseAll()
+            releaseBox.set(exec.releaseAll())
+            sem.signal()
+        }
+        let released: [String]
+        if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
+            released = releaseBox.get()
+        } else {
+            // `work` is blocked on a slow external IPC: release held state immediately
+            // without freezing the main UI thread. `Executor.releaseAll()` clears held
+            // atomically so the queued release later becomes a safe no-op.
+            sim.releaseAll()
+            released = exec.releaseAll()
         }
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
@@ -1463,18 +1483,58 @@ public final class ClientSession {
         }
     }
 
-    /// Release held keys and buttons if the process dies with them down.
+    private final class ReleaseResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: [String] = []
+        func set(_ v: [String]) { lock.withLock { value = v } }
+        func get() -> [String] { lock.withLock { value } }
+    }
+
+    /// Release held keys and buttons if the process exits or receives a termination signal.
+    /// Uses `DispatchSource.makeSignalSource` instead of calling non-async-signal-safe Swift/CG
+    /// APIs inside a raw POSIX `signal()` handler.
     func installCrashRelease() {
-        ClientSession.current = self
-        atexit { ClientSession.current?.executor.releaseAll() }
-        for sig in [SIGINT, SIGTERM, SIGHUP] {
-            signal(sig) { s in
-                ClientSession.current?.executor.releaseAll()
-                signal(s, SIG_DFL)
-                raise(s)
-            }
+        Self.currentLock.withLock { Self._current = self }
+        Self.installTerminationHandlersOnce()
+    }
+
+    private static let currentLock = NSLock()
+    private nonisolated(unsafe) static weak var _current: ClientSession?
+    private nonisolated(unsafe) static var handlersInstalled = false
+    private nonisolated(unsafe) static var signalSources: [DispatchSourceSignal] = []
+    private static let signalQueue = DispatchQueue(label: "com.starixs.SeedDive.signals", qos: .userInitiated)
+
+    static var current: ClientSession? {
+        currentLock.withLock { _current }
+    }
+
+    private static func clearCurrentIf(_ session: ClientSession) {
+        currentLock.withLock {
+            if _current === session { _current = nil }
         }
     }
 
-    nonisolated(unsafe) static weak var current: ClientSession?
+    private static func installTerminationHandlersOnce() {
+        let shouldInstall: Bool = currentLock.withLock {
+            guard !handlersInstalled else { return false }
+            handlersInstalled = true
+            return true
+        }
+        guard shouldInstall else { return }
+        atexit { ClientSession.current?.executor.releaseAll() }
+        var sources: [DispatchSourceSignal] = []
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+            src.setEventHandler {
+                ClientSession.current?.executor.releaseAll()
+                src.cancel()
+                signal(sig, SIG_DFL)
+                raise(sig)
+            }
+            src.resume()
+            sources.append(src)
+        }
+        currentLock.withLock { signalSources = sources }
+    }
 }

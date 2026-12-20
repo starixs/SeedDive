@@ -73,7 +73,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public var onLog: ((String) -> Void)?
     /// Called once before retargeting the stream to a different display.
     var willMoveCapture: (() -> Void)?
-    var stream: SCStream?
+    private var _stream: SCStream?
+    var stream: SCStream? {
+        get { stopLock.withLock { _stream } }
+        set { stopLock.withLock { _stream = newValue } }
+    }
     let queue = DispatchQueue(label: "com.starixs.SeedDive.capture")
     var gate = FrameGate()
     var seq: UInt32 = 0
@@ -432,16 +436,20 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    var drawObserver: NSObjectProtocol?
+    private var _drawObserver: NSObjectProtocol?
+    var drawObserver: NSObjectProtocol? {
+        get { stopLock.withLock { _drawObserver } }
+        set { stopLock.withLock { _drawObserver = newValue } }
+    }
 
     /// The drawing panels were rebuilt or the user hid or showed them to the
     /// model: rebuild the filter of a running full-display capture.
     func followDrawLayer(_ d: SCDisplay) {
-        guard drawObserver == nil else { return }
+        guard !stopped, drawObserver == nil else { return }
         let includeOwn = options.includeOwnWindows
-        drawObserver = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
+        let observer = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
                                                               queue: .main) { [weak self] _ in
-            guard let self, let s = self.stream else { return }
+            guard let self, !self.stopped, let s = self.stream else { return }
             Task {
                 guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 else { return }
@@ -451,24 +459,37 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
             }
         }
+        let installed: Bool = stopLock.withLock {
+            guard !_stopped, _drawObserver == nil else { return false }
+            _drawObserver = observer
+            return true
+        }
+        if !installed { NotificationCenter.default.removeObserver(observer) }
     }
 
     public func stop() {
-        if let o = drawObserver { NotificationCenter.default.removeObserver(o); drawObserver = nil }
-        stopLock.lock()
-        _stopped = true
-        stopLock.unlock()
+        let (observer, s): (NSObjectProtocol?, SCStream?) = stopLock.withLock {
+            _stopped = true
+            let o = _drawObserver
+            _drawObserver = nil
+            let st = _stream
+            _stream = nil
+            return (o, st)
+        }
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
         queue.async { [self] in
             watchdog?.cancel()
             watchdog = nil
         }
-        let s = stream
-        stream = nil
         Task { try? await s?.stopCapture() }
     }
 
     /// The target process instance this capture is bound to (nil without a target app).
-    var bound: ProcessIdentity?
+    private var _bound: ProcessIdentity?
+    var bound: ProcessIdentity? {
+        get { stopLock.withLock { _bound } }
+        set { stopLock.withLock { _bound = newValue } }
+    }
 
     /// Password fields to black out of every frame (SecureFieldMask): the
     /// shared app's in Private mode, the whole screen's otherwise. A held

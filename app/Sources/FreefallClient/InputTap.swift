@@ -101,9 +101,16 @@ public final class UserInputTap {
     }
 
     public func stop() {
-        if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
+        if let t = tap {
+            CGEvent.tapEnable(tap: t, enable: false)
+            CFMachPortInvalidate(t)
+        }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         tap = nil
         source = nil
+    }
+
+    deinit {
+        stop()
     }
 }

@@ -19,7 +19,7 @@ from starlette.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import load_config
-from ..server import Session, _task_id_start, socket_path
+from ..server import Session, _task_id_start, active_control_path, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 QUERY_TIMEOUT_S = 10.0
@@ -61,9 +61,51 @@ class Decision(BaseModel):
     levels: int | None = Field(None, ge=2, le=10)
 
 
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def discover_active_control() -> tuple[int, bool] | None:
+    """Return `(port, owner_only)` from ~/.seeddive/active-control.json when a live brain wrote it."""
+    try:
+        meta = active_control_path()
+        if not meta.exists():
+            return None
+        if sys.platform != "win32":
+            info = meta.lstat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return None
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        pid, port = data.get("pid"), data.get("port")
+        owner_only = bool(data.get("owner_only", False))
+        if type(pid) is not int or type(port) is not int or not (1 <= port <= 65535):
+            return None
+        if not _pid_alive(pid):
+            return None
+        return port, owner_only
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 class Bridge:
     def __init__(self):
         self.local = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         # Task ids for every local session of this bridge. One is dropped
         # whenever the app answers, so each new one would count from 1 again
         # and an old id could answer for a newer task. One counter, in this
@@ -71,10 +113,18 @@ class Bridge:
         # also keeps ids apart across MCP server restarts.
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
 
+    def _local_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
     async def close(self):
-        if self.local:
-            await self.local.close()
-            self.local = None
+        async with self._local_lock():
+            local, self.local = self.local, None
+        if local:
+            await local.close()
 
     @staticmethod
     async def _open_windows(path):
@@ -94,19 +144,34 @@ class Bridge:
     async def call(self, op, **args):
         return (await self.call_from(op, **args))[1]
 
+    async def _open_port(self, port: int):
+        path = socket_path(port)
+        if sys.platform == "win32":
+            return await self._open_windows(path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
+            return reader, writer, None
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+
     async def call_from(self, op, **args):
         """Pair the answer with the responding session. Older hubs omit the
         identifier. A wait must never continue through a change of session."""
-        path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+        explicit_port = os.getenv("FREEFALL_PORT")
+        active = discover_active_control() if explicit_port is None else None
+        ports: list[int] = [int(explicit_port)] if explicit_port is not None else [8765]
+        if active is not None and active[0] not in ports:
+            ports.append(active[0])
+
         conn = None
-        if sys.platform == "win32":
-            conn = await self._open_windows(path)
-        else:
-            try:
-                reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
-                conn = reader, writer, None
-            except (FileNotFoundError, ConnectionRefusedError):
-                pass
+        connected_port = None
+        for port in ports:
+            conn = await self._open_port(port)
+            if conn is not None:
+                connected_port = port
+                break
+
+        app_brain_active = active is not None and active[1]
         if conn is not None:
             reader, writer, token = conn
             request = dict(op=op, **args)
@@ -143,9 +208,18 @@ class Bridge:
                 return ("app", response.get("session")), response["value"]
             if response.get("offline") is not True:
                 raise ValueError("invalid response from brain: missing result")
-        if not self.local:
-            self.local = Session(load_config(), task_ids=self.task_ids)
-        local = self.local
+            if app_brain_active and active is not None and connected_port == active[0]:
+                raise ValueError(
+                    "SeedDive.app is running without an active session; refusing to fall back to local full-screen capture"
+                )
+        elif app_brain_active:
+            raise ValueError(
+                "SeedDive.app is running but its control socket could not be reached; refusing to fall back to local full-screen capture"
+            )
+        async with self._local_lock():
+            if not self.local:
+                self.local = Session(load_config(), task_ids=self.task_ids)
+            local = self.local
         return local, await local.call(op, **args)
 
 

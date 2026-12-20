@@ -11,7 +11,7 @@ from collections import deque
 from ..audio.stt import pcm_to_wav
 from ..audio.utterance import clean_transcript, is_stop
 from ..audio.vad import EnergyVAD
-from ..config import ARK_SEED
+from ..config import is_ark_live_spec
 from ..decide.base import addressed_to_agent
 from ..providers.ark import ArkProvider
 from ..providers.base import ProviderError
@@ -60,8 +60,10 @@ class ArkConversation:
     def __init__(self, session, spec: str, *, speak: bool = False):
         self.s = session
         self.speak = speak
-        if spec != ARK_SEED or spec != session.cfg.provider:
-            raise ValueError("Doubao Live needs the same Seed 2.2 Turbo model for planning and voice")
+        if not is_ark_live_spec(spec) or spec != session.cfg.provider:
+            raise ValueError(
+                "Doubao Live needs a matching Doubao Seed model or Ark endpoint (`ep-*`) for planning and voice"
+            )
         self.backend = ArkProvider(spec.partition(":")[2], session.cfg)
         if self.backend.key_missing:
             raise ProviderError("Missing ARK_API_KEY for Doubao Live")
@@ -186,7 +188,10 @@ class ArkConversation:
 
     def _begin(self):
         s = self.s
-        if s.stopping or s.guard_tripped() or s.acting or (s.job and not s.job.done() and s.job is not self.job):
+        own_job = bool(self.job and s.job is self.job and not self.job.done())
+        other_job = bool(s.job and not s.job.done() and s.job is not self.job)
+        other_acting = bool(s.acting and not own_job)
+        if s.stopping or s.guard_tripped() or other_acting or other_job:
             self.vad.clear_utterance()
             self.discard = self._pause_left > 0
             return

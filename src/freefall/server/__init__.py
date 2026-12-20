@@ -65,6 +65,52 @@ def _short_socket(home_dir: Path, port: int) -> Path:
     return private / f"control-{int(port)}.sock"
 
 
+def active_control_path() -> Path:
+    """Private metadata file naming the running brain's port and ownership."""
+    directory = Path.home() / ".seeddive"
+    if sys.platform == "win32":
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / "active-control.json"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.stat()
+    if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
+        directory.chmod(0o700)
+        info = directory.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("~/.seeddive must be private (0700)")
+    return directory / "active-control.json"
+
+
+def _write_active_control(port: int, *, owner_only: bool) -> Path | None:
+    try:
+        target = active_control_path()
+        fd, name = tempfile.mkstemp(dir=str(target.parent), prefix="active-control.", suffix=".tmp")
+        tmp = Path(name)
+        try:
+            if sys.platform != "win32":
+                os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"pid": os.getpid(), "port": int(port), "owner_only": bool(owner_only)}, fh)
+            os.replace(tmp, target)
+            return target
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    except OSError:
+        return None
+
+
+def _remove_active_control(path: Path | None, *, port: int) -> None:
+    if path is None:
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("pid") == os.getpid() and data.get("port") == int(port):
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 # The app that starts this brain puts a fresh random token here (public
 # #958). Read once and removed from the environment, so programs the brain
 # starts never inherit it; never logged, never written anywhere.
@@ -349,6 +395,7 @@ async def serve(host, port, cfg):
                     ours = _socket_stat(path)
                     raise
                 ours = _socket_stat(path)
+            active_meta = _write_active_control(port, owner_only=hub.owner_only)
             async with control:
                 try:
                     await asyncio.Future()
@@ -356,5 +403,6 @@ async def serve(host, port, cfg):
                     # Before the control server closes: it would wait for them.
                     await hub.cancel_control()
         finally:
+            _remove_active_control(locals().get("active_meta"), port=port)
             if ours is not None:
                 _remove_if_ours(path, ours)

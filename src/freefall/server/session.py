@@ -28,7 +28,7 @@ from ..brain import BrainConfig
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
-from ..config import ARK_SEED, split_spec
+from ..config import is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -330,6 +330,7 @@ class Session:
         self.acting_owner = None
         self.current = None
         self.stopping = False
+        self._stop_lock = asyncio.Lock()
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
@@ -1732,7 +1733,7 @@ class Session:
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
-            if spec == ARK_SEED:
+            if is_ark_live_spec(spec):
                 why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else '"Voice stays on this Mac" is on'
                 error = f"{why}. Doubao Live would send a voice clip to Volcengine Ark after you pause."
                 await self.emit("live.state", on=False, provider=spec, error=error)
@@ -1945,43 +1946,44 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
-        self.stopping = True
-        try:
-            cancelled = []
-            tools = []
-            self.drop_audio()
-            self.audio_overflow = False
-            if self.live is not None:
-                # Live act/draw/delegate tools, not the one calling stop (the
-                # Live `task stop` tool runs this and must finish it).
-                tools = self.live.cancel_tools()
-            self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
-                if job and not job.done() and job != asyncio.current_task():
-                    job.cancel()
-                    cancelled.append(job)
-            # Cancel all before waiting so the planner cannot send another
-            # command while the speech recognizer closes, and a Live batch
-            # has let go of the turn before the next request is accepted.
-            waits = [asyncio.gather(*cancelled, return_exceptions=True)]
-            if tools:
-                # A cancelled Live tool lets go of the turn first, then sends
-                # its "stopped by the user" reply. A stalled provider socket can
-                # hold that send for tens of seconds: stop waits for it only briefly.
-                waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
-            await asyncio.gather(*waits)
-            if self.current:
-                self.stopped.add(self.current)
-                self.tasks.done(self.current)
-                self.current = None
-                self.tasks.requeue_active()  # as at the end of plan()
-        finally:
-            # Never leave the session busy for good, even when the caller is
-            # cancelled while waiting.
-            self.stopping = False
-        if notify:
-            await self.label("Paused")
-            await self.publish_tasks()
+        async with self._stop_lock:
+            self.stopping = True
+            try:
+                cancelled = []
+                tools = []
+                self.drop_audio()
+                self.audio_overflow = False
+                if self.live is not None:
+                    # Live act/draw/delegate tools, not the one calling stop (the
+                    # Live `task stop` tool runs this and must finish it).
+                    tools = self.live.cancel_tools()
+                self.fresh_after = self.clock.now()
+                for job in (self.transcription, self.job):
+                    if job and not job.done() and job != asyncio.current_task():
+                        job.cancel()
+                        cancelled.append(job)
+                # Cancel all before waiting so the planner cannot send another
+                # command while the speech recognizer closes, and a Live batch
+                # has let go of the turn before the next request is accepted.
+                waits = [asyncio.gather(*cancelled, return_exceptions=True)]
+                if tools:
+                    # A cancelled Live tool lets go of the turn first, then sends
+                    # its "stopped by the user" reply. A stalled provider socket can
+                    # hold that send for tens of seconds: stop waits for it only briefly.
+                    waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
+                await asyncio.gather(*waits)
+                if self.current:
+                    self.stopped.add(self.current)
+                    self.tasks.done(self.current)
+                    self.current = None
+                    self.tasks.requeue_active()  # as at the end of plan()
+            finally:
+                # Never leave the session busy for good, even when the caller is
+                # cancelled while waiting.
+                self.stopping = False
+            if notify:
+                await self.label("Paused")
+                await self.publish_tasks()
 
     def _capture_active(self) -> bool:
         return (

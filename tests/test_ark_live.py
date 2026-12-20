@@ -141,10 +141,10 @@ def test_voice_requires_an_explicit_matching_seed_route(session, monkeypatch, ca
     if case == "other_planner":
         s.cfg.provider = "openai:other"
     if case == "other_model":
-        spec = s.cfg.provider = s.cfg.live_provider = "ark:ep-other"
+        spec = s.cfg.provider = s.cfg.live_provider = "ark:doubao-pro-32k"
     if case.startswith("local"):
         s.cfg.stt = "whisper-local" if case == "local" else "parakeet:v3"
-    reason = "same Seed 2.2 Turbo model"
+    reason = "matching Doubao Seed model"
     if case == "missing":
         reason = "ARK_API_KEY"
     if case.startswith("local"):

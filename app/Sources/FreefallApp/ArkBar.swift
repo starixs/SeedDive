@@ -46,19 +46,19 @@ final class ArkPanel: NSPanel {
 extension InputMode {
     var arkTitle: String {
         switch self {
-        case .guide: return "指导"
-        case .dryRun: return "预演"
-        case .drive: return "前台"
-        case .background: return "后台"
+        case .guide: return tr("指导", "Guide")
+        case .dryRun: return tr("预演", "Dry run")
+        case .drive: return tr("前台", "Drive")
+        case .background: return tr("后台", "Background")
         }
     }
 
     var arkHint: String {
         switch self {
-        case .guide: return "指给你看，由你操作。"
-        case .dryRun: return "模拟操作，不实际点击。移动鼠标可接管。"
-        case .drive: return "实际操作你的键鼠，移动鼠标可接管。"
-        case .background: return "实际操作目标应用，鼠标保持原位。"
+        case .guide: return tr("指给你看，由你操作。", "Shows where to go. You do the clicking.")
+        case .dryRun: return tr("模拟操作，不实际点击。移动鼠标可接管。", "Previews steps without clicking. Move the pointer to take over.")
+        case .drive: return tr("实际操作你的键鼠，移动鼠标可接管。", "Uses real input. Move the pointer to take over.")
+        case .background: return tr("实际操作目标应用，鼠标保持原位。", "Acts inside the shared app while your pointer stays put.")
         }
     }
 }
@@ -224,10 +224,11 @@ struct ArkBar: View {
                             .lineLimit(1).minimumScaleFactor(0.9).truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
                     }.font(T.callout)
-                        .padding(.horizontal, 8).frame(height: 26)
+                        .padding(.horizontal, 8).frame(minWidth: 72, maxWidth: 168, minHeight: 26, maxHeight: 26)
                         .foregroundStyle(P.ink2)
                         .background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
                 }.buttonStyle(.plain)
+                    .layoutPriority(1)
                     .help(state.sendingText)
                 Spacer(minLength: 3)
                 StatusTag(text: connection.0, color: connection.1).fixedSize().layoutPriority(2)
@@ -255,7 +256,7 @@ struct ArkBar: View {
                 }
             }.frame(height: 20)
         }
-        .padding(.horizontal, 16).padding(.vertical, 13).frame(width: 522)
+        .padding(.horizontal, 16).padding(.vertical, 13).frame(width: 568)
         .background(LinearGradient(colors: [P.surface, P.surfaceSunken], startPoint: .top, endPoint: .bottom),
                     in: RoundedRectangle(cornerRadius: 21, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 21, style: .continuous).strokeBorder(P.hairline, lineWidth: 1))
