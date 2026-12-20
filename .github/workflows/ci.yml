@@ -65,8 +65,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: .tools
-          # Python entry points in .tools/venv embed the absolute interpreter path.
-          key: ci-tools-lint-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
+          key: ci-tools-lint-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: Cache Python package downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -318,10 +317,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: app/.build
-          # Compiled Swift modules retain the absolute workspace path, including the repository name.
-          key: swift-test-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('app/Package.swift', 'app/Sources/**', 'app/Tests/**') }}
+          key: swift-test-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**', 'app/Tests/**') }}
           restore-keys: |
-            swift-test-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-
+            swift-test-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Toolchain
         run: |
           sw_vers
@@ -359,9 +357,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: app/.build
-          key: swift-install-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('app/Package.swift', 'app/Sources/**') }}
+          key: swift-install-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/Package.swift', 'app/Sources/**') }}
           restore-keys: |
-            swift-install-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-
+            swift-install-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-
       - name: One-command install (brain and StarDive.app, debug build)
         run: scripts/install.sh --debug
       - name: Doctor runs
@@ -383,7 +381,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: .tools
-          key: ci-tools-gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
+          key: ci-tools-gitleaks-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: Secrets in the full history
         run: make ci-secrets
 
@@ -404,7 +402,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: .tools
-          key: ci-tools-audit-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
+          key: ci-tools-audit-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only)
         run: make ci-deps
 
@@ -425,7 +423,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: .tools
-          key: ci-tools-workflows-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
+          key: ci-tools-workflows-${{ github.event.repository.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/tools.sh', 'scripts/ci/requirements-tools.txt') }}
       - name: actionlint, zizmor and the workflow policy
         run: make ci-workflows
 

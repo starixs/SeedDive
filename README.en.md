@@ -8,7 +8,7 @@
   <img src="assets/seeddive-desktop-en-light.png" width="980" alt="StarDive showing a desktop command, scope, mode and progress using sample data.">
 </picture></p>
 
-**StarDive 0.0.7** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images show the earlier desktop interface with sample data. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
+**StarDive 0.0.8** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images show the earlier desktop interface with sample data. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
 
 ## Start on a Mac
 
@@ -47,7 +47,7 @@ With Doubao Live enabled in Settings, press Shift + Command + Space to open Agen
 
 For a sensitive step, read the action before approving it. On Doubao Live, only cards showing the voice prompt accept “allow once” or “reject”. The phrase must start after the card appears. Voice recognition does not identify the speaker. Live approvals time out after 30 seconds by default and decline on timeout. Hovering pauses the countdown. **Use Stop or press Esc twice to end the task and turn off the mic.** Stopping cannot undo actions already sent. Saying “stop” can interrupt a task while leaving hands-free voice available.
 
-**Optional Doubao Live A/V on macOS** requires a separate Doubao Voice key with [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) access. Select it under Models & Voice. After confirmation, an active session continuously sends microphone audio and the selected view to Doubao Voice, even in silence. Click Stop or press Esc twice to end streaming.
+**Optional Doubao Live A/V on macOS** requires a separate Doubao Voice key with [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) access. Select it under Models & Voice. After confirmation, an active session continuously sends microphone audio and the selected view to Doubao Voice, even in silence. In Background and Drive modes the local service executes actions, including sending messages, without asking for approval at each step. If you enable Jev, StarDive may send interruption transcripts, target descriptions, control details or the shared view to TypeSafe. Click Stop or press Esc twice to end streaming.
 
 **Linked displays in the macOS source build.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
 

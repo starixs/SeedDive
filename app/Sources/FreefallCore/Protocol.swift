@@ -591,6 +591,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// refuse with `ax_focus_failed` rather than click or type at the
     /// element's centre when AX focus fails.
     public var ax_only: Bool?
+    /// Require this specific click's text element, never the current keyboard destination alone.
+    public var after_click: String?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID
@@ -749,7 +751,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.7"
+    public static let version = "0.0.8"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

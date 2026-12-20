@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from ..types import Frame
 
 CAPABILITY = "screen.segments.v1"
-SEGMENT = struct.Struct(">IIIB")
+SEGMENT = struct.Struct(">IIIBI")
 MAX_FRAME = 4 << 20
 MAX_BUFFER = 32 << 20
 FOREGROUND, REFERENCE, PREVIEW = 2, 3, 4
@@ -62,6 +62,7 @@ NO_REQUEST = DisplayRequest()
 @dataclass
 class _Partial:
     seq: int
+    source_seq: int
     stamp: float
     length: int
     priority: int
@@ -101,6 +102,7 @@ class DisplayInbox:
         self.pending: dict[int, _Partial] = {}
         self.references: dict[int, Frame] = {}
         self._seen: dict[int, int] = {}
+        self._capture: dict[int, int] = {}
         self._high = 0
         self._ids: set[int] = set()
         self._served: dict[int, int] = {}
@@ -185,21 +187,28 @@ class DisplayInbox:
         self._expire(now)
         if len(payload) < SEGMENT.size:
             raise ValueError("missing display header")
-        source, offset, length, priority = SEGMENT.unpack_from(payload)
+        source, offset, length, priority, source_seq = SEGMENT.unpack_from(payload)
         part = payload[SEGMENT.size :]
         if (
             source not in self.displays
             or (source == self.foreground) != (priority == FOREGROUND)
             or priority not in (FOREGROUND, REFERENCE, PREVIEW)
             or not 0 < length <= MAX_FRAME
+            or source_seq == 0
         ):
             self.pending.pop(source, None)
             raise ValueError("invalid display or priority")
         p: _Partial | None
         if offset == 0:
-            if seq <= self._seen.get(source, 0) or seq in self._ids or seq <= self._high - 1024:
+            if (
+                seq <= self._seen.get(source, 0)
+                or source_seq <= self._capture.get(source, 0)
+                or seq in self._ids
+                or seq <= self._high - 1024
+            ):
                 raise ValueError("repeated display frame")
             self._seen[source] = seq
+            self._capture[source] = source_seq
             self._high = max(seq, self._high)
             self._ids.add(seq)
             if len(self._ids) > 2048:
@@ -207,14 +216,14 @@ class DisplayInbox:
             self.pending.pop(source, None)
             if sum(x.length for x in self.pending.values()) + length > MAX_BUFFER:
                 raise ValueError("display buffer full")
-            p = _Partial(seq, stamp, length, priority, now, part[:32])
+            p = _Partial(seq, source_seq, stamp, length, priority, now, part[:32])
             part = part[32:]
         else:
             p = self.pending.pop(source, None)
             if p is None:  # late tail after a hold, revocation or timeout
                 return None
         if (
-            (p.seq, p.stamp, p.length, p.priority) != (seq, stamp, length, priority)
+            (p.seq, p.source_seq, p.stamp, p.length, p.priority) != (seq, source_seq, stamp, length, priority)
             or offset != len(p.body)
             or not 0 < len(part) <= min(8192, length - offset)
         ):
@@ -269,7 +278,13 @@ class DisplayInbox:
             raise ValueError("invalid display image") from exc
         # A dropped intermediate frame could have changed another area.
         meta.pop("changed_rect", None)
-        meta.update(client_ts=p.stamp, meta_received=True, hold_generation=generation, priority=p.priority)
+        meta.update(
+            client_ts=p.stamp,
+            meta_received=True,
+            hold_generation=generation,
+            priority=p.priority,
+            source_seq=p.source_seq,
+        )
         meta.update(ordinal=list(self.displays).index(source) + 1, origin=self.displays[source]["origin"])
         return Frame(jpeg, w, h, p.started, seq=p.seq, meta=meta)
 

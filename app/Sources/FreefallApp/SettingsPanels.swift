@@ -59,8 +59,9 @@ extension SettingsView {
 
     var captureNote: String {
         if state.linkedDisplays != nil {
-            return tr("仅操作屏可接收输入。参考屏会发送给所选模型用于对照。镜像共享同一画面，麦克风只采集一次。",
-                      "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
+            let scope = tr("仅操作屏可接收输入。参考屏的可见内容可能发给所选模型。镜像共享同一画面，麦克风只采集一次。",
+                           "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
+            return state.liveAudioNote + " " + scope
         }
         if state.usesSeedRealtime {
             let scope = state.captureMode == .app

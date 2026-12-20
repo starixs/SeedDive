@@ -28,6 +28,8 @@ public struct SessionConfig {
     /// Ask before sending, deleting, paying or entering credentials. Off: ask
     /// only before quitting an app or closing a window or tab.
     public var confirmations = true
+    public var seedDirect = false
+    public var seedJev = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -149,10 +151,11 @@ public final class ClientSession {
     public private(set) var busy = false
     public private(set) var stopped = false
     private var planning = false
-    private enum SeedReply { case idle, active, takingOver, interrupted, manual }
+    private enum SeedReply { case idle, active, playbackCanceled, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
     private var awaitingManualInput = false
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
+    private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
     private var seedLive: Bool { live?.provider == LiveProviders.seedRealtime }
     private var seedBlocked: Bool {
@@ -324,6 +327,8 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if config.seedDirect { c.append("seed.direct") }
+        if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
         if overlay != nil {
             c.append("draw")
@@ -372,14 +377,17 @@ public final class ClientSession {
 
     private func flushVoice() {
         seedAudioUntil = 0
+        playbackEcho = PlaybackEcho()
         voice.flush()
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !seedBlocked, seedReply != .manual, live != nil, speakLive, !stopped,
+        guard mayTalk, frame.kind == .voice, !seedBlocked, seedReply != .manual, seedReply != .playbackCanceled,
+              live != nil, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
+            playbackEcho.append(frame.payload, at: BuddyModel.now)
         }
         voice.play(frame.payload)
     }
@@ -824,7 +832,8 @@ public final class ClientSession {
            chunk.withUnsafeBytes({ AudioLevel.level(Array($0.bindMemory(to: Int16.self))) }) > 0 {
             decisionAudio.insert(seq)
         }
-        sendAudio(chunk, seq: seq)
+        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
+        sendAudio(audio, seq: seq)
     }
 
     /// This push to talk's audio, kept on this Mac only for the on-device
@@ -1410,7 +1419,10 @@ public final class ClientSession {
                     return
                 }
                 if seedLive, a.who == "agent" {
-                    if a.interrupted == true {
+                    if a.interrupted == true && a.cancel_actions == false && config.seedDirect {
+                        // The provider ended playback. Keep takeover and pending command state intact.
+                        if seedReply == .active || seedReply == .idle { seedReply = .playbackCanceled }
+                    } else if a.interrupted == true {
                         seedReply = .interrupted
                         halt(nack: nil)
                     } else if a.cancel_actions == true {
@@ -1804,7 +1816,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
-        let pointerDeadline: Double?
+        let frameDeadline: Double?
         let surface = surfaceEpoch
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
@@ -1816,8 +1828,19 @@ public final class ClientSession {
                 return
             }
         }
+        let liveID = seedLive ? cmd.cmd_id : nil
         let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
-        if directPixels, let point = command.point {
+        if let prior = cmd.after_click {
+            guard case .type = command, seedLive, backend.mode == .background,
+                  prior == reports.command, framesHeld == nil, let original, original == latest,
+                  let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
+                  let base = history.entries.first(where: { $0.seq == seq }),
+                  clock.ms(since: base.ts) <= history.staleMs else {
+                finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
+                return
+            }
+            frameDeadline = base.ts + history.staleMs / 1000
+        } else if directPixels, let point = command.point {
             guard let seq = cmd.frame_seq, let original, original == latest,
                   framesHeld == nil, invalidThrough.map({ seq > $0 }) ?? true,
                   cmd.target.map({ $0.x == Double(point.x) && $0.y == Double(point.y) &&
@@ -1826,9 +1849,9 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            pointerDeadline = verified + history.staleMs / 1000
+            frameDeadline = verified + history.staleMs / 1000
         } else {
-            pointerDeadline = nil
+            frameDeadline = nil
         }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
@@ -1880,14 +1903,15 @@ public final class ClientSession {
             if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if let pointerDeadline, let mapping, let seq = cmd.frame_seq,
+            } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
-                self.surfaceEpoch != surface || self.clock.now() > pointerDeadline ||
-                !self.seedTargetsUnchanged(command, since: seq) {
+                self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
+                (directPixels && !self.seedTargetsUnchanged(command, since: seq)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else {
                 guard self.generation == ticket else { return }
-                out = backend.execute(command, mapping: mapping, directPixels: directPixels)
+                out = backend.execute(command, mapping: mapping, directPixels: directPixels,
+                                      commandID: liveID, afterClick: cmd.after_click)
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }

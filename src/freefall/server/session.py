@@ -1298,7 +1298,11 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(self, decision),
+            gate=WireGate(
+                self,
+                decision,
+                direct=bool(self.owner and "seed.direct" in self.capabilities and current_action.get() is not None),
+            ),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
@@ -2081,6 +2085,15 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
+                if candidate == SEED_REALTIME and self.owner and "seed.jev" in self.capabilities:
+                    from ..decide.jev import JevDecider, RaixisJevDecider
+
+                    if os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
+                        grounder = decider = RaixisJevDecider()
+                    elif key := os.environ.get("TYPESAFE_API_KEY"):
+                        grounder = decider = JevDecider(api_key=key)
+                    else:
+                        raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate == SEED_REALTIME else LiveAgent

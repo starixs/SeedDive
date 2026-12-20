@@ -66,6 +66,9 @@ enum CatalogRender {
                 state.settingsPane = .voice
                 state.seedRealtime = true
                 try save("settings-voice-realtime", SettingsView(state: state))
+                state.doubaoLive = true
+                state.settingsPane = .safety
+                try save("settings-safety-realtime", SettingsView(state: state))
                 state.seedRealtime = false
                 try save("history-empty", HistoryView(state: state))
                 try save("sharing", DisclosureView(state: state))

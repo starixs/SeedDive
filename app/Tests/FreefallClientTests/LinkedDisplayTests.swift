@@ -129,7 +129,7 @@ import Testing
         compressed.preview = (Data(repeating: 8, count: 400), 400, 250)
         #expect(stream.enqueue(Self.frame(3), lease: side, at: 0))
         let first = try #require(stream.next(at: 0))
-        #expect(first.media.seq == 1 && first.media.payload.count == 8192 + 45)
+        #expect(first.media.seq == 1 && first.media.payload.count == 8192 + 49)
         #expect(first.foreground == nil)
         #expect(stream.enqueue(Self.frame(7), lease: front, at: 0.001))
         #expect(stream.enqueue(compressed, lease: g.issue(12)!, at: 0.001))
@@ -144,8 +144,9 @@ import Testing
             let payload = frame.payload
             let offset = payload[4..<8].reduce(0) { $0 * 256 + Int($1) }
             #expect(bodies[frame.seq, default: Data()].count == offset)
-            if offset == 0 { digests[frame.seq] = payload[13..<45] }
-            bodies[frame.seq, default: Data()].append(payload.dropFirst(offset == 0 ? 45 : 13))
+            #expect(payload[13..<17].reduce(0) { $0 * 256 + Int($1) } == 1)
+            if offset == 0 { digests[frame.seq] = payload[17..<49] }
+            bodies[frame.seq, default: Data()].append(payload.dropFirst(offset == 0 ? 49 : 17))
             if let active = part.foreground { published.append(active.seq) }
             seqs.append(frame.seq)
             output = stream.next(at: 0.01)
@@ -168,7 +169,7 @@ import Testing
         sample.preview = (Data([1, 2]), 1, 1)
         #expect(stream.enqueue(sample, lease: stream.grants.issue(12)!, at: 0))
         let head = try #require(stream.next(at: 0))
-        #expect(head.media.payload[12] == 3 && head.media.payload.count == 8192 + 45)
+        #expect(head.media.payload[12] == 3 && head.media.payload.count == 8192 + 49)
         let stale = stream.grants.issue(12)!
         stream.reset(at: 0.2)
         #expect(stream.pending == 0 && stream.next(at: 0.3) == nil)
@@ -286,6 +287,39 @@ import Testing
                               CGRect(x: 850, y: 20, width: 120, height: 40)] {
             executor.focusedBounds = { _ in rect }
             #expect(!executor.acceptsLinkedKey(19))
+        }
+    }
+
+    @Test func afterClickMustStillBeOnTheInputDisplayEvenInTheSameProcess() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
+        let display = Self.selection.geometries[0]
+        let map = Mapping(shotW: 800, shotH: 500, display: display)
+        ex.linkedDisplay = display
+        ex.boundTarget = { target }
+        ex.targetAlive = { $0 == target }
+        let initial = CGRect(x: 20, y: 40, width: 30, height: 20)
+        var field = initial
+        var writes = 0
+        ex.focusedBounds = { _ in field }
+        ex.pixelHit = { pid, _ in
+            Executor.PixelHit(pid: pid, frame: field, enabled: true, insert: { _, _ in
+                writes += 1
+                return ExecOutcome(ok: true, via: "ax-insert")
+            }, press: nil)
+        }
+        let click = Command.click(x: 30, y: 45, button: .left, count: 1)
+        for move in [true, false] {
+            let ack = ex.execute(click, mapping: map, directPixels: true, commandID: "c_1")
+            #expect(ack.ok && ack.observed["text_target"] == "bound")
+            let count = poster.log.count
+            if move { field.origin.x += 800 }
+            let out = ex.execute(.type(text: "test"), mapping: nil, afterClick: "c_1")
+            #expect(move ? out.error == "focus_unverified" : out.ok)
+            field = initial
+            #expect(!ex.execute(.type(text: "test"), mapping: nil, afterClick: "c_1").ok)
+            #expect(writes == (move ? 0 : 1) && poster.log.count == count)
         }
     }
 

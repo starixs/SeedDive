@@ -326,6 +326,7 @@ final class AppState: ObservableObject {
     }
     static func recipientLabel(_ name: String) -> String {
         guard SeedLanguage.chinese else { return name }
+        if name == "Raixis (Jev)" { return "锐识网关（Jev）" }
         if name == "Raixis (Doubao Seed)" { return "星图锐识（豆包 Seed）" }
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
@@ -988,7 +989,7 @@ final class AppState: ObservableObject {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? selectedLiveProvider : nil,
                               openAIKey: edition.supportsOpenAI && !singlePlatform && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
-                              brainSpecs: brainReportsSpecs,
+                              brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
@@ -1004,6 +1005,7 @@ final class AppState: ObservableObject {
     /// Extra non-secret environment variables passed to the brain this app starts.
     var brainEnvironment: [String: String] {
         var env: [String: String] = [:]
+        if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if provider == "Local", let url = configuredLocalModelBaseURL {
             env["FREEFALL_OLLAMA_BASE_URL"] = url
         }
@@ -1176,9 +1178,19 @@ final class AppState: ObservableObject {
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
+    var usesHostedJev: Bool {
+        usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
+            && defaults.bool(forKey: RaixisAccount.jevPreference)
+    }
+    var usesJev: Bool { usesHostedJev || (!RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
+    private var jevRecipients: [String] {
+        usesHostedJev ? ["raixis-jev:jev-latest", "jev:jev-latest"] : ["jev:jev-latest"]
+    }
+
     var keyAccountsForBrain: [String] {
         if usesArk && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
         return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
+            + (usesJev && !usesHostedJev ? [BrainLaunch.jevKey] : [])
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -1459,6 +1471,8 @@ final class AppState: ObservableObject {
         cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
+        cfg.seedDirect = true
+        cfg.seedJev = usesJev
         cfg.confirmCountdown = confirmationWait
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
@@ -2095,7 +2109,9 @@ final class AppState: ObservableObject {
     // MARK: - Live
 
     var seedRealtimeNote: String {
-        tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止」或连按两次 Esc 结束传输。",
+        let extra = usesJev ? tr("TypeSafe Jev 会按需接收插话转写、目标描述、控件或所选画面，用于判断插话、定位和核对结果。", "TypeSafe Jev may receive interruption transcripts, target descriptions, controls or the shared view to identify requests, locate targets and verify results. ") : ""
+        let relay = usesHostedJev ? tr("锐识网关转发以下判断请求。", "Raixis relays Jev requests. ") : ""
+        return relay + extra + tr("唤起小岛后，即使不说话，也会持续向豆包语音发送所选画面和麦克风声音。点「停止」或连按两次 Esc 结束传输。",
            "Summoning the island streams your selected screen and microphone audio to Doubao Voice even while silent. Click Stop or press Esc twice to end streaming.")
     }
 
@@ -2208,7 +2224,7 @@ final class AppState: ObservableObject {
         case .noInputDevice:
             return tr("未检测到麦克风，可直接打字。", "No microphone found. Type instead.")
         case .unavailable:
-            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type instead.")
+            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type your request instead.")
         }
     }
 
@@ -2579,6 +2595,12 @@ final class AppState: ObservableObject {
 
     // MARK: - Raixis account
 
+    private func clearJevGateway() {
+        let wasHosted = usesHostedJev
+        defaults.removeObject(forKey: RaixisAccount.jevPreference)
+        if wasHosted { applyBrainSettings() }
+    }
+
     /// Checks saved Raixis credentials via `stardive whoami --json`.
     func refreshRaixisAccount(showError: Bool = false) {
         guard raixisStatus != .signingIn, !raixisSigningOut, raixisSignOutCancel == nil else { return }
@@ -2594,6 +2616,9 @@ final class AppState: ObservableObject {
             self.raixisRefreshCancel = nil
             if let profile = RaixisAccount.Profile.parse(stdout) {
                 self.raixisStatus = .signedIn(profile)
+                let previous = self.usesHostedJev
+                self.defaults.set(profile.jevAvailable, forKey: RaixisAccount.jevPreference)
+                if previous != self.usesHostedJev { self.applyBrainSettings() }
                 return
             }
             let err = RaixisAccount.parseError(stdout) ?? RaixisAccount.parseError(stderr)
@@ -2607,6 +2632,7 @@ final class AppState: ObservableObject {
             }
             if RaixisAccount.isNotSignedInError(err) || (code == 3 && !showError && err == nil) {
                 self.raixisStatus = .signedOut
+                self.clearJevGateway()
                 return
             }
             if showError {
@@ -2621,7 +2647,7 @@ final class AppState: ObservableObject {
     }
 
     /// Starts browser PKCE login via `stardive login --json`.
-    func signInRaixis() {
+    func signInRaixis(forJev: Bool = false) {
         guard raixisStatus != .signingIn, !raixisSigningOut else { return }
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
@@ -2635,10 +2661,13 @@ final class AppState: ObservableObject {
             self.raixisSignInCancel = nil
             if let profile = RaixisAccount.Profile.parse(stdout) {
                 self.raixisStatus = .signedIn(profile)
-                self.providerPickedForMe = false
-                self.provider = RaixisAccount.providerName
-                self.model = RaixisAccount.defaultModel
-                if self.defaults.object(forKey: "doubaoLive") == nil { self.doubaoLive = true }
+                self.defaults.set(profile.jevAvailable, forKey: RaixisAccount.jevPreference)
+                if !forJev {
+                    self.providerPickedForMe = false
+                    self.provider = RaixisAccount.providerName
+                    self.model = RaixisAccount.defaultModel
+                    if self.defaults.object(forKey: "doubaoLive") == nil { self.doubaoLive = true }
+                }
                 self.applyBrainSettings()
                 if self.onboarded && self.disclosureAccepted && !self.quietSessions
                     && self.session == nil && !self.brainIsRunning() {
@@ -2703,6 +2732,7 @@ final class AppState: ObservableObject {
                 return
             }
             self.raixisStatus = .signedOut
+            self.clearJevGateway()
             if self.usesRaixis {
                 self.reconnectWork?.cancel()
                 self.reconnectWork = nil

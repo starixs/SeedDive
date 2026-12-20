@@ -18,15 +18,15 @@
       "1": {"name": "screen_frame", "direction": "client-to-brain", "payload": "JPEG"},
       "2": {"name": "audio_in", "direction": "client-to-brain", "payload": "PCM16 24 kHz mono"},
       "3": {"name": "voice_out", "direction": "brain-to-client", "payload": "PCM16 24 kHz mono"},
-      "4": {"name": "display_segment", "direction": "client-to-brain", "payload": "Negotiated screen.segments.v1 only. After >BdI, >IIIB = display, offset, length, priority (2 foreground, 3 reference, 4 preview). Offset 0 includes a 32-byte SHA-256 of the entire body. Each packet then holds 1..8192 bytes of the body. Body = >H metadata length, FrameMeta JSON (<=2048 bytes), masked JPEG. One seq per image. See x-display-segments."}
+      "4": {"name": "display_segment", "direction": "client-to-brain", "payload": "Negotiated screen.segments.v1 only. After >BdI, >IIIBI = display, offset, length, priority (2 foreground, 3 reference, 4 preview), source_seq. The per-source capture counter detects missing images separately from the global wire seq. Offset 0 includes a 32-byte SHA-256 of the entire body. Each packet then holds 1..8192 bytes of the body. Body = >H metadata length, FrameMeta JSON (<=2048 bytes), masked JPEG. One seq per image. See x-display-segments."}
     },
     "frame_meta_event": "media.frame.meta"
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines"],
-  "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
-  "x-shared-displays": "Optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
+  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev"],
+  "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
+  "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -417,7 +417,8 @@
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
-      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
+      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
+                   {"session": "s_2", "brain": "freefall/0.2", "display_segments": true}]
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",
@@ -453,11 +454,13 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
+        "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
       },
-      "examples": [{"cmd_id": "0003", "line": "press #2", "seq": 18, "frame_seq": 18, "mode": "background", "element": {"table": "t1", "n": 2}}]
+      "examples": [{"cmd_id": "0003", "line": "press #2", "seq": 18, "frame_seq": 18, "mode": "background", "element": {"table": "t1", "n": 2}},
+                   {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"}]
     },
     "SafetyEvent": {
       "x-events": ["computer.safety.started", "computer.safety.finished"], "x-direction": "brain-to-client", "x-swift": "SafetyEvent",
@@ -574,8 +577,8 @@
       "type": "object", "required": ["who", "active"], "additionalProperties": false,
       "properties": {"who": {"enum": ["user", "agent"]}, "active": {"type": "boolean"}, "interrupted": {"type": "boolean"},
         "manual_input": {"type": "boolean", "description": "Ordered acknowledgement of an explicit text or insert request on a Seed-Realtime session. Does not resume old voice output or approve an action."},
-        "cancel_actions": {"type": "boolean", "description": "Invalidate queued desktop input only. Preserve voice playback and the current provider activity state."}},
-      "examples": [{"who": "agent", "active": false, "interrupted": true}, {"who": "agent", "active": true, "cancel_actions": true}, {"who": "user", "active": false, "manual_input": true}]
+        "cancel_actions": {"type": "boolean", "description": "True cancels desktop input. With interrupted=true, explicitly false flushes only playback while an accepted batch waits for speech classification. Omission keeps the full interrupt."}},
+      "examples": [{"who": "agent", "active": false, "interrupted": true}, {"who": "agent", "active": false, "interrupted": true, "cancel_actions": false}, {"who": "agent", "active": true, "cancel_actions": true}, {"who": "user", "active": false, "manual_input": true}]
     },
     "AXQuery": {
       "x-events": ["ax.query"], "x-direction": "brain-to-client", "x-swift": "AXQuery",

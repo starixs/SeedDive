@@ -109,8 +109,6 @@ public final class Executor {
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
     public private(set) var postedCount = 0
-    /// Element focused by the last background click, used by `type`.
-    var lastFocused: AXNode?
     /// Only the next command can use a verified background Cmd+A.
     private(set) var selectedAll: SelectedAll?
     /// Drive mode with a target app refuses clicks that would land on another
@@ -241,9 +239,8 @@ public final class Executor {
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
     public var frontmostWait: Double = 0.5
-    /// How long `axType` polls `AXValue` after an AX write returns success, so
-    /// asynchronous AX trees (Chromium/Electron `contenteditable`) settle before
-    /// falling back to key events (which would otherwise insert a duplicate copy).
+    /// Allow asynchronous editors time to confirm a write. A timeout is
+    /// inconclusive, so the executor must not insert the same text again.
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
 
@@ -292,8 +289,13 @@ public final class Executor {
     /// the confirmation pill.
     var injected = InjectedInput.shared
 
-    public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false) -> ExecOutcome {
+    public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
+                        commandID: String? = nil, afterClick: String? = nil) -> ExecOutcome {
         cancelled = false
+        let binding = stateLock.withLock {
+            defer { clickedField = nil }
+            return clickedField
+        }
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -321,10 +323,20 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
             }
         }
+        if let afterClick {
+            guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
+                  let binding, binding.id == afterClick, binding.target.pid == lastPID,
+                  targetAlive(binding.target), acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
+                  targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
+                  let outcome = binding.insert(self, text) else {
+                return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
+            }
+            return outcome
+        }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
-        if case .open(let name) = cmd { return open(name) }
+        if case .open(let name) = cmd { return open(name, bindLive: commandID != nil) }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -413,7 +425,7 @@ public final class Executor {
             return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil)
+                              directPixels: directPixels && cursor != nil, commandID: commandID)
         }
     }
 
@@ -424,6 +436,7 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if cancelled { throw CancellationError() }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
                     switch keysTo ?? target {
@@ -480,7 +493,7 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool) -> ExecOutcome {
+                    directPixels: Bool, commandID: String? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -498,6 +511,7 @@ public final class Executor {
         }
 
         let pid: pid_t
+        var capture: ProcessIdentity?
         if directPixels, let cursor {
             // A background pixel belongs to this capture, never the last app
             // used for keyboard input or an AX ancestor of the point.
@@ -505,16 +519,25 @@ public final class Executor {
                 let target = restrictClicksToTarget ? boundTarget() : keyTarget()
                 guard let target, target.pid != ownPID, targetAlive(target) else { return fail("stale_target") }
                 pid = target.pid
+                capture = target
             } else {
                 guard let owner = Apps.pidAt(cursor, excluding: [ownPID]) else { return fail("no_target_app") }
                 pid = owner
+                guard let instance = ProcessIdentity.of(owner) else { return fail("stale_target") }
+                capture = instance
             }
-            lastFocused = nil
         } else {
             guard let target = targetPID(at: cursor) else { return fail("no_target_app") }
+            if let bound = boundTarget() {
+                guard target == bound.pid, targetAlive(bound) else { return fail("stale_target") }
+                capture = bound
+            }
             pid = target
         }
         if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+        if commandID != nil, let path = stateLock.withLock({ openedLivePath }), runningPID(path) != pid {
+            return fail("opened_app_not_at_target")
+        }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
@@ -526,19 +549,28 @@ public final class Executor {
             releaseAll()
             return fail("off_target_window")
         }
-        if linkedDisplay == nil, let selection, case .type(let text) = cmd {
+        if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         lazy var app = AXNode.application(pid: pid)
+        var textTarget: ClickedField?
 
-        switch preferAX && !directPixels && linkedDisplay == nil ? cmd : .wait(ms: 0) {
-        case .click(_, _, let button, let count) where button == .left && count == 1:
-            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
-                if let out = axClick(hit, planned: planned, cursor: p) { return out }
+        switch cmd {
+        case .click(_, _, .left, 1) where preferAX && held.isEmpty:
+            guard let p = cursor else { return fail("no_frame_mapping") }
+            if directPixels, let capture {
+                let hit = pixelHit(capture.pid, p)
+                if let out = axPixelClick(hit, at: p, target: capture, planned: planned) { return out }
+                if let insert = hit?.insert, let id = commandID, !id.isEmpty {
+                    textTarget = ClickedField(id: id, target: capture, time: clock.now(), insert: insert)
+                }
+            } else if let hit = app.elementOrDeepest(at: p),
+                      let out = axClick(hit, planned: planned, cursor: p) {
+                return out
             }
-        case .type(let text):
+        case .type(let text) where preferAX:
             if let out = axType(text, app: app, planned: planned) { return out }
-        case .press(let keys) where Self.isSelectAll(keys, held: planHeld):
+        case .press(let keys) where preferAX && Self.isSelectAll(keys, held: planHeld):
             if let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
                 guard let process = ProcessIdentity.of(pid) else { return fail("stale_target") }
                 return selectAll(field: AXTextField(node), pid: pid, planned: planned) { requested in
@@ -548,13 +580,14 @@ public final class Executor {
                     return requested.map { CFEqual($0.element, focused.element) } ?? true
                 }
             }
-        case .press(let keys) where keys.count == 1:
+        case .press(let keys) where preferAX && keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
         default:
             break
         }
 
-        // Process events leave the real pointer in place.
+        // AX discovery can take time. Revalidate before posting the fallback.
+        if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -564,8 +597,72 @@ public final class Executor {
             return fail("\(error)")
         }
         var observed: [String: String] = ["pid": String(pid)]
+        if let textTarget, stateLock.withLock({ () -> Bool in
+            guard !_cancelled else { return false }
+            clickedField = textTarget
+            return true
+        }) { observed["text_target"] = "bound" }
         if !directPixels, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    /// One shot. Never send an AX handle, window title or text value across the wire.
+    private struct ClickedField {
+        let id: String
+        let target: ProcessIdentity
+        let time: Double
+        let insert: (Executor, String) -> ExecOutcome?
+    }
+    private var clickedField: ClickedField?
+
+    struct PixelHit {
+        let pid: pid_t
+        let frame: CGRect?
+        let enabled: Bool
+        var insert: ((Executor, String) -> ExecOutcome?)? = nil
+        let press: (() -> AXError)?
+    }
+
+    var pixelHit: (pid_t, CGPoint) -> PixelHit? = { pid, point in
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.1)
+        guard let hit = app.element(at: point) else { return nil }
+        let owner = hit.pid
+        guard owner == pid else { return PixelHit(pid: owner, frame: nil, enabled: false, press: nil) }
+        AXUIElementSetMessagingTimeout(hit.element, 0.1)
+        let attrs = hit.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute])
+        guard let role = attrs.string(kAXRoleAttribute) else { return nil }
+        if AXNode.textRoles.contains(role), !hit.isSecure, let window = hit.node(kAXWindowAttribute) {
+            return PixelHit(pid: owner, frame: attrs.frame, enabled: attrs.enabled, insert: { executor, text in
+                guard !executor.cancelled, hit.pid == owner, !hit.isSecure, hit.enabled,
+                      hit.frame?.contains(point) == true, let current = hit.node(kAXWindowAttribute),
+                      CFEqual(current.element, window.element),
+                      let atPoint = app.element(at: point), CFEqual(atPoint.element, hit.element) else { return nil }
+                return executor.axType(text, app: app, planned: [], expected: hit)
+            }, press: nil)
+        }
+        guard AXNode.pressRoles.contains(role),
+              hit.actions.contains(kAXPressAction) else { return nil }
+        return PixelHit(pid: owner, frame: attrs.frame, enabled: attrs.enabled) {
+            AXUIElementPerformAction(hit.element, kAXPressAction as CFString)
+        }
+    }
+
+    /// A live frame identifies an exact point. Never walk up to an ancestor
+    /// or replace caret placement with field focus. Only nil permits fallback.
+    private func axPixelClick(_ hit: PixelHit?, at point: CGPoint, target: ProcessIdentity, planned: [OSEvent]) -> ExecOutcome? {
+        guard let hit else { return nil }
+        guard hit.pid == target.pid, targetAlive(target), !cancelled, hit.frame?.contains(point) == true else {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: point)
+        }
+        guard hit.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
+        guard let press = hit.press else { return nil }
+        let t = clock.now()
+        let result = press()
+        if result == .actionUnsupported { return nil }
+        return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
+                           via: "ax-press", postedAt: t, observed: ["pid": String(target.pid)],
+                           planned: planned, cursor: point)
     }
 
     /// Press a button-like element, or focus a text element.
@@ -574,17 +671,26 @@ public final class Executor {
         for _ in 0..<4 {
             guard let n = node else { break }
             if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+            guard n.pid == lastPID, !cancelled else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+            }
             if n.isText {
+                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
-                lastFocused = n
+                guard let focus = AXNode.application(pid: n.pid).focused, CFEqual(focus.element, n.element) else {
+                    return ExecOutcome(ok: false, error: "focus_unverified", via: "ax-focus", postedAt: t, planned: planned, cursor: cursor)
+                }
                 var obs = n.summary
-                obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
+                obs["focused"] = "true"
                 return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
             }
             if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
+                guard n.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
                 let t = clock.now()
-                guard n.perform(kAXPressAction) else { return nil }
+                guard n.perform(kAXPressAction) else {
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, planned: planned, cursor: cursor)
+                }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
             }
             node = n.parent
@@ -730,42 +836,52 @@ public final class Executor {
     }
 
     /// Insert text into the focused text element of the app.
-    func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.pid == app.pid && $0.isText }
-        guard let node = candidates.first else { return nil }
+    func axType(_ text: String, app: AXNode, planned: [OSEvent], expected: AXNode? = nil) -> ExecOutcome? {
+        let focus = app.focused
+        if let expected, focus.map({ CFEqual($0.element, expected.element) }) != true {
+            return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
+        }
+        guard let node = focus else { return nil }
+        guard node.pid == app.pid else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
+        guard node.isText else { return nil }
+        guard node.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
         return axType(text, field: AXTextField(node), planned: planned)
     }
 
     func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
         guard !text.isEmpty else { return nil }
-        let before = field.isSecure ? "" : (field.readValue() ?? "")
+        let original = field.isSecure ? nil : field.readValue()
+        let attribute: String
+        let value: String
+        if field.isSettable(kAXSelectedTextAttribute) {
+            attribute = kAXSelectedTextAttribute
+            value = text
+        } else if let original, field.isSettable(kAXValueAttribute) {
+            // An append cannot stand in for typing over a selection or in the middle of a draft.
+            if let range = field.readRange(), range.length != 0 || range.location != original.utf16.count {
+                return nil
+            }
+            // Chromium reports an empty editable block as a lone newline.
+            attribute = kAXValueAttribute
+            let empty = (original == "\n" || original == "\r\n") && !text.hasPrefix("\n")
+            value = empty ? text : original + text
+        } else {
+            return nil  // No AX write attempted. Process key events are still safe.
+        }
+        guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         let t = clock.now()
-        // 1) Replace the selection (inserts at the caret, like typing).
-        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
-            if field.isSecure {
-                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: field.summary(), planned: planned)
-            }
-            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: false) {
-                var obs = field.summary()
-                obs["value"] = after
-                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
-            }
+        let append = attribute == kAXValueAttribute
+        let via = append ? "ax-value" : "ax-insert"
+        let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t, planned: planned)
+        guard field.set(attribute, value) else { return unverified }
+        if field.isSecure {
+            return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
         }
-        // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
-        // fields report `"\n"` as their empty-block sentinel; drop it so we do
-        // not prepend a stray leading newline/space before the dictated text.
-        let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : before + text
-        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
-            if field.isSecure {
-                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: field.summary(), planned: planned)
-            }
-            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: true) {
-                var obs = field.summary()
-                obs["value"] = after
-                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
-            }
-        }
-        return nil
+        guard let after = waitForAXInsert(text, before: original ?? "", field: field, requireCountIncrease: append)
+        else { return unverified }
+        var obs = field.summary()
+        obs["value"] = after
+        return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
     }
 
     /// Return confirms and Escape cancels the focused element when it supports it.
@@ -780,7 +896,10 @@ public final class Executor {
         if f.pid == ownPID { return refuseOwnInput(planned) }
         guard f.actions.contains(action) else { return nil }
         let t = clock.now()
-        guard f.perform(action) else { return nil }
+        guard f.pid == app.pid, !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
+        guard f.perform(action) else {
+            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-confirm", postedAt: t, planned: planned)
+        }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
 
@@ -858,7 +977,7 @@ public final class Executor {
     /// Background opens without bringing anything forward; drive brings it
     /// forward. A session with a target app opens only that app. Drive
     /// reports only the opened app's display name for verification.
-    func open(_ name: String) -> ExecOutcome {
+    func open(_ name: String, bindLive: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
@@ -907,6 +1026,9 @@ public final class Executor {
             launchingPath = nil
             switch target {
             case .app(let path):
+                if bindLive, targetApp == nil {
+                    stateLock.withLock { openedLivePath = path }
+                }
                 // NSWorkspace's list of running apps catches up on the main
                 // run loop, after the launch completes: an app that was not
                 // running can be missing from it here. Keys then went to the
@@ -925,9 +1047,11 @@ public final class Executor {
             }
         }
         var observed = ["open": kind]
-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
-           let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-            observed["opened_app"] = app.localizedName
+        if mode == .drive, case .app(let path) = target {
+            if bindLive { observed["opened_bundle"] = Bundle(path: path)?.bundleIdentifier }
+            if let pid = runningPID(path), let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+                observed["opened_app"] = app.localizedName
+            }
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
     }
@@ -968,6 +1092,8 @@ public final class Executor {
 
     /// The app a Background `open` launched that was not in the running list
     /// yet (bundle path); nil once found, or after a click names another app.
+    // A background launch can leave an unrelated app covering the intended window.
+    private var openedLivePath: String?
     private var _launchingPath: String?
     public var launchingPath: String? {
         get { stateLock.withLock { _launchingPath } }
@@ -1000,6 +1126,7 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false) -> ExecOutcome {
+        cancelled = false
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -1034,9 +1161,7 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
-            lastFocused = node
-            return true
+            node.set(kAXFocusedAttribute, kCFBooleanTrue)
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
@@ -1054,7 +1179,10 @@ public final class Executor {
         case .pressElement:
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            } else if node.actions.contains(kAXPressAction) {
+                guard node.perform(kAXPressAction) else {
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, cursor: center)
+                }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
@@ -1068,7 +1196,7 @@ public final class Executor {
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
-                                      axInsert: { self.axType(text, app: app, planned: []) },
+                                      axInsert: { self.axType(text, app: app, planned: [], expected: node) },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
             return out
@@ -1136,6 +1264,8 @@ public final class Executor {
     public func releaseAll() -> [String] {
         selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
+            clickedField = nil
+            openedLivePath = nil
             let names = _held.names
             guard !names.isEmpty else { return ([], [], nil, nil) }
             // Esc twice, a takeover, a closed connection or a crash: the button

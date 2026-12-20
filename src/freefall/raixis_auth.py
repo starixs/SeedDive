@@ -42,15 +42,15 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from . import __version__
-from .config import _is_loopback
+from .config import RAIXIS_API, RAIXIS_TEST, _is_loopback
 from .redact import error_text, redact_provider_text
 
-DEFAULT_WEB_BASE = "https://www.raixis.com"
-DEFAULT_API_BASE = "https://api.raixis.com"
+DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
+DEFAULT_API_BASE = RAIXIS_API
 RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
 
 KEYCHAIN_SERVICE = "com.starixs.StarDive"
-KEYCHAIN_ACCOUNT = "RAIXIS_SESSION"
+KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0

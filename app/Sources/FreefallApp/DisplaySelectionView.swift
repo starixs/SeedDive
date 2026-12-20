@@ -21,8 +21,10 @@ struct DisplaySelectionView: View {
             ?? Displays.containing(Displays.pointer)?.id ?? layout.main
         let valid = layout.sources.contains(current) ? current : layout.main
         _active = ViewState(initialValue: valid)
+        // An inferred pointer display is only a starting suggestion. Moving
+        // the picker must never make it a new, checked reference display.
         _selected = ViewState(initialValue: state.linkedDisplays?.layout == layout
-            ? Set(state.linkedDisplays?.sources ?? [valid]) : [valid])
+            ? Set(state.linkedDisplays?.sources ?? []) : [])
     }
 
     private func name(_ id: UInt32) -> String {
@@ -63,10 +65,7 @@ struct DisplaySelectionView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(tr("多屏联动", "Linked displays")).font(T.display).accessibilityAddTraits(.isHeader)
             map
-            Picker(tr("操作屏", "Input display"), selection: Binding(get: { active }, set: { id in
-                active = id
-                selected.insert(id)
-            })) {
+            Picker(tr("操作屏", "Input display"), selection: $active) {
                 ForEach(layout.sources, id: \.self) { id in Text(name(id)).tag(id) }
             }
             Text(tr("第 1 屏接收操作。勾选的其他屏幕仅供读取，镜像只共享一次。",
@@ -75,7 +74,7 @@ struct DisplaySelectionView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(layout.sources, id: \.self) { id in
-                        Toggle(isOn: Binding(get: { selected.contains(id) }, set: { on in
+                        Toggle(isOn: Binding(get: { id == active || selected.contains(id) }, set: { on in
                             if on { selected.insert(id) } else { selected.remove(id) }
                         })) {
                             HStack {
@@ -86,7 +85,7 @@ struct DisplaySelectionView: View {
                                         .foregroundStyle(i == 0 ? P.accent : P.ink2)
                                 }
                             }
-                        }.disabled(id == active || (selected.count >= 64 && !selected.contains(id)))
+                        }.disabled(id == active || (ordered.count >= 64 && !selected.contains(id)))
                     }
                 }.padding(.vertical, 2)
             }
@@ -96,6 +95,15 @@ struct DisplaySelectionView: View {
                 : tr("所选屏幕的可见内容可能发给\(state.recipientNames)。实时音视频打开时会持续发送画面和一路麦克风声音。",
                      "Visible content may go to \(state.recipientNames). Live video streams selected views and one microphone."))
                 .font(T.callout).fixedSize(horizontal: false, vertical: true)
+            if state.usesSeedRealtime {
+                Text(tr("实时音视频的前台和后台模式可直接执行操作，包括发送消息。建议先选择指导或预演。",
+                        "Live video can act directly in foreground and background modes, including sending messages. Try Guide or Dry Run first."))
+                    .font(T.callout).foregroundStyle(P.hold).fixedSize(horizontal: false, vertical: true)
+            }
+            if ordered.count > 64 {
+                Text(tr("最多可共享 64 个画面，请取消一块参考屏。", "Uncheck a reference screen to share at most 64 views."))
+                    .foregroundStyle(P.danger)
+            }
             if changed {
                 Text(tr("布局已改变，请关闭后重新选择。", "Layout changed. Close and select again."))
                     .foregroundStyle(P.danger)
@@ -110,7 +118,7 @@ struct DisplaySelectionView: View {
                     done()
                 }
                 .buttonStyle(SeedPrimaryButton(large: true))
-                .disabled(changed)
+                .disabled(changed || ordered.count > 64)
             }
         }
         .font(T.body).foregroundStyle(P.ink).tint(P.accent)

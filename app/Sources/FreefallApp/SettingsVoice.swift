@@ -14,6 +14,25 @@ extension SettingsView {
         return tr(Locale(identifier: "zh-Hans").localizedString(forLanguageCode: state.voiceLanguage) ?? name, name)
     }
 
+    @ViewBuilder private var jevGateway: some View {
+        PreferenceRow(RaixisAccount.testGateway ? tr("JEV · 锐识测试网关", "JEV · Raixis test gateway")
+                      : tr("JEV 判断与定位", "JEV decisions and targeting")) {
+            if state.raixisStatus == .signingIn {
+                Button(tr("取消登录", "Cancel sign-in")) { state.cancelRaixisSignIn() }
+            } else if state.usesHostedJev {
+                Text(tr("锐识网关", "Raixis gateway")).foregroundStyle(P.accent)
+                Button(tr("退出账号", "Sign out")) { state.signOutRaixis() }
+            } else if state.raixisStatus.isSignedIn {
+                Text(tr("网关尚未启用", "Gateway unavailable")).foregroundStyle(P.hold)
+                Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
+            } else {
+                Button(tr("登录锐识网关", "Sign in to Raixis")) { state.signInRaixis(forJev: true) }
+            }
+        }
+        .disabled(state.live || state.listening || state.current != nil || state.raixisSigningOut)
+        if case .failed(let error) = state.raixisStatus { PreferenceHint(error, color: P.hold) }
+    }
+
     @ViewBuilder var voice: some View {
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
@@ -80,6 +99,7 @@ extension SettingsView {
                         }
                         .disabled(state.listening || state.current != nil || state.status == .connecting)
                         if state.seedRealtime {
+                            jevGateway
                             PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
                                               "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
                         }

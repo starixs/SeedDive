@@ -41,7 +41,7 @@ def create():
     )
 
 
-def segments(seq, source, *, size=8192, priority=None, stamp=0.5, update=None, jpeg=None):
+def segments(seq, source, *, size=8192, priority=None, stamp=0.5, update=None, jpeg=None, source_seq=None):
     if priority is None:
         priority = 2 if source == 7 else 4
     meta = dict(seq=seq, display=source, width=128, height=96, scale=1.0, captured=stamp)
@@ -52,7 +52,9 @@ def segments(seq, source, *, size=8192, priority=None, stamp=0.5, update=None, j
     body = struct.pack(">H", len(raw)) + raw + jpeg
     result = []
     for offset in range(0, len(body), size):
-        header = HEADER.pack(4, stamp, seq) + SEGMENT.pack(source, offset, len(body), priority)
+        header = HEADER.pack(4, stamp, seq) + SEGMENT.pack(
+            source, offset, len(body), priority, seq if source_seq is None else source_seq
+        )
         result.append(header + (hashlib.sha256(body).digest() if not offset else b"") + body[offset : offset + size])
     return result
 
@@ -169,7 +171,7 @@ def test_bad_packets_never_publish(kind):
     if kind == "unknown":
         a = segments(1, 6)[0]
     if kind == "oversize":
-        a = a[: HEADER.size] + SEGMENT.pack(3, 0, MAX_FRAME + 1, 4) + b"x"
+        a = a[: HEADER.size] + SEGMENT.pack(3, 0, MAX_FRAME + 1, 4, 1) + b"x"
     if kind == "short":
         a = a[: HEADER.size + 2]
     if kind == "broken":
@@ -665,3 +667,69 @@ def test_hint_never_changes_the_task_title_or_confers_input(monkeypatch):
         await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change", ["between", "gap", "reference_target", "reference_changed", "voice_ref", "early_hold"]
+)
+def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foreground(monkeypatch, change):
+    async def run():
+        d = Desktop()
+        d.s.owner_proof = "a" * 64
+        monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
+        monkeypatch.setenv("ARK_API_KEY", "offline")
+        monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
+        monkeypatch.setattr(seed.SeedRealtimeBackend, "max_fps", 30.0)
+        cfg = create()
+        cfg["capabilities"].append("seed.direct")
+        await d.s.create(cfg)
+        d.peer.push("session.created")
+        await d.s.receive(control("live.start", provider=SEED_REALTIME))
+        images = "input_image_buffer.append"
+        try:
+            d.s.media(HEADER.pack(2, 0, 1) + bytes(1920))
+            d.s.media(segments(1, 7, source_seq=1)[0])
+            await until(lambda: len(d.sent(images)) == 1)
+            d.s.media(segments(2, 3, source_seq=1)[0])
+            d.s.media(segments(3, 7, source_seq=3 if change == "gap" else 2)[0])
+            await until(lambda: len(d.sent(images)) >= 3)
+            assert [e["frame_id"] for e in d.sent(images)] == ["frame_1", "frame_2", "frame_3"]
+            assert [f.seq for f in d.s.ring.latest(10)] == [1, 3]
+            assert [v.view.seq for v in d.s.live._views] == [1, 3]
+            spoken = "请点击第2屏" if change == "voice_ref" else "核对第二屏后点击第一屏"
+            d.peer.push("conversation.item.input_audio_transcription.completed", transcript=spoken)
+            d.peer.push("response.created", response_id="old")
+            await until(lambda: d.s.live.backend.response_id == "old")
+            if change == "reference_changed":
+                d.s.media(segments(4, 3, source_seq=2, jpeg=frame(4, "orange")[HEADER.size :])[0])
+            if change == "early_hold":
+                d.s.note_frames_held("privacy")
+                d.s.note_frames_held(None)
+            d.call("linked", "cua_run_code", view=2 if change == "reference_target" else 1, code="cua.click(60,250);")
+            result = await d.result("linked")
+            if change == "between":
+                assert result["ok"] and len(d.commands) == 1, result
+                assert d.commands[0]["target"]["display"] == 7 and d.commands[0]["frame_seq"] == 3
+            else:
+                assert not result["ok"] and not d.commands, result
+        finally:
+            d.peer.push("session.closed")
+            await d.s.live_stop()
+            await d.s.close()
+
+    asyncio.run(run())
+
+
+def test_source_counter_is_monotonic_and_cannot_change_within_a_message():
+    inbox = DisplayInbox(displays())
+    first, second, *_ = segments(5, 7, source_seq=2, size=160)
+    assert feed(inbox, first) is None
+    altered = bytearray(second)
+    altered[HEADER.size + 16] = 3
+    with pytest.raises(ValueError):
+        feed(inbox, bytes(altered))
+    with pytest.raises(ValueError):
+        feed(inbox, segments(8, 7, source_seq=2)[0])
+    with pytest.raises(ValueError):
+        feed(inbox, segments(9, 7, source_seq=0)[0])
+    assert feed(inbox, segments(10, 7, source_seq=3)[0]).meta["source_seq"] == 3

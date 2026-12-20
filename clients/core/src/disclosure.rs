@@ -216,6 +216,7 @@ mod tests {
         SessionCreated {
             session: "s".into(),
             brain: "freefall/0.2".into(),
+            display_segments: None,
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),

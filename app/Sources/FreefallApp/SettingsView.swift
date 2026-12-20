@@ -297,19 +297,24 @@ struct SettingsView: View {
 
     var safetySection: some View {
         Group {
-            PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
-                PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
-                                 tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
-                                    "Covers sends, deletes, purchases, payments and passwords. Quitting apps and closing windows or tabs still ask when off."),
-                                 $state.confirmRisky)
-                PreferenceRow(tr("等待确认", "Confirmation timeout")) {
-                    Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
-                        .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
-                    SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
+            if !state.usesSeedRealtime {
+                PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
+                    PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
+                                     tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
+                                        "Covers sends, deletes, purchases, payments and passwords. Quitting apps and closing windows or tabs still ask when off."),
+                                     $state.confirmRisky)
+                    PreferenceRow(tr("等待确认", "Confirmation timeout")) {
+                        Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
+                            .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
+                        SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
+                    }
+                    PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
                 }
-                PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
+                if state.usesSeedRealtime {
+                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
+                }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
                                  tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
                                  $state.driveConsent)

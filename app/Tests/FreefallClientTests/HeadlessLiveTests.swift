@@ -168,6 +168,86 @@ import Testing
 }
 
 extension HeadlessLiveTests {
+    @Test func seedMicrophonePreservesSilenceAndBargeInButCancelsDelayedPlayback() {
+        final class Output: LiveVoiceOutput {
+            func play(_ pcm: Data) {}
+            func flush() {}
+        }
+        let s = session(sendsMicrophone: true)
+        s.voice = Output()
+        s.speakLive = true
+        s.startLive(provider: LiveProviders.seedRealtime)
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
+        s.talk.begin(keeping: true)
+        let playback = (0..<1920).map { Int16(3000 * sin(Double($0 * $0) * 0.0002)) * 4 }
+        let echo = playback[317..<1277].map { $0 / 4 }
+        let user = (0..<960).map { Int16(8000 * sin(Double($0) * 0.09)) }
+        let silence = Data(count: 1920)
+        let pcm = PCMChunker.littleEndian
+        for part in [Array(playback.prefix(960)), Array(playback.suffix(960))] {
+            s.receiveMedia(MediaFrame(kind: .voice, ts: 1, seq: 1, payload: pcm(part)))
+        }
+        let now = BuddyModel.now
+        s.sendLiveMicrophone(silence, seq: 1, capturedAt: now + 0.04)
+        s.sendLiveMicrophone(pcm(echo), seq: 2, capturedAt: now + 0.10)
+        s.sendLiveMicrophone(pcm(zip(user, echo).map(+)), seq: 3, capturedAt: now + 0.14)
+        s.sendLiveMicrophone(pcm(user), seq: 4, capturedAt: now + 0.18)
+        s.sendLiveMicrophone(pcm(echo), seq: 5, capturedAt: now + 2)
+        #expect(s.talkPCM == silence + silence + pcm(zip(user, echo).map(+)) + pcm(user) + pcm(echo))
+    }
+
+    @Test func quietBargeInSurvivesDominantEcho() {
+        var filter = PlaybackEcho()
+        let echo = (0..<960).map { Int16(6000 * sin(Double($0) * 0.1)) }
+        let quiet = (0..<960).map { Int16(500 * sin(Double($0) * 0.23)) }
+        filter.append(PCMChunker.littleEndian(echo), at: 1)
+        let mixed = PCMChunker.littleEndian(zip(echo, quiet).map(+))
+        let result = filter.subtract(from: mixed, capturedAt: 1.12)
+        let residual = result.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        #expect(residual.count == quiet.count)
+        #expect(zip(residual, quiet).allSatisfy { abs(Int($0) - Int($1)) < 20 })
+    }
+
+    @Test func seedPlaybackCancelFlushesWithoutBlockingThePendingBatch() {
+        final class Output: LiveVoiceOutput {
+            var queued: [Data] = []
+            func play(_ pcm: Data) { queued.append(pcm) }
+            func flush() { queued.removeAll() }
+        }
+        var cfg = SessionConfig()
+        cfg.seedDirect = true
+        cfg.mode = .dryRun
+        cfg.sendsMicrophone = true
+        let s = ClientSession(config: cfg, overlay: OverlayController())
+        let output = Output()
+        s.voice = output
+        s.speakLive = true
+        s.microphoneOpen = { true }
+        s.startLive(provider: LiveProviders.seedRealtime)
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
+        let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: Data(count: 960))
+        s.receiveMedia(frame)
+        #expect(output.queued.count == 1)
+        s.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "cmds": [["cmd_id": "pending", "line": "wait 500", "mode": "dry-run"]]
+        ]))
+        #expect(s.inputUnfinished)
+        s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: [
+            "who": "agent", "active": false, "interrupted": true, "cancel_actions": false
+        ]))
+        #expect(output.queued.isEmpty)
+        s.receiveMedia(frame)
+        #expect(output.queued.isEmpty)
+        #expect(s.inputUnfinished)
+        s.handle(Envelope(type: EventType.liveActivity, ts: 3, data: [
+            "who": "agent", "active": false, "interrupted": true
+        ]))
+        #expect(!s.inputUnfinished)
+        s.receiveMedia(frame)
+        #expect(output.queued.isEmpty)
+        s.stopLive()
+    }
+
     @Test func seedRealtimeInterruptFlushesVoiceAndRequiresManualConfirmation() {
         final class Output: LiveVoiceOutput {
             var queued: [Data] = []
@@ -180,15 +260,19 @@ extension HeadlessLiveTests {
         s.speakLive = true
         s.overlay?.islandMode = true
         s.microphoneOpen = { true }
-        let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: Data([1, 0]))
+        let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: PCMChunker.littleEndian(Array(0..<960)))
         s.startLive(provider: LiveProviders.seedRealtime)
         s.receiveMedia(frame)
         #expect(output.queued.isEmpty)
         s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
         s.receiveMedia(frame)
         #expect(output.queued == [frame.payload])
+        let capture = BuddyModel.now + 0.1
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": false, "interrupted": true]))
         #expect(output.queued.isEmpty)
+        s.talk.begin(keeping: true)
+        s.sendLiveMicrophone(frame.payload, seq: 1, capturedAt: capture)
+        #expect(s.talkPCM == frame.payload)
         s.handle(Envelope(type: EventType.confirmRequest, ts: 3, data: [
             "confirm_id": "manual", "summary": "Send?", "countdown_s": 60, "voice": true
         ]))

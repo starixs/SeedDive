@@ -12,6 +12,8 @@ pub enum MediaKind {
     AudioIn = 2,
     /// Brain -> client PCM16 24 kHz mono agent voice.
     VoiceOut = 3,
+    /// Owner-only client -> brain. Neither Rust desktop client advertises this.
+    DisplaySegment = 4,
 }
 
 impl MediaKind {
@@ -20,6 +22,7 @@ impl MediaKind {
             1 => Some(MediaKind::ScreenFrame),
             2 => Some(MediaKind::AudioIn),
             3 => Some(MediaKind::VoiceOut),
+            4 => Some(MediaKind::DisplaySegment),
             _ => None,
         }
     }
@@ -44,6 +47,26 @@ pub fn decode(frame: &[u8]) -> Result<(MediaKind, f64, u32, &[u8]), String> {
     if !ts.is_finite() || ts < 0.0 {
         return Err("invalid media timestamp".into());
     }
+    if kind == MediaKind::DisplaySegment {
+        let body = &frame[HEADER_BYTES..];
+        if body.len() < 17 {
+            return Err("short display segment".into());
+        }
+        let number = |i: usize| u32::from_be_bytes(body[i..i + 4].try_into().unwrap());
+        let offset = number(4);
+        let length = number(8);
+        let prefix = if offset == 0 { 49 } else { 17 };
+        let count = body.len().saturating_sub(prefix);
+        if number(0) == 0
+            || number(13) == 0
+            || !(2..=4).contains(&body[12])
+            || length > 4 << 20
+            || !(1..=8192).contains(&count)
+            || count > length.saturating_sub(offset) as usize
+        {
+            return Err("invalid display segment".into());
+        }
+    }
     Ok((kind, ts, seq, &frame[HEADER_BYTES..]))
 }
 
@@ -60,5 +83,18 @@ mod tests {
         assert_eq!((k, ts, seq, p), (MediaKind::ScreenFrame, 0.5, 17, &b"jpeg"[..]));
         assert!(decode(&f[..5]).is_err());
         assert!(decode(&encode(MediaKind::VoiceOut, f64::NAN, 1, b"")).is_err());
+    }
+
+    #[test]
+    fn display_segment_has_a_distinct_source_counter_and_a_bounded_body() {
+        let mut payload = vec![0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 3, 2, 0, 0, 0, 1];
+        payload.extend_from_slice(&[0u8; 32]);
+        payload.extend_from_slice(b"abc");
+        let packet = |p: &[u8]| encode(MediaKind::DisplaySegment, 0.5, 9, p);
+        assert_eq!(decode(&packet(&payload)).unwrap().2, 9);
+        assert!(decode(&packet(&payload[..49])).is_err());
+        payload[16] = 0;
+        assert!(decode(&packet(&payload)).is_err());
+        assert!(decode(&packet(&payload[..8])).is_err());
     }
 }

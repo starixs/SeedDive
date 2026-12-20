@@ -23,7 +23,11 @@ struct SharingControls: View {
     @ObservedObject var state: AppState
     let apps: [String]
     @ViewState private var layout: DisplayTopology?
-    @ViewState private var choosing = false
+    private struct Draft: Identifiable {
+        let id = UUID()
+        let layout: DisplayTopology
+    }
+    @ViewState private var draft: Draft?
     private var screens: [UInt32] { layout?.sources ?? [] }
     @Environment(\.onboardingStatic) private var isStatic
 
@@ -70,11 +74,10 @@ struct SharingControls: View {
            layout.members.count > 1 || state.reviewDisplays || state.linkedDisplays != nil {
             PreferenceRow(tr("多屏联动", "Linked displays")) {
                 Button(state.linkedDisplays == nil ? tr("选择共享屏幕…", "Select displays…") : tr("调整共享范围…", "Edit selection…")) {
-                    choosing = true
+                    draft = Draft(layout: layout)
                 }
-                .sheet(isPresented: $choosing) {
-                    DisplaySelectionView(state: state, layout: layout) { choosing = false }
-                        .id(layout.sources)
+                .sheet(item: $draft) { snapshot in
+                    DisplaySelectionView(state: state, layout: snapshot.layout) { draft = nil }
                 }
             }
             if layout.members.count > layout.sources.count || state.linkedDisplays != nil {

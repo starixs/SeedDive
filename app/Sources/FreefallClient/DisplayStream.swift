@@ -8,6 +8,7 @@ import FreefallCore
 final class DisplayStream {
     private struct Record {
         let stamp: Double
+        let sourceSequence: UInt32
         let digest: SHA256.Digest
         let foreground: CapturedFrame?
         let revision: UInt32
@@ -141,7 +142,7 @@ final class DisplayStream {
         trim()
         guard accepted else { return false }
         if kind == .active { retainNextForeground = false }
-        records[job.id] = Record(stamp: frame.ts, digest: SHA256.hash(data: body),
+        records[job.id] = Record(stamp: frame.ts, sourceSequence: original.seq, digest: SHA256.hash(data: body),
                                  foreground: kind == .active ? frame : nil, revision: activeRevision)
         return true
     }
@@ -157,11 +158,12 @@ final class DisplayStream {
             trim()
             return nil
         }
-        var payload = Data(capacity: 45 + segment.bytes.count)
+        var payload = Data(capacity: 49 + segment.bytes.count)
         payload.putNetwork(lease.source)
         payload.putNetwork(UInt32(segment.offset))
         payload.putNetwork(UInt32(segment.length))
         payload.append(UInt8(segment.kind.rawValue))
+        payload.putNetwork(record.sourceSequence)
         if segment.offset == 0 { payload.append(contentsOf: record.digest) }
         payload.append(segment.bytes)
         if segment.last { records[segment.id] = nil }
