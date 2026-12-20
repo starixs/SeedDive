@@ -1,6 +1,7 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import base64
+import asyncio
 import math
 import os
 import unicodedata
@@ -337,6 +338,12 @@ class WireSink(Executor):
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
+        if getattr(s, "desktop", None) and not self.stopping():
+            if cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"}:
+                shown = await s.desktop.show(s, cmd, frame)
+                return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
+            # Never send typed content, field values or raw command strings to the history.
+            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -406,6 +413,14 @@ class WireSink(Executor):
                     acked_t=acked,
                 )
             )
+            if (
+                getattr(s, "desktop", None)
+                and s.mode in {"background", "drive"}
+                and cmd.verb not in {"hold", "release"}
+            ):
+                delay = {"0": 0.65, "1": 0.2}.get(os.getenv("SEEDDIVE_PACE"), 0)
+                if delay:
+                    await asyncio.sleep(delay)
         if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True

@@ -77,14 +77,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Headless arguments cannot grant Drive. The Windows GUI entry point
+    // asks separately for a single, owned, private task after parsing.
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
@@ -264,6 +258,13 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        if !verified || a.private.is_none() || a.fake || cfg.platform.as_deref() != Some("windows") {
+            return Err("foreground control requires an authorized private desktop session".into());
+        }
+        // The Windows entry point obtains separate, native consent for this run.
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {

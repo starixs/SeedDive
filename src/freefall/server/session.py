@@ -5,6 +5,7 @@ import contextvars
 import json
 import math
 import ntpath
+import os
 import struct
 import sys
 import time
@@ -384,6 +385,7 @@ class Session:
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
         self.owner = False
+        self.desktop = None
         # (reason, brain time it was reported) while the client holds screen
         # frames because it cannot hide a password field or has no
         # Accessibility access (client.state frames_held). Turns and Live
@@ -444,6 +446,13 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, **data):
+        if self.desktop:
+            if kind == "say":
+                self.desktop.send("say", text=data["text"])
+            elif kind == "computer.label.updated":
+                self.desktop.send("status", label=data["label"])
+            elif kind == "error":
+                self.desktop.send("problem", text=data.get("message", ""))
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -474,6 +483,9 @@ class Session:
             await self.emit("computer.label.updated", label=value)
 
     async def request(self, key, kind, timeout, **data):
+        if self.desktop and kind == "confirm.request":
+            seconds = min(timeout, data["countdown_s"], 60)
+            return await self.desktop.ask_ui(self, "approve", seconds, summary=data["summary"], seconds=seconds)
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
         if kind == "confirm.request" and isinstance(live, ArkConversation):
@@ -547,6 +559,12 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        if platform == "windows" and self.owner:
+            from . import windows_ui
+
+            if windows_ui.attach(self):
+                self.desktop = windows_ui
+                self.capabilities.add("draw")
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -959,6 +977,10 @@ class Session:
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     selection = None if replay or required else self._guide_selection(d.get("guide_points"))
+                    if self.desktop and self.mode == "guide" and os.environ.get("SEEDDIVE_GUIDE_POINTS"):
+                        selection = self.desktop.selection(self)
+                        if not selection:
+                            raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
                     await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])

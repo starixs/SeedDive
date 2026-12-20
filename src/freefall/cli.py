@@ -1940,7 +1940,12 @@ def cmd_serve(args):
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        exit_with_app()
+        if sys.platform == "win32" and os.environ.get("SEEDDIVE_DESKTOP_UI") == "1":
+            from .server import windows_ui
+
+            windows_ui.start()
+        else:
+            exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
