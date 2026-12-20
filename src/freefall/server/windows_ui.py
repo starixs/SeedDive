@@ -70,7 +70,8 @@ async def ask_ui(session, event, timeout, **data):
     _pending[key] = session, future
     try:
         send(event, id=key, **data)
-        return await asyncio.wait_for(future, timeout)
+        async with asyncio.timeout(timeout):
+            return await future
     except TimeoutError:
         return False
     finally:
@@ -161,7 +162,8 @@ async def transcribe(model, pcm):
     if not 0 < len(pcm) <= 24000 * 2 * 30 or len(pcm) % 2:
         raise ValueError("invalid PCM length")
     engine = ArkTranscription(model, Config(), "zh")
-    return await asyncio.wait_for(engine.transcribe(pcm, 24000), 35)
+    async with asyncio.timeout(35):
+        return await engine.transcribe(pcm, 24000)
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--transcribe":

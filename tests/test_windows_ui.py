@@ -35,6 +35,27 @@ def test_single_use_approval_and_stale_reply(monkeypatch):
     asyncio.run(run())
 
 
+def test_cancelled_approval_dismisses_and_ignores_late_yes(monkeypatch):
+    events = []
+    monkeypatch.setattr(ui, "send", lambda event, **data: events.append((event, data["id"])))
+
+    async def run():
+        session = object()
+        monkeypatch.setattr(ui, "_session", session)
+        task = asyncio.create_task(ui.ask_ui(session, "approve", 60))
+        await asyncio.sleep(0)
+        key = events[0][1]
+        ui._receive({"id": key, "ok": True})
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        ui._receive({"id": key, "ok": True})
+        assert key not in ui._pending
+        assert events == [("approve", key), ("dismiss", key)]
+
+    asyncio.run(run())
+
+
 def test_element_geometry_without_accessible_text(monkeypatch):
     async def ask(session, kind, timeout, **data):
         assert kind == "draw"
