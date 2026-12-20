@@ -53,3 +53,21 @@ SeedDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
 | 公证 Key ID | `NOTARY_KEY_ID` | `APPLE_API_KEY_ID` | 10 位 App Store Connect Key ID |
 | 公证 Issuer ID | `NOTARY_ISSUER` | `APPLE_API_ISSUER` | App Store Connect Issuer UUID |
 | 团队校验（可选） | `APPLE_TEAM_ID` | `APPLE_TEAM_ID` | 建议设为 `2AR7MGAGB6`，发版时强制校验 Team ID 与 Gatekeeper |
+
+## 4. 应用内自动更新密钥与官网直链发布
+
+SeedDive 内置更新器优先访问智码星图官网静态源 `https://www.starixs.com/downloads/seeddive/`（国内直连，免代理），不可达或尚未上传时自动回退至 `starixs/SeedDive` GitHub Releases。
+
+- **离线 Ed25519 更新密钥**（做法与 `raixis-desktop` 一致）：
+  - **私钥仅保存在本机** `~/.seeddive-release-keys/release-ed25519.pk8.pem`（目录 `0700`、文件 `0600`），**绝不提交进仓库**，务必在密码管理器与离线介质至少两处备份（若私钥丢失，旧客户端将无法验证后续自动更新）。
+  - **公钥**写入仓库 `src/freefall/update_keys.json` 并随安装包下发。
+- **自动生成签名清单**：本机存在私钥时，运行 `make dmg-signed` 会在公证验收通过后自动产出：
+  - `dist/SeedDive-macOS.dmg`（Developer ID 签名 + 苹果公证装订）
+  - `dist/seeddive-update.json` 与 `dist/seeddive-update.json.sig`（Ed25519 签名并已自校验）
+  - `dist/SHA256SUMS`
+- **上传到官网静态目录**：将上述 3 个核心文件上传到 `https://www.starixs.com/downloads/seeddive/`（同时推荐保留一份归档到 `https://www.starixs.com/downloads/seeddive/v<版本号>/SeedDive-macOS.dmg` 防止 CDN 缓存旧文件），官网下载按钮直接指向 `https://www.starixs.com/downloads/seeddive/SeedDive-macOS.dmg` 即可。
+- **手动单独签发 / 校验清单**：
+  ```bash
+  .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/SeedDive-macOS.dmg --out-dir dist
+  .venv/bin/python scripts/sign_update_manifest.py verify --dir dist
+  ```

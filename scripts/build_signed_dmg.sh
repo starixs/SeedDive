@@ -61,3 +61,21 @@ if [ "$NO_NOTARIZE" = 1 ]; then
 else
   "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM"
 fi
+
+# Publish-ready naming (`SeedDive-macOS.dmg`) + optional Ed25519 update manifest signing.
+DIST="${FREEFALL_DMG_DIST:-$ROOT/dist}"
+cp "$DIST/SeedDive.dmg" "$DIST/SeedDive-macOS.dmg"
+( cd "$DIST" && shasum -a 256 SeedDive-macOS.dmg > SHA256SUMS )
+
+RELEASE_KEY="${SEEDDIVE_RELEASE_KEY:-$HOME/.seeddive-release-keys/release-ed25519.pk8.pem}"
+if [ -f "$RELEASE_KEY" ]; then
+  echo "==> Signing update manifest (seeddive-update.json + .sig)"
+  "$HOST_PY" "$ROOT/scripts/sign_update_manifest.py" sign \
+    --macos-dmg "$DIST/SeedDive-macOS.dmg" \
+    --team-id "$EXPECTED_TEAM" \
+    --key "$RELEASE_KEY" \
+    --out-dir "$DIST"
+  "$HOST_PY" "$ROOT/scripts/sign_update_manifest.py" verify --dir "$DIST"
+else
+  echo "==> Skipped update manifest signing (no private key at $RELEASE_KEY)"
+fi

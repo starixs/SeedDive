@@ -55,6 +55,10 @@ MAX_REDIRECTS = 5
 GITHUB_HOSTS = frozenset(
     {"github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 )
+OFFICIAL_MIRROR_BASE = "https://www.starixs.com/downloads/seeddive"
+OFFICIAL_MIRROR_NOTES = "https://www.starixs.com/news/seeddive"
+OFFICIAL_MIRROR_HOSTS = frozenset({"www.starixs.com", "starixs.com"})
+MIRROR_ENV = "FREEFALL_UPDATE_MIRROR"
 PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64")
 KEYS_FILE = Path(__file__).with_name("update_keys.json")
 
@@ -79,6 +83,10 @@ ASSET_KEYS = {
 class UpdateError(Exception):
     """A refusal or failure, in plain words for the user."""
 
+    def __init__(self, message: str, *, recoverable: bool = False) -> None:
+        super().__init__(message)
+        self.recoverable = recoverable
+
 
 # ------------------------------------------------------------------ the feed
 @dataclass(frozen=True)
@@ -91,6 +99,11 @@ class Feed:
     allowed: frozenset = GITHUB_HOSTS
     scheme: str = "https"
     keys_file: Path | None = None  # None = the keys shipped in this build
+    direct_base: str | None = None  # Static mirror root serving manifest + sig + assets
+
+    @property
+    def is_direct(self) -> bool:
+        return self.direct_base is not None
 
     @property
     def releases_api(self) -> str:
@@ -98,19 +111,49 @@ class Feed:
 
     @property
     def releases_page(self) -> str:
+        if self.direct_base and self.allowed == OFFICIAL_MIRROR_HOSTS:
+            return OFFICIAL_MIRROR_NOTES
         return f"{self.download_base}/{self.repo}/releases"
 
     def asset_url(self, tag: str, name: str) -> str:
+        if self.direct_base is not None:
+            return f"{self.direct_base}/{name}"
         return f"{self.download_base}/{self.repo}/releases/download/{tag}/{name}"
+
+    def download_urls(self, tag: str, name: str) -> tuple[str, ...]:
+        """URLs to try for an installer asset. Direct mirrors try the immutable
+        versioned path first (immune to stale CDN cache), then the flat path."""
+        if self.direct_base is not None:
+            return (f"{self.direct_base}/{tag}/{name}", f"{self.direct_base}/{name}")
+        return (self.asset_url(tag, name),)
 
     def check_url(self, url: str) -> None:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
         netloc = host if parts.port is None else f"{host}:{parts.port}"
         if parts.scheme != self.scheme or netloc not in self.allowed or parts.username or parts.password:
+            source = "Starixs" if self.allowed == OFFICIAL_MIRROR_HOSTS else "GitHub"
             raise UpdateError(
-                f"Refused a download from {parts.scheme}://{netloc or '?'}: updates come only from GitHub over HTTPS."
+                f"Refused a download from {parts.scheme}://{netloc or '?'}: updates come only from {source} over HTTPS."
             )
+
+    @classmethod
+    def starixs_mirror(cls, base: str = OFFICIAL_MIRROR_BASE, keys_file: Path | None = None) -> "Feed":
+        """Starixs's official China-accessible static download mirror (HTTPS only)."""
+        clean = base.rstrip("/")
+        parts = urlsplit(clean)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" or host not in OFFICIAL_MIRROR_HOSTS or parts.username or parts.password:
+            raise UpdateError(f"Refused unofficial update mirror {base!r}: only https://www.starixs.com is allowed.")
+        return cls(
+            repo=FEED_REPO,
+            api_base=clean,
+            download_base=clean,
+            allowed=OFFICIAL_MIRROR_HOSTS,
+            scheme="https",
+            keys_file=keys_file,
+            direct_base=clean,
+        )
 
     @classmethod
     def loopback(cls, base: str, keys_file: Path | None = None, repo: str = FEED_REPO) -> "Feed":
@@ -134,6 +177,29 @@ class Feed:
             keys_file=keys_file,
         )
 
+    @classmethod
+    def loopback_direct(cls, base: str, keys_file: Path | None = None) -> "Feed":
+        """A fake static mirror on this machine (tests). Refuses any other address."""
+        clean = base.rstrip("/")
+        parts = urlsplit(clean)
+        host = (parts.hostname or "").lower()
+        try:
+            loop = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loop = False
+        if parts.scheme != "http" or not loop or parts.port is None:
+            raise UpdateError(f"Loopback mirror must be http://127.0.0.1:PORT[/path], got {base!r}")
+        netloc = f"{host}:{parts.port}"
+        return cls(
+            repo=FEED_REPO,
+            api_base=clean,
+            download_base=clean,
+            allowed=frozenset({netloc}),
+            scheme="http",
+            keys_file=keys_file,
+            direct_base=clean,
+        )
+
 
 def default_feed(environ: dict | None = None) -> Feed:
     env = os.environ if environ is None else environ
@@ -143,6 +209,20 @@ def default_feed(environ: dict | None = None) -> Feed:
     keys = env.get(TEST_KEYS_ENV)
     print(f"note: update feed is the local test feed {test}", file=sys.stderr)
     return Feed.loopback(test, keys_file=Path(keys) if keys else None)
+
+
+def default_feeds(environ: dict | None = None) -> list[Feed]:
+    """Ordered feeds for production updates: official China mirror first, GitHub fallback.
+    Test runs with FREEFALL_UPDATE_TEST_FEED use only the local test feed."""
+    env = os.environ if environ is None else environ
+    if env.get(TEST_FEED_ENV):
+        return [default_feed(env)]
+    mirror = (env.get(MIRROR_ENV) or "").strip()
+    if mirror.lower() in ("off", "0", "false", "none"):
+        return [Feed()]
+    if mirror:
+        return [Feed.starixs_mirror(mirror), Feed()]
+    return [Feed.starixs_mirror(), Feed()]
 
 
 # --------------------------------------------------------------------- HTTP
@@ -176,23 +256,23 @@ def _open(feed: Feed, url: str, accept: str, timeout: float):
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
-            raise UpdateError(_network_words(exc)) from None
+            raise UpdateError(_network_words(exc), recoverable=True) from None
         if resp.status in (301, 302, 303, 307, 308):
             location = resp.getheader("Location")
             conn.close()
             if not location:
-                raise UpdateError("GitHub sent a redirect without a destination.")
+                raise UpdateError("GitHub sent a redirect without a destination.", recoverable=True)
             url = urljoin(url, location)
             continue
         if resp.status != 200:
             conn.close()
             if resp.status == 404:
-                raise UpdateError("The release or one of its files was not found on GitHub.")
+                raise UpdateError("The release or one of its files was not found on GitHub.", recoverable=True)
             if resp.status in (403, 429):
-                raise UpdateError("GitHub is limiting requests right now. Try again in an hour.")
-            raise UpdateError(f"GitHub answered {resp.status}. Try again later.")
+                raise UpdateError("GitHub is limiting requests right now. Try again in an hour.", recoverable=True)
+            raise UpdateError(f"GitHub answered {resp.status}. Try again later.", recoverable=True)
         return conn, resp
-    raise UpdateError("Too many redirects from GitHub.")
+    raise UpdateError("Too many redirects from GitHub.", recoverable=True)
 
 
 def _network_words(exc: BaseException) -> str:
@@ -407,15 +487,16 @@ def pick_release(releases: list, current: tuple[int, int, int]) -> dict | None:
 def check(
     current_version: str, platform: str | None = None, feed: Feed | None = None, timeout: float = TIMEOUT
 ) -> dict:
-    """Ask GitHub once and say whether a verified newer release exists.
+    """Check for a verified newer release (official China mirror first, GitHub fallback).
 
     Returns a JSON-able dict with `status`: available | up_to_date | no_key |
     no_build. Raises UpdateError for anything refused or failed."""
-    feed = feed or default_feed()
+    feeds = [feed] if feed is not None else default_feeds()
     current = parse_version(current_version)
     platform = platform or platform_id()
-    base = {"current": current_version, "platform": platform, "releases_url": feed.releases_page}
-    keys = load_keys(feed.keys_file)
+    primary = feeds[0]
+    base = {"current": current_version, "platform": platform, "releases_url": primary.releases_page}
+    keys = load_keys(primary.keys_file)
     if not keys:
         # Nothing could be verified, so nothing is asked.
         return {
@@ -424,18 +505,29 @@ def check(
             "message": "This build has no update key, so it cannot verify updates. Download new versions "
             "from the releases page.",
         }
-    found = _find(feed, current, platform, keys, timeout)
-    if isinstance(found, dict):
-        return {**base, **found}
-    return found.as_json(current_version, feed)
+    last_err: UpdateError | None = None
+    for idx, candidate in enumerate(feeds):
+        try:
+            found = _find(candidate, current, platform, keys, timeout)
+            cand_base = {"current": current_version, "platform": platform, "releases_url": candidate.releases_page}
+            if isinstance(found, dict):
+                return {**cand_base, **found}
+            return found.as_json(current_version, candidate)
+        except UpdateError as exc:
+            if not exc.recoverable or idx == len(feeds) - 1:
+                raise
+            last_err = exc
+    raise last_err or UpdateError("Could not reach update servers.")
 
 
 def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
+    if feed.is_direct:
+        return _find_direct(feed, current, platform, keys, timeout)
     raw = fetch(feed, feed.releases_api, MAX_API_BYTES, accept="application/vnd.github+json", timeout=timeout)
     try:
         releases = json.loads(raw)
     except ValueError:
-        raise UpdateError("GitHub's answer was not readable. Try again later.") from None
+        raise UpdateError("GitHub's answer was not readable. Try again later.", recoverable=True) from None
     rel = pick_release(releases, current)
     if rel is None:
         return {"status": "up_to_date", "message": "SeedDive is up to date."}
@@ -458,7 +550,90 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
     return Found(m, asset, feed.download_base + f"/{feed.repo}/releases/tag/{tag}")
 
 
+def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
+    """Fetch and verify seeddive-update.json + .sig from a direct static mirror."""
+    manifest_raw = fetch(feed, feed.asset_url("", MANIFEST_NAME), MAX_MANIFEST_BYTES, timeout=timeout)
+    sig = fetch(feed, feed.asset_url("", SIGNATURE_NAME), MAX_SIGNATURE_BYTES, timeout=timeout)
+    verify_signature(manifest_raw, sig, keys)  # before anything in it is trusted
+    m = parse_manifest(manifest_raw)
+    if parse_version(m.version) <= current:
+        return {"status": "up_to_date", "message": "SeedDive is up to date."}
+    asset = m.assets.get(platform)
+    if asset is None:
+        return {
+            "status": "no_build",
+            "version": m.version,
+            "message": f"SeedDive {m.version} has no build for this computer ({platform}).",
+        }
+    return Found(m, asset, m.notes_url or feed.releases_page)
+
+
 # ---------------------------------------------------------------- download
+def _download_from_feed(
+    feed: Feed,
+    found: Found,
+    current_version: str,
+    out_dir: Path,
+    timeout: float,
+    progress: Callable[[int, int], None] | None,
+) -> dict:
+    a = found.asset
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    final = out_dir / a.name
+    urls = feed.download_urls(found.manifest.tag, a.name)
+    last_err: UpdateError | None = None
+    for idx, url in enumerate(urls):
+        fd, part = tempfile.mkstemp(prefix=".download-", suffix=".part", dir=out_dir)
+        ok = False
+        try:
+            digest = hashlib.sha256()
+            got = 0
+            conn, resp = _open(feed, url, "application/octet-stream", timeout)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    while True:
+                        try:
+                            chunk = resp.read(1 << 20)
+                        except (OSError, http.client.HTTPException) as exc:
+                            raise UpdateError(_network_words(exc), recoverable=True) from None
+                        if not chunk:
+                            break
+                        got += len(chunk)
+                        if got > a.size:
+                            raise UpdateError(
+                                "The download was larger than the signed manifest says, so it was refused and deleted."
+                            )
+                        digest.update(chunk)
+                        fh.write(chunk)
+                        if progress:
+                            progress(got, a.size)
+            finally:
+                conn.close()
+            if got != a.size:
+                raise UpdateError("The download stopped early. Try again.", recoverable=True)
+            if digest.hexdigest() != a.sha256:
+                raise UpdateError(
+                    "The download does not match the signed manifest (SHA-256), so it was refused and deleted."
+                )
+            os.replace(part, final)
+            ok = True
+            return {**found.as_json(current_version, feed), "status": "downloaded", "path": str(final)}
+        except UpdateError as exc:
+            if not exc.recoverable or idx == len(urls) - 1:
+                raise
+            last_err = exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if not ok:
+                try:
+                    os.unlink(part)
+                except FileNotFoundError:
+                    pass
+    raise last_err or UpdateError("Download failed.")
+
+
 def download(
     current_version: str,
     to_dir: str | Path,
@@ -470,63 +645,25 @@ def download(
     """Check again, then stream the installer into `to_dir` with the
     manifest's size as a hard cap and keep it only when its SHA-256 matches.
     Writes nothing outside `to_dir`; a failed download leaves no file."""
-    feed = feed or default_feed()
+    feeds = [feed] if feed is not None else default_feeds()
     current = parse_version(current_version)
     platform = platform or platform_id()
-    keys = load_keys(feed.keys_file)
+    keys = load_keys(feeds[0].keys_file)
     if not keys:
         raise UpdateError("This build has no update key, so it cannot verify updates.")
-    found = _find(feed, current, platform, keys, timeout)
-    if isinstance(found, dict):
-        raise UpdateError(found["message"])
-    a = found.asset
     out_dir = Path(to_dir)
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    final = out_dir / a.name
-    fd, part = tempfile.mkstemp(prefix=".download-", suffix=".part", dir=out_dir)
-    ok = False
-    try:
-        digest = hashlib.sha256()
-        got = 0
-        conn, resp = _open(feed, feed.asset_url(found.manifest.tag, a.name), "application/octet-stream", timeout)
+    last_err: UpdateError | None = None
+    for idx, candidate in enumerate(feeds):
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                while True:
-                    try:
-                        chunk = resp.read(1 << 20)
-                    except (OSError, http.client.HTTPException) as exc:
-                        raise UpdateError(_network_words(exc)) from None
-                    if not chunk:
-                        break
-                    got += len(chunk)
-                    if got > a.size:
-                        raise UpdateError(
-                            "The download was larger than the signed manifest says, so it was refused and deleted."
-                        )
-                    digest.update(chunk)
-                    fh.write(chunk)
-                    if progress:
-                        progress(got, a.size)
-        finally:
-            conn.close()
-        if got != a.size:
-            raise UpdateError("The download stopped early. Try again.")
-        if digest.hexdigest() != a.sha256:
-            raise UpdateError(
-                "The download does not match the signed manifest (SHA-256), so it was refused and deleted."
-            )
-        os.replace(part, final)
-        ok = True
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if not ok:
-            try:
-                os.unlink(part)
-            except FileNotFoundError:
-                pass
-    return {**found.as_json(current_version, feed), "status": "downloaded", "path": str(final)}
+            found = _find(candidate, current, platform, keys, timeout)
+            if isinstance(found, dict):
+                raise UpdateError(found["message"])
+            return _download_from_feed(candidate, found, current_version, out_dir, timeout, progress)
+        except UpdateError as exc:
+            if not exc.recoverable or idx == len(feeds) - 1:
+                raise
+            last_err = exc
+    raise last_err or UpdateError("Could not download update.")
 
 
 # --------------------------------------------------------------------- CLI

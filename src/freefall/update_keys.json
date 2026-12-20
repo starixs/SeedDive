@@ -1,4 +1,9 @@
 {
   "schema": 1,
-  "keys": []
+  "keys": [
+    {
+      "id": "starixs-2026-12",
+      "ed25519": "gZFI0vPiKgLTNE66zkoJARU73DAVjPe5JdMRjd3tEkc="
+    }
+  ]
 }
