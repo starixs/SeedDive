@@ -36,7 +36,10 @@ def test_source_bundle_defaults_to_opensource_and_release_dmg_defaults_to_offici
 
     dmg = BUILD_DMG.read_text(encoding="utf-8")
     assert 'EDITION="${SEEDDIVE_EDITION:-official}"' in dmg
-    assert 'SEEDDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"' in dmg
+    assert (
+        'SEEDDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"'
+        in dmg
+    )
 
     signed_dmg = BUILD_SIGNED_DMG.read_text(encoding="utf-8")
     assert 'export SEEDDIVE_EDITION="${SEEDDIVE_EDITION:-official}"' in signed_dmg
