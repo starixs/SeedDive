@@ -31,6 +31,7 @@ from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+from .display_stream import AnswerView
 
 
 def requires_display_target(cmd: Command) -> bool:
@@ -350,7 +351,7 @@ class WireSink(Executor):
         self.display_read_only = False
         self.display_request = None
         self.display_versions: dict[int, int] = {}
-        self.answer_views: dict[int, bytes] = {}
+        self.answer_views: dict[int, AnswerView] = {}
         self.answer_cutoff = None
         self.only_replies = True
 
@@ -452,7 +453,7 @@ class WireSink(Executor):
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
             # Input never crosses a hold. For an answer-only turn we may
-            # verify a fresh, byte-identical set of already masked views.
+            # verify a fresh set of already masked views for reading only.
             if not (
                 linked
                 and self.only_replies

@@ -1010,3 +1010,66 @@ def test_live_footer_uses_selected_order_and_keeps_private_capture_unlabelled(mo
     calls.clear()
     encode_view(primary, inbox.displays, private=True)
     assert not any("SCREEN" in line for _, line in calls)
+
+
+@pytest.mark.parametrize(
+    "change", ["rounding", "small_but_clear", "whole", "size", "missing", "write", "stop", "lost_during_compare"]
+)
+def test_small_codec_variation_can_never_reauthorize_a_command(monkeypatch, change):
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import WireSink
+
+    def capture(seq, source, kind="base"):
+        size = (640, 480) if kind != "size" else (320, 240)
+        picture = Image.new("RGB", size, (120, 120, 120))
+        if kind in ("rounding", "write", "missing", "stop", "small_but_clear", "lost_during_compare"):
+            shade = 185 if kind == "small_but_clear" else 123
+            picture.paste((shade, shade, shade), (32, 56, 40, 64))
+        if kind == "whole":
+            picture.paste((123, 123, 123), (0, 0, *size))
+        buffer = BytesIO()
+        picture.save(buffer, "JPEG", quality=100, subsampling=0)
+        return segments(seq, source, jpeg=buffer.getvalue(), update={"width": size[0], "height": size[1]})
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+        s.owner, s.owner_proof = True, "a" * 64
+        await s.create(create())
+        for packet in capture(1, 7) + capture(2, 3):
+            s.media(packet)
+        before = s.ring.newest()
+        sink = WireSink(s)
+        sink.display_request = s.display_inbox.route("Compare screen 1 and screen 2")
+        references = await s.display_context(sink.display_request, sink=sink)
+        versions = sink.display_versions.copy()
+        s.note_frames_held("privacy")
+        s.note_frames_held(None)
+        for packet in capture(3, 7, "rounding") + capture(4, 3, change):
+            s.media(packet)
+        assert before.jpeg != s.ring.newest().jpeg
+        if change == "missing":
+            references.clear()
+        if change == "stop":
+            sink.stopping = lambda: True
+        if change == "lost_during_compare":
+            loop = asyncio.get_running_loop()
+
+            def interrupted(_):
+                loop.call_soon_threadsafe(s.note_frames_held, "privacy")
+                return True
+
+            monkeypatch.setattr("freefall.server.display_stream._same_for_reading", interrupted)
+        monkeypatch.setattr(s, "request", AsyncMock(return_value={"ok": True}))
+        monkeypatch.setattr(s, "label", AsyncMock())
+        s.cmd_id = "c_1"
+        line = 'type "test"' if change == "write" else 'say "test"'
+        out = await sink.execute(parse_line(line), before)
+        assert (out.error is None) == (change == "rounding")
+        assert s.request.await_count == int(change == "rounding")
+        assert s.frame_hold(before) and not s.display_inbox.still_current(versions, s.clock.now())
+        assert sink.display_versions == versions
+        assert (await sink.execute(parse_line("click 30 30"), before)).error
+        assert s.request.await_count == int(change == "rounding")
+        await s.close()
+
+    asyncio.run(run())

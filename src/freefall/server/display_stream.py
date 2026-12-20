@@ -9,10 +9,11 @@ import math
 import re
 import struct
 import unicodedata
+import weakref
 from dataclasses import dataclass, field
 from io import BytesIO
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from ..types import Frame
 
@@ -59,6 +60,37 @@ class DisplayRequest:
 
 
 NO_REQUEST = DisplayRequest()
+
+
+@dataclass(frozen=True)
+class AnswerView:
+    """Only a pending model turn may still own the original masked pixels."""
+
+    digest: bytes
+    source: weakref.ReferenceType[Frame] = field(compare=False, repr=False)
+
+
+def _same_for_reading(pairs: list[tuple[Frame, Frame]]) -> bool:
+    """For plain replies only. Compare the whole image, including menu bars.
+
+    A quiet desktop can have tiny, low-contrast JPEG variations when moving
+    between a stream and a fresh snapshot. Bound both magnitude (as in
+    SeedView.unchanged) and area. A single high-contrast pixel fails.
+    """
+    for old, new in pairs:
+        if old.jpeg == new.jpeg:
+            continue
+        pixels = old.width * old.height
+        if pixels > 2_097_152 or (old.width, old.height) != (new.width, new.height):
+            return False
+        with Image.open(BytesIO(old.jpeg), formats=["JPEG"]) as a, Image.open(BytesIO(new.jpeg), formats=["JPEG"]) as b:
+            difference = ImageChops.difference(a.convert("RGB"), b.convert("RGB"))
+        red, green, blue = difference.split()
+        strongest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+        counts = strongest.histogram()
+        if any(counts[13:]) or pixels - counts[0] > min(1024, pixels // 1000):
+            return False
+    return True
 
 
 @dataclass
@@ -349,12 +381,12 @@ class DisplayInbox:
         return {source: versions.get(source, -1) for source in request.sources if source != self.foreground}
 
     @staticmethod
-    def answer_views(frames: list[Frame]) -> dict[int, bytes]:
+    def answer_views(frames: list[Frame]) -> dict[int, AnswerView]:
         # Include every supplied reference, also the source of each thumbnail.
         # Keep no second set of screen buffers while a model is thinking.
-        return {f.meta["display"]: hashlib.sha256(f.jpeg).digest() for f in frames}
+        return {f.meta["display"]: AnswerView(hashlib.sha256(f.jpeg).digest(), weakref.ref(f)) for f in frames}
 
-    async def recheck_answer(self, session, original: Frame, views: dict[int, bytes], cutoff) -> Frame | None:
+    async def recheck_answer(self, session, original: Frame, views: dict[int, AnswerView], cutoff) -> Frame | None:
         """After a privacy hold, only an unchanged, independently recaptured
         set can support a text-only reply. Never update command versions here.
         """
@@ -368,23 +400,49 @@ class DisplayInbox:
                     now = session.clock.now()
                     self._expire(now)
                     active = session.ring.newest()
-                    if active and session._frame_ready(active, cutoff):
-                        if active.meta.get("display") != self.foreground or active.jpeg != original.jpeg:
-                            return None
-                        if views.keys() <= self.references.keys():
-                            refs = [self.references[source] for source in views]
-                            if self.answer_views(refs) != views:
-                                return None
-                            if all(
-                                session._frame_ready(f, cutoff) and 0 <= self.age(f, now) <= TTL
-                                for f in [active, *refs]
-                            ):
-                                return active
+                    if active and views.keys() <= self.references.keys():
+                        refs = [self.references[source] for source in views]
+                        if all(
+                            session._frame_ready(f, cutoff) and 0 <= self.age(f, now) <= TTL for f in [active, *refs]
+                        ):
+                            break
                     self._updated.clear()
                     await self._updated.wait()
+                else:
+                    return None
+                if active.meta.get("display") != self.foreground:
+                    return None
+                pairs = [(original, active)] if original.jpeg != active.jpeg else []
+                for f in refs:
+                    proof = views[f.meta["display"]]
+                    if hashlib.sha256(f.jpeg).digest() != proof.digest:
+                        prior = proof.source()
+                        if not prior or hashlib.sha256(prior.jpeg).digest() != proof.digest:
+                            return None
+                        pairs.append((prior, f))
+                if pairs:
+                    # No approximate matches for a thumbnail overview, or
+                    # for more than the input and three individual views.
+                    if len(views) > 3 or not await asyncio.to_thread(_same_for_reading, pairs):
+                        return None
+                    # User stop, changes or another hold during decoding win.
+                    if (
+                        session._closed
+                        or session.stopping
+                        or session.guard_tripped()
+                        or session.display_inbox is not self
+                        or session._fresh_cutoff != cutoff
+                        or session.ring.newest() is not active
+                        or any(self.references.get(f.meta["display"]) is not f for f in refs)
+                        or not all(
+                            session._frame_ready(f, cutoff) and 0 <= self.age(f, session.clock.now()) <= TTL
+                            for f in [active, *refs]
+                        )
+                    ):
+                        return None
+                return active
         except TimeoutError:
-            pass
-        return None
+            return None
 
     def live_snapshot(self) -> dict[int, int]:
         """Pin what was visible when the model began a response, before any tool calls."""
