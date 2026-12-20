@@ -142,22 +142,31 @@ def test_new_proxy_takes_effect_without_replaying_or_cutting_off_a_stream(monkey
 
 
 def test_pooled_client_is_not_reused_across_event_loops():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.block_on_close = False  # keep-alive handler threads outlive the test
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat"
-    try:
+    with ThreadingHTTPServer(("127.0.0.1", 0), _Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/v1/chat"
 
-        async def call():
-            return await post_json(url, headers={}, payload={"q": 1})
+        async def call(previous=None):
+            current = client(_origin(url))
+            assert current is not previous
+            assert await post_json(url, headers={}, payload={"q": 1}) == {"ok": True}
+            return current
 
-        assert asyncio.run(call()) == {"ok": True}
-        # A second asyncio.run() is a new loop: reusing the first client fails.
-        assert asyncio.run(call()) == {"ok": True}
-    finally:
-        server.shutdown()
-        server.server_close()
+        try:
+            with asyncio.Runner() as first, asyncio.Runner() as second:
+                original = None
+                try:
+                    original = first.run(call())
+                    second.run(call(original))
+                finally:
+                    # The second lookup replaces the cache entry. Keep the
+                    # first loop alive until it can close its displaced client.
+                    if original is not None:
+                        first.run(original.aclose())
+                    first.run(aclose_all())
+                    second.run(aclose_all())
+        finally:
+            server.shutdown()
 
 
 def test_loopback_forms_that_skip_the_proxy():

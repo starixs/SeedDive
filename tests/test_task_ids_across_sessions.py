@@ -20,7 +20,7 @@ calls), tasks seeded directly. No capture, input or model.
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 
 from test_server import send, until
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
@@ -167,8 +167,8 @@ def test_hubs_get_numeric_json_safe_ids_from_separate_ranges():
 
 def test_a_store_without_the_brain_counter_still_counts_from_one(tmp_path):
     # The CLI's own task file and the MCP bridge's local session: unchanged.
-    store = TaskStore()
-    assert [store.add(t).id for t in ("a", "b")] == [1, 2]
+    with closing(TaskStore()) as store:
+        assert [store.add(t).id for t in ("a", "b")] == [1, 2]
     disk = TaskStore(tmp_path / "tasks.sqlite")
     assert disk.add("a").id == 1
     disk.close()
@@ -176,6 +176,6 @@ def test_a_store_without_the_brain_counter_still_counts_from_one(tmp_path):
     assert again.add("b").id == 2, "a file keeps counting where it stopped"
     again.close()
     ids = iter([41, 42])
-    shared = TaskStore(next_id=lambda: next(ids))
-    assert [shared.add("a").id, shared.add("b").id] == [41, 42]
-    assert shared.get(41).title == "a" and shared.get(1) is None
+    with closing(TaskStore(next_id=lambda: next(ids))) as shared:
+        assert [shared.add("a").id, shared.add("b").id] == [41, 42]
+        assert shared.get(41).title == "a" and shared.get(1) is None
