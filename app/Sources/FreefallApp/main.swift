@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
-        if RaixisAccount.officialRaixisOnly || state.usesRaixis {
+        if state.usesRaixis {
             state.refreshRaixisAccount()
         }
         if !state.onboarded {
@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
-                if !RaixisAccount.officialRaixisOnly, self.state.edition.supportsChatGPTPlan, self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked {
+                if self.state.edition.supportsChatGPTPlan, self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked {
                     self.state.checkChatGPTPlan()
                 }
                 self.state.connect()

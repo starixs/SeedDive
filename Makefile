@@ -10,7 +10,7 @@ STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd (
 help:
 	@echo "make app         Python brain + StarDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
-	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID)); defaults to STARDIVE_EDITION=official"
+	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
 	@echo "make app-debug   same, with a faster debug build of the app"
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
 	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
@@ -46,7 +46,7 @@ app-adhoc:
 	FREEFALL_SIGNING=adhoc scripts/install.sh
 
 app-signed:
-	STARDIVE_EDITION=$${STARDIVE_EDITION:-official} FREEFALL_SIGN_ID="$(STARIXS_SIGN_ID)" scripts/install.sh
+	FREEFALL_SIGN_ID="$(STARIXS_SIGN_ID)" scripts/install.sh
 
 # Removes only what app/scripts/local-identity.sh made. macOS then asks for
 # the permissions again after the next build.

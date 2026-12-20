@@ -19,40 +19,28 @@ import Testing
         #expect(AppEdition.official.allows(providerName: RaixisAccount.providerName))
     }
 
-    @Test func visibleProvidersRespectsOfficialOnlyFlag() {
-        let official = RaixisAccount.visibleProviders(officialOnly: true)
-        #expect(official.map(\.name) == [RaixisAccount.providerName])
-
-        let openSource = RaixisAccount.visibleProviders(officialOnly: false)
-        #expect(openSource.first?.name == RaixisAccount.providerName)
-        let names = Set(openSource.map(\.name))
-        #expect(names.contains("Doubao"))
-        #expect(names.contains("OpenRouter"))
-        #expect(names.contains("Local"))
-        #expect(names.contains("Demo"))
-        #expect(openSource.count == BrainLaunch.providers.count)
-
-        let officialEdition = RaixisAccount.visibleProviders(officialOnly: false, edition: .official)
-        #expect(officialEdition.first?.name == RaixisAccount.providerName)
-        #expect(!officialEdition.contains { $0.name == "OpenAI" || $0.name == ChatGPTPlan.providerName })
-    }
-
-    @Test func officialForcedProviderLocksToRaixisOnlyInOfficialMode() {
-        for current in ["OpenRouter", "Doubao", "Local", "Demo", "", "Raixis"] {
-            #expect(RaixisAccount.officialForcedProvider(current: current, officialOnly: true) == RaixisAccount.providerName)
-            #expect(RaixisAccount.officialForcedProvider(current: current, officialOnly: false) == current)
-        }
-    }
-
-    @Test func compileFlagMatchesOfficialRaixisOnlyConstant() {
-        #if STARDIVE_OFFICIAL_RAIXIS_ONLY || SEEDDIVE_OFFICIAL_RAIXIS_ONLY
-        #expect(RaixisAccount.officialRaixisOnly == true)
-        #expect(RaixisAccount.visibleProviders().map(\.name) == [RaixisAccount.providerName])
-        #else
+    @Test func unifiedVisibleAndOpenSourceProviderLists() {
         #expect(RaixisAccount.officialRaixisOnly == false)
-        #expect(RaixisAccount.visibleProviders().first?.name == RaixisAccount.providerName)
-        #expect(RaixisAccount.visibleProviders().count > 1)
-        #endif
+
+        for edition in [AppEdition.openSource, AppEdition.official] {
+            let visible = RaixisAccount.visibleProviders(edition: edition)
+            #expect(visible.first?.name == RaixisAccount.providerName)
+            let names = Set(visible.map(\.name))
+            #expect(names.contains("Doubao"))
+            #expect(names.contains("OpenRouter"))
+            #expect(names.contains("OpenAI"))
+            #expect(names.contains(ChatGPTPlan.providerName))
+            #expect(names.contains("Local"))
+            #expect(names.contains("Demo"))
+            #expect(visible.count == BrainLaunch.providers.count)
+
+            let openSource = RaixisAccount.openSourceProviders(edition: edition)
+            #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
+            #expect(openSource.count == BrainLaunch.providers.count - 1)
+            #expect(openSource.contains { $0.name == "OpenAI" })
+            #expect(openSource.contains { $0.name == ChatGPTPlan.providerName })
+            #expect(openSource.contains { $0.name == "Doubao" })
+        }
     }
 
     @Test func disclosureNamesRaixisRecipient() {

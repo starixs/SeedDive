@@ -62,7 +62,7 @@ extension SettingsView {
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
             PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
-                if state.usesRaixis || RaixisAccount.officialRaixisOnly {
+                if state.usesRaixis {
                     PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
                         StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
                     }
@@ -102,9 +102,9 @@ extension SettingsView {
                 if state.voiceKeptLocal || state.voiceStaysLocal {
                     PreferenceHint(tr("当前使用本机转写，连续语音已关闭。",
                                       "Live is unavailable while transcription stays on this Mac."))
-                } else if !state.usesRaixis && !RaixisAccount.officialRaixisOnly && state.status == .connecting {
+                } else if !state.usesRaixis && state.status == .connecting {
                     PreferenceHint(tr("连接完成后可更改此项。", "Wait for the connection to finish before changing this setting."))
-                } else if !state.usesRaixis && !RaixisAccount.officialRaixisOnly && (state.live || state.wantsLive || state.listening || state.current != nil) {
+                } else if !state.usesRaixis && (state.live || state.wantsLive || state.listening || state.current != nil) {
                     PreferenceHint(tr("停止收音并结束当前任务后可更改此项。", "Stop listening and finish the current task to change this setting."))
                 }
             }

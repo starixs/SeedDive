@@ -813,22 +813,7 @@ final class AppState: ObservableObject {
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
-        if RaixisAccount.officialRaixisOnly {
-            let saved = d.string(forKey: "provider")
-            let forced = RaixisAccount.officialForcedProvider(current: saved ?? "")
-            let forcedModel: String
-            if saved == forced, let savedModel = d.string(forKey: "model"),
-               !savedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                forcedModel = savedModel
-            } else {
-                forcedModel = RaixisAccount.defaultModel
-            }
-            provider = forced
-            model = forcedModel
-            d.set(forced, forKey: "provider")
-            d.set(forcedModel, forKey: "model")
-            d.set(false, forKey: "providerPickedForMe")
-        } else if let saved = d.string(forKey: "provider") {
+        if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
             if edition.allows(providerName: normalized) {
                 provider = normalized
@@ -893,9 +878,7 @@ final class AppState: ObservableObject {
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = d.bool(forKey: "seedRealtime")
-        doubaoLive = RaixisAccount.officialRaixisOnly
-            ? (d.object(forKey: "doubaoLive") as? Bool ?? true)
-            : d.bool(forKey: "doubaoLive")
+        doubaoLive = d.bool(forKey: "doubaoLive")
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")

@@ -28,9 +28,7 @@ struct SettingsView: View {
             switch self {
             case .general: tr("通用", "General")
             case .shortcuts: tr("快捷键", "Shortcuts")
-            case .models: RaixisAccount.officialRaixisOnly
-                ? tr("账号与服务", "Account & Service")
-                : tr("模型与服务", "Models")
+            case .models: tr("模型与服务", "Models")
             case .voice: tr("语音", "Voice")
             case .privacy: tr("隐私与共享", "Privacy")
             case .safety: tr("安全", "Safety")
@@ -41,9 +39,7 @@ struct SettingsView: View {
         var title: String {
             switch self {
             case .general, .shortcuts: tr("通用与快捷键", "General & Shortcuts")
-            case .models, .voice: RaixisAccount.officialRaixisOnly
-                ? tr("账号与语音", "Account & Voice")
-                : tr("模型与语音", "Models & Voice")
+            case .models, .voice: tr("模型与语音", "Models & Voice")
             case .privacy, .safety: tr("隐私与安全", "Privacy & Safety")
             case .about: tr("高级与关于", "Advanced & About")
             }
@@ -74,6 +70,7 @@ struct SettingsView: View {
     @ViewState var removeNotesApp: String?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
+    @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
     @ViewState var launchAtLogin = false
@@ -121,7 +118,7 @@ struct SettingsView: View {
                         case .voice: voice
                         case .about:
                             about
-                            if !RaixisAccount.officialRaixisOnly { brainSection }
+                            brainSection
                             setup
                         }
                     }
@@ -136,8 +133,14 @@ struct SettingsView: View {
         .font(T.body).foregroundStyle(P.ink).background(P.surface)
         .tint(P.brand).buttonStyle(SeedSecondaryButton()).toggleStyle(SeedSwitch())
         .ignoresSafeArea()
-        .onAppear { syncKeyAccount() }
-        .onChange(of: state.provider) { _, _ in syncKeyAccount() }
+        .onAppear {
+            if !state.usesRaixis { lastOpenSourceProvider = state.provider }
+            syncKeyAccount()
+        }
+        .onChange(of: state.provider) { _, newValue in
+            if newValue != RaixisAccount.providerName { lastOpenSourceProvider = newValue }
+            syncKeyAccount()
+        }
     }
 
     private var sidebar: some View {
@@ -218,13 +221,13 @@ struct SettingsView: View {
 
     private var overview: some View {
         let model = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstTitle = RaixisAccount.officialRaixisOnly ? tr("锐识账号", "Raixis account") : tr("当前模型", "Current model")
+        let firstTitle = tr("当前模型", "Current model")
         let firstDetail: String = {
-            if RaixisAccount.officialRaixisOnly {
+            if state.usesRaixis {
                 switch state.raixisStatus {
-                case .signedIn(let p): return tr("\(p.label) · \(p.credits) 积分", "\(p.label) · \(p.credits) credits")
-                case .signingIn: return tr("正在登录…", "Signing in…")
-                default: return tr("未登录", "Not signed in")
+                case .signedIn(let p): return tr("锐识账号 · \(p.label) · \(p.credits) 积分", "Raixis · \(p.label) · \(p.credits) credits")
+                case .signingIn: return tr("锐识账号 · 正在登录…", "Raixis · Signing in…")
+                default: return tr("锐识账号 · 未登录", "Raixis · Not signed in")
                 }
             }
             return model.isEmpty ? state.provider : model
@@ -335,10 +338,8 @@ struct SettingsView: View {
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
             PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                             RaixisAccount.officialRaixisOnly
-                                 ? tr("自动启动并管理本机 StarDive 服务。", "Start and manage the local StarDive service automatically.")
-                                 : tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                      "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
+                             tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
+                                "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
                              $state.autoStartBrain)
         }
     }
@@ -369,12 +370,48 @@ struct SettingsView: View {
         state.startingLocalService ? nil : state.keyIsSaved(keyAccount)
     }
 
-    @ViewBuilder var models: some View {
-        PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
-            RaixisSignInCard(state: state)
+    private func selectOpenSourceMode() {
+        guard state.usesRaixis else { return }
+        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
+            selectProvider(saved)
+            return
         }
-        if RaixisAccount.officialRaixisOnly {
-            brainSection
+        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
+            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            selectProvider(keyed.name)
+            return
+        }
+        selectProvider(Doubao.name)
+    }
+
+    @ViewBuilder var models: some View {
+        PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
+            SetupSegments(
+                label: tr("接入方式", "Connection"),
+                options: [
+                    (true, tr("锐识账号", "Raixis account")),
+                    (false, tr("自有密钥 / 开源方式", "Own key / Open-source")),
+                ],
+                selection: Binding(
+                    get: { state.usesRaixis },
+                    set: { useRaixis in
+                        if useRaixis {
+                            selectProvider(RaixisAccount.providerName)
+                        } else {
+                            selectOpenSourceMode()
+                        }
+                    }
+                )
+            )
+            PreferenceHint(tr("可在锐识账号（按积分计费，免配密钥）与自有 API 密钥 / 本地模型之间随时切换。",
+                              "Switch freely between your Raixis account (credits, no API key) and your own API keys or local models."))
+        }
+        if state.usesRaixis {
+            PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
+                RaixisSignInCard(state: state)
+                PreferenceHint(tr("通过锐识账号提供豆包 Seed 视觉规划与中文语音，无需单独配置 API 密钥。",
+                                  "Uses your Raixis account for Doubao Seed vision planning and Chinese voice — no API key needed."))
+            }
         } else {
             PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
                 HStack(spacing: 13) {
@@ -387,7 +424,7 @@ struct SettingsView: View {
                     }
                     Spacer()
                     Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
-                        ForEach(RaixisAccount.visibleProviders(officialOnly: false, edition: state.edition), id: \.name) { item in
+                        ForEach(RaixisAccount.openSourceProviders(edition: state.edition), id: \.name) { item in
                             Text(providerPickerLabel(item)).tag(item.name)
                         }
                     }.seedPicker(tr("选择服务商", "Provider"),
@@ -421,10 +458,7 @@ struct SettingsView: View {
                     PreferenceHint(tr("留空默认连接本机 Ollama（http://127.0.0.1:11434/v1）。也可填写本机 llama-server、LM Studio 或 vLLM 的 /v1 地址。",
                                       "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
                 }
-                if state.usesRaixis {
-                    PreferenceHint(tr("通过锐识账号提供豆包 Seed 视觉规划与中文语音，无需单独配置 API 密钥。",
-                                      "Uses your Raixis account for Doubao Seed vision planning and Chinese voice — no API key needed."))
-                } else if state.usesArk {
+                if state.usesArk {
                     PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
                 } else { ModelPicksNote(provider: state.provider, model: state.model) }
             }

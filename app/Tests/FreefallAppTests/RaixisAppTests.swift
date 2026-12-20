@@ -289,8 +289,8 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
-@Test func officialBuildLocksProviderAndHidesThirdPartySetup() async {
-    let suite = "com.starixs.StarDive.raixis-official-mode"
+@Test func unifiedBuildOffersPeerChoiceInOnboardingAndSettings() async {
+    let suite = "com.starixs.StarDive.raixis-peer-mode"
     KeychainStore.service = suite
     AppState.keyPresence.clear()
     let store = UserDefaults(suiteName: suite)!
@@ -304,44 +304,63 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     state.raixisStatus = .signedOut
     state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
 
-    #if STARDIVE_OFFICIAL_RAIXIS_ONLY || SEEDDIVE_OFFICIAL_RAIXIS_ONLY
-    #expect(state.provider == RaixisAccount.providerName)
-    #expect(state.model == RaixisAccount.defaultModel)
-    #expect(state.doubaoLive)
-    #expect(state.modelOffer == nil)
-    #expect(SettingsView.Pane.models.tabTitle == tr("账号与服务", "Account & Service"))
-    #expect(SettingsView.Pane.models.title == tr("账号与语音", "Account & Voice"))
-    let entries = await spoken(.agent, state)
-    let labels = entries.map(\.label)
-    #expect(labels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-    #expect(!labels.contains(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive")))
-    #expect(!labels.contains(tr("其他模型", "Configure manually")))
-    #expect(!labels.contains(tr("使用离线演示模型", "Use offline demo model")))
+    // Persisted open-source provider is never forced to Raixis.
+    #expect(state.provider == "OpenRouter")
+    #expect(SettingsView.Pane.models.tabTitle == tr("模型与服务", "Models"))
+    #expect(SettingsView.Pane.models.title == tr("模型与语音", "Models & Voice"))
 
-    // Settings > Account & Service renders cleanly in official mode without third-party provider controls.
+    // 1. Open-source selected: both peer connection cards are shown alongside open-source providers.
+    let openEntries = await spoken(.agent, state)
+    let openLabels = openEntries.map(\.label)
+    #expect(openLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
+    #expect(openLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(openLabels.contains(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive")))
+    #expect(openLabels.contains(tr("其他模型", "Configure manually")))
+    #expect(!openLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
+
+    // 2. Raixis selected: both peer connection cards remain visible and Raixis sign-in card is shown.
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    let raixisEntries = await spoken(.agent, state)
+    let raixisLabels = raixisEntries.map(\.label)
+    #expect(raixisLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
+    #expect(raixisLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(raixisLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
+    #expect(!raixisLabels.contains(tr("其他模型", "Configure manually")))
+
+    // 3. Settings > Models renders cleanly in both peer modes with the peer switcher.
     state.settingsPane = .models
     OBAccessibilityLog.entries = []
     OBAccessibilityLog.recording = true
-    let settingsImg: CGImage?
+    let raixisSettingsImg: CGImage?
     do {
         defer { OBAccessibilityLog.recording = false }
         let r = ImageRenderer(content: SettingsView(state: state).environment(\.onboardingStatic, true))
         r.scale = 0.25
-        settingsImg = r.cgImage
+        raixisSettingsImg = r.cgImage
     }
-    #expect(settingsImg != nil)
-    let settingsLabels = OBAccessibilityLog.entries.map(\.label)
-    #expect(settingsLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-    #expect(!settingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
-    #else
-    #expect(state.provider == "OpenRouter")
-    #expect(SettingsView.Pane.models.tabTitle == tr("模型与服务", "Models"))
-    let entries = await spoken(.agent, state)
-    let labels = entries.map(\.label)
-    #expect(labels.contains(tr("登录锐识账号", "Sign in with Raixis")))
-    #expect(labels.contains(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive")))
-    #expect(labels.contains(tr("其他模型", "Configure manually")))
-    #endif
+    #expect(raixisSettingsImg != nil)
+    let raixisSettingsLabels = OBAccessibilityLog.entries.map(\.label)
+    #expect(raixisSettingsLabels.contains(tr("登录锐识账号", "Sign in with Raixis")))
+    #expect(raixisSettingsLabels.contains { $0.contains(tr("锐识账号", "Raixis account")) })
+    #expect(raixisSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
+
+    state.provider = Doubao.name
+    state.model = Doubao.model
+    OBAccessibilityLog.entries = []
+    OBAccessibilityLog.recording = true
+    let openSettingsImg: CGImage?
+    do {
+        defer { OBAccessibilityLog.recording = false }
+        let r = ImageRenderer(content: SettingsView(state: state).environment(\.onboardingStatic, true))
+        r.scale = 0.25
+        openSettingsImg = r.cgImage
+    }
+    #expect(openSettingsImg != nil)
+    let openSettingsLabels = OBAccessibilityLog.entries.map(\.label)
+    #expect(openSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
+    #expect(openSettingsLabels.contains { $0.contains(tr("锐识账号", "Raixis account")) })
+    #expect(openSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
 }
 
 @MainActor

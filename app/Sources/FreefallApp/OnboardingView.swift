@@ -13,6 +13,7 @@ struct OnboardingView: View {
     @ViewState var manualOpen: Bool?
     @ViewState var showArkModel = false
     @ViewState var showAccounts = false
+    @ViewState var lastOpenSourceProvider: String?
     @ViewState var apps: [String] = []
     @ViewState var openedPanes: Set<String> = []
     @ViewState var resettingPane: String?

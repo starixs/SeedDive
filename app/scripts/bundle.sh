@@ -20,17 +20,9 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
-#   STARDIVE_EDITION=opensource|official
-#                                      opensource (default): keep all upstream providers,
-#                                      ChatGPT plan (Codex CLI) and local CLI account checks.
-#                                      official: stamp StarDiveEdition=official into the
-#                                      signed Info.plist to hide ChatGPT/OpenAI entries and
-#                                      third-party CLI probing in official release packages.
-#   STARDIVE_OFFICIAL_RAIXIS_ONLY=1    compile with -DSTARDIVE_OFFICIAL_RAIXIS_ONLY
-#                                      (and -DSEEDDIVE_OFFICIAL_RAIXIS_ONLY) so official
-#                                      packaged builds expose only Raixis sign-in
-#                                      (falls back to SEEDDIVE_OFFICIAL_RAIXIS_ONLY;
-#                                      open-source source builds default to 0).
+# All builds are unified: every packaged StarDive.app supports both Raixis
+# account sign-in and all open-source providers (BYOK API keys, local models,
+# ChatGPT/Codex CLI, etc.) without distinguishing official vs self-built editions.
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -39,11 +31,6 @@ cd "$(dirname "$0")/.."
 
 CONFIG="${FREEFALL_CONFIG:-release}"
 SIGN_ID="${FREEFALL_SIGN_ID:-}"
-EDITION="${STARDIVE_EDITION:-opensource}"
-case "$EDITION" in
-  opensource|official) ;;
-  *) echo "error: STARDIVE_EDITION must be opensource or official, not $EDITION" >&2; exit 2 ;;
-esac
 OUT="build"
 # A secure timestamp needs a certificate Apple's timestamp server accepts; a local one has none.
 TIMESTAMP="--timestamp"
@@ -114,25 +101,11 @@ sign() {
   if [ -n "$SIGN_KC" ]; then codesign --keychain "$SIGN_KC" "$@"; else codesign "$@"; fi
 }
 
-OFFICIAL_RAIXIS_ONLY="${STARDIVE_OFFICIAL_RAIXIS_ONLY:-${SEEDDIVE_OFFICIAL_RAIXIS_ONLY:-0}}"
-
-swift_build() {
-  if [ "$OFFICIAL_RAIXIS_ONLY" = 1 ]; then
-    swift build -c "$CONFIG" -Xswiftc -DSTARDIVE_OFFICIAL_RAIXIS_ONLY -Xswiftc -DSEEDDIVE_OFFICIAL_RAIXIS_ONLY "$@"
-  else
-    swift build -c "$CONFIG" "$@"
-  fi
-}
-
-if [ "$OFFICIAL_RAIXIS_ONLY" = 1 ]; then
-  echo "==> swift build -c $CONFIG [official Raixis-only] (FreefallApp, FixtureApp, stardive-client)"
-else
-  echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
-fi
-swift_build --product FreefallApp
-swift_build --product FixtureApp
-swift_build --product stardive-client
-BIN="$(swift_build --show-bin-path)"
+echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
+swift build -c "$CONFIG" --product FreefallApp
+swift build -c "$CONFIG" --product FixtureApp
+swift build -c "$CONFIG" --product stardive-client
+BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 
 make_app() {
   name="$1"; exe="$2"; plist="$3"; ents="$4"; icon="${5:-}"
@@ -145,9 +118,6 @@ make_app() {
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
   if [ "$name" = StarDive ]; then
-    if [ "$EDITION" = official ]; then
-      plutil -replace StarDiveEdition -string official "$app/Contents/Info.plist"
-    fi
     # The benchmark's model picks (best overall, best value, best local per
     # provider), read by the app for its defaults and the Models page.
     ditto Resources/StarDive "$app/Contents/Resources/StarDive"
@@ -181,7 +151,7 @@ else
 fi
 
 plutil -lint "$OUT/StarDive.app/Contents/Info.plist" "$OUT/FixtureApp.app/Contents/Info.plist" >/dev/null
-echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client (edition=$EDITION)"
+echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client"
 if [ -z "$SIGN_ID" ]; then
   echo "    signing: ad hoc. Each rebuild drops macOS permissions (Screen Recording, Accessibility, Microphone)."
   echo "    make app signs with a stable identity so they stay; FREEFALL_SIGN_ID signs with a Developer ID (docs/app.md)."

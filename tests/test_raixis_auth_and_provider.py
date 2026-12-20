@@ -2692,68 +2692,10 @@ def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(mon
     assert "raixis:doubao-seed-custom" in cli._ping_specs(Config(provider="raixis:doubao-seed-custom"))
 
 
-# --------------------------------------------------------------- MCP auth gate
+# --------------------------------------------------------------- MCP open access & status
 
 
-def test_mcp_require_raixis_login_helper(monkeypatch, tmp_path):
-    from freefall import mcp as freefall_mcp
-
-    cred_path = tmp_path / "raixis_session.json"
-    monkeypatch.setenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", str(cred_path))
-    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
-    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
-    monkeypatch.delenv("STARDIVE_ALLOW_ANON_LOCAL", raising=False)
-    monkeypatch.delenv("SEEDDIVE_ALLOW_ANON_LOCAL", raising=False)
-
-    def fail_network(*args, **kwargs):
-        raise AssertionError("MCP login check must never make network calls")
-
-    monkeypatch.setattr(httpx, "Client", fail_network)
-    monkeypatch.setattr(httpx, "AsyncClient", fail_network)
-
-    # Logged out with env unset or non-"1" raises ValueError mentioning stardive login (for both STARDIVE_* and SEEDDIVE_*).
-    for env_name in ("STARDIVE_ALLOW_ANON_LOCAL", "SEEDDIVE_ALLOW_ANON_LOCAL"):
-        monkeypatch.delenv("STARDIVE_ALLOW_ANON_LOCAL", raising=False)
-        monkeypatch.delenv("SEEDDIVE_ALLOW_ANON_LOCAL", raising=False)
-        for val in (None, "", "0", "true", "yes"):
-            if val is None:
-                monkeypatch.delenv(env_name, raising=False)
-            else:
-                monkeypatch.setenv(env_name, val)
-            with pytest.raises(ValueError, match="stardive login") as exc_info:
-                freefall_mcp.require_raixis_login()
-            assert "本地看屏与原子操作免费不扣积分" in str(exc_info.value)
-
-    # Opt-out via legacy SEEDDIVE_ALLOW_ANON_LOCAL=1 works when STARDIVE_ALLOW_ANON_LOCAL is unset.
-    monkeypatch.delenv("STARDIVE_ALLOW_ANON_LOCAL", raising=False)
-    monkeypatch.setenv("SEEDDIVE_ALLOW_ANON_LOCAL", "1")
-    assert freefall_mcp.require_raixis_login() is None
-
-    # STARDIVE_ALLOW_ANON_LOCAL takes precedence over legacy SEEDDIVE_ALLOW_ANON_LOCAL.
-    monkeypatch.setenv("STARDIVE_ALLOW_ANON_LOCAL", "0")
-    with pytest.raises(ValueError, match="stardive login"):
-        freefall_mcp.require_raixis_login()
-
-    # Opt-out via STARDIVE_ALLOW_ANON_LOCAL=1 allows anonymous local dev.
-    monkeypatch.delenv("SEEDDIVE_ALLOW_ANON_LOCAL", raising=False)
-    monkeypatch.setenv("STARDIVE_ALLOW_ANON_LOCAL", "1")
-    assert freefall_mcp.require_raixis_login() is None
-
-    # Local saved session (even with expired expires_at) passes with zero network calls.
-    monkeypatch.delenv("STARDIVE_ALLOW_ANON_LOCAL", raising=False)
-    monkeypatch.delenv("SEEDDIVE_ALLOW_ANON_LOCAL", raising=False)
-    FileCredentialStore(cred_path).save(_sample_session(expires_at=0))
-    assert freefall_mcp.require_raixis_login() is None
-
-    # Respects monkeypatching raixis_auth.is_logged_in directly.
-    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
-    with pytest.raises(ValueError, match="stardive login"):
-        freefall_mcp.require_raixis_login()
-    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
-    assert freefall_mcp.require_raixis_login() is None
-
-
-def test_mcp_login_gate_blocks_all_10_tools_and_keeps_status_non_blocking(monkeypatch, tmp_path):
+def test_mcp_tools_work_without_raixis_login_and_status_reports_login_state(monkeypatch, tmp_path):
     import asyncio
 
     from mcp.shared.memory import create_connected_server_and_client_session
@@ -2807,7 +2749,7 @@ def test_mcp_login_gate_blocks_all_10_tools_and_keeps_status_non_blocking(monkey
         async def close(self):
             pass
 
-    gated_calls = [
+    open_calls = [
         ("freefall_observe", {}),
         ("freefall_run_task", {"text": "open notes"}),
         ("freefall_task_status", {"id": 1}),
@@ -2815,7 +2757,6 @@ def test_mcp_login_gate_blocks_all_10_tools_and_keeps_status_non_blocking(monkey
         ("freefall_tasks", {}),
         ("freefall_act", {"lines": ["click 10 20"]}),
         ("freefall_point", {"instruction": "Click Apply"}),
-        ("freefall_point", {"instruction": ""}),
         ("freefall_decide", {"questions": [{"name": "ok", "kind": "predicate", "instructions": "Ready?"}]}),
         ("freefall_stop", {}),
         ("freefall_set_mode", {"mode": "dry-run"}),
@@ -2827,18 +2768,17 @@ def test_mcp_login_gate_blocks_all_10_tools_and_keeps_status_non_blocking(monkey
     async def run():
         bridge = RecordingBridge()
         async with create_connected_server_and_client_session(freefall_mcp.build(bridge)) as client:
-            # Lock the full tool surface so any future MCP tool cannot silently skip the login gate.
             registered = {t.name for t in (await client.list_tools()).tools}
-            assert registered == {name for name, _ in gated_calls} | {"freefall_status"}
+            assert registered == {name for name, _ in open_calls} | {"freefall_status"}
 
-            # 1. Logged out + no anon opt-out: all 10 non-status tools fail BEFORE touching bridge.
-            for tool_name, args in gated_calls:
+            # 1. Logged out with no special env opt-out: all 10 tools work directly (open-source & BYOK friendly).
+            for tool_name, args in open_calls:
                 res = await client.call_tool(tool_name, args)
-                assert res.isError, f"{tool_name} should fail when logged out"
-                msg = result_text(res)
-                assert "stardive login" in msg, f"{tool_name} error missing login hint: {msg}"
-            assert bridge.calls == []
-            assert bridge.call_from_calls == []
+                assert not res.isError, f"{tool_name} should succeed without Raixis login: {result_text(res)}"
+
+            # Empty point instruction still reports its own validation error.
+            empty_pt = await client.call_tool("freefall_point", {"instruction": ""})
+            assert empty_pt.isError and "point needs an instruction" in result_text(empty_pt)
 
             # freefall_status remains non-blocking and surfaces raixis_logged_in=False without mutating bridge dict.
             st_out = await client.call_tool("freefall_status", {})
@@ -2846,65 +2786,26 @@ def test_mcp_login_gate_blocks_all_10_tools_and_keeps_status_non_blocking(monkey
             parsed_out = json.loads(st_out.content[0].text)
             assert parsed_out == {**status_payload, "raixis_logged_in": False}
             assert "raixis_logged_in" not in status_payload
-            assert bridge.calls == [("status", {})]
 
-            # 2. Logged in locally: observe, act, point, status succeed with ZERO network calls.
+            # 2. Logged in locally: freefall_status reports raixis_logged_in=True with zero network calls.
             FileCredentialStore(cred_path).save(_sample_session(expires_at=0))
-            bridge.calls.clear()
-
             st_in = await client.call_tool("freefall_status", {})
             assert not st_in.isError, result_text(st_in)
             assert json.loads(st_in.content[0].text) == {**status_payload, "raixis_logged_in": True}
             assert "raixis_logged_in" not in status_payload
 
-            obs = await client.call_tool("freefall_observe", {})
-            assert not obs.isError, result_text(obs)
-            assert obs.content[1].mimeType == "image/jpeg"
-
-            act = await client.call_tool("freefall_act", {"lines": ["click 10 20"]})
-            assert not act.isError, result_text(act)
-
-            pt = await client.call_tool("freefall_point", {"instruction": "Click Apply"})
-            assert not pt.isError, result_text(pt)
-
-            assert [op for op, _ in bridge.calls] == ["status", "observe", "act", "act"]
-
-            # 3. STARDIVE_ALLOW_ANON_LOCAL=1 while logged out: gated tools proceed, status still reports False.
-            FileCredentialStore(cred_path).clear()
-            monkeypatch.setenv("STARDIVE_ALLOW_ANON_LOCAL", "1")
-            bridge.calls.clear()
-
-            assert not (await client.call_tool("freefall_observe", {})).isError
-            assert not (await client.call_tool("freefall_act", {"lines": ["press tab"]})).isError
-            assert not (await client.call_tool("freefall_tasks", {})).isError
-            st_anon = await client.call_tool("freefall_status", {})
-            assert not st_anon.isError
-            assert json.loads(st_anon.content[0].text)["raixis_logged_in"] is False
-            assert [op for op, _ in bridge.calls] == ["observe", "act", "tasks", "status"]
-
-            # 4. Both require_raixis_login and status is_logged_in run off the asyncio loop thread
-            #    and honor monkeypatching on freefall.mcp.require_raixis_login / raixis_auth.is_logged_in.
-            monkeypatch.delenv("STARDIVE_ALLOW_ANON_LOCAL", raising=False)
-            monkeypatch.delenv("SEEDDIVE_ALLOW_ANON_LOCAL", raising=False)
+            # 3. freefall_status runs raixis_auth.is_logged_in off the asyncio loop thread.
             loop_tid = threading.get_ident()
-            gate_tids: list[int] = []
             status_tids: list[int] = []
-
-            def patched_gate() -> None:
-                gate_tids.append(threading.get_ident())
 
             def patched_logged_in() -> bool:
                 status_tids.append(threading.get_ident())
                 return True
 
-            monkeypatch.setattr(freefall_mcp, "require_raixis_login", patched_gate)
             monkeypatch.setattr(freefall_mcp.raixis_auth, "is_logged_in", patched_logged_in)
-
-            assert not (await client.call_tool("freefall_tasks", {})).isError
             st_patched = await client.call_tool("freefall_status", {})
             assert not st_patched.isError
             assert json.loads(st_patched.content[0].text)["raixis_logged_in"] is True
-            assert len(gate_tids) == 1 and gate_tids[0] != loop_tid
             assert len(status_tids) == 1 and status_tids[0] != loop_tid
 
     asyncio.run(run())

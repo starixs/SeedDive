@@ -139,7 +139,7 @@ struct RaixisSignInCard: View {
                 }
 
                 HStack(spacing: 14) {
-                    if !RaixisAccount.officialRaixisOnly && !state.usesRaixis {
+                    if !state.usesRaixis {
                         Button(tr("使用锐识", "Use Raixis")) {
                             state.chooseModel(RaixisAccount.providerName)
                         }

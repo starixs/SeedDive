@@ -46,7 +46,7 @@ public enum OnboardingTab: Int, CaseIterable, Sendable {
     @available(*, deprecated, renamed: "permissions")
     public static var voice: Self { .permissions }
 
-    public var name: String { self == .agent ? "Model & API key" : "Permissions & sharing" }
+    public var name: String { self == .agent ? "Model & connection" : "Permissions & sharing" }
 
     public var number: Int { rawValue + 1 }
 }

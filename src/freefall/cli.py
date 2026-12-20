@@ -663,15 +663,16 @@ def _model_fixes(
         fixes.append(f"The configured model {cfg.provider} needs a Raixis login. Run `stardive login` to sign in.")
     elif not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
-            "For an offline demo run stardive run --provider fake:demo --text hi"
+            "No model is reachable. Run `stardive login` (Raixis account), set $env:OPENROUTER_API_KEY in PowerShell, "
+            "or start Ollama. For an offline demo run stardive run --provider fake:demo --text hi"
         )
     elif not usable:
         fixes.append(
-            "No model is reachable: no API key in the environment and no local server running. Pick one: "
+            "No model is reachable: no Raixis login, no API key in the environment, and no local server running. "
+            "Pick one: run `stardive login` (Raixis account, then --provider raixis:doubao-seed-2-2-turbo), "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
-            "Using the app instead? Paste the key in StarDive.app > Settings > Models; the app hands it "
+            "Using the app instead? Sign in or paste a key in StarDive.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
             "stardive run --provider fake:demo --text hi"
         )

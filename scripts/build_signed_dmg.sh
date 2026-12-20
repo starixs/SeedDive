@@ -9,7 +9,6 @@
 #   FREEFALL_SIGN_ID              Developer ID Application: beijing starixs technology co ltd (2AR7MGAGB6)
 #   FREEFALL_EXPECTED_TEAM_ID     2AR7MGAGB6
 #   FREEFALL_NOTARY_PROFILE       raixis-notary (unless FREEFALL_NOTARY_* or APPLE_API_* is set)
-#   STARDIVE_OFFICIAL_RAIXIS_ONLY 1 (Raixis-only official UI; set 0 to include all open-source providers)
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -40,9 +39,6 @@ DEFAULT_SIGN_ID="Developer ID Application: beijing starixs technology co ltd (${
 DEFAULT_PROFILE="raixis-notary"
 
 export FREEFALL_SIGN_ID="${FREEFALL_SIGN_ID:-${MACOS_SIGN_ID:-$DEFAULT_SIGN_ID}}"
-export STARDIVE_EDITION="${STARDIVE_EDITION:-official}"
-export STARDIVE_OFFICIAL_RAIXIS_ONLY="${STARDIVE_OFFICIAL_RAIXIS_ONLY:-${SEEDDIVE_OFFICIAL_RAIXIS_ONLY:-1}}"
-export SEEDDIVE_OFFICIAL_RAIXIS_ONLY="$STARDIVE_OFFICIAL_RAIXIS_ONLY"
 EXPECTED_TEAM="${FREEFALL_EXPECTED_TEAM_ID:-${APPLE_TEAM_ID:-$DEFAULT_TEAM_ID}}"
 
 if [ "$NO_NOTARIZE" = 1 ]; then
@@ -61,9 +57,9 @@ fi
 "$ROOT/scripts/build_dmg.sh"
 
 if [ "$NO_NOTARIZE" = 1 ]; then
-  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition "$STARDIVE_EDITION" --allow-unnotarized
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --allow-unnotarized
 else
-  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition "$STARDIVE_EDITION"
+  "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM"
 fi
 
 # Publish-ready naming (`StarDive-macOS.dmg`) + optional Ed25519 update manifest signing.

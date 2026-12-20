@@ -500,9 +500,7 @@ struct AgentIsland: View {
             }
             // Building a SwiftUI Menu runs on every redraw, even when closed.
             // Keep this path independent of a pending macOS Keychain dialog.
-            Button(RaixisAccount.officialRaixisOnly
-                   ? tr("账号与语音…", "Account & voice…")
-                   : tr("模型与语音…", "Model & voice…")) { state.showSettings(.models) }
+            Button(tr("模型与语音…", "Model & voice…")) { state.showSettings(.models) }
             if state.updateNote != nil {
                 Button(tr("查看更新", "View update")) { state.openUpdate() }
             }

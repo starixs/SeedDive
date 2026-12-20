@@ -46,6 +46,9 @@ extension OnboardingView {
 
     func pick(_ name: String) {
         let before = state.provider
+        if name != RaixisAccount.providerName {
+            lastOpenSourceProvider = name
+        }
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before {
             manualOpen = availableManualProviders.contains { $0.value == name } && name != Doubao.name
@@ -54,14 +57,72 @@ extension OnboardingView {
         }
     }
 
+    func pickOpenSource() {
+        guard state.usesRaixis else { return }
+        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
+            pick(saved)
+            return
+        }
+        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
+            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            pick(keyed.name)
+            return
+        }
+        pick(Doubao.name)
+    }
+
+    func peerChoiceCard(title: String, line: String, selected: Bool, label: String, hint: String,
+                        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(P.ink)
+                    Text(line).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 19)).foregroundStyle(selected ? P.accent : P.ink3)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(12)
+            .background(selected ? P.tint : P.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(selected ? P.accent : P.hairline, lineWidth: selected ? 1.25 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .obControl(label, hint: hint, value: selected ? tr("已选择", "Selected") : tr("未选择", "Not selected"))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+
     /// Under the Demo model. Not "nothing leaves this Mac": with a saved key,
     /// speech to text and the safety check still go to that company.
     static let demoLine = "Demo runs on this Mac and never acts. It shows a plan and where it would act. Pick a real model to get work done."
 
     @ViewBuilder var agentStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            RaixisSignInCard(state: state)
-            if !RaixisAccount.officialRaixisOnly {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                peerChoiceCard(
+                    title: tr("锐识账号", "Raixis account"),
+                    line: tr("登录即用，按积分计费，无需配置密钥", "Sign in with credits, no API key needed"),
+                    selected: state.usesRaixis,
+                    label: tr("接入方式，锐识账号", "Connection: Raixis account"),
+                    hint: tr("使用锐识账号登录，按积分计费，免配 API 密钥", "Sign in with your Raixis account using credits, no API key needed")
+                ) { pick(RaixisAccount.providerName) }
+
+                peerChoiceCard(
+                    title: tr("自有密钥 / 开源方式", "Own key / Open-source"),
+                    line: tr("方舟、OpenRouter、OpenAI、本地模型等", "Ark, OpenRouter, OpenAI, local Ollama & more"),
+                    selected: !state.usesRaixis,
+                    label: tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source"),
+                    hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
+                ) { pickOpenSource() }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            if state.usesRaixis {
+                RaixisSignInCard(state: state)
+            } else {
                 VStack(alignment: .leading, spacing: 12) {
                     SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
                                 line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
@@ -92,7 +153,7 @@ extension OnboardingView {
                 Divider()
                 if state.edition.supportsLocalAgentAccounts,
                    !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
-                    if state.usesSeedModel && state.chatgptSigningIn == .idle {
+                    if state.usesArk && state.chatgptSigningIn == .idle {
                         DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
                             signedInSection.padding(.top, 8)
                         }.font(T.headline)
@@ -112,7 +173,10 @@ extension OnboardingView {
             }
         }
         .onAppear {
-            if !RaixisAccount.officialRaixisOnly && state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
+            if !state.usesRaixis {
+                lastOpenSourceProvider = state.provider
+            }
+            if state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
                 state.checkAgentAccounts()
             }
         }

@@ -227,30 +227,6 @@ class Bridge:
         return local, await local.call(op, **args)
 
 
-def _allow_anon_local() -> bool:
-    primary = os.environ.get("STARDIVE_ALLOW_ANON_LOCAL")
-    if primary is not None:
-        return primary == "1"
-    return os.environ.get("SEEDDIVE_ALLOW_ANON_LOCAL") == "1"
-
-
-def require_raixis_login() -> None:
-    """Require a local Raixis login for MCP tools unless explicitly opted out for local dev.
-
-    Local atomic tools (observe, act, point, status) do not call the cloud model and cost 0 credits.
-    """
-    if _allow_anon_local():
-        return
-    if not raixis_auth.is_logged_in():
-        raise ValueError(
-            "请先运行 `stardive login` 登录锐识账号后再通过 MCP 使用 StarDive（本地看屏与原子操作免费不扣积分）。"
-        )
-
-
-async def _check_raixis_login() -> None:
-    await _to_thread(require_raixis_login)
-
-
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     bridge = bridge or Bridge()
 
@@ -277,7 +253,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Return the latest JPEG, frame sequence, mode, label, task states and the
         accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
         element commands take in modes that need them)."""
-        await _check_raixis_login()
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -294,7 +269,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
         without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
-        await _check_raixis_login()
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -305,7 +279,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
         what actually happened before submitting the task again. An unknown id never answers
         for another task."""
-        await _check_raixis_login()
         return await bridge.call("task_status", id=id)
 
     @m.tool()
@@ -318,7 +291,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         same id to keep waiting. If the session that ran the task closes while waiting, the
         result is an unknown task error, never another task's result: check what happened
         before submitting it again."""
-        await _check_raixis_login()
         if not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
             raise ValueError("timeout_s must be a number of seconds, 1 to 120")
         deadline = asyncio.get_running_loop().time() + min(max(float(timeout_s), 1.0), WAIT_MAX_S)
@@ -373,13 +345,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """List this session's active, queued, done and stopped tasks. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
         "stopped", or null while active or queued."""
-        await _check_raixis_login()
         return await bridge.call("tasks")
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
-        await _check_raixis_login()
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -387,7 +357,6 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
-        await _check_raixis_login()
         instruction = instruction.strip()
         if not instruction:
             # Otherwise the empty line reaches the command parser and comes back
@@ -399,19 +368,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
-        await _check_raixis_login()
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
     @m.tool()
     async def freefall_stop() -> dict:
         """Cancel the current task and pending commands. A fresh frame is required to resume."""
-        await _check_raixis_login()
         return await bridge.call("stop")
 
     @m.tool()
     async def freefall_set_mode(mode: Mode) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
-        await _check_raixis_login()
         return await bridge.call("set_mode", mode=mode)
 
     return m
