@@ -333,11 +333,11 @@ class WireSink(Executor):
         self._type_retry = None
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
-        if self.display_read_only and cmd.verb in MUTATING | COORD_VERBS | draw.ALL_DRAW_VERBS:
-            return ExecResult(cmd, error="read_only_display: ask the user to select the input screen")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
+        if self.display_read_only and cmd.verb in MUTATING | COORD_VERBS | draw.ALL_DRAW_VERBS:
+            return ExecResult(cmd, error="read_only_display: ask the user to select the input screen")
         if cmd.verb in MUTATING and cmd.verb != "scroll":
             # "again" repeats a scroll only while nothing else has gone out
             # since: after a click, key or typed text (even one that failed)
