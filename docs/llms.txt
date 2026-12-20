@@ -1,6 +1,6 @@
 # SeedDive by Starixs
 
-SeedDive 0.7.0 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. SeedDive is maintained independently of the upstream Freefall project.
+SeedDive 0.0.1 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. SeedDive is maintained independently of the upstream Freefall project.
 
 ## Product
 
@@ -27,4 +27,4 @@ The MCP server exposes 11 tools. Their identifiers retain the freefall_ prefix f
 - [Historical album walkthrough](https://github.com/starixs/SeedDive/blob/main/docs/seeddive/DEMO.md)
 - [License scope and attribution](https://github.com/starixs/SeedDive/blob/main/NOTICE.md)
 
-Version 0.5.x recordings and upstream benchmarks predate the 0.7.0 UI. Treat them as historical results. The upstream project retains its MIT license. Where Starixs can license its additions, PolyForm Noncommercial 1.0.0 applies.
+Version 0.5.x recordings and upstream benchmarks predate the 0.0.1 UI. Treat them as historical results. The upstream project retains its MIT license. Where Starixs can license its additions, PolyForm Noncommercial 1.0.0 applies.

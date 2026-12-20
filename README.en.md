@@ -8,7 +8,7 @@
   <img src="assets/seeddive-desktop-en-light.png" width="980" alt="SeedDive showing a desktop command, scope, mode and progress using sample data.">
 </picture></p>
 
-**SeedDive 0.7.0** is a desktop assistant maintained by [Starixs](https://github.com/starixs/SeedDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images on this page use sample data rendered by the current application. Release packages and recordings from the 0.5.x series show the previous interface.
+**SeedDive 0.0.1** is a desktop assistant maintained by [Starixs](https://github.com/starixs/SeedDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. The images on this page use sample data rendered by the current application. Release packages and recordings from the 0.5.x series show the previous interface.
 
 ## Start on a Mac
 
