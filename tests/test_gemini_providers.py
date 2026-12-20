@@ -262,6 +262,46 @@ def test_unsupported_and_unknown_actions_become_say_lines(action, args):
     assert action in parsed.args["text"]
 
 
+@pytest.mark.parametrize("action", ["scroll", "scroll_at", "scroll_document"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"x": 200},
+        {"y": 300},
+        {"x": None, "y": 300},
+        {"x": 200, "y": "300"},
+        {"x": True, "y": 300},
+        {"x": float("nan"), "y": 300},
+        {"x": 200, "y": float("inf")},
+    ],
+)
+def test_scroll_with_an_invalid_target_does_not_scroll_the_center(action, args):
+    lines = action_to_lines(action, args, width=1280, height=800)
+    assert len(lines) == 1
+    parsed = parse_line(lines[0], width=1280, height=800)
+    assert isinstance(parsed, Command)
+    assert parsed.verb == "say"
+    assert "invalid scroll coordinates" in parsed.args["text"]
+
+
+def test_scroll_at_without_coordinates_is_not_a_document_scroll():
+    lines = action_to_lines("scroll_at", {"direction": "down"}, width=1280, height=800)
+    assert len(lines) == 1 and lines[0].startswith('say "')
+    assert "invalid scroll coordinates" in lines[0]
+
+
+@pytest.mark.parametrize("action", ["scroll", "scroll_document"])
+def test_untargeted_scroll_keeps_the_document_center_default(action):
+    assert action_to_lines(action, {"direction": "down"}, width=1280, height=800) == ["scroll 640 400 0 240"]
+
+
+@pytest.mark.parametrize("action", ["scroll", "scroll_at", "scroll_document"])
+def test_valid_scroll_target_uses_the_requested_point(action):
+    assert action_to_lines(action, {"x": 100, "y": 200, "direction": "down"}, width=1280, height=800) == [
+        "scroll 128 160 0 240"
+    ]
+
+
 def test_safety_decision_handling():
     blocked = action_to_lines(
         "click",
@@ -316,6 +356,33 @@ def test_normalize_gemini_key_aliases():
 # ---------------------------------------------------------------------------
 # Mocked HTTP SSE tests for GeminiComputerUseProvider
 # ---------------------------------------------------------------------------
+
+
+def test_computer_use_stream_refuses_bad_scroll_target_and_keeps_valid_scroll():
+    event = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"functionCall": {"name": "scroll_at", "args": {"x": 100, "direction": "down"}}},
+                        {"functionCall": {"name": "scroll_at", "args": {"x": 100, "y": 200, "direction": "down"}}},
+                    ]
+                }
+            }
+        ]
+    }
+
+    async def run():
+        provider = GeminiComputerUseProvider(api_key="test-key")
+        return [chunk async for chunk in provider.stream([Message("user", "Scroll the sidebar")], images=[FRAME_1280])]
+
+    with mock_http(lambda _: httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")):
+        chunks = asyncio.run(run())
+    assert len(chunks) == 2
+    refused = parse_line(chunks[0].strip(), width=1280, height=800)
+    assert isinstance(refused, Command) and refused.verb == "say"
+    assert "invalid scroll coordinates" in refused.args["text"]
+    assert chunks[1] == "scroll 128 160 0 240\n"
 
 
 def test_computer_use_stream_sse_and_request_shape():

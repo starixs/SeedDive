@@ -229,12 +229,13 @@ def action_to_lines(
         return [f"drag {start[0]} {start[1]} {end[0]} {end[1]}"]
 
     if action in {"scroll", "scroll_at", "scroll_document"}:
-        if action == "scroll_document" and "x" not in data and "y" not in data:
+        if action != "scroll_at" and "x" not in data and "y" not in data:
+            # Only untargeted scrolling may default to the document center.
             pt = denormalize_point(500, 500, width, height)
         else:
             pt = _extract_xy(data, width, height)
             if pt is None:
-                pt = denormalize_point(500, 500, width, height)
+                return [_unsupported_say(action, data, "missing or invalid scroll coordinates")]
         direction = str(data.get("direction", "down")).strip().lower()
         raw_mag = data.get("magnitude_in_pixels", data.get("magnitude", DEFAULT_SCROLL_MAGNITUDE))
         try:
