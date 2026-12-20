@@ -18,6 +18,8 @@ pwsh -File windows-ui/build.ps1 -HostPython python
 
 Windows 图形版独立编号，当前为 0.0.5，核心版本由 pyproject.toml 决定。发布前确认 WPF、NSIS 文件版本与发布号相符。将签名 EXE 上传到 StarDive 的发布草稿。合入后在对应提交上建立形如 `vwindows-0.0.5` 的专用标签，针对该标签手动运行 `Publish Windows desktop EXE`，提供草稿资产 ID 及独立核验的 SHA-256。通过 release 环境审批后，工作流只发布到 `stardive/windows/`。核对线上清单签名、版本化 EXE 的 SHA-256 与 Authenticode 后再切换下载页。无需修改 Mac 或 MSI 清单。
 
+如果需要修复发布脚本并重试同一个已签名的安装包，可以在修复提交上创建带修订号的标签，例如 `vwindows-0.0.5-r1`。仅用于尚未正式发布的版本，保留原标签和安装包版本号。发布任务需经 release 审批，只有该任务使用 GitHub 的发布编辑权限读取未公开草稿，不公开 GitHub Release。任务完成前会使用内置公钥从公开地址校验清单并下载核对 EXE。
+
 ## 验证
 
 - 运行 `pwsh -File windows-ui/test.ps1` 检查首次设置、小岛输入、模式切换和未配置保护。测试使用独立临时偏好目录，不开启麦克风。
