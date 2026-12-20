@@ -12,6 +12,7 @@ public final class DrawingStore: ObservableObject {
     @Published public private(set) var paused = false
     /// Card and answer frames as laid out (global points), for clicks.
     public var cardFrames: [String: CGRect] = [:]
+    var onEmpty: (() -> Void)?
     /// Elements drawings follow (`box #N`), re-read by the tracker.
     var elements: [String: AXNode] = [:]
     /// What the brain should hear: cleared, dismissed, moved, paused.
@@ -41,6 +42,7 @@ public final class DrawingStore: ObservableObject {
         cardFrames[id] = nil
         lastMoved[id] = nil
         if hover == id { hover = nil }
+        if items.isEmpty { onEmpty?() }
     }
 
     /// `erase @id`: true when there was one.
@@ -67,6 +69,7 @@ public final class DrawingStore: ObservableObject {
         cardFrames.removeAll()
         lastMoved.removeAll()
         hover = nil
+        onEmpty?()
         if byUser { onEvent?(DrawEvent(kind: .cleared, ids: names, byUser: true)) }
     }
 
@@ -263,7 +266,16 @@ public final class DrawOverlayController {
     public private(set) var visibleToModel = true
     public static let windowsChanged = Notification.Name("FreefallDrawWindowsChanged")
 
-    public init(store: DrawingStore = DrawingStore()) { self.store = store }
+    public init(store: DrawingStore = DrawingStore()) {
+        self.store = store
+        // A click can follow clear before the next display tick.
+        store.onEmpty = { [weak self] in self?.releaseClicks() }
+    }
+
+    private func releaseClicks() {
+        for panel in panels where !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+        OwnWindows.setTakingClicks([], source: "drawings")
+    }
 
     public var windowNumbers: [UInt32] { panels.map { UInt32($0.windowNumber) } }
 
@@ -282,7 +294,7 @@ public final class DrawOverlayController {
 
     public func hide() {
         panels.forEach { $0.orderOut(nil) }
-        OwnWindows.setTakingClicks([], source: "drawings")
+        releaseClicks()
     }
 
     func rebuild() {
@@ -323,7 +335,8 @@ public final class DrawOverlayController {
             if p.ignoresMouseEvents == on { p.ignoresMouseEvents = !on }
         }
         // Drive mode treats these as windows on top (OwnWindows).
-        var rects = Array(store.cardFrames.values)
+        // A layout callback can outlive the card that produced it.
+        var rects = store.cardFrames.isEmpty ? [] : items.compactMap { $0.isCard ? store.cardFrames[$0.id] : nil }
         if let h = store.hover, let it = items.first(where: { $0.id == h }) {
             rects.append(DrawMetrics.closeRect(for: it))
             rects += DrawHitTest.solids(it, bounds: bounds(for: it.place.anchor))

@@ -143,6 +143,41 @@ import Testing
         #expect(store.items.isEmpty && events == [DrawEvent(kind: .dismissed, ids: ["save"], byUser: true)])
     }
 
+    @Test func replacingACardDoesNotBlockDriveAtItsOldFrame() throws {
+        let controller = DrawOverlayController()
+        let store = controller.store
+        defer { controller.hide() }
+        let old = CGRect(x: 50, y: 100, width: 130, height: 60)
+        let other = CGRect(x: 320, y: 70, width: 100, height: 40)
+        let card = DrawItem(spec: DrawSpec(shape: .card, id: "note"), place: DrawPlacement(rect: old), start: 0)
+        let kept = DrawItem(spec: DrawSpec(shape: .card, id: "other"), place: DrawPlacement(rect: other), start: 0)
+        try store.add(card)
+        try store.add(kept)
+        store.cardFrames = [card.id: old, kept.id: other]
+        controller.step(pointer: .zero, now: 1)
+        #expect(OwnWindows.snapshot().takingClicks.contains(old))
+
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "note"), place: card.place, start: 1))
+        #expect(store.cardFrames[card.id] == nil)
+        store.cardFrames[card.id] = old  // a late layout callback from the old view
+        controller.step(pointer: .zero, now: 2)
+        let hits = OwnWindows.snapshot().takingClicks
+        #expect(!hits.contains(old) && hits.contains(other))
+    }
+
+    @Test func clearReleasesDrawingHitsBeforeTheNextFrame() throws {
+        let controller = DrawOverlayController()
+        defer { controller.hide() }
+        let rect = CGRect(x: 120, y: 160, width: 120, height: 90)
+        let card = DrawItem(spec: DrawSpec(shape: .card, id: "note"), place: DrawPlacement(rect: rect), start: 0)
+        try controller.store.add(card)
+        controller.store.cardFrames[card.id] = rect
+        controller.step(pointer: .zero, now: 1)
+        #expect(OwnWindows.snapshot().takingClicks.contains(rect))
+        controller.store.clear(byUser: false)
+        #expect(!OwnWindows.snapshot().takingClicks.contains(rect))
+    }
+
     @Test func answerCardMarkdownHasNoLiveLinks() {
         let a = AnswerCard.attributed("**Open** [the docs](https://evil.example/x) or <https://evil.example/y>")
         #expect(!a.runs.contains { $0.link != nil })
