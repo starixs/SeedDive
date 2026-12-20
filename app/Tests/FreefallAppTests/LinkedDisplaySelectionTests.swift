@@ -65,4 +65,12 @@ import Testing
         #expect(size.width == 474 && size.height > 280 && size.height < 680)
         #expect(!done && state.linkedDisplays == nil && state.session == nil)
     }
+
+    @Test func monitorDiagramPreservesNegativeOriginsAndRelativeSize() {
+        let bounds = CGRect(x: -1440, y: 0, width: 2720, height: 960)
+        let size = CGSize(width: 272, height: 120)
+        let mapped = layout.geometries.map { DisplaySelectionView.project($0, bounds: bounds, size: size) }
+        #expect(mapped == [CGRect(x: 144, y: 12, width: 128, height: 96),
+                           CGRect(x: 0, y: 15, width: 144, height: 90)])
+    }
 }

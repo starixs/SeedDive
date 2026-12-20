@@ -37,29 +37,26 @@ struct DisplaySelectionView: View {
     }
 
     private var map: some View {
-        let bounds = layout.geometries.reduce(CGRect.null) {
-            $0.union(CGRect(x: $1.x, y: $1.y, width: $1.widthPt, height: $1.heightPt))
-        }
+        let screens = layout.geometries
+        let areas = screens.map { CGRect(x: $0.x, y: $0.y, width: $0.widthPt, height: $0.heightPt) }
+        let bounds = areas.reduce(CGRect.null) { $0.union($1) }
         return GeometryReader { proxy in
-            let scale = min(proxy.size.width / max(1, bounds.width), proxy.size.height / max(1, bounds.height))
-            ForEach(layout.geometries, id: \.id) { d in
-                let n = ordered.firstIndex(of: d.id)
-                let color = active == d.id ? P.accent : P.ink2
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(color.opacity(n == nil ? 0.03 : 0.12))
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(color.opacity(n == nil ? 0.3 : 1), lineWidth: 1.5))
-                    .overlay {
-                        if let n, d.widthPt * scale > 26, d.heightPt * scale > 22 {
-                            Text(String(n + 1)).font(T.label).foregroundStyle(color)
-                        }
-                    }
-                    .frame(width: max(1, d.widthPt * scale - 5), height: max(1, d.heightPt * scale - 5))
-                    .position(x: proxy.size.width / 2 + (d.x + d.widthPt / 2 - bounds.midX) * scale,
-                              y: proxy.size.height / 2 + (d.y + d.heightPt / 2 - bounds.midY) * scale)
+            ForEach(screens, id: \.id) { d in
+                DisplayOutline(area: Self.project(d, bounds: bounds, size: proxy.size),
+                               index: ordered.firstIndex(of: d.id))
             }
         }
         .frame(height: 90)
         .accessibilityHidden(true)
+    }
+
+    static func project(_ display: DisplayGeometry, bounds: CGRect, size: CGSize) -> CGRect {
+        let scale: CGFloat = min(size.width / max(1, bounds.width), size.height / max(1, bounds.height))
+        let x = size.width / 2 + (CGFloat(display.x) - bounds.midX) * scale
+        let y = size.height / 2 + (CGFloat(display.y) - bounds.midY) * scale
+        let width = CGFloat(display.widthPt) * scale
+        let height = CGFloat(display.heightPt) * scale
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 
     var body: some View {
@@ -118,5 +115,25 @@ struct DisplaySelectionView: View {
         }
         .font(T.body).foregroundStyle(P.ink).tint(P.accent)
         .padding(24).frame(width: 474).background(P.surface)
+    }
+}
+
+private struct DisplayOutline: View {
+    let area: CGRect
+    let index: Int?
+
+    var body: some View {
+        let tint: Color = index == 0 ? P.accent : P.ink2
+        let fill: Double = index == nil ? 0.03 : 0.12
+        let border: Double = index == nil ? 0.3 : 1
+        return ZStack {
+            RoundedRectangle(cornerRadius: 5).fill(tint.opacity(fill))
+            RoundedRectangle(cornerRadius: 5).stroke(tint.opacity(border), lineWidth: 1.5)
+            if let index, area.width > 26, area.height > 22 {
+                Text(String(index + 1)).font(T.label).foregroundStyle(tint)
+            }
+        }
+        .frame(width: max(1, area.width - 5), height: max(1, area.height - 5))
+        .position(x: area.midX, y: area.midY)
     }
 }
