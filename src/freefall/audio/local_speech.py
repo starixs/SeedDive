@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -197,15 +198,37 @@ def python_supported() -> bool:
     return (3, 12) <= sys.version_info[:2] < (3, 14)
 
 
-def runtime_available() -> bool:
-    """Whether the `local-stt` extra is installed. pip and uv write INSTALLER
-    after a package's files, so an interrupted install does not count."""
+_runtime_lock = threading.Lock()
+
+
+@cache
+def _runtime_imports() -> bool:
+    """Check once per brain, without loading a model or retrying broken native imports on every utterance."""
     try:
-        return all(
+        for module in ("numpy", "onnx_asr", "onnxruntime"):
+            importlib.import_module(module)
+    except Exception:
+        # Native extensions can fail to load even after a complete install.
+        return False
+    return True
+
+
+def runtime_available() -> bool:
+    """Whether the local speech packages are installed and can load."""
+    if not python_supported():
+        return False
+    # pip and uv write INSTALLER last. Avoid importing a partial installation.
+    try:
+        if not all(
             importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
-        )
+        ):
+            return False
     except importlib.metadata.PackageNotFoundError:
         return False
+    # Concurrent cache misses can both run the imports. Keep this lock
+    # separate because _run already holds the model lock here.
+    with _runtime_lock:
+        return _runtime_imports()
 
 
 def problem(spec: str) -> str | None:

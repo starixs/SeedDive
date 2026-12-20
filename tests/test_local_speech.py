@@ -7,7 +7,10 @@ import os
 import re
 import subprocess
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -107,6 +110,84 @@ def test_speech_model_command(files, monkeypatch, capsys):
         main(["speech-model", "install", SPEC]) == 1
         and "error On-device speech needs Python 3.12" in capsys.readouterr().out
     )
+
+
+@pytest.fixture
+def speech_packages(monkeypatch):
+    """Simulate complete package metadata independently of native loading."""
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "installed", lambda spec: spec == SPEC)
+    package = SimpleNamespace(read_text=lambda name: "pip")
+    metadata = SimpleNamespace(distribution=lambda name: package)
+    calls = []
+    monkeypatch.setattr(local_speech, "importlib", SimpleNamespace(metadata=metadata, import_module=calls.append))
+    local_speech._runtime_imports.cache_clear()
+    yield package, calls
+    local_speech._runtime_imports.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("module", "error"),
+    [("numpy", ImportError), ("onnx_asr", RuntimeError), ("onnxruntime", OSError)],
+)
+def test_unloadable_runtime_is_neither_ready_nor_a_fallback(speech_packages, module, error, capsys):
+    _, calls = speech_packages
+
+    def load(name):
+        calls.append(name)
+        if name == module:
+            raise error("private native library path")
+
+    local_speech.importlib.import_module = load
+    assert main(["speech-model", "status"]) == 0
+    out, err = capsys.readouterr()
+    assert out.startswith("needs-runtime\n") and f"{SPEC} missing\n" in out
+    assert "private native library path" not in out + err
+    assert local_speech.installed(SPEC)
+    assert local_speech.problem(SPEC) == local_speech.NO_RUNTIME
+    assert local_speech.downloaded() is None
+    assert calls.count(module) == 1
+
+
+def test_runtime_imports_only_after_installation_and_only_once(speech_packages, capsys):
+    package, calls = speech_packages
+    package.read_text = lambda name: None
+    assert not local_speech.runtime_available()
+    assert calls == []
+    package.read_text = lambda name: "pip"
+    assert main(["speech-model", "status"]) == 0
+    assert f"{SPEC} ready\n" in capsys.readouterr().out
+    assert local_speech.downloaded() == SPEC
+    assert local_speech.problem(SPEC) is None
+    assert calls == ["numpy", "onnx_asr", "onnxruntime"]
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_overlapping_runtime_checks_share_the_first_result(speech_packages, works):
+    package, calls = speech_packages
+    ready = Barrier(2)
+    duplicate = Event()
+
+    def distribution(name):
+        if name == "numpy":  # Both callers have reached the last metadata check.
+            ready.wait(timeout=5)
+        return package
+
+    def load(name):
+        calls.append(name)
+        if name == "numpy":
+            if len(calls) > 1:
+                duplicate.set()
+            duplicate.wait(timeout=0.25)  # Keep the first import in flight during the other check.
+            if not works:
+                raise ImportError("broken runtime")
+
+    local_speech.importlib.metadata.distribution = distribution
+    local_speech.importlib.import_module = load
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(local_speech.runtime_available) for _ in range(2)]
+        assert [check.result(timeout=5) for check in checks] == [works, works]
+    assert calls == (["numpy", "onnx_asr", "onnxruntime"] if works else ["numpy"])
 
 
 @pytest.fixture
