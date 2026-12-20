@@ -5,4 +5,4 @@ The desktop agent uses the SeedDive client and Python service. Select Doubao
 client, plugins and existing local configurations can keep using the same API.
 """
 
-__version__ = "0.7.0"
+__version__ = "0.0.1"
