@@ -90,12 +90,12 @@ AREAS = {
         "双屏归属、屏幕边缘、点击穿透",
     ),
     "Windows 安装与入口": (
-        "clients/windows/packaging/SeedDive.wxs",
+        "clients/windows/packaging/StarDive.wxs",
         "独立安装标识、快捷方式、图标、横幅、完成页和启动提示。",
         "WiX 资源、MSI 文件与卸载",
     ),
     "macOS 安装与授权": (
-        "app/Resources/SeedDive-Info.plist",
+        "app/Resources/StarDive-Info.plist",
         "独立包标识、服务标识、应用目录和双语权限说明。",
         "构建、自检、升级、回退",
     ),
@@ -120,7 +120,7 @@ AREAS = {
         "菜单状态、下载与重启确认、失败后回退。",
         "本地模拟发布与损坏包拒绝",
     ),
-    "图形资产": ("app/Resources/SeedDive/Orbit.png", "替换首页及安装图形，移除旧版推广图。", "检查图标与首页文件"),
+    "图形资产": ("app/Resources/StarDive/Orbit.png", "替换首页及安装图形，移除旧版推广图。", "检查图标与首页文件"),
     "任务状态和提示": (
         APP + "AppState.swift",
         "显示共享目标、收音与停止状态，按会话记录结果。",
@@ -133,7 +133,7 @@ AREAS = {
     ),
     "快捷键录制": (APP + "ShortcutRecorder.swift", "录制态键帽、冲突反馈、取消和清除。", "系统保留组合键和重复组合"),
     "辅助命令行": (
-        "app/Sources/seeddive-client/main.swift",
+        "app/Sources/stardive-client/main.swift",
         "更新工具名称与命令行提示。",
         "帮助、诊断、绘制和更新测试",
     ),
@@ -236,7 +236,7 @@ def report(details: Path | None = None) -> str:
             )
             writer.writerows(records)
     lines = [
-        "# SeedDive 0.7.0 界面实现与检查",
+        "# StarDive 0.7.0 界面实现与检查",
         "",
         "从[设计规范](README.md)和[基线清单](base-elements.csv)追溯到本版实现。原始表按代码位置统计，"
         "同一个控件的构造、颜色和布局会分别计数。下面的文件是核对入口，界面重排后没有逐行一一对应的关系。",
@@ -285,7 +285,7 @@ def report(details: Path | None = None) -> str:
         "python3 scripts/design/verify.py --check",
         "mkdir -p .scratch",
         "python3 scripts/design/verify.py --check --csv .scratch/ui-check.csv",
-        "app/scripts/render-seeddive.sh .scratch/visual-check",
+        "app/scripts/render-stardive.sh .scratch/visual-check",
         "```",
         "",
         "渲染命令只生成应用自己的模拟界面。系统隐私页、真实麦克风、网络模型和其他应用的执行结果不在截图验收范围内。"

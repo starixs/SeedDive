@@ -237,7 +237,7 @@ def failure_message(result) -> str:
             text = f"Stopped: for several turns every planned desktop line was refused or could not be read, so {none}"
         elif error.startswith(UNREAD_STUCK):
             text = (
-                f"Stopped: for several turns the model wrote no line SeedDive could run, so {none} "
+                f"Stopped: for several turns the model wrote no line StarDive could run, so {none} "
                 "(only text, or lines it does not accept)"
             )
         else:
@@ -936,7 +936,7 @@ class Session:
                     self.drop_audio()
                     await self.audio_error(
                         f"Over {MAX_TALK_S} s. Say it in parts.",
-                        f"That push to talk ran past {MAX_TALK_S} s, the most SeedDive transcribes at a "
+                        f"That push to talk ran past {MAX_TALK_S} s, the most StarDive transcribes at a "
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
@@ -980,7 +980,7 @@ class Session:
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     selection = None if replay or required else self._guide_selection(d.get("guide_points"))
-                    if self.desktop and self.mode == "guide" and os.environ.get("SEEDDIVE_GUIDE_POINTS"):
+                    if self.desktop and self.mode == "guide" and os.environ.get("STARDIVE_GUIDE_POINTS"):
                         selection = self.desktop.selection(self)
                         if not selection:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
@@ -1728,7 +1728,7 @@ class Session:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
-                    raise instant.InstantError("No screen frame yet: SeedDive needs Screen Recording to act.")
+                    raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
                 await b.raw(lines)
@@ -2007,7 +2007,7 @@ class Session:
                 await self.label("Listening")
 
     async def insert_answer(self, text):
-        """Type an answer SeedDive gave into the focused field: one `type`
+        """Type an answer StarDive gave into the focused field: one `type`
         line through the same path as MCP act (safety gate, current mode,
         client acknowledgement). Runs as the session job so Stop cancels it."""
         if not isinstance(text, str):

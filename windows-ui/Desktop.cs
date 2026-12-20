@@ -14,8 +14,8 @@ using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-[assembly: AssemblyTitle("SeedDive 智能助手")]
-[assembly: AssemblyVersion("0.0.4.0")]
+[assembly: AssemblyTitle("StarDive 智能助手")]
+[assembly: AssemblyVersion("0.0.5.0")]
 
 public sealed partial class Desktop {
     static readonly string Root = Path.GetDirectoryName(typeof(Desktop).Assembly.Location);
@@ -40,7 +40,7 @@ public sealed partial class Desktop {
             var ui=new Desktop();
             return app.Run(ui.View);
         } catch(Exception e) {
-            MessageBox.Show("启动失败，请检查安装目录是否完整。\n"+e.GetBaseException().Message,"SeedDive 桌面助手");
+            MessageBox.Show("启动失败，请检查安装目录是否完整。\n"+e.GetBaseException().Message,"StarDive 桌面助手");
             return 1;
         }
     }
@@ -64,7 +64,7 @@ public sealed partial class Desktop {
         string last=list.Text;
         var names=new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var p in Process.GetProcesses()) using(p) {
-            try {if(p.MainWindowHandle!=IntPtr.Zero && !p.ProcessName.Equals("SeedDiveDesktop",StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName);}
+            try {if(p.MainWindowHandle!=IntPtr.Zero && !p.ProcessName.Equals("StarDiveDesktop",StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName);}
             catch(Exception) { /* Window closed during enumeration. */ }
         }
         list.ItemsSource=names.Concat(new[]{All}).ToArray(); list.Text=last;
@@ -104,14 +104,14 @@ public sealed partial class Desktop {
                 env.Remove(k);
         }
         env["FREEFALL_OWNER_TOKEN"]=token; env["FREEFALL_OWNER_BRAIN"]=url;
-        env["SEEDDIVE_DESKTOP_UI"]="1";env.Remove("SEEDDIVE_GUIDE_POINTS");
+        env["STARDIVE_DESKTOP_UI"]="1";env.Remove("STARDIVE_GUIDE_POINTS");
         if(server){
             env["FREEFALL_EXIT_WITH_APP"]="1";
-            env["SEEDDIVE_PACE"]=((int)Get<Slider>("Speed").Value).ToString();
+            env["STARDIVE_PACE"]=((int)Get<Slider>("Speed").Value).ToString();
             if(variable!=null) env[variable]=secret;
             // Keep the helper's runtime metadata separate from the command-line edition.
 
-            if(pins.Count!=0)env["SEEDDIVE_GUIDE_POINTS"]=json.Serialize(pins);
+            if(pins.Count!=0)env["STARDIVE_GUIDE_POINTS"]=json.Serialize(pins);
             string home=Path.Combine(Home,"Service");
             Directory.CreateDirectory(home);
             env["USERPROFILE"]=home;
@@ -141,7 +141,7 @@ public sealed partial class Desktop {
     }
     async Task<string> Call(string args,int timeout){
         string drive=args.Contains("--private ")&&modeIndex==3?"--desktop-drive ":"";
-        client=Launch(@"bin\seeddive-windows.exe",drive+"--brain "+url+" "+args,false,null);
+        client=Launch(@"bin\stardive-windows.exe",drive+"--brain "+url+" "+args,false,null);
         var output=client.StandardOutput.ReadToEndAsync(); var errors=ReadPipe(client,client.StandardError,false,generation);
         Process current=client;
         if(!await Task.Run(()=>current.WaitForExit(timeout))) {CancelRun();if(!current.WaitForExit(2200))End(current);cancelled=false;throw new Exception("客户端连接超时，请重试。");}
@@ -167,7 +167,7 @@ public sealed partial class Desktop {
             if(full&&mode>=2){Status("待选择","实际操作前请选择单个应用。",true);return;}
             if(text.Length==0){Status("待填写","请先输入任务指令。",true);Box("Prompt").Focus();return;}
             if(target.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))target=target.Substring(0,target.Length-4);
-            if(target.Length==0 || target.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || target.Equals("SeedDiveDesktop",StringComparison.OrdinalIgnoreCase)){
+            if(target.Length==0 || target.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || target.Equals("StarDiveDesktop",StringComparison.OrdinalIgnoreCase)){
                 Status("待选择","请点更多 → 隐私与安全，展开应用列表，选择要共享的应用。也可以填写进程名，例如 notepad。",true);return;}
             if(!Regex.IsMatch(model,@"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}$")){Status("待填写","请检查模型编号或接入点。",true);return;}
             secret=Get<PasswordBox>("Key").Password.Trim();

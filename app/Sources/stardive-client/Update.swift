@@ -1,14 +1,14 @@
 import Foundation
 import FreefallCore
 
-/// `seeddive-client update ...`: the app's updater without the UI, for app/scripts/e2e_update.sh.
+/// `stardive-client update ...`: the app's updater without the UI, for app/scripts/e2e_update.sh.
 /// Same code path as "Check for Updates…" (UpdateCheck + UpdateInstaller);
 /// the two dialogs are stood in for by `--confirm download,restart`.
 ///
-///   seeddive-client update check    --app APP [--python PY]
-///   seeddive-client update install  --app APP --profile DIR [--python PY] --confirm download,restart
-///   seeddive-client update brain    --app APP --profile DIR --result ok|fail
-///   seeddive-client update rollback --app APP --profile DIR --confirm yes
+///   stardive-client update check    --app APP [--python PY]
+///   stardive-client update install  --app APP --profile DIR [--python PY] --confirm download,restart
+///   stardive-client update brain    --app APP --profile DIR --result ok|fail
+///   stardive-client update rollback --app APP --profile DIR --confirm yes
 ///
 /// Prints one JSON object per step with its time in ms. Exit 0 when the
 /// step did what was asked, 1 when it was refused or failed.

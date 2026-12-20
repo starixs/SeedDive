@@ -9,7 +9,7 @@
 //! the wheel range check.
 //!
 //! SendInput posts system input: it moves the user's pointer and goes to the
-//! foreground window. SeedDive uses it only in drive mode. Background mode
+//! foreground window. StarDive uses it only in drive mode. Background mode
 //! acts through UI Automation patterns on the bound target instead.
 
 use freefall_client_core::lines::Button;
@@ -312,7 +312,7 @@ pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
 /// ([`held_vks`]) and are left out.
 pub fn modifier_guard(is_down: &dyn Fn(u16) -> bool, agent_holds: &[u16]) -> Result<(), String> {
     if MODIFIER_VKS.iter().any(|vk| !agent_holds.contains(vk) && is_down(*vk)) {
-        return Err("bad_command: release Shift, Ctrl, Alt and Win before SeedDive types".into());
+        return Err("bad_command: release Shift, Ctrl, Alt and Win before StarDive types".into());
     }
     Ok(())
 }

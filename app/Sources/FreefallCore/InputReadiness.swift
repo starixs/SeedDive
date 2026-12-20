@@ -1,12 +1,12 @@
 import Foundation
 
-/// What stops a typed or spoken request before SeedDive can act on it,
+/// What stops a typed or spoken request before StarDive can act on it,
 /// checked when the request is made, so a missing permission is named in the
 /// answer card instead of the request going nowhere.
 ///
 /// The usual case is an install done by someone else (or by an AI agent in a
-/// terminal): the permissions end up on the terminal, not on SeedDive.app,
-/// and SeedDive "does not take input". Each problem says it is SeedDive that
+/// terminal): the permissions end up on the terminal, not on StarDive.app,
+/// and StarDive "does not take input". Each problem says it is StarDive that
 /// needs the switch, where the switch is, and what to do after.
 public enum InputReadiness {
     public enum Input: Sendable { case typed, spoken }
@@ -54,7 +54,7 @@ public enum InputReadiness {
     }
 
     public struct Problem: Equatable, Sendable {
-        /// Stable name, also written to the status file `seeddive-client doctor` reads.
+        /// Stable name, also written to the status file `stardive-client doctor` reads.
         public let id: String
         /// Short, for the companion (40 characters at most).
         public let short: String
@@ -65,40 +65,40 @@ public enum InputReadiness {
     static let settings = "System Settings > Privacy & Security"
 
     public static func screenRecording() -> Problem {
-        Problem(id: "screen-recording", short: "Allow Screen Recording for SeedDive",
-                full: "SeedDive cannot see the screen: Screen Recording is off for SeedDive. Open \(settings) > "
-                    + "Screen & System Audio Recording, turn on SeedDive (not your terminal), then quit and reopen SeedDive. "
-                    + "If it is already on, remove SeedDive with - and add this copy with +.")
+        Problem(id: "screen-recording", short: "Allow Screen Recording for StarDive",
+                full: "StarDive cannot see the screen: Screen Recording is off for StarDive. Open \(settings) > "
+                    + "Screen & System Audio Recording, turn on StarDive (not your terminal), then quit and reopen StarDive. "
+                    + "If it is already on, remove StarDive with - and add this copy with +.")
     }
 
     /// Settings note for a switch that is on in System Settings but does not
-    /// hold for this copy of SeedDive: macOS keeps the grant of an older build
+    /// hold for this copy of StarDive: macOS keeps the grant of an older build
     /// (an update or a rebuild changes the signature). Nil when nothing is off.
     public static func staleGrantNote(_ p: Permissions, controlName: String = ControlPermission.name()) -> String? {
         var off: [String] = []
         if !p.screenRecordingWorks { off.append("Screen Recording") }
         if !p.accessibility { off.append(controlName) }
         guard !off.isEmpty else { return nil }
-        return "Already on for SeedDive in System Settings? macOS can keep the entry of an older copy after an "
-            + "update or a rebuild. In \(off.joined(separator: " and ")), select SeedDive, remove it with -, "
-            + "add this copy with +, then quit and reopen SeedDive."
+        return "Already on for StarDive in System Settings? macOS can keep the entry of an older copy after an "
+            + "update or a rebuild. In \(off.joined(separator: " and ")), select StarDive, remove it with -, "
+            + "add this copy with +, then quit and reopen StarDive."
     }
 
     public static func accessibility(controlName: String = ControlPermission.name()) -> Problem {
         let short: String
         switch controlName {
         case "Accessibility":
-            short = "Allow Accessibility for SeedDive"
+            short = "Allow Accessibility for StarDive"
         case ControlPermission.overrideName:
-            short = "Allow SeedDive in Protection Override"
+            short = "Allow StarDive in Protection Override"
         default:
-            short = "Allow SeedDive in \(controlName)"
+            short = "Allow StarDive in \(controlName)"
         }
         return Problem(id: "accessibility",
                 short: short,
-                full: "SeedDive cannot read or use other apps: \(controlName) is off for SeedDive, so no screen is sent "
-                    + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on SeedDive "
-                    + "(not your terminal). If it is already on, turn it off and on again, or remove SeedDive with - "
+                full: "StarDive cannot read or use other apps: \(controlName) is off for StarDive, so no screen is sent "
+                    + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on StarDive "
+                    + "(not your terminal). If it is already on, turn it off and on again, or remove StarDive with - "
                     + "and add this copy with +.")
     }
 
@@ -107,12 +107,12 @@ public enum InputReadiness {
         case .allowed, .notAsked:
             return nil  // not asked yet: starting the mic asks macOS
         case .denied:
-            return Problem(id: "microphone", short: "Allow the microphone for SeedDive",
-                           full: "SeedDive cannot hear you: the microphone is off for SeedDive. Open \(settings) > "
-                               + "Microphone and turn on SeedDive, or type your request instead.")
+            return Problem(id: "microphone", short: "Allow the microphone for StarDive",
+                           full: "StarDive cannot hear you: the microphone is off for StarDive. Open \(settings) > "
+                               + "Microphone and turn on StarDive, or type your request instead.")
         case .restricted:
             return Problem(id: "microphone", short: "The microphone is blocked here",
-                           full: "SeedDive cannot hear you: the microphone is restricted on this Mac (by a profile "
+                           full: "StarDive cannot hear you: the microphone is restricted on this Mac (by a profile "
                                + "or Screen Time). Type your request instead.")
         }
     }
@@ -135,11 +135,11 @@ public enum InputReadiness {
         problems(p, for: input, controlName: controlName).first
     }
 
-    // MARK: - Status file for `seeddive-client doctor`
+    // MARK: - Status file for `stardive-client doctor`
 
-    /// What the app found, written to Application Support so `seeddive-client doctor`
+    /// What the app found, written to Application Support so `stardive-client doctor`
     /// (run in a terminal, whose own permissions are a different app's) can
-    /// say what SeedDive.app itself is missing. No keys, no text, no paths
+    /// say what StarDive.app itself is missing. No keys, no text, no paths
     /// other than the app's own.
     public struct Status: Codable, Equatable, Sendable {
         public var version = 1
@@ -184,7 +184,7 @@ public enum InputReadiness {
     }
 
     public static func statusURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
-        home.appendingPathComponent("Library/Application Support/SeedDive/readiness.json")
+        home.appendingPathComponent("Library/Application Support/StarDive/readiness.json")
     }
 
     /// Writes the status, readable by this user only. Never throws: a status

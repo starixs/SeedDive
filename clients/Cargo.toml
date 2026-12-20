@@ -1,4 +1,4 @@
-# SeedDive Windows and Linux clients (Rust). The macOS client is Swift (app/,
+# StarDive Windows and Linux clients (Rust). The macOS client is Swift (app/,
 # later clients/macos/). Build and test from the repo root with `make test-clients`.
 # The Rust brain is rebuilt here one part at a time (clients/brain/).
 #

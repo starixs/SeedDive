@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>FixtureApp</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.starixs.SeedDive.fixture</string>
+	<string>com.starixs.StarDive.fixture</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

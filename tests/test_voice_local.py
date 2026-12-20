@@ -521,7 +521,7 @@ def _fake_capture(monkeypatch):
 
 
 def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
-    """Done check 1: networking to anything but loopback blocked, `seeddive run
+    """Done check 1: networking to anything but loopback blocked, `stardive run
     --voice-file` with the local speech-to-text spec transcribes a `say` WAV."""
     wav = say_wav("Open a new tab", tmp_path / "request.wav")
     whisper.text = "Open a new tab."

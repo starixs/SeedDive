@@ -7,7 +7,7 @@ import FreefallCore
 /// only (never arguments, files, logs or the WebSocket), and are read from the
 /// Keychain only when this class starts or checks its own brain: a brain
 /// someone else runs never gets them. Output goes to
-/// ~/Library/Logs/SeedDive/brain.log; the three logs before it stay as
+/// ~/Library/Logs/StarDive/brain.log; the three logs before it stay as
 /// brain.1.log to brain.3.log (`BrainLogs`). The child exits when the app goes away
 /// (its stdin closes), so a crash never leaves a brain with stale keys behind.
 public final class BrainProcess {
@@ -36,7 +36,7 @@ public final class BrainProcess {
     /// `port`: where the brain listens. `requested`: the port of the brain
     /// URL; they differ when another program held it (public #1048).
     private var owner: (token: String, host: String, port: Int, requested: Int)?
-    /// Is the program on host:port a SeedDive brain? Replaced in tests.
+    /// Is the program on host:port a StarDive brain? Replaced in tests.
     public var isFreefallBrain: (String, Int) -> Bool = { BrainProcess.probe(host: $0, port: $1) }
     /// How many ports after the brain URL's port are tried when another
     /// program holds it (8766 to 8775 for the default 8765).
@@ -47,19 +47,19 @@ public final class BrainProcess {
     public var bundlePath = Bundle.main.bundlePath
     public var logURL = BrainProcess.defaultLogURL
     public var baseEnvironment = ProcessInfo.processInfo.environment
-    let queue = DispatchQueue(label: "com.starixs.SeedDive.brain")
+    let queue = DispatchQueue(label: "com.starixs.StarDive.brain")
 
     public static var defaultLogURL: URL {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/SeedDive")
+            .appendingPathComponent("Logs/StarDive")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("brain.log")
     }
 
-    /// ~/Library/Application Support/SeedDive/brain.json, written by `make app`.
+    /// ~/Library/Application Support/StarDive/brain.json, written by `make app`.
     public static var installURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SeedDive/brain.json")
+            .appendingPathComponent("StarDive/brain.json")
     }
 
     public static func readInstall() -> BrainLaunch.Install? {
@@ -119,7 +119,7 @@ public final class BrainProcess {
         tokenLock.lock()
         defer { tokenLock.unlock() }
         guard _process?.isRunning == true, let o = owner, o.port != o.requested else { return nil }
-        return "Port \(o.requested) is used by another program (not a SeedDive brain), so SeedDive's brain "
+        return "Port \(o.requested) is used by another program (not a StarDive brain), so StarDive's brain "
             + "listens on \(o.port) this time."
     }
 
@@ -185,7 +185,7 @@ public final class BrainProcess {
             var port = ep.port
             if Self.listening(host: ep.host, port: ep.port) {
                 if isFreefallBrain(ep.host, ep.port) {
-                    // A SeedDive brain someone else runs: never given our keys.
+                    // A StarDive brain someone else runs: never given our keys.
                     DispatchQueue.main.async { done(.alreadyRunning) }
                     return
                 }
@@ -213,7 +213,7 @@ public final class BrainProcess {
         return (port + 1...min(port + count, 65535)).first(where: isFree)
     }
 
-    /// A SeedDive brain upgrades a WebSocket on any path and closes one on a
+    /// A StarDive brain upgrades a WebSocket on any path and closes one on a
     /// path other than /v1/session with 1008 "expected /v1/session"
     /// (server/__init__.py `websocket`), before any session exists. So a
     /// request to another path tells it apart from Docker Desktop, a web

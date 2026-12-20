@@ -1,6 +1,6 @@
-"""What SeedDive keeps in its data folder, and whether it can still be used.
+"""What StarDive keeps in its data folder, and whether it can still be used.
 
-`seeddive doctor` prints this: the folder, whether it is private and writable,
+`stardive doctor` prints this: the folder, whether it is private and writable,
 each store with its size, and a line for every store that cannot be read. The
 alternative is what users do today, which is read a path out of an error
 message and guess.
@@ -107,9 +107,9 @@ def _notes_problem(path: Path) -> str:
     try:
         data = json.loads(text)
     except ValueError:
-        return "is not valid JSON (fix or delete it, or run: seeddive notes clear)"
+        return "is not valid JSON (fix or delete it, or run: stardive notes clear)"
     if not isinstance(data, dict) or not isinstance(data.get("apps"), dict):
-        return "has no apps table (fix or delete it, or run: seeddive notes clear)"
+        return "has no apps table (fix or delete it, or run: stardive notes clear)"
     return ""
 
 
@@ -171,7 +171,7 @@ def stores(data_dir: str | Path) -> list[Store]:
 
 
 def report(data_dir: str | Path) -> list[str]:
-    """The lines `seeddive doctor` prints for the data folder."""
+    """The lines `stardive doctor` prints for the data folder."""
     folder = Path(data_dir).expanduser()
     privacy, why = _privacy(folder)
     lines = [f"\nData folder: {folder} ({privacy}, {_writable(folder)}; {why})"]

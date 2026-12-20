@@ -76,7 +76,7 @@ public enum DiagnosticReport {
     public static func text(_ f: Facts, logs: [(name: String, text: String)], secrets: [String],
                             home: String = NSHomeDirectory()) -> String {
         func clean(_ s: String) -> String { scrub(s, secrets: secrets, home: home) }
-        var out = ["SeedDive report (no keys, no request text, no screen content)", ""]
+        var out = ["StarDive report (no keys, no request text, no screen content)", ""]
         out.append("App: \(f.appVersion)")
         out.append("macOS: \(f.macOS)")
         out.append("Mac: \(f.macModel)")
@@ -170,7 +170,7 @@ public enum DiagnosticReport {
             let kept = first.trimmingCharacters(in: .whitespaces)
             return kept.isEmpty ? head : "\(head): \(kept)"
         }
-        let prefixes = ["brain listening", "seeddive ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
+        let prefixes = ["brain listening", "stardive ", "freefall ", "provider ", "push to talk:", "refused ", "Could not ",
                         "WARNING", "ERROR", "error:", "warning:"]
         if prefixes.contains(where: { line.hasPrefix($0) }) { return line }
         if line.firstMatch(of: #/^[A-Za-z_][\w.]*(Error|Exception|Warning|Exit|Interrupt)\b/#) != nil { return line }

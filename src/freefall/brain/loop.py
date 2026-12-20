@@ -214,7 +214,7 @@ class BrainConfig:
     # The model sees its own drawings in the screenshots (the client lets
     # the drawing layer into capture). The prompt says which marks are its own.
     draw_visible: bool = False
-    # The SeedDive app client runs the lines: it can `open "Name"` (prompt.py).
+    # The StarDive app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are

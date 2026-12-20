@@ -7,22 +7,22 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "nsDialogs.nsh"
 !include "WordFunc.nsh"
-!define APP "SeedDive 智能助手"
-!define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\SeedDiveIslandLocal"
-!define ICON "..\clients\windows\packaging\SeedDive.ico"
+!define APP "StarDive 智能助手"
+!define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarDiveIslandLocal"
+!define ICON "..\clients\windows\packaging\StarDive.ico"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 Name "${APP}"
-Caption "安装 SeedDive 智能助手"
-UninstallCaption "卸载 SeedDive 智能助手"
-BrandingText "SeedDive   ·   中文桌面版   0.0.4.0"
-OutFile "..\dist\SeedDive-windows-x64.exe"
-InstallDir "$LOCALAPPDATA\Programs\SeedDiveIsland"
-VIProductVersion "0.0.4.0"
+Caption "安装 StarDive 智能助手"
+UninstallCaption "卸载 StarDive 智能助手"
+BrandingText "StarDive   ·   中文桌面版   0.0.5.0"
+OutFile "..\dist\StarDive-windows-x64.exe"
+InstallDir "$LOCALAPPDATA\Programs\StarDiveIsland"
+VIProductVersion "0.0.5.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP}"
-VIAddVersionKey /LANG=2052 "FileDescription" "SeedDive 中文桌面版安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.0.4.0"
-VIAddVersionKey /LANG=2052 "LegalCopyright" "SeedDive · 原项目版权归原作者所有"
+VIAddVersionKey /LANG=2052 "FileDescription" "StarDive 中文桌面版安装程序"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.0.5.0"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "StarDive · 原项目版权归原作者所有"
 !define MUI_ABORTWARNING
 !define MUI_PAGE_HEADER_TEXT "选择安装目录"
 !define MUI_PAGE_HEADER_SUBTEXT "为当前用户安装，无需单独安装运行环境。"
@@ -48,11 +48,11 @@ Function .onInit
  ReadRegStr $0 HKCU "${REG}" "InstallLocation"
  StrCmp $0 "" done
  IfFileExists "$0\Uninstall.exe" 0 done
- IfFileExists "$0\SeedDiveDesktop.exe" 0 done
+ IfFileExists "$0\StarDiveDesktop.exe" 0 done
  StrCpy $Previous "$0"
  StrCpy $INSTDIR "$0"
  ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
- ${VersionCompare} "$1" "0.0.4.0" $2
+ ${VersionCompare} "$1" "0.0.5.0" $2
  StrCmp $2 1 0 done
  MessageBox MB_ICONSTOP "电脑上已安装更高版本，已取消本次安装。" /SD IDOK
  Abort
@@ -64,7 +64,7 @@ Function CheckFolder
  MessageBox MB_ICONEXCLAMATION "更新时请保留原安装目录 $Previous。如需更换目录，请先卸载已有版本。" /SD IDOK
  Abort
  reuse:
- IfFileExists "$INSTDIR\.seeddive-rollback" 0 done
+ IfFileExists "$INSTDIR\.stardive-rollback" 0 done
  MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份。请先检查并恢复备份，避免覆盖文件。" /SD IDOK
  Abort
  fresh:
@@ -91,7 +91,7 @@ Function CheckFolder
  done:
 FunctionEnd
 Function Finish
- !insertmacro MUI_HEADER_TEXT "安装完成" "请使用“SeedDive 智能助手”快捷方式打开中文窗口。"
+ !insertmacro MUI_HEADER_TEXT "安装完成" "请使用“StarDive 智能助手”快捷方式打开中文窗口。"
  nsDialogs::Create 1018
  Pop $FinishPage
  ${NSD_CreateLabel} 0 5u 100% 14u "已安装到以下目录"
@@ -99,7 +99,7 @@ Function Finish
  ${NSD_CreateText} 0 22u 100% 15u "$INSTDIR"
  Pop $0
  SendMessage $0 ${EM_SETREADONLY} 1 0
- ${NSD_CreateCheckbox} 0 54u 100% 14u "打开 SeedDive 智能助手"
+ ${NSD_CreateCheckbox} 0 54u 100% 14u "打开 StarDive 智能助手"
  Pop $LaunchApp
  ${NSD_Check} $LaunchApp
  ${NSD_CreateCheckbox} 0 74u 100% 14u "打开安装目录"
@@ -117,7 +117,7 @@ Function FinishLeave
  ${EndIf}
  ${NSD_GetState} $LaunchApp $0
  ${If} $0 == ${BST_CHECKED}
-  Exec '"$INSTDIR\SeedDiveDesktop.exe"'
+  Exec '"$INSTDIR\StarDiveDesktop.exe"'
  ${EndIf}
 FunctionEnd
 Section
@@ -125,7 +125,7 @@ Section
  SetOutPath "$INSTDIR"
  StrCmp $Previous "" extract
  ClearErrors
- CreateDirectory "$INSTDIR\.seeddive-rollback"
+ CreateDirectory "$INSTDIR\.stardive-rollback"
  IfErrors report
  !include "..\clients\windows\packaging\out\ui-temp\save.nsh"
  extract:
@@ -135,11 +135,11 @@ Section
  WriteUninstaller "$INSTDIR\Uninstall.exe"
  IfErrors failed
  SetOutPath "$INSTDIR"
- CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\SeedDiveDesktop.exe"
- CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\SeedDiveDesktop.exe"
+ CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\StarDiveDesktop.exe"
+ CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\StarDiveDesktop.exe"
  WriteRegStr HKCU "${REG}" "DisplayName" "${APP}"
- WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\SeedDiveDesktop.exe"
- WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.4.0"
+ WriteRegStr HKCU "${REG}" "DisplayIcon" "$INSTDIR\StarDiveDesktop.exe"
+ WriteRegStr HKCU "${REG}" "DisplayVersion" "0.0.5.0"
  WriteRegStr HKCU "${REG}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "${REG}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
  WriteRegDWORD HKCU "${REG}" "NoModify" 1
@@ -148,15 +148,15 @@ Section
  IfErrors failed
  StrCmp $Previous "" done
  !include "..\clients\windows\packaging\out\ui-temp\discard.nsh"
- RMDir "$INSTDIR\.seeddive-rollback"
+ RMDir "$INSTDIR\.stardive-rollback"
  Goto done
  failed:
  StrCmp $Previous "" report
  restore:
  !include "..\clients\windows\packaging\out\ui-temp\restore.nsh"
- RMDir "$INSTDIR\.seeddive-rollback"
+ RMDir "$INSTDIR\.stardive-rollback"
  report:
- MessageBox MB_ICONSTOP "未能完成安装。请先退出 SeedDive，再检查目录权限和磁盘空间后重试。" /SD IDOK
+ MessageBox MB_ICONSTOP "未能完成安装。请先退出 StarDive，再检查目录权限和磁盘空间后重试。" /SD IDOK
  Abort
  done:
 SectionEnd
@@ -168,18 +168,18 @@ Section "Uninstall"
  Abort
  safe:
  ClearErrors
- Delete "$INSTDIR\SeedDiveDesktop.exe"
+ Delete "$INSTDIR\StarDiveDesktop.exe"
  IfErrors 0 proceed
- MessageBox MB_ICONEXCLAMATION "请先退出 SeedDive 智能助手，再卸载。" /SD IDOK
+ MessageBox MB_ICONEXCLAMATION "请先退出 StarDive 智能助手，再卸载。" /SD IDOK
  Abort
  proceed:
  !include "..\clients\windows\packaging\out\ui-temp\files.nsh"
  Delete "$DESKTOP\${APP}.lnk"
  Delete "$SMPROGRAMS\${APP}.lnk"
  DeleteRegKey HKCU "${REG}"
- ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SeedDiveIsland"
- StrCmp $1 '"$INSTDIR\SeedDiveDesktop.exe"' 0 +2
- DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SeedDiveIsland"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIsland"
+ StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIsland"
  Delete "$INSTDIR\Uninstall.exe"
  RMDir "$INSTDIR"
 SectionEnd

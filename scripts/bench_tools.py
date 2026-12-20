@@ -25,7 +25,7 @@ LOOKUP = {"type": "object", "properties": {"record_id": {"type": "string"}}, "re
 
 
 async def registry():
-    """Use the tool schemas SeedDive publishes, without starting the server."""
+    """Use the tool schemas StarDive publishes, without starting the server."""
     mcp_tools = await build().list_tools()
     return {
         "live": {t.name: t.parameters for t in TOOLS},

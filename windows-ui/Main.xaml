@@ -1,5 +1,5 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="SeedDive 智能助手" Width="880" Height="682" MinWidth="760" MinHeight="520"
+ Title="StarDive 智能助手" Width="880" Height="682" MinWidth="760" MinHeight="520"
  WindowStartupLocation="CenterScreen" FontFamily="Microsoft YaHei UI" FontSize="14" Foreground="#191F21" Background="#FCFBF8" UseLayoutRounding="True">
  <Window.Resources>
   <Style TargetType="Button">
@@ -54,7 +54,7 @@
   <Border Name="WizardHeader" DockPanel.Dock="Top" Height="57" BorderBrush="#E4E3DF" BorderThickness="0,0,0,1">
    <DockPanel MaxWidth="664">
     <Image Name="SetupLogo" Width="25" Height="25" RenderOptions.BitmapScalingMode="HighQuality"/>
-    <TextBlock Text="SeedDive" FontFamily="Segoe UI" FontSize="19" FontWeight="SemiBold" Margin="9,0" VerticalAlignment="Center"/>
+    <TextBlock Text="StarDive" FontFamily="Segoe UI" FontSize="19" FontWeight="SemiBold" Margin="9,0" VerticalAlignment="Center"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
      <Button Name="WizardUpdate" Content="检查更新" Foreground="#006781" Margin="0,0,12,0"/>
      <TextBlock Name="Stage1" Text="1  模型" FontWeight="SemiBold"/><TextBlock Text="  ›  " FontSize="16" Foreground="#787C80" Margin="6,0"/><TextBlock Name="Stage2" Text="2  权限" FontWeight="SemiBold"/>
@@ -105,7 +105,7 @@
       <Border Style="{StaticResource Heading}"><TextBlock Text="界面语言" Style="{StaticResource Label}"/></Border>
       <TextBlock Text="简体中文" Foreground="#006781"/>
       <Border Style="{StaticResource Heading}"><StackPanel Orientation="Horizontal"><Path Stroke="#006781" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M8,1 V8 M4,4 A7,7 0 1 0 12,4" Width="16" Height="17" Stretch="Uniform"/><TextBlock Text="启动与更新" Style="{StaticResource Label}" Margin="10,0"/></StackPanel></Border>
-      <CheckBox Name="LaunchAtLogin" Content="登录时打开 SeedDive" Margin="0,4,0,14"/>
+      <CheckBox Name="LaunchAtLogin" Content="登录时打开 StarDive" Margin="0,4,0,14"/>
       <CheckBox Name="DailyUpdates" Content="每天检查一次更新" Margin="0,0,0,6"/>
       <TextBlock Style="{StaticResource Note}" Text="仅向官网查询新版本。下载需要你的确认，也可以从任务栏通知区域手动检查。"/>
       <DockPanel Margin="0,14,0,0">
@@ -116,7 +116,7 @@
      <StackPanel Name="KeysPage">
       <Border Style="{StaticResource Heading}"><TextBlock Text="全局快捷键" Style="{StaticResource Label}"/></Border>
       <TextBlock Name="ShortcutList" Style="{StaticResource Note}" LineHeight="36"/>
-      <TextBlock Style="{StaticResource Note}" Text="快捷键被占用时会自动尝试备用组合。也可以使用任务栏通知区域的 SeedDive 图标。"/>
+      <TextBlock Style="{StaticResource Note}" Text="快捷键被占用时会自动尝试备用组合。也可以使用任务栏通知区域的 StarDive 图标。"/>
      </StackPanel>
      <StackPanel Name="ModelPage">
       <Border Name="ArkChoice" CornerRadius="12" Background="#E0F5FA" BorderBrush="#006781" BorderThickness="1.2" Padding="18,15" Margin="0,4,0,16">
@@ -171,7 +171,7 @@
       <TextBlock Style="{StaticResource Note}" Text="危险操作需要你在小岛中明确批准。超时自动拒绝。已执行的动作无法自动撤销。"/>
      </StackPanel>
      <StackPanel Name="AboutPage">
-      <Border Style="{StaticResource Heading}"><TextBlock Text="SeedDive  ·  Windows 0.0.4.0" Style="{StaticResource Label}"/></Border>
+      <Border Style="{StaticResource Heading}"><TextBlock Text="StarDive  ·  Windows 0.0.5.0" Style="{StaticResource Label}"/></Border>
       <TextBlock Style="{StaticResource Note}" Text="可在“通用与快捷键”的“启动与更新”中开启每日检查。"/>
       <StackPanel Orientation="Horizontal" Margin="0,16"><Button Name="Rerun" Style="{StaticResource Tab}" Content="重新进行首次设置"/><Button Name="Folder" Style="{StaticResource Tab}" Content="打开安装目录"/><Button Name="Quit" Content="退出助手" Foreground="#B62D40"/></StackPanel>
       <Border Style="{StaticResource Heading}"><TextBlock Text="最近一次运行" Style="{StaticResource Label}"/></Border>

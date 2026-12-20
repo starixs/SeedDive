@@ -53,7 +53,9 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
-_POLITE = re.compile(r"^(?:please\s+|(?:hey\s+)?(?:seed ?dive|freefall)[,，\s]+|can you\s+|could you\s+)+", re.I)
+_POLITE = re.compile(
+    r"^(?:please\s+|(?:hey\s+)?(?:star ?dive|seed ?dive|freefall)[,，\s]+|can you\s+|could you\s+)+", re.I
+)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
@@ -423,7 +425,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         if pointer is None:
             raise InstantError(
                 "Point at what to click, then hold the talk keys and say “click”: "
-                "the pointer is not over the screen SeedDive sees."
+                "the pointer is not over the screen StarDive sees."
             )
         if intent.count == 2:
             return [f"double {x} {y}"]

@@ -4,9 +4,9 @@ import Foundation
 /// Where the command box (the popover with the ask field) opens.
 ///
 /// On a MacBook with a camera notch and a full menu bar, macOS can put the
-/// SeedDive icon behind the notch or drop it, and then the popover has
+/// StarDive icon behind the notch or drop it, and then the popover has
 /// nothing to hang from. The command box then opens as a floating window
-/// instead. It also opens from the global shortcut and when SeedDive is
+/// instead. It also opens from the global shortcut and when StarDive is
 /// opened again from the Dock, Finder or Spotlight.
 public enum CommandBox {
     public enum Presentation: Equatable, Sendable { case popover, floating }

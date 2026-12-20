@@ -36,17 +36,17 @@ import Testing
         }
         let e = Executor(mode: .background, poster: UnexpectedPost())
         e.preferAX = false
-        e.resolveOpen = { _ in .app(path: "/tmp/SeedDive.app") }
+        e.resolveOpen = { _ in .app(path: "/tmp/StarDive.app") }
         e.performOpen = { _, _ in nil }
         let own = ProcessInfo.processInfo.processIdentifier
         var ready = !late
         e.runningPID = { _ in ready ? own : nil }
-        #expect(e.execute(.open(target: "SeedDive"), mapping: nil).ok)
+        #expect(e.execute(.open(target: "StarDive"), mapping: nil).ok)
         ready = true
         for cmd in [Command.press(keys: ["cmd", ","]), .type(text: "hello")] {
             let result = e.execute(cmd, mapping: nil)
             #expect(!result.ok && result.via == "none" && result.error?.hasPrefix("bad_command: ") == true)
-            #expect(result.error?.contains("SeedDive") == true)
+            #expect(result.error?.contains("StarDive") == true)
             #expect(e.lastPID == own)  // No fallback to another app for the next key.
         }
         #expect(e.postedCount == 0 && e.held.isEmpty)

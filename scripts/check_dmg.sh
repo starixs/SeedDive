@@ -1,11 +1,11 @@
 #!/bin/sh
-# Prove a SeedDive.dmg works on this Mac without any outside Python:
+# Prove a StarDive.dmg works on this Mac without any outside Python:
 # mount it read-only, run the app's own self-test from the mounted volume with
 # a PATH that has no Homebrew, pyenv, uv or system Python, and check that the
 # app started its bundled brain, picked the Demo model and finished a dry run.
 #
-#   scripts/check_dmg.sh [path/to/SeedDive.dmg]      default: dist/SeedDive.dmg
-#   scripts/check_dmg.sh --require-signed [--expected-team TEAMID] [--expected-edition official|opensource] [--allow-unnotarized] [path/to/SeedDive.dmg]
+#   scripts/check_dmg.sh [path/to/StarDive.dmg]      default: dist/StarDive.dmg
+#   scripts/check_dmg.sh --require-signed [--expected-team TEAMID] [--expected-edition official|opensource] [--allow-unnotarized] [path/to/StarDive.dmg]
 #
 # Uses only tools every Mac has (hdiutil, codesign, plutil, grep). Writes the
 # self-test output (result.json, brain.log, three onboarding PNGs) to
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
     *) DMG="$1"; shift ;;
   esac
 done
-DMG="${DMG:-$ROOT/dist/SeedDive.dmg}"
+DMG="${DMG:-$ROOT/dist/StarDive.dmg}"
 OUTPUT_ROOT="${FREEFALL_CHECK_OUT:-$ROOT/build/dmg/check}"
 MNT="$ROOT/build/dmg/mnt"
 CLEAN_PATH=/bin:/sbin
@@ -50,13 +50,13 @@ echo "== self-test output: $OUT"
 echo "== mount $DMG (read-only)"
 hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
 trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true' EXIT INT TERM
-APP="$MNT/SeedDive.app"
+APP="$MNT/StarDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
-APP_EDITION="$(plutil -extract SeedDiveEdition raw -o - "$APP/Contents/Info.plist" 2>/dev/null || echo opensource)"
+APP_EDITION="$(plutil -extract StarDiveEdition raw -o - "$APP/Contents/Info.plist" 2>/dev/null || echo opensource)"
 echo "   edition:      $APP_EDITION"
 if [ -n "$EXPECTED_EDITION" ] && [ "$APP_EDITION" != "$EXPECTED_EDITION" ]; then
-  fail "expected SeedDiveEdition=$EXPECTED_EDITION in $APP/Contents/Info.plist, got $APP_EDITION"
+  fail "expected StarDiveEdition=$EXPECTED_EDITION in $APP/Contents/Info.plist, got $APP_EDITION"
 fi
 codesign --verify --strict --deep "$APP" || fail "the app's signature does not verify"
 SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
@@ -100,9 +100,9 @@ RUNTIME="$APP/Contents/Resources/brain/python"
 OWN_PKG=""
 OWN_DIST=""
 for d in "$RUNTIME"/lib/python3*/site-packages/freefall; do [ -d "$d" ] && OWN_PKG="$d"; done
-for d in "$RUNTIME"/lib/python3*/site-packages/seeddive-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
+for d in "$RUNTIME"/lib/python3*/site-packages/stardive-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
 [ -n "$OWN_PKG" ] || fail "no brain package (site-packages/freefall) inside the app"
-[ -n "$OWN_DIST" ] || fail "no seeddive dist-info in the app's site-packages"
+[ -n "$OWN_DIST" ] || fail "no stardive dist-info in the app's site-packages"
 LEAKS="$({
   find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +
   grep -r -l -a -F -e "$HOME" -e "$HOME_P" "$OWN_PKG" "$OWN_DIST"
@@ -116,10 +116,10 @@ if env -i PATH="$CLEAN_PATH" /bin/sh -c 'command -v python3 || command -v python
 fi
 echo "   none"
 
-echo "== SeedDive --self-test (onboarding > Demo model > disclosure > dry run)"
+echo "== StarDive --self-test (onboarding > Demo model > disclosure > dry run)"
 START=$(date +%s)
 env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" PATH="$CLEAN_PATH" \
-  "$APP/Contents/MacOS/SeedDive" --self-test "$OUT" >"$OUT/self-test.out" 2>"$OUT/self-test.err" || true
+  "$APP/Contents/MacOS/StarDive" --self-test "$OUT" >"$OUT/self-test.out" 2>"$OUT/self-test.err" || true
 END=$(date +%s)
 [ -f "$OUT/result.json" ] || { cat "$OUT/self-test.err" >&2; fail "the self-test wrote no result"; }
 
@@ -153,7 +153,7 @@ LOGGED="${LOGGED%% (Python *}"
 [ "$GATE" = "true" ] || fail "something connected before the disclosure was accepted"
 [ "$BUNDLED" = "true" ] && [ "$(resolve "$EXE")" = "$PY_R" ] || fail "the app did not start its bundled brain"
 case "$LINE" in
-  "brain python: "*" (Python "*", bundled in SeedDive.app)") ;;
+  "brain python: "*" (Python "*", bundled in StarDive.app)") ;;
   *) fail "the brain's startup log does not name the bundled interpreter" ;;
 esac
 [ "$(resolve "$LOGGED")" = "$PY_R" ] || fail "the brain's startup log names another interpreter: $LOGGED"

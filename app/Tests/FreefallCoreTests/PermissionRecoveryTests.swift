@@ -13,18 +13,18 @@ import Testing
     }
 
     @Test func bundleIdentifierValidationBlocksInjection() {
-        #expect(PermissionRecovery.isSafeBundleIdentifier("com.starixs.SeedDive"))
+        #expect(PermissionRecovery.isSafeBundleIdentifier("com.starixs.StarDive"))
         #expect(PermissionRecovery.isSafeBundleIdentifier("com.starixs.Seed-Dive_2"))
 
         for bad in [
             "",
-            "SeedDive",
-            ".com.starixs.SeedDive",
-            "com.starixs..SeedDive",
-            "com.starixs.SeedDive; rm -rf /",
-            "com.starixs.SeedDive\" && whoami",
-            "com.starixs.SeedDive$(id)",
-            "com.starixs.SeedDive\nwhoami",
+            "StarDive",
+            ".com.starixs.StarDive",
+            "com.starixs..StarDive",
+            "com.starixs.StarDive; rm -rf /",
+            "com.starixs.StarDive\" && whoami",
+            "com.starixs.StarDive$(id)",
+            "com.starixs.StarDive\nwhoami",
         ] {
             #expect(!PermissionRecovery.isSafeBundleIdentifier(bad), "expected reject for \(bad)")
             #expect(PermissionRecovery.tccutilArguments(for: .accessibility, bundleID: bad) == nil)
@@ -33,19 +33,19 @@ import Testing
     }
 
     @Test func tccutilArgumentsAlwaysScopeToBundleID() {
-        #expect(PermissionRecovery.tccutilArguments(for: .accessibility, bundleID: "com.starixs.SeedDive")
-                == ["reset", "Accessibility", "com.starixs.SeedDive"])
-        #expect(PermissionRecovery.tccutilArguments(for: .screenRecording, bundleID: "com.starixs.SeedDive")
-                == ["reset", "ScreenCapture", "com.starixs.SeedDive"])
+        #expect(PermissionRecovery.tccutilArguments(for: .accessibility, bundleID: "com.starixs.StarDive")
+                == ["reset", "Accessibility", "com.starixs.StarDive"])
+        #expect(PermissionRecovery.tccutilArguments(for: .screenRecording, bundleID: "com.starixs.StarDive")
+                == ["reset", "ScreenCapture", "com.starixs.StarDive"])
     }
 
     @Test func batchAdminResetDeduplicatesServicesInSingleScript() {
         let script = PermissionRecovery.adminResetAppleScript(
             for: [.accessibility, .screenRecording, .accessibility],
-            bundleID: "com.starixs.SeedDive"
+            bundleID: "com.starixs.StarDive"
         )
-        #expect(script == "do shell script \"/usr/bin/tccutil reset Accessibility com.starixs.SeedDive && /usr/bin/tccutil reset ScreenCapture com.starixs.SeedDive\" with administrator privileges")
-        #expect(PermissionRecovery.adminResetAppleScript(for: [], bundleID: "com.starixs.SeedDive") == nil)
+        #expect(script == "do shell script \"/usr/bin/tccutil reset Accessibility com.starixs.StarDive && /usr/bin/tccutil reset ScreenCapture com.starixs.StarDive\" with administrator privileges")
+        #expect(PermissionRecovery.adminResetAppleScript(for: [], bundleID: "com.starixs.StarDive") == nil)
     }
 
     @Test func detectsUserCancellationFromOsascriptOutput() {

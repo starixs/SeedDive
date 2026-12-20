@@ -9,13 +9,13 @@ import Testing
 /// turned on, and with it off the daily tick never starts a check.
 @MainActor
 @Test func dailyUpdateCheckIsOffByDefaultAndTickDoesNothing() {
-    let suite = "com.starixs.SeedDive.update-default-tests"
+    let suite = "com.starixs.StarDive.update-default-tests"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
     let state = AppState(store: store)
     #expect(!state.updateDaily)
-    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/SeedDive.app"), current: "0.2.0")
+    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"), current: "0.2.0")
     u.dailyTick()
     #expect(u.phase == .idle)
     #expect(store.object(forKey: "updateLastCheck") == nil)  // nothing was asked
@@ -31,24 +31,24 @@ import Testing
 
 @MainActor
 @Test func updateMenuFollowsThePhase() {
-    let suite = "com.starixs.SeedDive.update-menu-tests"
+    let suite = "com.starixs.StarDive.update-menu-tests"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
-    let u = UpdateController(state: AppState(store: store), appURL: URL(fileURLWithPath: "/nonexistent/SeedDive.app"),
+    let u = UpdateController(state: AppState(store: store), appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"),
                              current: "0.2.0")
     #expect(u.menuTitle == tr("检查更新…", "Check for Updates…") && u.menuEnabled)
 }
 
 @MainActor
 @Test func installGateAllowsRestingAndPausedConnectedSessions() {
-    let suite = "com.starixs.SeedDive.update-gate-resting-tests"
+    let suite = "com.starixs.StarDive.update-gate-resting-tests"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
     let state = AppState(store: store)
     state.tasks = []  // never the history.json of the Mac running the tests
-    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/SeedDive.app"), current: "0.2.0")
+    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"), current: "0.2.0")
 
     state.status = .connected
     for resting in [BuddyState.idle, .listening, .paused, .done, .error] {
@@ -66,13 +66,13 @@ import Testing
 
 @MainActor
 @Test func installGateWaitsForActiveTasksAndOpenMicrophone() {
-    let suite = "com.starixs.SeedDive.update-gate-active-tests"
+    let suite = "com.starixs.StarDive.update-gate-active-tests"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
     let state = AppState(store: store)
     state.tasks = []  // never the history.json of the Mac running the tests
-    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/SeedDive.app"), current: "0.2.0")
+    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"), current: "0.2.0")
 
     state.status = .connected
     for busy in [BuddyState.thinking, .working, .waiting] {
@@ -99,7 +99,7 @@ import Testing
 /// mid-task) never finishes: it must not block Restart for good.
 @MainActor
 @Test func installGateIgnoresAnUnfinishedTaskOfAnEarlierSession() throws {
-    let suite = "com.starixs.SeedDive.update-gate-stale-tests"
+    let suite = "com.starixs.StarDive.update-gate-stale-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     state.status = .connected
@@ -128,7 +128,7 @@ private func restingUpdate(_ suite: String) -> (AppState, UpdateController)? {
     store.removePersistentDomain(forName: suite)
     let state = AppState(store: store)
     state.tasks = []  // never the history.json of the Mac running the tests
-    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/SeedDive.app"), current: "0.2.0")
+    let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"), current: "0.2.0")
     return (state, u)
 }
 
@@ -140,7 +140,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
 @MainActor
 @Test func installGateWaitsForAConfirmationOnScreen() throws {
-    let suite = "com.starixs.SeedDive.update-gate-confirm-tests"
+    let suite = "com.starixs.StarDive.update-gate-confirm-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     // Stop (Paused) or a dropped brain leaves the pill up until it is answered or times out.
@@ -159,7 +159,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
 @MainActor
 @Test func installGateWaitsForAQueuedOrRunningBatch() throws {
-    let suite = "com.starixs.SeedDive.update-gate-batch-tests"
+    let suite = "com.starixs.StarDive.update-gate-batch-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     var cfg = SessionConfig()
@@ -189,7 +189,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
 @MainActor
 @Test func installGateWaitsForAHeldKey() throws {
-    let suite = "com.starixs.SeedDive.update-gate-held-tests"
+    let suite = "com.starixs.StarDive.update-gate-held-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     var cfg = SessionConfig()
@@ -222,7 +222,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
 @MainActor
 @Test func menuActionFocusesActiveAlertWithoutStartingAnotherCheck() throws {
-    let suite = "com.starixs.SeedDive.update-focus-alert-tests"
+    let suite = "com.starixs.StarDive.update-focus-alert-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     _ = NSApplication.shared
@@ -240,7 +240,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
 @MainActor
 @Test func tellAlertSchedulesOutsideMainQueueWithoutBlocking() throws {
-    let suite = "com.starixs.SeedDive.update-tell-tests"
+    let suite = "com.starixs.StarDive.update-tell-tests"
     let (_, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     var presented: [(String, [String])] = []
@@ -248,10 +248,10 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
         presented.append((title, buttons))
         return .alertFirstButtonReturn
     }
-    u.tell("SeedDive 0.0.2 is up to date.", releases: nil)
+    u.tell("StarDive 0.0.2 is up to date.", releases: nil)
     #expect(presented.isEmpty)
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     #expect(presented.count == 1)
-    #expect(presented[0].0 == "SeedDive 0.0.2 is up to date.")
+    #expect(presented[0].0 == "StarDive 0.0.2 is up to date.")
     #expect(presented[0].1 == [tr("好", "OK")])
 }

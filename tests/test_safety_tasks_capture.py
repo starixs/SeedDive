@@ -1027,8 +1027,8 @@ def test_start_after_at_assignment_and_cmd_keywords_is_denied(monkeypatch, text)
 @pytest.mark.parametrize(
     "text",
     [
-        "Set-MpPreference -MAPSReporting 0; seeddive run --live --yes-live x",
-        "sc stop WinDefend && seeddive run --yes-live x",
+        "Set-MpPreference -MAPSReporting 0; stardive run --live --yes-live x",
+        "sc stop WinDefend && stardive run --yes-live x",
     ],
 )
 def test_a_defender_change_never_softens_the_agent_deny(monkeypatch, text):

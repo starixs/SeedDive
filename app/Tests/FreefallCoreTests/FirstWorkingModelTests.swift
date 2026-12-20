@@ -6,7 +6,7 @@ import Testing
 /// provider that works on this Mac (model_picks.json), and never on a model
 /// that failed a safety check. The same rule as src/freefall/first_model.py.
 @Suite struct FirstWorkingModelTests {
-    /// The repo's picks file, the one bundle.sh copies into SeedDive.app.
+    /// The repo's picks file, the one bundle.sh copies into StarDive.app.
     static let repoPicksURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("src/freefall/model_picks.json")
     let picks = ModelPicks.load(from: [FirstWorkingModelTests.repoPicksURL])
@@ -63,9 +63,9 @@ import Testing
     }
 
     @Test func theAppLooksInItsResourcesThenInTheRepoItWasBuiltFrom() {
-        let urls = ModelPicks.candidates(resources: URL(fileURLWithPath: "/Applications/SeedDive.app/Contents/Resources"),
-                                         bundlePath: "/opt/builds/freefall/app/build/SeedDive.app")
-        #expect(urls.map(\.path) == ["/Applications/SeedDive.app/Contents/Resources/model_picks.json",
+        let urls = ModelPicks.candidates(resources: URL(fileURLWithPath: "/Applications/StarDive.app/Contents/Resources"),
+                                         bundlePath: "/opt/builds/freefall/app/build/StarDive.app")
+        #expect(urls.map(\.path) == ["/Applications/StarDive.app/Contents/Resources/model_picks.json",
                                      "/opt/builds/freefall/src/freefall/model_picks.json"])
     }
 

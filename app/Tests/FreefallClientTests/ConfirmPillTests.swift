@@ -8,7 +8,7 @@ import Testing
 import FreefallCore
 
 /// The confirmation pill never says yes on its own: Now has no Return shortcut,
-/// ignores the first 0.5 s, ignores input SeedDive posted (tagged, or while
+/// ignores the first 0.5 s, ignores input StarDive posted (tagged, or while
 /// the executor acts), and every approval is logged with its source. No
 /// event is posted: CGEvents are built only to read their fields.
 @Suite struct ConfirmPillTests {
@@ -32,11 +32,11 @@ import FreefallCore
 
     @Test func spokenCountdownRoundsUpAndKeepsTheAction() {
         let prompt = BuddyModel.Confirm.spokenPrompt
-        #expect(prompt("保存 MIDI？\n", 0.4, false) == tr("SeedDive 请求确认。保存 MIDI？ 1 秒后自动拒绝。",
-                                                        "SeedDive asks permission. 保存 MIDI？ Automatically declines in 1 second."))
-        #expect(prompt("Send", 1.2, false) == tr("SeedDive 请求确认。Send。 2 秒后自动拒绝。",
-                                               "SeedDive asks permission. Send. Automatically declines in 2 seconds."))
-        #expect(prompt("Send", -0.5, true) == tr("SeedDive 确认已超时。", "SeedDive confirmation timed out."))
+        #expect(prompt("保存 MIDI？\n", 0.4, false) == tr("StarDive 请求确认。保存 MIDI？ 1 秒后自动拒绝。",
+                                                        "StarDive asks permission. 保存 MIDI？ Automatically declines in 1 second."))
+        #expect(prompt("Send", 1.2, false) == tr("StarDive 请求确认。Send。 2 秒后自动拒绝。",
+                                               "StarDive asks permission. Send. Automatically declines in 2 seconds."))
+        #expect(prompt("Send", -0.5, true) == tr("StarDive 确认已超时。", "StarDive confirmation timed out."))
     }
 
     @MainActor @Test func decisionBarDescribesTheRealDeadline() {
@@ -60,16 +60,16 @@ import FreefallCore
             visit(host)
             return out
         }
-        #expect(labels().contains(tr("SeedDive 请求确认。Save MIDI? 3 秒后自动拒绝。",
-                                     "SeedDive asks permission. Save MIDI? Automatically declines in 3 seconds.")))
+        #expect(labels().contains(tr("StarDive 请求确认。Save MIDI? 3 秒后自动拒绝。",
+                                     "StarDive asks permission. Save MIDI? Automatically declines in 3 seconds.")))
         host.rootView = bar(0.1, paused: true)
         let paused = labels()
-        #expect(paused.contains(tr("SeedDive 请求确认。Save MIDI? 倒计时已暂停，恢复后 1 秒将自动拒绝。",
-                                   "SeedDive asks permission. Save MIDI? Timer paused with 1 second until automatic decline.")))
+        #expect(paused.contains(tr("StarDive 请求确认。Save MIDI? 倒计时已暂停，恢复后 1 秒将自动拒绝。",
+                                   "StarDive asks permission. Save MIDI? Timer paused with 1 second until automatic decline.")))
         #expect(paused.contains(tr("拒绝", "Decline")))
         #expect(paused.contains(tr("允许本次", "Allow once")))
         host.rootView = bar(0, paused: false)
-        #expect(labels().contains(tr("SeedDive 确认已超时。", "SeedDive confirmation timed out.")))
+        #expect(labels().contains(tr("StarDive 确认已超时。", "StarDive confirmation timed out.")))
     }
 
     @Test func nowIgnoresTheFirstHalfSecond() {
@@ -84,7 +84,7 @@ import FreefallCore
     }
 
     @Test func inputFreefallPostedNeverApproves() {
-        for reason in ["the event was posted by SeedDive", "SeedDive was posting input"] {
+        for reason in ["the event was posted by StarDive", "StarDive was posting input"] {
             let (m, b) = model()
             b.t = 105
             b.injected = reason
@@ -128,7 +128,7 @@ import FreefallCore
         #expect(pill.contains(".keyboardShortcut(.cancelAction)"))
     }
 
-    // MARK: SeedDive's own input
+    // MARK: StarDive's own input
 
     @Test func theExecutorMarksTheTimeItActs() {
         let tracker = InjectedInput()
@@ -161,7 +161,7 @@ import FreefallCore
 
     @Test func ourTagIsRecognised() throws {
         let tagged = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
-        tagged.setIntegerValueField(.eventSourceUserData, value: SeedDive.eventTag)
+        tagged.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
         let plain = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
         #expect(InjectedInput.isOurs(tagged))
         #expect(!InjectedInput.isOurs(plain))
@@ -174,8 +174,8 @@ import FreefallCore
                                          mouseCursorPosition: CGPoint(x: 10, y: 10), mouseButton: .left))
         for (type, event) in [(NSEvent.EventType.keyDown, key), (.leftMouseDown, click)] {
             #expect(!OverlayPanel.dropsInjected(type, event), "a user's \(type) goes through")
-            event.setIntegerValueField(.eventSourceUserData, value: SeedDive.eventTag)
-            #expect(OverlayPanel.dropsInjected(type, event), "SeedDive's own \(type) is dropped")
+            event.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
+            #expect(OverlayPanel.dropsInjected(type, event), "StarDive's own \(type) is dropped")
         }
         for type in [NSEvent.EventType.keyUp, .leftMouseUp, .rightMouseDown, .otherMouseUp, .flagsChanged] {
             #expect(OverlayPanel.dropsInjected(type, key))

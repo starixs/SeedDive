@@ -171,7 +171,7 @@ final class FakeSink: PCMSink {
         var escapes = 0
         tap.onEscape = { escapes += 1 }
         tap.handle(ObservedInput(kind: .keyDown, keyCode: 53, userData: 0, time: 1))
-        tap.handle(ObservedInput(kind: .keyDown, keyCode: 53, userData: SeedDive.eventTag, time: 3))
+        tap.handle(ObservedInput(kind: .keyDown, keyCode: 53, userData: StarDive.eventTag, time: 3))
         tap.handle(ObservedInput(kind: .keyDown, keyCode: 0, userData: 0, time: 5))
         #expect(escapes == 1)
     }
@@ -208,7 +208,7 @@ final class FakeSink: PCMSink {
         #expect(Speech.make(SpeechSettings(enabled: true), openAIKey: { "k" }) is SystemSpeech)
         #expect(Speech.make(SpeechSettings(enabled: true, engine: .openai), openAIKey: { "  " }) is SystemSpeech)
         #expect(Speech.make(SpeechSettings(enabled: true, engine: .openai, voice: "nova"), openAIKey: { "k" }) is OpenAISpeech)
-        // seeddive-client and other configs without speech stay silent.
+        // stardive-client and other configs without speech stay silent.
         #expect(ClientSession(config: SessionConfig()).speaker == nil)
     }
 

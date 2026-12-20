@@ -14,7 +14,7 @@ profile.mkdir(exist_ok=True)
 env = {
     k: v
     for k, v in os.environ.items()
-    if not k.upper().startswith(("SEEDDIVE_", "FREEFALL_")) and not k.upper().endswith(("_API_KEY", "_BASE_URL"))
+    if not k.upper().startswith(("STARDIVE_", "FREEFALL_")) and not k.upper().endswith(("_API_KEY", "_BASE_URL"))
 }
 for spec, key, vendor in [
     ("ark:coze-2-2-turbo-261215", "ARK_API_KEY", "Volcengine Ark"),
@@ -27,7 +27,7 @@ for spec, key, vendor in [
     env.update(
         FREEFALL_OWNER_TOKEN=secrets.token_hex(32),
         FREEFALL_OWNER_BRAIN=url,
-        SEEDDIVE_DESKTOP_UI="1",
+        STARDIVE_DESKTOP_UI="1",
         USERPROFILE=str(profile),
     )
     with subprocess.Popen(
@@ -72,7 +72,7 @@ for spec, key, vendor in [
             else:
                 raise TimeoutError("startup")
             result = subprocess.run(
-                [root / "bin/seeddive-windows.exe", "--brain", url],
+                [root / "bin/stardive-windows.exe", "--brain", url],
                 cwd=root,
                 env=env,
                 capture_output=True,

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Privacy permissions that SeedDive opens in System Settings or resets via `tccutil`.
+/// Privacy permissions that StarDive opens in System Settings or resets via `tccutil`.
 public enum PermissionKind: String, CaseIterable, Equatable, Sendable {
     case accessibility
     case screenRecording

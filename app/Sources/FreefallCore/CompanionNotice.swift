@@ -103,26 +103,26 @@ public struct CompanionNotice: Equatable, Sendable {
 
     // MARK: - The connection to the brain
 
-    /// Lost the connection; SeedDive is trying again by itself.
+    /// Lost the connection; StarDive is trying again by itself.
     public static func reconnecting(reason: String, attempt: Int, of total: Int) -> CompanionNotice {
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         return CompanionNotice(
             short: "Lost the brain. Reconnecting",
-            full: "SeedDive lost its connection to the brain" + (why.isEmpty ? "" : " (\(why))")
+            full: "StarDive lost its connection to the brain" + (why.isEmpty ? "" : " (\(why))")
                 + ". It is reconnecting by itself (try \(attempt) of \(total)). Nothing runs until it is back.")
     }
 
     /// Back after a lost connection.
     public static let reconnected = CompanionNotice(
         short: "Back online",
-        full: "SeedDive is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it.")
+        full: "StarDive is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it.")
 
     /// Every try failed: the user decides what next.
     public static func gaveUp(reason: String, tries: Int) -> CompanionNotice {
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         return CompanionNotice(
             short: "Can't reach the brain",
-            full: "SeedDive could not reach the brain after \(tries) tries" + (why.isEmpty ? "" : " (\(why))")
+            full: "StarDive could not reach the brain after \(tries) tries" + (why.isEmpty ? "" : " (\(why))")
                 + ". Check Settings > Brain, or ask again to try once more.")
     }
 
@@ -151,7 +151,7 @@ public struct CompanionNotice: Equatable, Sendable {
         }
         return CompanionNotice(
             short: "The brain keeps voice local: Live is off",
-            full: "To use Live, start the brain with a cloud --stt, or set stt in ~/.config/seeddive/config.toml. "
+            full: "To use Live, start the brain with a cloud --stt, or set stt in ~/.config/stardive/config.toml. "
                 + "If you just changed Settings > Voice, try again in a moment.")
     }
 }

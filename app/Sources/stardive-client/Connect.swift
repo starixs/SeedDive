@@ -3,7 +3,7 @@ import AVFoundation
 import FreefallClient
 import FreefallCore
 
-/// `seeddive-client connect`: the full client stack without the menu-bar UI.
+/// `stardive-client connect`: the full client stack without the menu-bar UI.
 enum Connect {
     static var session: ClientSession?
     static var overlay: OverlayController?
@@ -128,7 +128,7 @@ enum Connect {
     static func fmt(_ v: Double?) -> String { v.map { String(format: "%.0f", $0) } ?? "-" }
 }
 
-/// `seeddive-client doctor`: permissions, displays, keyboard layout. Prompts for nothing.
+/// `stardive-client doctor`: permissions, displays, keyboard layout. Prompts for nothing.
 enum Doctor {
     static func run() {
         func line(_ k: String, _ ok: Bool, _ note: String = "") { print("\(ok ? "ok  " : "MISS") \(k)\(note.isEmpty ? "" : "  (\(note))")") }

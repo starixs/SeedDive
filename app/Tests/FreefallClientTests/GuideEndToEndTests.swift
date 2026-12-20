@@ -50,7 +50,7 @@ import UniformTypeIdentifiers
         try run("/usr/bin/open", ["-g", "-n", Self.fixture])
         for _ in 0..<50 {
             try await Task.sleep(nanoseconds: 100_000_000)
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.SeedDive.fixture").first else { continue }
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.StarDive.fixture").first else { continue }
             let info = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
             let rows = info.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier
                 && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 }

@@ -336,7 +336,7 @@ fn the_brain_this_launch_started_proves_its_owner_token_before_any_frame() {
         return;
     };
     let addr = freefall_client_core::transport::loopback_addr(&b.url).unwrap();
-    assert_eq!(owner::listener(addr, Duration::from_secs(1)), Listener::SeedDive);
+    assert_eq!(owner::listener(addr, Duration::from_secs(1)), Listener::StarDive);
 
     let a = parse_args(&[
         "--fake".into(),
@@ -372,7 +372,7 @@ fn the_brain_this_launch_started_proves_its_owner_token_before_any_frame() {
     )
     .unwrap_err();
     // The brain closes a session that does not prove its token, with a reason
-    // the client turns into plain words: another SeedDive owns that brain.
+    // the client turns into plain words: another StarDive owns that brain.
     assert_eq!(err, freefall_client_core::session::ANOTHER_FREEFALL);
     assert_eq!(*h.grabs.borrow(), 0, "nothing captured");
 

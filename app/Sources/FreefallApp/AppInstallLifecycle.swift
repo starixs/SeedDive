@@ -4,9 +4,9 @@ import Foundation
 import FreefallCore
 
 /// Launch-time guard against two common macOS permission traps:
-/// 1. Running SeedDive directly from a read-only DMG, App Translocation, or Downloads
+/// 1. Running StarDive directly from a read-only DMG, App Translocation, or Downloads
 ///    instead of `/Applications`, which breaks stable TCC permission binding.
-/// 2. Running two copies of SeedDive from different paths at the same time (same bundle ID,
+/// 2. Running two copies of StarDive from different paths at the same time (same bundle ID,
 ///    different signatures/locations), which causes System Settings switches to look "on"
 ///    while the active process remains untrusted.
 @MainActor
@@ -63,7 +63,7 @@ enum AppInstallLifecycle {
     /// Runs early in `applicationDidFinishLaunching` before hotkeys, overlays, or the brain start.
     /// Returns `.terminateNow` when an existing copy was activated or this copy is relaunching from Applications.
     static func prepareLaunch() -> LaunchDecision {
-        // 1. Check duplicate running copies first so two SeedDive instances never fight over permissions.
+        // 1. Check duplicate running copies first so two StarDive instances never fight over permissions.
         switch currentRunningConflict() {
         case .none:
             break
@@ -76,11 +76,11 @@ enum AppInstallLifecycle {
         case .differentInstall(let peers):
             let paths = peers.compactMap(\.bundlePath).joined(separator: "\n")
             let info = tr(
-                "检测到另一个位置的 SeedDive 正在运行，同时运行多个副本会导致系统权限开关失效或反复弹窗。",
-                "Another copy of SeedDive is running from a different location. Running two copies at once breaks macOS privacy permissions."
+                "检测到另一个位置的 StarDive 正在运行，同时运行多个副本会导致系统权限开关失效或反复弹窗。",
+                "Another copy of StarDive is running from a different location. Running two copies at once breaks macOS privacy permissions."
             ) + (paths.isEmpty ? "" : "\n\n" + paths)
             let response = presentAlert(
-                title: tr("发现正在运行的旧版或重复 SeedDive", "Another copy of SeedDive is already running"),
+                title: tr("发现正在运行的旧版或重复 StarDive", "Another copy of StarDive is already running"),
                 info: info,
                 buttons: [tr("关闭旧副本并继续", "Quit other copy and continue"), tr("退出本次打开", "Quit this copy")],
                 safeDefault: 0
@@ -100,21 +100,21 @@ enum AppInstallLifecycle {
             case .diskImage:
                 reasonText = tr(
                     "当前正从磁盘映像（DMG）中直接运行。移入「应用程序」可覆盖旧版本，避免权限反复失效。",
-                    "SeedDive is running directly from a disk image. Moving it to Applications replaces any older copy and keeps macOS permissions working."
+                    "StarDive is running directly from a disk image. Moving it to Applications replaces any older copy and keeps macOS permissions working."
                 )
             case .translocated:
                 reasonText = tr(
                     "当前正处于系统临时隔离路径。移入「应用程序」可覆盖旧版本，避免权限开关勾不上或重启失效。",
-                    "macOS launched SeedDive from a temporary translocated path. Move it to Applications so permissions stick across launches."
+                    "macOS launched StarDive from a temporary translocated path. Move it to Applications so permissions stick across launches."
                 )
             case .outsideApplications:
                 reasonText = tr(
-                    "建议将 SeedDive 移到「应用程序」文件夹再运行，自动替换旧版本，避免多个副本造成系统权限冲突。",
-                    "Move SeedDive to your Applications folder so it replaces any older copy and avoids duplicate-app permission conflicts."
+                    "建议将 StarDive 移到「应用程序」文件夹再运行，自动替换旧版本，避免多个副本造成系统权限冲突。",
+                    "Move StarDive to your Applications folder so it replaces any older copy and avoids duplicate-app permission conflicts."
                 )
             }
             let response = presentAlert(
-                title: tr("移到「应用程序」文件夹？", "Move SeedDive to Applications?"),
+                title: tr("移到「应用程序」文件夹？", "Move StarDive to Applications?"),
                 info: reasonText,
                 buttons: [tr("移到应用程序并重启", "Move to Applications & Relaunch"), tr("暂不", "Not Now")],
                 safeDefault: 0
@@ -181,7 +181,7 @@ enum AppInstallLifecycle {
             if !blocking.isEmpty { terminatePeers(blocking) }
         }
 
-        let stagingURL = targetDir.appendingPathComponent(".SeedDive-install-\(UUID().uuidString.prefix(8)).app")
+        let stagingURL = targetDir.appendingPathComponent(".StarDive-install-\(UUID().uuidString.prefix(8)).app")
         do {
             try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
             if fm.fileExists(atPath: stagingURL.path) { try fm.removeItem(at: stagingURL) }
@@ -194,10 +194,10 @@ enum AppInstallLifecycle {
         } catch {
             try? fm.removeItem(at: stagingURL)
             _ = presentAlert(
-                title: tr("无法移到「应用程序」", "Could not move SeedDive to Applications"),
+                title: tr("无法移到「应用程序」", "Could not move StarDive to Applications"),
                 info: tr(
-                    "请手动退出 SeedDive，将它拖入「应用程序」文件夹后再打开。\n\n\(error.localizedDescription)",
-                    "Quit SeedDive, drag it into Applications manually, then open it from there.\n\n\(error.localizedDescription)"
+                    "请手动退出 StarDive，将它拖入「应用程序」文件夹后再打开。\n\n\(error.localizedDescription)",
+                    "Quit StarDive, drag it into Applications manually, then open it from there.\n\n\(error.localizedDescription)"
                 ),
                 buttons: [tr("好", "OK")]
             )

@@ -1,7 +1,7 @@
-"CFBundleName" = "SeedDive";
-"CFBundleDisplayName" = "SeedDive";
-"NSAccessibilityUsageDescription" = "SeedDive uses Accessibility to read controls, click and type in the selected apps when you ask it to.";
-"NSAppleEventsUsageDescription" = "SeedDive uses Apple Events to control apps on your Mac when you ask it to.";
-"NSMicrophoneUsageDescription" = "SeedDive records while you hold the talk shortcut or use hands-free voice. Stop at any time.";
-"NSScreenCaptureUsageDescription" = "SeedDive uses your selected screen or app window to understand a request and check the result.";
-"NSSpeechRecognitionUsageDescription" = "When your speech setting cannot transcribe a push to talk, SeedDive uses Apple's speech recognition on this Mac. Nothing is sent for it.";
+"CFBundleName" = "StarDive";
+"CFBundleDisplayName" = "StarDive";
+"NSAccessibilityUsageDescription" = "StarDive uses Accessibility to read controls, click and type in the selected apps when you ask it to.";
+"NSAppleEventsUsageDescription" = "StarDive uses Apple Events to control apps on your Mac when you ask it to.";
+"NSMicrophoneUsageDescription" = "StarDive records while you hold the talk shortcut or use hands-free voice. Stop at any time.";
+"NSScreenCaptureUsageDescription" = "StarDive uses your selected screen or app window to understand a request and check the result.";
+"NSSpeechRecognitionUsageDescription" = "When your speech setting cannot transcribe a push to talk, StarDive uses Apple's speech recognition on this Mac. Nothing is sent for it.";

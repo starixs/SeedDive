@@ -14,8 +14,8 @@ import hashlib
 import sys
 from pathlib import Path
 
-INSTALLERS = ("SeedDive-macOS.dmg", "SeedDive-linux-x86_64.AppImage", "SeedDive-windows-x64.msi")
-ALLOWED = frozenset(INSTALLERS + ("seeddive.rb", "seeddive-sbom.spdx.json", "SHA256SUMS"))
+INSTALLERS = ("StarDive-macOS.dmg", "StarDive-linux-x86_64.AppImage", "StarDive-windows-x64.msi")
+ALLOWED = frozenset(INSTALLERS + ("stardive.rb", "stardive-sbom.spdx.json", "SHA256SUMS"))
 
 
 def sha256(path: Path) -> str:

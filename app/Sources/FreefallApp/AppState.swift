@@ -220,7 +220,7 @@ final class AppState: ObservableObject {
         }
     }
     /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
-    /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/seeddive/config.toml / http://127.0.0.1:11434/v1.
+    /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
         didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
     }
@@ -234,7 +234,7 @@ final class AppState: ObservableObject {
     var pickingFirstModel = false
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
     /// Ask before sending, deleting, paying or entering credentials (default
-    /// on). Off: SeedDive asks only before quitting an app or closing a window
+    /// on). Off: StarDive asks only before quitting an app or closing a window
     /// or tab. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
     @Published var countdown: Int {
@@ -273,7 +273,7 @@ final class AppState: ObservableObject {
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
     @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
-    /// The companies the user accepted in the disclosure (what SeedDive
+    /// The companies the user accepted in the disclosure (what StarDive
     /// sends, and to whom). Stored as a set, so turning Live on or switching
     /// the model to a company not in it asks again before any frame or audio
     /// goes there.
@@ -308,7 +308,7 @@ final class AppState: ObservableObject {
     @Published var autoStartBrain: Bool { didSet { if autoStartBrain != oldValue { cancelLiveStart() }; defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
     /// Off by default: until it is on, or the user clicks "Check for Updates...",
-    /// SeedDive makes no update request. It only tells; it never downloads by itself.
+    /// StarDive makes no update request. It only tells; it never downloads by itself.
     @Published var updateDaily: Bool { didSet { defaults.set(updateDaily, forKey: "updateDailyCheck") } }
     /// Set by the update controller: one line in the popover when the daily check found a release.
     @Published var updateNote: String?
@@ -375,7 +375,7 @@ final class AppState: ObservableObject {
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
     /// the picked voice. No microphone, no brain. The cloud voice sends only
     /// this line to OpenAI, and only with its key saved; otherwise it plays on this Mac.
-    static let testReplyText = tr("你好，我是 SeedDive。按住说话快捷键，告诉我你要做什么。", "Hi, I'm SeedDive. Hold the talk keys and tell me what to do.")
+    static let testReplyText = tr("你好，我是 StarDive。按住说话快捷键，告诉我你要做什么。", "Hi, I'm StarDive. Hold the talk keys and tell me what to do.")
     var testVoice: SpeechEngine?
 
     func playTestReply(_ text: String = AppState.testReplyText) {
@@ -412,7 +412,7 @@ final class AppState: ObservableObject {
     var workingOpenShortcut: Shortcut? { openShortcutNote == nil ? companion.open : nil }
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
-    /// The latest answer SeedDive gave in words (Copy / Insert).
+    /// The latest answer StarDive gave in words (Copy / Insert).
     @Published var answer: String?
     @Published var answerNote: String?
     /// The card holds what went wrong (an error, a lost connection), not an
@@ -423,8 +423,8 @@ final class AppState: ObservableObject {
         guard answerIsProblem, let problem = inputProblem, problem.full == answer else { return answer }
         let message: String
         switch problem.id {
-        case "screen-recording": message = "请在「系统设置 → 隐私与安全」中允许 SeedDive 录制屏幕，然后重新打开 SeedDive。"
-        case "accessibility": message = "请在「系统设置 → 隐私与安全 → \(ControlPermission.chineseName())」中允许 SeedDive。指令未发送。"
+        case "screen-recording": message = "请在「系统设置 → 隐私与安全」中允许 StarDive 录制屏幕，然后重新打开 StarDive。"
+        case "accessibility": message = "请在「系统设置 → 隐私与安全 → \(ControlPermission.chineseName())」中允许 StarDive。指令未发送。"
         case "microphone": message = "麦克风不可用。可以直接打字，或在「系统设置 → 隐私与安全」中检查麦克风权限。"
         default: return answer
         }
@@ -655,7 +655,7 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async { self.connect() }  // connect() still waits for the disclosure
         }
     }
-    /// Writes what the app found for `seeddive-client doctor`; replaced in tests so no file is written.
+    /// Writes what the app found for `stardive-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
@@ -720,7 +720,7 @@ final class AppState: ObservableObject {
             companion = CompanionSettings.load(from: d)
         }
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
-        brainURL = d.string(forKey: "brainURL") ?? SeedDive.defaultBrainURL
+        brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
         if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
@@ -907,7 +907,7 @@ final class AppState: ObservableObject {
     }
 
     var brainConfigText: String? {
-        let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/seeddive/config.toml")
+        let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/stardive/config.toml")
         return try? String(contentsOf: config, encoding: .utf8)
     }
 
@@ -927,14 +927,14 @@ final class AppState: ObservableObject {
     var disclosureText: String {
         if SeedLanguage.chinese {
             if shownRecipients.isEmpty {
-                return "SeedDive 仅在这台 Mac 上处理屏幕、语音和应用文字。"
+                return "StarDive 仅在这台 Mac 上处理屏幕、语音和应用文字。"
                     + (companion.memoryEnabled ? "最近任务和偏好保存在本机。" : "")
             }
             let services = recipientNames
             let audio = voiceStaysLocal ? "语音留在本机，转写文字会随指令发送。"
                 : usesDoubaoLive ? "唤起小岛即开始倾听，停顿后按句发给火山方舟。"
                 : "使用云端语音时也会发送录音。"
-            return "SeedDive 会把所选画面、控件文字和指令发给\(services)。\(audio)"
+            return "StarDive 会把所选画面、控件文字和指令发给\(services)。\(audio)"
                 + (companion.memoryEnabled ? "已开启记忆，近期任务和偏好摘要也会随请求发送。" : "")
         }
         return Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
@@ -965,10 +965,10 @@ final class AppState: ObservableObject {
 
     var menuBarAccessibilityLabel: String {
         // A reconnect can leave the mic open. Don't announce Listening during a stall.
-        if status != .connected && audioWarningShowing { return "SeedDive" }
+        if status != .connected && audioWarningShowing { return "StarDive" }
         let label = menuBarActivity.displayLabel
         let word = menuBarMicWarning ?? (label == .idle ? "" : label.localizedWord)
-        let name = word.isEmpty ? "SeedDive" : "SeedDive, \(word)"
+        let name = word.isEmpty ? "StarDive" : "StarDive, \(word)"
         return status == .connected ? "\(name). \(sendingText)" : name
     }
 
@@ -987,7 +987,7 @@ final class AppState: ObservableObject {
                              active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal)
     }
 
-    /// Apps Private mode can share: running apps with a Dock icon, not SeedDive.
+    /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
     static func shareableApps() -> [String] {
         let own = ProcessInfo.processInfo.processIdentifier
         let names = NSWorkspace.shared.runningApplications
@@ -1059,7 +1059,7 @@ final class AppState: ObservableObject {
     }
 
     /// Checks this app's own permissions for a request, records what it found
-    /// for `seeddive-client doctor`, and returns the problem that stops the request.
+    /// for `stardive-client doctor`, and returns the problem that stops the request.
     /// `--self-test` sessions use gray frames and ask for nothing, so nothing stops them.
     func checkReadiness(for input: InputReadiness.Input, record: Bool = true) -> InputReadiness.Problem? {
         let permissions = currentPermissions()
@@ -1084,7 +1084,7 @@ final class AppState: ObservableObject {
         status == .connecting && autoStartBrain && session == nil && !quietSessions
     }
 
-    /// Writes the status file `seeddive-client doctor` reads (no keys, no text).
+    /// Writes the status file `stardive-client doctor` reads (no keys, no text).
     func recordStatus(_ permissions: InputReadiness.Permissions? = nil) {
         // Until the worker returns, keep the last truthful snapshot.
         guard !startingLocalService else { return }
@@ -1150,7 +1150,7 @@ final class AppState: ObservableObject {
         if firstLook, !OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: url.absoluteString,
                                                        sessionOpen: false) {
             status = .off
-            failPending("The first look needs SeedDive to start its own brain on this Mac (Settings > Brain).")
+            failPending("The first look needs StarDive to start its own brain on this Mac (Settings > Brain).")
             return
         }
         status = .connecting
@@ -1540,7 +1540,7 @@ final class AppState: ObservableObject {
             guard let s, self?.session === s else { return }
             self?.clock(c)
         }
-        s.events.log = { NSLog("SeedDive: %@", $0) }
+        s.events.log = { NSLog("StarDive: %@", $0) }
     }
 
     private func onSessionError(_ e: ErrorEvent) {
@@ -2062,7 +2062,7 @@ final class AppState: ObservableObject {
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
         cancelLiveStart()
-        session?.stopSpeaking()  // the talk shortcut silences SeedDive at once
+        session?.stopSpeaking()  // the talk shortcut silences StarDive at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
@@ -2286,7 +2286,7 @@ final class AppState: ObservableObject {
 }
 
 final class HistoryStore: Sendable {
-    static let shared = HistoryStore(url: URL.applicationSupportDirectory.appending(path: "SeedDive/history.json"))
+    static let shared = HistoryStore(url: URL.applicationSupportDirectory.appending(path: "StarDive/history.json"))
     /// Off for `--self-test` and screenshots, before AppState is constructed.
     static var enabled: Bool {
         get { shared.isEnabled }
@@ -2302,7 +2302,7 @@ final class HistoryStore: Sendable {
     // Only exchange snapshots under the lock. Even with a slow disk there is
     // at most one in-flight write and one newer snapshot, never a queue of copies.
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let writer = DispatchQueue(label: "com.starixs.SeedDive.history", qos: .utility)
+    private let writer = DispatchQueue(label: "com.starixs.StarDive.history", qos: .utility)
     private let timer: DispatchSourceTimer
     private let window: DispatchTimeInterval
     private let url: URL
@@ -2391,7 +2391,7 @@ final class HistoryStore: Sendable {
         } catch {
             // Retry on the next flush unless a newer save or disable superseded it.
             state.withLock { if $0.enabled && $0.pending == nil { $0.pending = snapshot } }
-            NSLog("SeedDive: could not save history") // Never log the path, task or encoding error.
+            NSLog("StarDive: could not save history") // Never log the path, task or encoding error.
             return false
         }
     }

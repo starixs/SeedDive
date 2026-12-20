@@ -194,7 +194,7 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
 /// callback must not hold up the audio engine's next tap.
 private final class MicRecording {
     private let lock = NSLock()
-    private let output = DispatchQueue(label: "com.starixs.SeedDive.mic-output")
+    private let output = DispatchQueue(label: "com.starixs.StarDive.mic-output")
     private let onLevel: ((Double) -> Void)?
     private let onChunk: ((Data) -> Void)?
     private var converter: PCMConverter?

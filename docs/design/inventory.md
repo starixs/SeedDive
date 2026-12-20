@@ -1,6 +1,6 @@
 # 基线 UI 元素和样式清单
 
-[完整记录](base-elements.csv)按代码位置列出 5,164 项，涉及 153 个文件。来源为 [base 87be626](https://github.com/starixs/SeedDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d)。
+[完整记录](base-elements.csv)按代码位置列出 5,164 项，涉及 153 个文件。来源为 [base 87be626](https://github.com/starixs/StarDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d)。
 
 统计单位为源码出现位置。一个组件可在列表中生成多行，条件分支也可能不显示。组件声明、调用、样式、辅助功能和品牌文字分别记录。列号为 UTF-8 字节位置。片段仅供定位，跨行调用请查看源文件。图片与安装文件按文件或展示配置统计。旧实测单列为档案。
 
@@ -98,7 +98,7 @@ Swift 部分通过 SwiftParser 和 SwiftSyntax 读取语法树。安装器、命
 | switch | 17 | [switch](https://arco.design/react/components/switch) |
 | animation | 17 | [animation](https://developer.apple.com/documentation/swiftui/animation) |
 | select | 14 | [select](https://arco.design/react/components/select) |
-| archive | 12 | [archive](https://github.com/starixs/SeedDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d/docs/seeddive) |
+| archive | 12 | [archive](https://github.com/starixs/StarDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d/docs/seeddive) |
 | input | 10 | [input](https://arco.design/react/components/input) |
 | progress | 8 | [progress](https://arco.design/react/components/progress) |
 | slider | 2 | [slider](https://arco.design/react/components/slider) |

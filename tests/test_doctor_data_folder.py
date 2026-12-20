@@ -1,4 +1,4 @@
-"""`seeddive doctor` reports the data folder instead of leaving users to guess.
+"""`stardive doctor` reports the data folder instead of leaving users to guess.
 
 Each test builds a real folder with a real store in it and reads the lines a
 user would see: the folder's privacy and writability, one line per store, and a
@@ -48,7 +48,7 @@ def test_a_notes_file_that_cannot_be_read_is_named(tmp_path):
     (tmp_path / "app-notes.json").write_text('{"version": 1, "apps": {"Mail": [')
     text = joined(datadir.report(tmp_path))
     assert "app-notes.json" in text
-    assert "seeddive notes clear" in text
+    assert "stardive notes clear" in text
 
 
 def test_a_task_store_that_is_not_a_database_is_named(tmp_path):

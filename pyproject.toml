@@ -3,12 +3,12 @@ requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "seeddive"
+name = "stardive"
 version = "0.0.3"
-description = "SeedDive by Starixs brings Doubao Seed desktop control to macOS, with Windows and Linux preview clients"
+description = "StarDive by Starixs brings Doubao Seed desktop control to macOS, with Windows and Linux preview clients"
 maintainers = [{ name = "Starixs" }]
 keywords = [
-  "SeedDive", "Doubao Seed", "Volcengine Ark", "macOS", "Mandarin voice agent",
+  "StarDive", "Doubao Seed", "Volcengine Ark", "macOS", "Mandarin voice agent",
   "computer use", "desktop automation", "豆包", "中文语音控制",
 ]
 readme = "README.md"
@@ -81,17 +81,17 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://starixs.github.io/SeedDive/"
-Documentation = "https://starixs.github.io/SeedDive/install/"
-Repository = "https://github.com/starixs/SeedDive"
-Issues = "https://github.com/starixs/SeedDive/issues"
-Changelog = "https://github.com/starixs/SeedDive/releases"
+Homepage = "https://starixs.github.io/StarDive/"
+Documentation = "https://starixs.github.io/StarDive/install/"
+Repository = "https://github.com/starixs/StarDive"
+Issues = "https://github.com/starixs/StarDive/issues"
+Changelog = "https://github.com/starixs/StarDive/releases"
 
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
-# default dependencies: SeedDive.dmg's brain ships with these pins (hashed in
+# default dependencies: StarDive.dmg's brain ships with these pins (hashed in
 # scripts/brain-lock.txt) and install.sh adds them on Python 3.12 or 3.13.
 # Nothing installs them at runtime. onnx-asr has the preprocessing and
 # decoding of each model family. 1.23.2 is the last ONNX Runtime with Intel
@@ -113,6 +113,7 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
        "coverage==7.18.0"]
 
 [project.scripts]
+stardive = "freefall.cli:main"
 seeddive = "freefall.cli:main"
 freefall = "freefall.cli:main"
 

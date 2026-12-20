@@ -1,4 +1,4 @@
-# SeedDive Windows 图形助手
+# StarDive Windows 图形助手
 
 本目录包含 WPF 小岛、中文设置、语音、标注和简体中文 NSIS 安装向导。它复用仓库的 Rust 客户端、Python 服务和 [Windows 打包脚本](../clients/windows/packaging/build-msi.ps1)。原有 MSI 和命令行入口仍可独立构建。此目录的构建不会发布版本或上传文件。
 
@@ -10,13 +10,13 @@
 pwsh -File windows-ui/build.ps1 -HostPython python
 ```
 
-脚本先执行原有 MSI 构建和依赖检查，再把 WPF 入口加入暂存目录，生成并核对 `dist/SeedDive-windows-x64.exe`。请使用干净的构建目录，原有 MSI 脚本会重新创建暂存目录。本地默认构建未签名，仅供非商业使用。正式版在打包前需要为暂存区内的 SeedDiveDesktop.exe、bin/seeddive-windows.exe 做 Authenticode 签名和时间戳，运行 package.ps1、verify.py 后再签安装程序。
+脚本先执行原有 MSI 构建和依赖检查，再把 WPF 入口加入暂存目录，生成并核对 `dist/StarDive-windows-x64.exe`。请使用干净的构建目录，原有 MSI 脚本会重新创建暂存目录。本地默认构建未签名，仅供非商业使用。正式版在打包前需要为暂存区内的 StarDiveDesktop.exe、bin/stardive-windows.exe 做 Authenticode 签名和时间戳，运行 package.ps1、verify.py 后再签安装程序。
 
 ## 启动与更新
 
 在“通用与快捷键 → 通用 → 启动与更新”里可选择登录启动和每天检查一次更新，两项都默认关闭。也可以从设置、首次设置或通知区域点“检查更新”。检查只读取官网签名清单。下载需确认，任务或语音运行中暂停安装。更新助手要求 Ed25519、文件长度、SHA-256、Windows 信任链、时间戳、发布者和版本全部匹配。中文向导复用已登记的图形版安装目录，保留个人设置。旧命令行 MSI 使用独立目录，不在这个升级通道内。
 
-Windows 图形版独立编号，当前为 0.0.4，核心版本由 pyproject.toml 决定。发布前确认 WPF、NSIS 文件版本与发布号相符。将签名 EXE 上传到 SeedDive 的发布草稿。合入后在对应提交上建立形如 `vwindows-0.0.4` 的专用标签，针对该标签手动运行 `Publish Windows desktop EXE`，提供草稿资产 ID 及独立核验的 SHA-256。通过 release 环境审批后，工作流只发布到 `seeddive/windows/`。核对线上清单签名、版本化 EXE 的 SHA-256 与 Authenticode 后再切换下载页。无需修改 Mac 或 MSI 清单。
+Windows 图形版独立编号，当前为 0.0.5，核心版本由 pyproject.toml 决定。发布前确认 WPF、NSIS 文件版本与发布号相符。将签名 EXE 上传到 StarDive 的发布草稿。合入后在对应提交上建立形如 `vwindows-0.0.5` 的专用标签，针对该标签手动运行 `Publish Windows desktop EXE`，提供草稿资产 ID 及独立核验的 SHA-256。通过 release 环境审批后，工作流只发布到 `stardive/windows/`。核对线上清单签名、版本化 EXE 的 SHA-256 与 Authenticode 后再切换下载页。无需修改 Mac 或 MSI 清单。
 
 ## 验证
 

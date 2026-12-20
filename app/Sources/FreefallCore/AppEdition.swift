@@ -5,20 +5,21 @@ import Foundation
 /// Open-source builds default to `.openSource` and keep every upstream capability
 /// (including the ChatGPT plan / Codex CLI, OpenAI provider and speech options, and
 /// local third-party CLI detection). Official release packaging stamps
-/// `SeedDiveEdition = official` into the signed `SeedDive.app/Contents/Info.plist`,
+/// `StarDiveEdition = official` into the signed `StarDive.app/Contents/Info.plist`,
 /// which disables ChatGPT/OpenAI entries and third-party CLI probing while keeping
 /// the underlying source code intact for open-source contributors.
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
 
-    /// Key written into `SeedDive.app/Contents/Info.plist` when packaging an official build.
-    public static let infoPlistKey = "SeedDiveEdition"
+    /// Key written into `StarDive.app/Contents/Info.plist` when packaging an official build.
+    public static let infoPlistKey = "StarDiveEdition"
 
     /// Resolves the edition from a bundle's `Info.plist` dictionary.
     /// Defaults to `.openSource` when absent or unrecognised.
     public static func from(infoDictionary: [String: Any]?) -> AppEdition {
-        guard let raw = infoDictionary?[infoPlistKey] as? String else { return .openSource }
+        guard let raw = (infoDictionary?[infoPlistKey] as? String)
+                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .openSource }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "official", "starixs", "packaged": return .official
         default: return .openSource

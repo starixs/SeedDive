@@ -7,7 +7,7 @@ import SwiftUI
 /// design can be checked against the mock. No brain, no microphone, no prompts.
 enum Shots {
     static var keep: [AnyObject] = []
-    static let suite = "com.starixs.SeedDive.shots"
+    static let suite = "com.starixs.StarDive.shots"
 
     /// Sample settings go to a throwaway suite. They used to go to the user's
     /// own settings: a shot of the dry-run page left the real install on the

@@ -95,6 +95,7 @@ exit 0";
                 "-NoLogo -NoProfile -NonInteractive -Command "+Quote(script)){
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Environment.SystemDirectory
             };
+            start.EnvironmentVariables["PSModulePath"]=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\Modules");
             start.EnvironmentVariables["STARDIVE_INSTALLER"]=file;
             using(var p=Process.Start(start)){
                 if(!p.WaitForExit(60000)){End(p);throw new TimeoutException();}
@@ -119,10 +120,6 @@ exit 0";
         try{
             var result=await Task.Run(()=>QueryUpdate(null,null));
             if(shutting)return;
-            if((string)result["status"]=="mirror_only"){
-                if(manual)MessageBox.Show(View,"Windows 专用更新服务暂不可用。官网公共清单已通过验证，未列出高于 "+CurrentVersion+" 的版本。稍后将重新检查。","检查更新");
-                return;
-            }
             try{Directory.CreateDirectory(Home);File.WriteAllText(LastCheck,CurrentVersion);}
             catch(IOException){}catch(UnauthorizedAccessException){}
             if((string)result["status"]=="current"){

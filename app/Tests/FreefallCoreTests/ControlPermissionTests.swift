@@ -39,7 +39,7 @@ import Testing
             #expect(ControlPermission.chineseName(version) == "系统与 App 保护覆盖")
             let note = ControlPermission.note(version) ?? ""
             #expect(note.contains("System & App Protection Override"))
-            #expect(note.contains("choose only the apps SeedDive may control"))
+            #expect(note.contains("choose only the apps StarDive may control"))
             #expect(note.contains("instead of Bypass System Protections"))
             #expect(ControlPermission.chineseNote(version)?.contains("系统与 App 保护覆盖") == true)
         }

@@ -5,9 +5,9 @@ import Foundation
 import FreefallCore
 
 /// Opens macOS System Settings reliably to the requested privacy pane, registers the current app bundle,
-/// resets stale TCC entries for SeedDive alone, and reveals the active bundle in Finder when needed.
+/// resets stale TCC entries for StarDive alone, and reveals the active bundle in Finder when needed.
 enum PermissionActions {
-    private static let workQueue = DispatchQueue(label: "com.starixs.SeedDive.permission-recovery", qos: .userInitiated)
+    private static let workQueue = DispatchQueue(label: "com.starixs.StarDive.permission-recovery", qos: .userInitiated)
     private static let stateLock = NSLock()
     private static var promptedAccessibilityInProcess = false
 
@@ -94,12 +94,12 @@ enum PermissionActions {
         }
     }
 
-    /// Highlights the currently running SeedDive.app in Finder so the user can verify its location or drag it into Settings.
+    /// Highlights the currently running StarDive.app in Finder so the user can verify its location or drag it into Settings.
     static func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
-    /// Resets stale macOS TCC entries for SeedDive only (never global), then re-opens the matching System Settings pane.
+    /// Resets stale macOS TCC entries for StarDive only (never global), then re-opens the matching System Settings pane.
     /// Tries non-elevated `tccutil` first and falls back to the standard macOS admin authorization prompt if required.
     static func resetPermissions(
         _ kinds: [PermissionKind],

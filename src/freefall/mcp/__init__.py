@@ -1,4 +1,4 @@
-"""SeedDive MCP tools. The app is the only live input backend."""
+"""StarDive MCP tools. The app is the only live input backend."""
 
 import asyncio
 import functools
@@ -78,7 +78,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def discover_active_control() -> tuple[int, bool] | None:
-    """Return `(port, owner_only)` from ~/.seeddive/active-control.json when a live brain wrote it."""
+    """Return `(port, owner_only)` from ~/.stardive/active-control.json when a live brain wrote it."""
     try:
         meta = active_control_path()
         if not meta.exists():
@@ -210,11 +210,11 @@ class Bridge:
                 raise ValueError("invalid response from brain: missing result")
             if app_brain_active and active is not None and connected_port == active[0]:
                 raise ValueError(
-                    "SeedDive.app is running without an active session; refusing to fall back to local full-screen capture"
+                    "StarDive.app is running without an active session; refusing to fall back to local full-screen capture"
                 )
         elif app_brain_active:
             raise ValueError(
-                "SeedDive.app is running but its control socket could not be reached; refusing to fall back to local full-screen capture"
+                "StarDive.app is running but its control socket could not be reached; refusing to fall back to local full-screen capture"
             )
         async with self._local_lock():
             if not self.local:
@@ -237,7 +237,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     Settings.model_rebuild()
     server = LocalHTTP if http else FastMCP
     m = server(
-        "SeedDive",
+        "StarDive",
         host=host,
         port=port,
         stateless_http=http,
@@ -328,7 +328,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             # the only true one, so no local fallback, which would describe
             # another session. The other tools still work with it.
             raise ValueError(
-                "the running SeedDive brain is older than this MCP server and has no status: "
+                "the running StarDive brain is older than this MCP server and has no status: "
                 "update the app or the brain to the same version, or use freefall_observe"
             ) from None
 

@@ -1,4 +1,4 @@
-"""`seeddive bench live`: Live mode vs the planner loop on FixtureApp.
+"""`stardive bench live`: Live mode vs the planner loop on FixtureApp.
 
 Each run: fresh FixtureApp (opened in the background, never activated), the
 headless `freefall` client in background mode limited to FixtureApp, an
@@ -295,7 +295,7 @@ class Bench:
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
             )
-        raise RuntimeError(f"seeddive-client did not connect or send frames (see {log_path})")
+        raise RuntimeError(f"stardive-client did not connect or send frames (see {log_path})")
 
     async def stream_audio(self, s, pcm: bytes, rate: int, *, tail_s: float, stop: asyncio.Event) -> None:
         """Send the WAV in 40 ms chunks at real-time pace, then silence."""
@@ -343,7 +343,7 @@ class Bench:
         self.cfg.provider = planner
         await self.fixture_up()
         tag = mode if client == "headless" else f"{mode}-{client}"
-        proc, s, fh = await self.client_up(self.out_dir / f"seeddive-{tag}-{i}.log", client)
+        proc, s, fh = await self.client_up(self.out_dir / f"stardive-{tag}-{i}.log", client)
         tele = None
         guard = None
         watchdog = None
@@ -463,7 +463,7 @@ class Bench:
                 (self.out_dir / f"guard-{tag}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
             await s.stop(False)
             if proc.returncode is not None:
-                r.notes.append(f"seeddive-client exited early with code {proc.returncode}")
+                r.notes.append(f"stardive-client exited early with code {proc.returncode}")
             try:
                 proc.terminate()
                 async with asyncio.timeout(5):
@@ -640,7 +640,7 @@ async def bench_live(args, cfg: Config) -> int:
         print("bench live requires a realtime tool backend. Use Doubao Live in the macOS app.")
         return 2
     root = Path(__file__).resolve().parents[2]
-    freefall = Path(args.freefall or root / "app/build/seeddive-client")
+    freefall = Path(args.freefall or root / "app/build/stardive-client")
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
     for p in (freefall, fixture):
         if not p.exists():
@@ -650,14 +650,14 @@ async def bench_live(args, cfg: Config) -> int:
     if unknown := [c for c in clients if c not in CLIENTS]:
         print(f"unknown client {unknown[0]!r} for --clients ({', '.join(CLIENTS)})")
         return 2
-    out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="seeddive-bench-"))
+    out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="stardive-bench-"))
     out_dir.mkdir(parents=True, exist_ok=True)
     wav = Path(args.wav) if args.wav else make_wav(REQUEST, out_dir / "request.wav")
     pcm, rate = read_wav(wav)
     span = voiced_span(pcm, rate)
     print(f"request: {wav} ({len(pcm) / 2 / rate:.2f} s, voiced {span[0]:.2f}-{span[1]:.2f} s)")
     # Offline: fake models, fake STT, local decider, no grounder. Nothing
-    # leaves the machine; this measures SeedDive's own pipeline.
+    # leaves the machine; this measures StarDive's own pipeline.
     if args.live_provider.startswith("fake"):
         cfg.grounder = ""
     if args.planner.startswith("fake"):

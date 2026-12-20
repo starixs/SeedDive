@@ -7,7 +7,7 @@ import Testing
 
 @MainActor
 private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void = { _ in }) -> AppState {
-    let suite = "com.starixs.SeedDive.edition-tests.\(UUID().uuidString)"
+    let suite = "com.starixs.StarDive.edition-tests.\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
     seed(store)

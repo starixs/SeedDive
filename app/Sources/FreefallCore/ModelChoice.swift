@@ -44,7 +44,7 @@ public enum ModelChoice {
         let why = p.scripted ? demoNotice : "\(p.name) needs a key before it can work."
         if edition.supportsChatGPTPlan && chatgpt.usable {
             return Offer(provider: ChatGPTPlan.providerName, title: "Use my ChatGPT plan",
-                         note: why + " You are signed in to ChatGPT in the Codex CLI, so SeedDive can use that plan with no API key.")
+                         note: why + " You are signed in to ChatGPT in the Codex CLI, so StarDive can use that plan with no API key.")
         }
         if let ready = BrainLaunch.providers(for: edition).first(where: { q in q.keyAccount.map(keySaved) ?? false }) {
             return Offer(provider: ready.name, title: "Use \(ready.name)",

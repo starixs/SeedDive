@@ -1,7 +1,7 @@
-"CFBundleName" = "SeedDive";
-"CFBundleDisplayName" = "SeedDive";
-"NSAccessibilityUsageDescription" = "SeedDive 需要读取控件，以便按指令在所选应用里点击和输入。";
-"NSAppleEventsUsageDescription" = "SeedDive 仅在你发出指令时使用 Apple 事件控制 Mac 上的应用。";
-"NSMicrophoneUsageDescription" = "按住说话快捷键或开启连续语音时，SeedDive 会使用麦克风。你可以随时停止。";
-"NSScreenCaptureUsageDescription" = "SeedDive 需要读取你选择的屏幕或应用窗口，以便理解指令并核对结果。";
-"NSSpeechRecognitionUsageDescription" = "按住说话未能转写时，SeedDive 会尝试使用 Apple 在本机完成语音识别。此步骤不会对外发送录音。";
+"CFBundleName" = "StarDive";
+"CFBundleDisplayName" = "StarDive";
+"NSAccessibilityUsageDescription" = "StarDive 需要读取控件，以便按指令在所选应用里点击和输入。";
+"NSAppleEventsUsageDescription" = "StarDive 仅在你发出指令时使用 Apple 事件控制 Mac 上的应用。";
+"NSMicrophoneUsageDescription" = "按住说话快捷键或开启连续语音时，StarDive 会使用麦克风。你可以随时停止。";
+"NSScreenCaptureUsageDescription" = "StarDive 需要读取你选择的屏幕或应用窗口，以便理解指令并核对结果。";
+"NSSpeechRecognitionUsageDescription" = "按住说话未能转写时，StarDive 会尝试使用 Apple 在本机完成语音识别。此步骤不会对外发送录音。";

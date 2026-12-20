@@ -1,8 +1,8 @@
 """A stand-in for the Codex CLI, for tests only. No model, no network.
 
-Speaks the parts of the CLI SeedDive uses: `features list`, `login status`,
+Speaks the parts of the CLI StarDive uses: `features list`, `login status`,
 `mcp list --json`, and `app-server` (JSON-RPC over stdio, one JSON object per
-line). It refuses to run unless SeedDive's lockdown is on the wire: shell
+line). It refuses to run unless StarDive's lockdown is on the wire: shell
 disabled on the command line, MCP servers disabled, and every thread
 read-only, never-approve, ephemeral, with exactly one dynamic tool.
 
@@ -268,7 +268,7 @@ def serve():
                         },
                     }
                 )
-                while True:  # wait for SeedDive's answer to the tool call
+                while True:  # wait for StarDive's answer to the tool call
                     reply = read()
                     if reply.get("id") == next_req and "method" not in reply:
                         break

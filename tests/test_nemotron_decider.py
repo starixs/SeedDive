@@ -1,6 +1,6 @@
 """Nemotron 3.5 Decision (`--decider nemotron`), ported from public #583.
 
-The SeedDive lead's conditions for the port:
+The StarDive lead's conditions for the port:
 - it answers in the same shape as the other deciders (Answer rows, and the
   gate's Verdict);
 - bad, malformed or empty output fails closed: the gate asks, the speech

@@ -47,7 +47,7 @@ def _ignore_real_codex_install(monkeypatch):
 
 @pytest.fixture
 def codex(tmp_path, monkeypatch):
-    """A `codex` executable that is the stub, plus its JSONL log. SeedDive gives
+    """A `codex` executable that is the stub, plus its JSONL log. StarDive gives
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
@@ -166,13 +166,13 @@ def test_a_cloned_repo_config_cannot_choose_the_codex_binary(tmp_path, monkeypat
     planted = make_exe(tmp_path / "repo/tools/codex")
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "none.toml", config.CWD_CONFIG])
     monkeypatch.chdir(tmp_path / "repo")
-    (tmp_path / "repo/seeddive.toml").write_text(
+    (tmp_path / "repo/stardive.toml").write_text(
         f'codex_bin = {json.dumps(str(planted))}\ncodex_effort = "medium"\n', encoding="utf-8"
     )
     cfg = config.load_config()
     assert cfg.codex_bin == "" and cfg.codex_effort == "medium"  # harmless settings still apply
     assert "codex_bin" in capsys.readouterr().err
-    assert config.load_config(tmp_path / "repo/seeddive.toml").codex_bin == str(planted)  # explicit --config
+    assert config.load_config(tmp_path / "repo/stardive.toml").codex_bin == str(planted)  # explicit --config
 
 
 @posix_only
@@ -666,7 +666,7 @@ PLAN_MODEL_ERROR = json.dumps(
     "model, hint",
     [
         ("", "Codex used the model in its own settings"),
-        ("gpt-6.1-terra", 'SeedDive asked Codex for "gpt-6.1-terra". Set the model to "default"'),
+        ("gpt-6.1-terra", 'StarDive asked Codex for "gpt-6.1-terra". Set the model to "default"'),
     ],
 )
 def test_a_model_the_plan_does_not_offer_reads_plainly_and_says_what_to_do(model, hint):
@@ -807,7 +807,7 @@ def test_a_hung_turn_times_out_and_is_interrupted(codex, monkeypatch):
 
 def test_codex_login_works_without_restarting_the_brain(codex):
     """Public #1533: a brain started while Codex was signed out kept that
-    app-server, so `codex login` was ignored until SeedDive restarted."""
+    app-server, so `codex login` was ignored until StarDive restarted."""
     codex.mode("signed-out")
     p = provider_for(codex)
 
@@ -852,7 +852,7 @@ async def send(ws, kind, **data):
 
 
 def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
-    """The done check: speech-free text task -> SeedDive brain -> chatgpt: provider ->
+    """The done check: speech-free text task -> StarDive brain -> chatgpt: provider ->
     stub Codex app-server -> freefall_commands tool -> safety gate -> dry-run
     command for the FixtureApp client, acknowledged, task done."""
     cfg = Config(provider="chatgpt:", decider="local", codex_bin=codex.exe, data_dir=str(codex.home / "data"))

@@ -6,7 +6,7 @@ import sys
 
 from freefall import update
 
-FEED = update.Feed.starixs_mirror(update.OFFICIAL_MIRROR_BASE + "/windows")
+FEED = update.Feed.starixs_mirror("https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows")
 NAME = "StarDive-windows-x64.exe"
 PUBLISHER = "Beijing Starixs Technology Co., Ltd"
 
@@ -19,10 +19,8 @@ def run(current, target=None, directory=None):
         # Only retry transport failures. Never fall back on a bad signature.
         if not exc.recoverable:
             raise
-        feed = update.Feed.starixs_mirror()
+        feed = update.Feed.starixs_mirror(update.OFFICIAL_MIRROR_BASE + "/windows")
         result = update.check(current, "windows-x64", feed=feed)
-        if not target and result["status"] == "up_to_date":
-            return {"status": "mirror_only"}
     if not target and result["status"] == "up_to_date":
         return {"status": "current"}
     if result["status"] != "available":

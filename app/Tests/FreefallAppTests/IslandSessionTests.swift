@@ -228,7 +228,7 @@ import Testing
     var time = BuddyModel.now - 1
     input.clock = { time }
     model.clock = { time }
-    model.injectedReason = { input.posting ? "SeedDive was posting input" : nil }
+    model.injectedReason = { input.posting ? "StarDive was posting input" : nil }
     model.onConfirm = { _, approved in responses.append(approved) }
     let scene = IslandSession(state: state)
     state.draft = "还没有发的内容"

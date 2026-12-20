@@ -240,15 +240,15 @@ class MissingKey(ValueError):
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
-            # SeedDive.app started this brain (cli.APP_KEYS_ENV) and strips
+            # StarDive.app started this brain (cli.APP_KEYS_ENV) and strips
             # inherited keys from it: a variable would never reach it.
             super().__init__(f"No key for {name}. Paste it in Settings > Models.")
         elif platform == "windows":
             # The Windows client has no settings screen. The brain keeps the
             # user's environment, and setx keeps the key for every later start.
-            super().__init__(f"No key for {name}. Run setx {env} <your key> in a terminal, then start SeedDive again.")
+            super().__init__(f"No key for {name}. Run setx {env} <your key> in a terminal, then start StarDive again.")
         elif platform == "linux":
-            super().__init__(f"No key for {name}. Run export {env}=<your key>, then start SeedDive from that terminal.")
+            super().__init__(f"No key for {name}. Run export {env}=<your key>, then start StarDive from that terminal.")
         else:
             super().__init__(f"No key for {name}. Add it in Settings > Models, or export {env}=<your key>.")
 
@@ -419,7 +419,7 @@ class WireSink(Executor):
                 and s.mode in {"background", "drive"}
                 and cmd.verb not in {"hold", "release"}
             ):
-                delay = {"0": 0.65, "1": 0.2}.get(os.getenv("SEEDDIVE_PACE"), 0)
+                delay = {"0": 0.65, "1": 0.2}.get(os.getenv("STARDIVE_PACE"), 0)
                 if delay:
                     await asyncio.sleep(delay)
         if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:

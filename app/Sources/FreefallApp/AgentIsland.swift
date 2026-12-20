@@ -128,7 +128,7 @@ struct AgentIsland: View {
             if new == .typing { DispatchQueue.main.async { typing = true } }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("SeedDive Agent Island")
+        .accessibilityLabel("StarDive Agent Island")
         .accessibilityValue(signalDescription)
         .onChange(of: session.signal) { _, _ in
             guard !still, phase != .approval, !signalDescription.isEmpty else { return }

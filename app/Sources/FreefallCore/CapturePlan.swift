@@ -10,7 +10,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Sendable {
 
     public static let defaultMode: CaptureMode = .screen
 
-    /// `seeddive-client connect --capture`: an explicit value wins. Without one, naming a
+    /// `stardive-client connect --capture`: an explicit value wins. Without one, naming a
     /// target app keeps its old meaning (capture only that app), so older
     /// scripts never start streaming the whole screen; otherwise `screen`.
     public static func resolve(_ raw: String?, targetApp: String?) -> CaptureMode? {
@@ -30,7 +30,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Sendable {
 /// What the screen capturer may show the brain. Pure, so the privacy rule is
 /// testable: in Private mode the rest of the display is never captured.
 public enum CaptureSource: String, Equatable, Sendable {
-    /// Whole display (minus SeedDive's own windows).
+    /// Whole display (minus StarDive's own windows).
     case display
     /// Only the target app's windows, at their screen positions.
     case targetApp = "target-app"

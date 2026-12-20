@@ -4,7 +4,7 @@ import Foundation
 /// found by running each CLI's own status command. Onboarding shows these
 /// first, so a user with a plan already set up does not paste a key.
 ///
-/// Same boundary as `ChatGPTPlan`: SeedDive finds the CLI in the usual
+/// Same boundary as `ChatGPTPlan`: StarDive finds the CLI in the usual
 /// install folders and absolute PATH folders, runs it only if `trustedExecutable`
 /// passes, with a trimmed environment (no keys) and the home folder as working
 /// folder. It never reads, copies or opens another tool's credential files or
@@ -62,7 +62,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
         switch self {
         case .codex: return "Your ChatGPT plan through the Codex CLI. No API key."
         case .claude: return "Anthropic lets only its own apps use a Claude plan. Add an Anthropic API key instead."
-        case .antigravity: return "SeedDive cannot use Antigravity yet. A Gemini API key works today."
+        case .antigravity: return "StarDive cannot use Antigravity yet. A Gemini API key works today."
         }
     }
 

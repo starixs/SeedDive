@@ -83,11 +83,11 @@ public sealed partial class Desktop {
     }
     void BeginSetup(){
         onboarding=true;setupStep=0;
-        View.Title="设置 SeedDive";View.Width=868;View.Height=Math.Min(680,SystemParameters.WorkArea.Height-16);
+        View.Title="设置 StarDive";View.Width=868;View.Height=Math.Min(680,SystemParameters.WorkArea.Height-16);
         Page(1);
     }
     void FinishSetup(bool persist){
-        onboarding=false;View.Title="SeedDive 设置";
+        onboarding=false;View.Title="StarDive 设置";
         View.Width=880;Page(0);View.Hide();ShowIsland();SetPhase("ready");
         if(persist)SavePrefs(true);
         CheckIfDue();
@@ -161,7 +161,7 @@ public sealed partial class Desktop {
         Check("DriveConsent").Checked+=delegate{PickMode(3);Page(0);};
         Check("DriveConsent").Unchecked+=delegate{if(modeIndex==3)PickMode(0);};
         PickMode(0);
-        if(!LoadPrefs())BeginSetup();else {View.Title="SeedDive 设置";Page(0);}
+        if(!LoadPrefs())BeginSetup();else {View.Title="StarDive 设置";Page(0);}
     }
     void ExitApp(){quit=true;View.Close();}
 }

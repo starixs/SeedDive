@@ -218,7 +218,7 @@ struct OnboardingView: View {
             if let key = state.workingOpenShortcut {
                 return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
             }
-            return tr("点菜单栏的 SeedDive 即可开始说话。", "Click SeedDive in the menu bar to start talking.")
+            return tr("点菜单栏的 StarDive 即可开始说话。", "Click StarDive in the menu bar to start talking.")
         }
         if showPointingExample { return nil }
         if let issue = state.shortcutNote { return issue }
@@ -317,7 +317,7 @@ struct OnboardingView: View {
         }
         if !axGranted || !screenGranted {
             Text(tr("看屏需要\(ControlPermission.chineseName())和屏幕录制权限，可稍后在设置中开启。",
-                    "SeedDive needs \(ControlPermission.name()) and Screen Recording to see your screen. You can allow both later in Settings."))
+                    "StarDive needs \(ControlPermission.name()) and Screen Recording to see your screen. You can allow both later in Settings."))
                 .font(.callout).foregroundStyle(P.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -369,7 +369,7 @@ struct OnboardingView: View {
                 .buttonStyle(SeedSecondaryButton())
                 .disabled(isMic && mic.requesting)
                 .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
-                           hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 SeedDive。", "Opens Privacy & Security > \(p.name). Turn on SeedDive there."))
+                           hint: isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
             }
             if canRecover, let kind = PermissionKind(settingsPane: p.pane) {
                 HStack(spacing: 12) {
@@ -380,14 +380,14 @@ struct OnboardingView: View {
                     .buttonStyle(SeedActionLink())
                     .disabled(resettingPane != nil)
                     .obControl(tr("重置\(p.name)旧权限", "Reset stale \(p.name) permission"),
-                               hint: tr("清除 SeedDive 的旧权限记录并重新打开系统设置。", "Clears stale SeedDive entries and reopens System Settings."))
+                               hint: tr("清除 StarDive 的旧权限记录并重新打开系统设置。", "Clears stale StarDive entries and reopens System Settings."))
 
                     Button(tr("显示应用位置", "Reveal app")) {
                         PermissionActions.revealAppInFinder()
                     }
                     .buttonStyle(SeedActionLink(color: P.ink2))
-                    .obControl(tr("在访达中显示 SeedDive", "Reveal SeedDive in Finder"),
-                               hint: tr("打开访达并定位当前运行的 SeedDive 应用。", "Opens Finder with the running SeedDive app selected."))
+                    .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
+                               hint: tr("打开访达并定位当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
                 }
                 .padding(.leading, 40)
             }
@@ -409,8 +409,8 @@ struct OnboardingView: View {
             switch outcome {
             case .succeeded:
                 permissionResetNote[pane] = tr(
-                    "已清除旧记录并重新打开「\(name)」，请在列表中打开 SeedDive 开关。",
-                    "Cleared the stale entry and reopened \(name). Turn on SeedDive in the list."
+                    "已清除旧记录并重新打开「\(name)」，请在列表中打开 StarDive 开关。",
+                    "Cleared the stale entry and reopened \(name). Turn on StarDive in the list."
                 )
             case .cancelled:
                 permissionResetNote[pane] = tr("已取消重置。", "Reset cancelled.")
@@ -425,7 +425,7 @@ struct OnboardingView: View {
 
     var micNote: String? {
         switch mic.status {
-        case .denied: return tr("请在系统设置的「隐私与安全性 → 麦克风」中允许 SeedDive。", "Turn on SeedDive in Privacy & Security > Microphone.")
+        case .denied: return tr("请在系统设置的「隐私与安全性 → 麦克风」中允许 StarDive。", "Turn on StarDive in Privacy & Security > Microphone.")
         case .restricted: return tr("这台 Mac 限制了麦克风访问。", "Your Mac restricts microphone access.")
         default: return nil
         }

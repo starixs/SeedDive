@@ -23,7 +23,7 @@ if not shutil.which("sh"):
 DEV = '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: Ada Lovelace (TEAM123456)"'
 DEV2 = '  2) 89ABCDEF0123456789ABCDEF0123456789ABCDEF "Apple Development: Grace Hopper (TEAM654321)"'
 DEVID = '  1) FEDCBA9876543210FEDCBA9876543210FEDCBA98 "Developer ID Application: Ada Lovelace (TEAM123456)"'
-LOCAL = '  1) 1111111111111111111111111111111111111111 "SeedDive Local Signing"'
+LOCAL = '  1) 1111111111111111111111111111111111111111 "StarDive Local Signing"'
 FOOTER = "     {n} valid identities found"
 
 
@@ -100,7 +100,7 @@ def test_make_app_is_stable_and_make_app_adhoc_undoes_it():
     assert "FREEFALL_SIGNING=stable scripts/install.sh" in make_dry("app-stable")  # the old name still works
     assert "FREEFALL_SIGNING=adhoc scripts/install.sh" in make_dry("app-adhoc")
     forget = make_dry("forget-signing")
-    assert "security delete-keychain" in forget and "seeddive-signing.keychain-db" in forget
+    assert "security delete-keychain" in forget and "stardive-signing.keychain-db" in forget
     assert "signing-keychain.pass" in forget
 
 

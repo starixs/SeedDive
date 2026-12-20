@@ -77,12 +77,12 @@ pub fn bound_trigger(shortcuts: &[(String, String)]) -> Result<String, String> {
         .ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
 }
 
-/// The app id SeedDive registers with the portal before binding the stop
+/// The app id StarDive registers with the portal before binding the stop
 /// shortcut (public #906): GNOME refuses BindShortcuts from an unregistered
 /// host app with "An app id is required". The portal accepts an id only when
 /// a `.desktop` file of that basename is installed, so FREEFALL_APP_ID names
 /// another one (for example the id a package manager gave the AppImage).
-pub const DEFAULT_APP_ID: &str = "com.starixs.SeedDive";
+pub const DEFAULT_APP_ID: &str = "com.starixs.StarDive";
 
 pub fn app_id(env: Option<String>) -> String {
     env.map(|s| s.trim().to_string())
@@ -184,7 +184,7 @@ mod tests {
     fn the_portal_app_id_defaults_and_can_be_overridden() {
         assert_eq!(app_id(None), DEFAULT_APP_ID);
         assert_eq!(app_id(Some("  ".into())), DEFAULT_APP_ID);
-        assert_eq!(app_id(Some("io.example.SeedDive".into())), "io.example.SeedDive");
+        assert_eq!(app_id(Some("io.example.StarDive".into())), "io.example.StarDive");
     }
 
     #[test]
@@ -192,10 +192,10 @@ mod tests {
         // public #906: GNOME refuses BindShortcuts with "An app id is required".
         let bind = "An app id is required".to_string();
         assert_eq!(bind_error(bind.clone(), DEFAULT_APP_ID, &Ok(())), bind);
-        let e = bind_error(bind, "com.starixs.SeedDive", &Err("App info not found".into()));
+        let e = bind_error(bind, "com.starixs.StarDive", &Err("App info not found".into()));
         assert!(e.starts_with("An app id is required; registering"), "{e}");
         assert!(
-            e.contains("com.starixs.SeedDive.desktop") && e.contains("FREEFALL_APP_ID"),
+            e.contains("com.starixs.StarDive.desktop") && e.contains("FREEFALL_APP_ID"),
             "{e}"
         );
     }

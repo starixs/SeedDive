@@ -40,8 +40,8 @@ import Testing
 
 @MainActor
 func onboardingState() -> AppState {
-    KeychainStore.service = "com.starixs.SeedDive.onboarding-tests"  // never the real keys
-    let suite = "com.starixs.SeedDive.onboarding-tests"
+    KeychainStore.service = "com.starixs.StarDive.onboarding-tests"  // never the real keys
+    let suite = "com.starixs.StarDive.onboarding-tests"
     let store = UserDefaults(suiteName: suite)!  // never the real settings
     store.removePersistentDomain(forName: suite)
     let s = AppState(store: store)
@@ -80,12 +80,12 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
     .agent: ["第 1 步，共 2 步，模型与密钥", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
-    .share: ["第 2 步，共 2 步，权限与共享范围", "SeedDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
+    .share: ["第 2 步，共 2 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并完成"],
 ] : [
     .agent: ["Step 1 of 2: Model & API key", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
-    .share: ["Step 2 of 2: Permissions & sharing", "SeedDive sends your screen",
+    .share: ["Step 2 of 2: Permissions & sharing", "StarDive sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",
              "Screen Recording: not allowed yet", "Microphone: not allowed yet", "Back", "Agree and finish"],
 ]

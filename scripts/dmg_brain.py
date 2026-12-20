@@ -1,4 +1,4 @@
-"""Build helper for SeedDive.dmg: the bundled brain, its signature, the notary plan.
+"""Build helper for StarDive.dmg: the bundled brain, its signature, the notary plan.
 
 Called by scripts/build_dmg.sh; each step is a subcommand so it can be run
 and tested on its own:
@@ -58,7 +58,7 @@ LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by
 WINDOWS_LOCK = ROOT / "scripts" / "brain-lock-windows.txt"
 WINDOWS_PY_MINOR = "3.13"
 INDEX_URL = "https://pypi.org/simple"
-BRAIN_DIR = "Contents/Resources/brain"  # inside SeedDive.app
+BRAIN_DIR = "Contents/Resources/brain"  # inside StarDive.app
 PY_REL = "python/bin/python3"  # inside BRAIN_DIR; BrainLaunch.swift uses the same path
 PY_MINOR = ".".join(RUNTIME["python"].split(".")[:2])
 
@@ -553,7 +553,7 @@ def own_files(app: Path) -> list[Path]:
     binaries = [p for p in outside if contents / "MacOS" in p.parents]
     sites = sorted(runtime.glob("lib/python*/site-packages"))
     package = [p for s in sites for p in _files(s / PACKAGE)]
-    dist = [p for s in sites for d in sorted(s.glob("seeddive-*.dist-info")) for p in _files(d)]
+    dist = [p for s in sites for d in sorted(s.glob("stardive-*.dist-info")) for p in _files(d)]
     missing = [
         name
         for name, group in (
@@ -675,7 +675,7 @@ def sign(app: Path, identity: str | None, work: Path) -> None:
             stderr=subprocess.DEVNULL,
         )
     subprocess.run(codesign_args(identity, ents) + [str(p) for p in exes], check=True, stderr=subprocess.DEVNULL)
-    app_ents = ROOT / "app/Resources/SeedDive.entitlements"
+    app_ents = ROOT / "app/Resources/StarDive.entitlements"
     subprocess.run(codesign_args(identity, app_ents) + [str(app)], check=True, stderr=subprocess.DEVNULL)
     subprocess.run(["codesign", "--verify", "--strict", "--deep", str(app)], check=True)
     log(

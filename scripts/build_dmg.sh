@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build dist/SeedDive.dmg: SeedDive.app with its brain inside, for a Mac with
+# Build dist/StarDive.dmg: StarDive.app with its brain inside, for a Mac with
 # no Command Line Tools, no Python and no clone (macOS 14+, Apple silicon).
 #
 #   scripts/build_dmg.sh             build, sign, and notarize when credentials are set
@@ -13,18 +13,18 @@
 #   FREEFALL_SIGN_ID          "Developer ID Application: Name (TEAMID)", in the login keychain
 #   FREEFALL_NOTARY_PROFILE   notarytool keychain profile (xcrun notarytool store-credentials NAME)
 #     or FREEFALL_NOTARY_KEY + FREEFALL_NOTARY_KEY_ID + FREEFALL_NOTARY_ISSUER (App Store Connect API key)
-#   SEEDDIVE_EDITION          official (default for release DMG) or opensource (full upstream providers)
+#   STARDIVE_EDITION          official (default for release DMG) or opensource (full upstream providers)
 #
 # Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and notarization is
 # skipped (said clearly at the end). With FREEFALL_SIGN_ID and only part of the
-# notary key set, the build stops. Output: dist/SeedDive.dmg, dist/SHA256SUMS.
+# notary key set, the build stops. Output: dist/StarDive.dmg, dist/SHA256SUMS.
 # Intermediate files: build/dmg/ (FREEFALL_DMG_WORK to move it).
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${FREEFALL_DMG_WORK:-$ROOT/build/dmg}"
 DIST="${FREEFALL_DMG_DIST:-$ROOT/dist}"
-DMG="$DIST/SeedDive.dmg"
-EDITION="${SEEDDIVE_EDITION:-official}"
+DMG="$DIST/StarDive.dmg"
+EDITION="${STARDIVE_EDITION:-official}"
 CHECK=0
 for arg in "$@"; do
   case "$arg" in
@@ -42,7 +42,7 @@ START=$(date +%s)
 [ "$(uname -m)" = arm64 ] || fail "the bundled runtime is Apple silicon only for now; build on an Apple silicon Mac"
 case "$EDITION" in
   official|opensource) ;;
-  *) fail "SEEDDIVE_EDITION must be official or opensource, not $EDITION" ;;
+  *) fail "STARDIVE_EDITION must be official or opensource, not $EDITION" ;;
 esac
 command -v swift >/dev/null 2>&1 || fail "Swift is missing on this build machine: xcode-select --install"
 
@@ -66,19 +66,19 @@ step "Release plan: $MODE ($WHY)"
 [ "$MODE" != error ] || fail "$WHY"
 
 # ---------------------------------------------------------------- app
-step "SeedDive.app (release build, edition=$EDITION)"
+step "StarDive.app (release build, edition=$EDITION)"
 # Never a local identity in a DMG for other Macs: ad hoc, or FREEFALL_SIGN_ID.
-SEEDDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
+STARDIVE_EDITION="$EDITION" FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
 : > "$WORK/.metadata_never_index"
 STAGE="$WORK/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-ditto "$ROOT/app/build/SeedDive.app" "$STAGE/SeedDive.app"
-APP="$STAGE/SeedDive.app"
+ditto "$ROOT/app/build/StarDive.app" "$STAGE/StarDive.app"
+APP="$STAGE/StarDive.app"
 # Debug symbols carry this machine's build paths (object files, home folder):
 # strip them before signing. check_dmg.sh greps the result for the build root.
-strip -S "$APP/Contents/MacOS/SeedDive"
+strip -S "$APP/Contents/MacOS/StarDive"
 
 # ---------------------------------------------------------------- brain
 step "Bundled brain (pinned runtime and dependencies)"
@@ -103,7 +103,7 @@ notarize() (  # file
 
 if [ "$MODE" = notarize ]; then
   step "Notarize and staple the app"
-  ZIP="$WORK/SeedDive-notarize.zip"
+  ZIP="$WORK/StarDive-notarize.zip"
   rm -f "$ZIP"
   ditto -c -k --keepParent "$APP" "$ZIP"
   notarize "$ZIP"
@@ -112,13 +112,13 @@ if [ "$MODE" = notarize ]; then
 fi
 
 # ---------------------------------------------------------------- dmg
-step "SeedDive.dmg"
+step "StarDive.dmg"
 ROOTDIR="$WORK/dmgroot"
 rm -rf "$ROOTDIR" "$DMG"
 mkdir -p "$ROOTDIR"
-ditto "$APP" "$ROOTDIR/SeedDive.app"
+ditto "$APP" "$ROOTDIR/StarDive.app"
 ln -s /Applications "$ROOTDIR/Applications"
-hdiutil create -quiet -volname SeedDive -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
+hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format ULMO -ov "$DMG"
 rm -rf "$ROOTDIR" "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
@@ -131,7 +131,7 @@ if [ "$MODE" = notarize ]; then
   spctl --assess --type open --context context:primary-signature --verbose "$DMG"
 fi
 hdiutil verify -quiet "$DMG"
-( cd "$DIST" && shasum -a 256 SeedDive.dmg > SHA256SUMS )
+( cd "$DIST" && shasum -a 256 StarDive.dmg > SHA256SUMS )
 
 # ---------------------------------------------------------------- done
 END=$(date +%s)

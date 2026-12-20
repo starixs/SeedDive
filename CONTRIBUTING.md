@@ -1,6 +1,6 @@
-# Contributing to SeedDive
+# Contributing to StarDive
 
-See [NOTICE.md](NOTICE.md) and the [source integration log](docs/base/upstream.md). Send SeedDive changes to starixs/SeedDive. Keep imported material under its original license.
+See [NOTICE.md](NOTICE.md) and the [source integration log](docs/base/upstream.md). Send StarDive changes to starixs/StarDive. Keep imported material under its original license.
 
 Thanks for helping. A few rules keep this project safe to run on people's machines.
 
@@ -61,9 +61,9 @@ issue, never the whole job.
 
 ## How we review contributions
 
-SeedDive can capture the screen and send input under the user's control.
+StarDive can capture the screen and send input under the user's control.
 For a port, link the exact upstream change, name the original author, and
-explain how to verify behavior when combined with SeedDive's model profiles.
+explain how to verify behavior when combined with StarDive's model profiles.
 Include offline regression tests for each change to consent, capture or input.
 
 - **The merge gate.** `make ci` must pass: lint, every test (offline, no
@@ -73,7 +73,7 @@ Include offline regression tests for each change to consent, capture or input.
 - **The safety gate holds.** It asks before sending a
   message or email, deleting, purchases and payments, and entering
   credentials. No answer within 60 s means no, a client with no screen
-  answers no unless told otherwise, and Space or Return asks when SeedDive
+  answers no unless told otherwise, and Space or Return asks when StarDive
   cannot tell what it would press. Quitting an app or closing a window or
   tab asks even with confirmations off. Details: [SECURITY.md](SECURITY.md).
 

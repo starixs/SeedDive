@@ -7,7 +7,7 @@ import struct
 import zlib
 
 base = Path(__file__).resolve().parent.parent
-setup = base / "dist/SeedDive-windows-x64.exe"
+setup = base / "dist/StarDive-windows-x64.exe"
 stage = base / "clients/windows/packaging/out/stage"
 data = setup.read_bytes()
 
@@ -30,11 +30,11 @@ offset = 4 + u32(body, 0)
 header = body[4:offset]
 for value in (
     "选择安装目录",
-    "打开 SeedDive 智能助手",
+    "打开 StarDive 智能助手",
     "打开安装目录",
-    "SeedDiveDesktop.exe",
+    "StarDiveDesktop.exe",
     "完成",
-    "SeedDive 智能助手.lnk",
+    "StarDive 智能助手.lnk",
 ):
     assert value.encode("utf-16-le") in header, value
 assert "demo.txt".encode("utf-16-le") not in header
@@ -55,11 +55,11 @@ mods = list((base / "src/freefall").rglob("*.py"))
 for f in mods:
     assert f.read_bytes() == (stage / "brain/python/Lib/site-packages" / f.relative_to(base / "src")).read_bytes(), f
 print("Python sources match", len(mods))
-for name in ("SeedDiveDesktop.exe", "bin/seeddive-windows.exe"):
+for name in ("StarDiveDesktop.exe", "bin/stardive-windows.exe"):
     exe = (stage / name).read_bytes()
     pe = u32(exe, 60)
     assert exe[pe : pe + 6] == b"PE\0\0\x64\x86"
-    if name == "SeedDiveDesktop.exe":
+    if name == "StarDiveDesktop.exe":
         assert struct.unpack_from("<H", exe, pe + 24 + 68)[0] == 2
     print(name, "x64", hashlib.sha256(exe).hexdigest())
 print(setup.name, len(data), hashlib.sha256(data).hexdigest())

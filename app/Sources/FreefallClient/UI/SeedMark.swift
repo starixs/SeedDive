@@ -137,7 +137,7 @@ public struct SeedWordmark: View {
     public var body: some View {
         HStack(spacing: size * 0.32) {
             SeedMark(size: size * 1.28)
-            Text("SeedDive").font(.custom("AvenirNext-DemiBold", size: size))
+            Text("StarDive").font(.custom("AvenirNext-DemiBold", size: size))
                 .tracking(-size * 0.044)
                 .foregroundStyle(Theme.Palette.ink)
         }.fixedSize().accessibilityElement(children: .combine)

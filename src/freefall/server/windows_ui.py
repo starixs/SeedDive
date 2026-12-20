@@ -136,7 +136,7 @@ async def show(session, cmd, frame):
 
 
 def selection(session):
-    raw = os.environ.get("SEEDDIVE_GUIDE_POINTS")
+    raw = os.environ.get("STARDIVE_GUIDE_POINTS")
     if not raw or session.mode != "guide":
         return None
     frame = session.ring.newest()

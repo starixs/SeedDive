@@ -204,12 +204,12 @@ def test_grid_denormalize_points_and_bounds():
         ),
         (
             "type",
-            {"x": 500, "y": 100, "text": "SeedDive", "clear_before_typing": True},
+            {"x": 500, "y": 100, "text": "StarDive", "clear_before_typing": True},
             [
                 "click 640 80",
                 "press ctrl+a" if sys.platform == "win32" else "press cmd+a",
                 "press delete",
-                'type "SeedDive"',
+                'type "StarDive"',
             ],
         ),
         ("press_key", {"key": "Enter"}, ["press return"]),
@@ -426,7 +426,7 @@ def test_computer_use_stream_sse_and_request_shape():
                                     {
                                         "functionCall": {
                                             "name": "type",
-                                            "args": {"text": "SeedDive", "press_enter": True},
+                                            "args": {"text": "StarDive", "press_enter": True},
                                         }
                                     },
                                     {
@@ -458,7 +458,7 @@ def test_computer_use_stream_sse_and_request_shape():
         chunks = [
             chunk
             async for chunk in provider.stream(
-                [Message("system", "Act safely."), Message("user", "Search for SeedDive")],
+                [Message("system", "Act safely."), Message("user", "Search for StarDive")],
                 images=[FRAME_1440],
                 tools=[ToolSpec("yield_to_user", "Ask human")],
                 max_tokens=512,
@@ -492,7 +492,7 @@ def test_computer_use_stream_sse_and_request_shape():
     assert "Internal reasoning" not in joined
     lines = [ln for ln in joined.splitlines() if ln.strip()]
     assert lines[0] == "click 720 225"
-    assert lines[1] == 'type "SeedDive"'
+    assert lines[1] == 'type "StarDive"'
     assert lines[2] == "press return"
     assert lines[3].startswith('say "Unsupported Gemini action teleport_cursor')
 

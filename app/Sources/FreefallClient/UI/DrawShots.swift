@@ -5,7 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Offscreen pictures of the drawing layer, for tests and the screenshot
-/// tool (`seeddive-client draw-shots`). Nothing on screen is read: the background is a
+/// tool (`stardive-client draw-shots`). Nothing on screen is read: the background is a
 /// picture of FixtureApp that FixtureApp rendered itself.
 /// A plain macOS window frame around FixtureApp's offscreen picture.
 struct FixtureWindow: View {
@@ -23,7 +23,7 @@ struct FixtureWindow: View {
                     Spacer()
                 }
                 .padding(.leading, 12)
-                Text("SeedDive  ·  FixtureApp").font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink)
+                Text("StarDive  ·  FixtureApp").font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink)
             }
             .frame(width: 420, height: 28)
             .background(Theme.Palette.surfaceSunken)

@@ -120,9 +120,9 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = SeedDive.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                capabilities: [String]? = SeedDive.capabilities) {
+                capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
@@ -138,7 +138,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 // MARK: - Live mode (README: Live mode)
 
 /// Live backends the app may start. Untested ones (the Qwen Omni stub) and
-/// the offline fake stay reachable from `seeddive-client` for development only.
+/// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
@@ -192,7 +192,7 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
     }
 }
 
-/// One line of `seeddive speech-model install` output.
+/// One line of `stardive speech-model install` output.
 public enum SpeechModelState: Equatable, Sendable {
     case checking, unavailable, missing, ready
     case downloading(Double)
@@ -212,7 +212,7 @@ public enum SpeechModelState: Equatable, Sendable {
         }
     }
 
-    /// Why `seeddive speech-model remove` failed, or nil when it removed the
+    /// Why `stardive speech-model remove` failed, or nil when it removed the
     /// model (exit status 0). The tool prints `error <reason>` and exits 1
     /// when files stay behind; without such a line the reason is a general one.
     public static func removalError(succeeded: Bool, output: [String]) -> String? {
@@ -739,10 +739,10 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     }
 }
 
-public enum SeedDive {
+public enum StarDive {
     public static let version = "0.0.3"
-    public static let clientName = "SeedDive.app/0.0"
-    /// Value put in kCGEventSourceUserData on every event SeedDive posts, so the
+    public static let clientName = "StarDive.app/0.0"
+    /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"

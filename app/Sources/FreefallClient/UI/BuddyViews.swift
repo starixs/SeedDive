@@ -132,7 +132,7 @@ public struct ActivityBadge: View {
         .overlaySurface(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("SeedDive, \(title)")
+        .accessibilityLabel("StarDive, \(title)")
     }
 }
 
@@ -244,7 +244,7 @@ public struct VoiceCaption: View {
             HStack(spacing: 4) {
                 if transcript { Image(systemName: "waveform").font(TypeScale.caption).foregroundStyle(Ink.ink2) }
                 else { SeedMark(size: 14) }
-                Text(transcript ? tr("你说", "You") : "SeedDive")
+                Text(transcript ? tr("你说", "You") : "StarDive")
                     .font(TypeScale.caption).foregroundStyle(transcript ? Ink.ink2 : Ink.accent)
             }
             Text(shown).font(TypeScale.bubble).foregroundStyle(Ink.ink).lineLimit(4)

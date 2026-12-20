@@ -80,7 +80,7 @@ public final class BuddyModel: ObservableObject {
         public var hoverStart: Double?
         /// Keep the spoken deadline in step with both visible timers, including a hover pause.
         public static func spokenCountdown(remaining: Double, paused: Bool) -> String {
-            guard remaining > 0 else { return tr("SeedDive 确认已超时。", "SeedDive confirmation timed out.") }
+            guard remaining > 0 else { return tr("StarDive 确认已超时。", "StarDive confirmation timed out.") }
             let seconds = Int(remaining.rounded(.up))
             let time = seconds == 1 ? "1 second" : "\(seconds) seconds"
             return paused
@@ -93,7 +93,7 @@ public final class BuddyModel: ObservableObject {
             guard remaining > 0 else { return note }
             let action = summary.trimmingCharacters(in: .whitespacesAndNewlines)
             let stop = action.last.map { ".?!。？！".contains($0) } == true ? "" : tr("。", ".")
-            return tr("SeedDive 请求确认。\(action)\(stop) \(note)", "SeedDive asks permission. \(action)\(stop) \(note)")
+            return tr("StarDive 请求确认。\(action)\(stop) \(note)", "StarDive asks permission. \(action)\(stop) \(note)")
         }
 
         public func remaining(at time: Double) -> Double {
@@ -206,7 +206,7 @@ public final class BuddyModel: ObservableObject {
         if changed {
             lastStateChange = Self.now
             let status = labelText.isEmpty || labelText == s.word ? s.localizedWord : labelText
-            Announcer.shared.announce(tr("SeedDive，\(status)", "SeedDive is \(status)"))
+            Announcer.shared.announce(tr("StarDive，\(status)", "StarDive is \(status)"))
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
@@ -230,7 +230,7 @@ public final class BuddyModel: ObservableObject {
     public enum ConfirmSource: String, Sendable {
         case click, key, voice
         case accessibility = "accessibility action"
-        case program  // SeedDive itself: a time-out, a state change, a demo
+        case program  // StarDive itself: a time-out, a state change, a demo
     }
 
     /// No approval counts in the first `approveSettle` seconds of a pill: an
@@ -239,16 +239,16 @@ public final class BuddyModel: ObservableObject {
     public static let approveSettle = 0.5
     var clock: () -> Double = { BuddyModel.now }
     /// Why the input being handled now cannot be the user's (it was posted
-    /// by SeedDive, or the executor is acting), or nil.
+    /// by StarDive, or the executor is acting), or nil.
     var injectedReason: () -> String? = { BuddyModel.liveInjectedReason() }
     /// Local log lines (approvals and ignored approvals, with their source).
     public var onLog: ((String) -> Void)?
 
     static func liveInjectedReason() -> String? {
         if let e = (NSApp as NSApplication?)?.currentEvent, InjectedInput.isOurs(e.cgEvent) {
-            return "the event was posted by SeedDive"
+            return "the event was posted by StarDive"
         }
-        return InjectedInput.shared.posting ? "SeedDive was posting input" : nil
+        return InjectedInput.shared.posting ? "StarDive was posting input" : nil
     }
 
     /// Why this approval does not count, or nil.
@@ -266,7 +266,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
-    /// first `approveSettle` seconds, never from input SeedDive posted.
+    /// first `approveSettle` seconds, never from input StarDive posted.
     public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
         if approved {

@@ -37,7 +37,7 @@ import Testing
 
     @Test func arbiterIgnoresOwnTaggedEvents() {
         var a = InputArbiter()
-        let d = run(&a, [(ObservedInput(kind: .mouseDown, userData: SeedDive.eventTag, time: 1), true)])
+        let d = run(&a, [(ObservedInput(kind: .mouseDown, userData: StarDive.eventTag, time: 1), true)])
         #expect(d == [.ignore])
         #expect(a.lastUserInput == nil)
     }
@@ -97,7 +97,7 @@ import Testing
     @Test func ownTaggedModifierEventsDoNotMoveTheKnownState() {
         let command: UInt64 = 0x100000
         var a = InputArbiter()
-        #expect(a.observe(ObservedInput(kind: .flagsChanged, userData: SeedDive.eventTag, time: 1, flags: command), agentBusy: true) == .ignore)
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, userData: StarDive.eventTag, time: 1, flags: command), agentBusy: true) == .ignore)
         #expect(a.lastFlags == 0)
         // An untagged event that repeats the state before ours is still no change.
         #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: 0), agentBusy: true) == .ignore)

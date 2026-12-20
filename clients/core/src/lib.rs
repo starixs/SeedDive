@@ -1,9 +1,9 @@
-//! Shared core of the SeedDive Windows and Linux clients.
+//! Shared core of the StarDive Windows and Linux clients.
 //!
 //! Everything here is OS-neutral and runs on any machine: the wire protocol,
 //! the session, the command grammar and event planning, the safety and
-//! privacy rules, and fake OS backends. The `seeddive-windows` and
-//! `seeddive-linux` crates add the real capture, accessibility and input
+//! privacy rules, and fake OS backends. The `stardive-windows` and
+//! `stardive-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 
 pub mod backend;

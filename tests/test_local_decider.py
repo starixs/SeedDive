@@ -67,8 +67,8 @@ def test_addressed_to_agent_follows_imperative_words():
     q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
     assert decide(q, text="please open the browser")[0].probability == 0.85
     assert decide(q, text="freefall, what is this")[0].probability == 0.85
-    assert decide(q, text="SeedDive, what is this")[0].probability == 0.85
-    assert decide(q, text="Seed Dive, what is this")[0].probability == 0.85
+    assert decide(q, text="StarDive, what is this")[0].probability == 0.85
+    assert decide(q, text="Star Dive, what is this")[0].probability == 0.85
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 

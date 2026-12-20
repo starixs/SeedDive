@@ -44,28 +44,28 @@ import Testing
         root = FileManager.default.temporaryDirectory.appendingPathComponent("ff-update-\(UUID().uuidString.prefix(8))")
         apps = root.appendingPathComponent("Applications")
         profile = root.appendingPathComponent("profile")
-        running = apps.appendingPathComponent("SeedDive.app")
+        running = apps.appendingPathComponent("StarDive.app")
         try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
     }
 
     @discardableResult
-    static func makeApp(at url: URL, version: String, sig: String, id: String = "com.starixs.SeedDive") throws -> URL {
+    static func makeApp(at url: URL, version: String, sig: String, id: String = "com.starixs.StarDive") throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: url.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: true)
         let plist: [String: Any] = ["CFBundleIdentifier": id, "CFBundleShortVersionString": version,
-                                    "CFBundleExecutable": "SeedDive", "CFBundlePackageType": "APPL"]
+                                    "CFBundleExecutable": "StarDive", "CFBundlePackageType": "APPL"]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: url.appendingPathComponent("Contents/Info.plist"))
-        try "#!/bin/sh\necho \(version)\n".write(to: url.appendingPathComponent("Contents/MacOS/SeedDive"), atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.appendingPathComponent("Contents/MacOS/SeedDive").path)
+        try "#!/bin/sh\necho \(version)\n".write(to: url.appendingPathComponent("Contents/MacOS/StarDive"), atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.appendingPathComponent("Contents/MacOS/StarDive").path)
         try sig.write(to: url.appendingPathComponent("Contents/Resources/sig.txt"), atomically: true, encoding: .utf8)
         return url
     }
 
-    func dmg(version: String, sig: String, id: String = "com.starixs.SeedDive") throws -> URL {
+    func dmg(version: String, sig: String, id: String = "com.starixs.StarDive") throws -> URL {
         let d = root.appendingPathComponent("dmg-\(version)-\(UUID().uuidString.prefix(4))")
-        try Self.makeApp(at: d.appendingPathComponent("SeedDive.app"), version: version, sig: sig, id: id)
+        try Self.makeApp(at: d.appendingPathComponent("StarDive.app"), version: version, sig: sig, id: id)
         return d
     }
 
@@ -101,7 +101,7 @@ import Testing
         #expect(UpdateInstall.trust(running: tampered, candidate: adhoc, manifestTeamID: nil) == .refuse(UpdateInstall.runningBroken))
         #expect(UpdateInstall.trust(running: tampered, candidate: team, manifestTeamID: "ABCDE12345")
             == .refuse(UpdateInstall.runningBroken))
-        #expect(UpdateInstall.runningBroken == "Your installed SeedDive's signature does not verify; reinstall from the releases page.")
+        #expect(UpdateInstall.runningBroken == "Your installed StarDive's signature does not verify; reinstall from the releases page.")
     }
 
     // MARK: swap and rollback
@@ -112,7 +112,7 @@ import Testing
         let i = installer()
         let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid adhoc"), runningApp: running,
                                  expectedVersion: "0.3.0", manifestTeamID: nil)
-        #expect(staged.app.lastPathComponent == ".SeedDive-update.app")
+        #expect(staged.app.lastPathComponent == ".StarDive-update.app")
         #expect(staged.app.deletingLastPathComponent().path == apps.path)
         #expect(staged.note == UpdateInstall.adhocNote)
         #expect(version(running) == "0.2.0")  // staging changes nothing yet
@@ -121,7 +121,7 @@ import Testing
         #expect(version(i.previousApp) == "0.2.0")
         #expect(state.fromVersion == "0.2.0" && state.toVersion == "0.3.0")
         #expect(!FileManager.default.fileExists(atPath: staged.app.path))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
 
         i.recordLaunch(version: "0.3.0")
         #expect(i.recordBrain(ok: false, version: "0.3.0") == .watching(failures: 1))
@@ -132,7 +132,7 @@ import Testing
         #expect(version(running) == "0.2.0")
         #expect(!FileManager.default.fileExists(atPath: i.previousApp.path))
         #expect(i.load() == nil)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
     }
 
     @Test func healthyBrainConfirmsAndNoRollbackIsOffered() throws {
@@ -158,7 +158,7 @@ import Testing
                         expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
         }
         #expect(version(running) == "0.2.0")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
         // The same team with the manifest naming it is accepted.
         let ok = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid ABCDE12345"), runningApp: running,
                              expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
@@ -171,7 +171,7 @@ import Testing
         let i = installer()
         let cases: [(URL, String, String)] = [
             (try dmg(version: "0.3.0", sig: "broken"), "0.3.0", "code signature is broken"),
-            (try dmg(version: "0.3.0", sig: "valid adhoc", id: "com.evil.app"), "0.3.0", "not SeedDive"),
+            (try dmg(version: "0.3.0", sig: "valid adhoc", id: "com.evil.app"), "0.3.0", "not StarDive"),
             (try dmg(version: "0.2.5", sig: "valid adhoc"), "0.3.0", "not 0.3.0"),
             (try dmg(version: "0.1.0", sig: "valid adhoc"), "0.1.0", "older version"),
         ]
@@ -183,7 +183,7 @@ import Testing
                 #expect(f.message.contains(words), "\(f.message)")
             }
             #expect(version(running) == "0.2.0")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+            #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
         }
         let empty = root.appendingPathComponent("empty-dmg")
         try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
@@ -223,7 +223,7 @@ import Testing
         // Signed, but not by an Apple-issued Developer ID of that team: refused.
         #expect(!checker.signature(of: app, team: "ABCDE12345").valid)
         #expect(!checker.signature(of: app, team: "bad\" or true").valid)  // never reaches the requirement text
-        try "changed".write(to: app.appendingPathComponent("Contents/MacOS/SeedDive"), atomically: true, encoding: .utf8)
+        try "changed".write(to: app.appendingPathComponent("Contents/MacOS/StarDive"), atomically: true, encoding: .utf8)
         #expect(!checker.signature(of: app, team: nil).valid)
         #expect(!checker.signature(of: root.appendingPathComponent("missing.app"), team: nil).valid)
     }
@@ -251,7 +251,7 @@ import Testing
             #expect(f.message.contains("code signature is broken"), "\(f.message)")
         }
         #expect(version(running) == "0.2.0")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
     }
 
     @Test func runningAppWithUnanchoredTeamFallsBackToTheManifestRule() throws {
@@ -274,26 +274,26 @@ import Testing
                 #expect(f.message == UpdateInstall.runningBroken, "\(f.message)")
             }
             #expect(version(running) == "0.2.0")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+            #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
         }
     }
 
     @Test func symlinkedAppInTheImageIsRefused() throws {
         defer { cleanup() }
         try Self.makeApp(at: running, version: "0.2.0", sig: "valid adhoc")
-        let elsewhere = try Self.makeApp(at: root.appendingPathComponent("elsewhere/SeedDive.app"), version: "0.3.0",
+        let elsewhere = try Self.makeApp(at: root.appendingPathComponent("elsewhere/StarDive.app"), version: "0.3.0",
                                          sig: "valid adhoc")
         let image = root.appendingPathComponent("dmg-link")
         try FileManager.default.createDirectory(at: image, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(at: image.appendingPathComponent("SeedDive.app"),
+        try FileManager.default.createSymbolicLink(at: image.appendingPathComponent("StarDive.app"),
                                                    withDestinationURL: elsewhere)
         do {
             _ = try installer().stage(dmg: image, runningApp: running, expectedVersion: "0.3.0", manifestTeamID: nil)
-            Issue.record("a symlinked SeedDive.app was staged")
+            Issue.record("a symlinked StarDive.app was staged")
         } catch let f as UpdateInstall.Failure {
             #expect(f.message.contains("a link or a file"), "\(f.message)")
         }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["SeedDive.app"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
     }
 
     @Test func wholeDiskFromAttachPlist() {

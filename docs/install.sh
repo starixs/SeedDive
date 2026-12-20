@@ -1,29 +1,29 @@
 #!/bin/sh
-# Install SeedDive, the source-available voice and screen agent, in one line:
+# Install StarDive, the source-available voice and screen agent, in one line:
 #
-#   curl -fsSL https://raw.githubusercontent.com/starixs/SeedDive/main/docs/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
 #
-# macOS 14+: downloads SeedDive-macOS.dmg from the latest release of
-# https://github.com/starixs/SeedDive, checks it against SHA256SUMS from the same release, copies
-# SeedDive.app to /Applications (or ~/Applications when /Applications is not
+# macOS 14+: downloads StarDive-macOS.dmg from the latest release of
+# https://github.com/starixs/StarDive, checks it against SHA256SUMS from the same release, copies
+# StarDive.app to /Applications (or ~/Applications when /Applications is not
 # writable), and opens it with the normal macOS launch checks.
-# Linux: puts the AppImage in ~/.local/bin/seeddive after the same check.
+# Linux: puts the AppImage in ~/.local/bin/stardive after the same check.
 # Windows: prints the MSI link.
 #
 # A checksum that is missing or does not match stops the script before
 # anything is mounted or installed. It never uses sudo.
 #
 # Optional settings (environment):
-#   FREEFALL_INSTALL_DIR   where SeedDive.app (macOS) or seeddive (Linux) goes
+#   FREEFALL_INSTALL_DIR   where StarDive.app (macOS) or stardive (Linux) goes
 #   FREEFALL_NO_OPEN=1     do not open the app when done
 #   FREEFALL_RELEASE_URL   fetch release files from here instead (mirrors, tests)
 #   FREEFALL_OS, FREEFALL_ARCH   override uname (tests)
 set -eu
 
-REPO='starixs/SeedDive'
-DMG_NAME=SeedDive-macOS.dmg
-APPIMAGE_NAME=SeedDive-linux-x86_64.AppImage
-MSI_NAME=SeedDive-windows-x64.msi
+REPO='starixs/StarDive'
+DMG_NAME=StarDive-macOS.dmg
+APPIMAGE_NAME=StarDive-linux-x86_64.AppImage
+MSI_NAME=StarDive-windows-x64.msi
 SUMS_NAME=SHA256SUMS
 
 TMP=""
@@ -41,8 +41,8 @@ cleanup() {
     hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
   fi
   if [ -n "$STAGE" ]; then
-    if [ -e "$STAGE/previous.app" ] && [ ! -e "$DEST/SeedDive.app" ]; then
-      mv "$STAGE/previous.app" "$DEST/SeedDive.app" || return 1
+    if [ -e "$STAGE/previous.app" ] && [ ! -e "$DEST/StarDive.app" ]; then
+      mv "$STAGE/previous.app" "$DEST/StarDive.app" || return 1
     fi
     rm -rf "$STAGE"
   fi
@@ -91,7 +91,7 @@ verify() {
 }
 
 download_checked() {
-  TMP=$(mktemp -d "${TMPDIR:-/tmp}/seeddive-install.XXXXXX")
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/stardive-install.XXXXXX")
   say "Downloading $1"
   fetch "$BASE/$SUMS_NAME" "$TMP/$SUMS_NAME"
   fetch "$BASE/$1" "$TMP/$1"
@@ -101,7 +101,7 @@ download_checked() {
 install_macos() {
   ver=$(sw_vers -productVersion 2>/dev/null || echo 0)
   major=${ver%%.*}
-  [ "$major" -ge 14 ] 2>/dev/null || fail "SeedDive needs macOS 14 or newer (this Mac has $ver)."
+  [ "$major" -ge 14 ] 2>/dev/null || fail "StarDive needs macOS 14 or newer (this Mac has $ver)."
   command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found"
 
   if [ -n "${FREEFALL_INSTALL_DIR:-}" ]; then
@@ -119,37 +119,37 @@ install_macos() {
   mkdir "$MNT"
   hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$MNT" "$TMP/$DMG_NAME" \
     || fail "could not open $DMG_NAME"
-  [ -d "$MNT/SeedDive.app" ] && [ ! -L "$MNT/SeedDive.app" ] || fail "SeedDive.app is not in $DMG_NAME"
-  package_id=$(plutil -extract CFBundleIdentifier raw "$MNT/SeedDive.app/Contents/Info.plist" 2>/dev/null || true)
-  [ "$package_id" = com.starixs.SeedDive ] || fail "Unexpected app identity. Nothing was installed."
-  [ -x "$MNT/SeedDive.app/Contents/MacOS/SeedDive" ] || fail "SeedDive executable missing. Nothing was installed."
+  [ -d "$MNT/StarDive.app" ] && [ ! -L "$MNT/StarDive.app" ] || fail "StarDive.app is not in $DMG_NAME"
+  package_id=$(plutil -extract CFBundleIdentifier raw "$MNT/StarDive.app/Contents/Info.plist" 2>/dev/null || true)
+  [ "$package_id" = com.starixs.StarDive ] || fail "Unexpected app identity. Nothing was installed."
+  [ -x "$MNT/StarDive.app/Contents/MacOS/StarDive" ] || fail "StarDive executable missing. Nothing was installed."
 
   mkdir -p "$DEST" || fail "cannot create $DEST"
   [ -w "$DEST" ] || fail "cannot write to $DEST"
-  STAGE=$(mktemp -d "$DEST/.SeedDive.install.XXXXXX")
-  ditto "$MNT/SeedDive.app" "$STAGE/SeedDive.app" || fail "could not copy SeedDive.app to $DEST"
+  STAGE=$(mktemp -d "$DEST/.StarDive.install.XXXXXX")
+  ditto "$MNT/StarDive.app" "$STAGE/StarDive.app" || fail "could not copy StarDive.app to $DEST"
   hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
   MNT=""
 
-  if [ -e "$DEST/SeedDive.app" ] || [ -L "$DEST/SeedDive.app" ]; then
-    [ ! -L "$DEST/SeedDive.app" ] || fail "Refusing to replace a symbolic link at $DEST/SeedDive.app"
-    mv "$DEST/SeedDive.app" "$STAGE/previous.app" || fail "could not back up $DEST/SeedDive.app"
+  if [ -e "$DEST/StarDive.app" ] || [ -L "$DEST/StarDive.app" ]; then
+    [ ! -L "$DEST/StarDive.app" ] || fail "Refusing to replace a symbolic link at $DEST/StarDive.app"
+    mv "$DEST/StarDive.app" "$STAGE/previous.app" || fail "could not back up $DEST/StarDive.app"
   fi
-  if ! mv "$STAGE/SeedDive.app" "$DEST/SeedDive.app"; then
-    if [ -e "$STAGE/previous.app" ] && ! mv "$STAGE/previous.app" "$DEST/SeedDive.app"; then
+  if ! mv "$STAGE/StarDive.app" "$DEST/StarDive.app"; then
+    if [ -e "$STAGE/previous.app" ] && ! mv "$STAGE/previous.app" "$DEST/StarDive.app"; then
       backup="$STAGE/previous.app"
       STAGE=""
       fail "Could not install. Your previous app remains in $backup"
     fi
-    fail "could not move SeedDive.app into $DEST"
+    fail "could not move StarDive.app into $DEST"
   fi
-  say "Installed $DEST/SeedDive.app"
+  say "Installed $DEST/StarDive.app"
 
-  if pgrep -x SeedDive >/dev/null 2>&1; then
-    say "SeedDive is running: quit it from the menu bar and open it again to use this version."
+  if pgrep -x StarDive >/dev/null 2>&1; then
+    say "StarDive is running: quit it from the menu bar and open it again to use this version."
   fi
   if [ "${FREEFALL_NO_OPEN:-0}" != 1 ]; then
-    open "$DEST/SeedDive.app" || say "Open it from $DEST."
+    open "$DEST/StarDive.app" || say "Open it from $DEST."
   fi
 }
 
@@ -165,11 +165,11 @@ install_linux() {
 
   mkdir -p "$DEST" || fail "cannot create $DEST"
   chmod 755 "$TMP/$APPIMAGE_NAME"
-  mv "$TMP/$APPIMAGE_NAME" "$DEST/seeddive" || fail "could not write $DEST/seeddive"
-  say "Installed $DEST/seeddive"
+  mv "$TMP/$APPIMAGE_NAME" "$DEST/stardive" || fail "could not write $DEST/stardive"
+  say "Installed $DEST/stardive"
   case ":$PATH:" in
-    *":$DEST:"*) say "Run: seeddive" ;;
-    *) say "Run: $DEST/seeddive (or add $DEST to your PATH)" ;;
+    *":$DEST:"*) say "Run: stardive" ;;
+    *) say "Run: $DEST/stardive (or add $DEST to your PATH)" ;;
   esac
 }
 
@@ -187,7 +187,7 @@ main() {
       say "  $BASE/$MSI_NAME"
       say "Check it against $BASE/$SUMS_NAME"
       ;;
-    *) fail "no SeedDive build for $os" ;;
+    *) fail "no StarDive build for $os" ;;
   esac
 }
 

@@ -1,7 +1,7 @@
 //! The command line both client binaries share.
 //!
 //! ```text
-//! seeddive-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+//! stardive-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //!                  [--stay SECONDS]
 //! ```
@@ -110,9 +110,9 @@ pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&st
     let [arg] = args else { return false };
     let version = env!("CARGO_PKG_VERSION");
     match arg.as_str() {
-        "--version" => println!("SeedDive {version} ({platform})"),
+        "--version" => println!("StarDive {version} ({platform})"),
         "-h" | "--help" => {
-            println!("SeedDive {version}   /   {platform} preview\n");
+            println!("StarDive {version}   /   {platform} preview\n");
             println!("usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]");
             println!("       [--mode dry-run|background|guide] [--private NAME]");
             println!("       [--fake] [--seconds N] [--yes]");
@@ -147,7 +147,7 @@ pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connecti
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
 
 /// The binaries' exit code for a run: 0 when the task finished (or there was
-/// no task, only a connection check), 3 when another SeedDive's brain refused
+/// no task, only a connection check), 3 when another StarDive's brain refused
 /// the run, 1 with the reason on stderr otherwise.
 /// Lines already went to stdout, so a failed task still shows its results.
 pub fn exit_code(result: Result<(), String>) -> i32 {
@@ -164,8 +164,8 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
     }
 }
 
-/// The exit code when another SeedDive's brain refused this run: the Start
-/// menu entry tells the user to close that SeedDive instead of starting a
+/// The exit code when another StarDive's brain refused this run: the Start
+/// menu entry tells the user to close that StarDive instead of starting a
 /// second brain that cannot get the port.
 pub const ANOTHER_FREEFALL_EXIT: i32 = 3;
 
@@ -711,13 +711,13 @@ mod tests {
         // Freefall #2418: a GTK 4 button at (0, 0) mapped into a frame starting at
         // (47, 19). The tree contains a button, but its centre is off frame.
         let outside = [-47, -19, 65, 44];
-        let linux = "seeddive-linux/0.0.2";
+        let linux = "stardive-linux/0.0.2";
         for (client, mode, rect, warn) in [
             (linux, "background", outside, true),
             (linux, "background", [16, 401, 65, 44], false),
             (linux, "dry-run", outside, false),
             (linux, "guide", outside, false),
-            ("seeddive-windows/0.0.2", "background", outside, false),
+            ("stardive-windows/0.0.2", "background", outside, false),
         ] {
             let (url, brain) = stub_brain(anthropic_brain());
             let mut args = parse_args(&s(&["--mode", mode, "--private", "Fixture"])).unwrap();
@@ -835,17 +835,17 @@ mod tests {
 
         let cases = [
             (
-                "seeddive-windows/0.2",
+                "stardive-windows/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start SeedDive again.",
+                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start StarDive again.",
             ),
             (
-                "seeddive-linux/0.2",
+                "stardive-linux/0.2",
                 "missing_key",
-                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start SeedDive from that terminal.",
+                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start StarDive from that terminal.",
             ),
             (
-                "seeddive-linux/0.2",
+                "stardive-linux/0.2",
                 "dry_run_only",
                 "The demo model only runs in dry run.",
             ),

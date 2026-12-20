@@ -11,7 +11,7 @@ import Testing
 }
 
 @Test func displayLanguageIsIndependentOfVoiceAndCredentials() throws {
-    let key = "com.starixs.SeedDive.language-test." + UUID().uuidString
+    let key = "com.starixs.StarDive.language-test." + UUID().uuidString
     let suite = try #require(UserDefaults(suiteName: key))
     defer { suite.removePersistentDomain(forName: key) }
     suite.set("zh", forKey: "voiceLanguage")

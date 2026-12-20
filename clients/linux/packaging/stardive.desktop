@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=SeedDive
+Name=StarDive
 GenericName=Desktop assistant
 GenericName[zh_CN]=桌面助手
-Comment=Use SeedDive in dry run or share one app with --private
+Comment=Use StarDive in dry run or share one app with --private
 Comment[zh_CN]=在终端预演指令，可用 --private 限制为单应用
-Exec=seeddive
-Icon=seeddive
+Exec=stardive
+Icon=stardive
 Terminal=true
 Categories=Utility;
-Keywords=SeedDive;Doubao;desktop;assistant;
+Keywords=StarDive;Doubao;desktop;assistant;

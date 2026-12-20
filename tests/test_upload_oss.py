@@ -95,7 +95,7 @@ def test_oss_v1_signature_matches_spec():
         content_type="application/x-apple-diskimage",
         date_gmt="Sun, 20 Dec 2026 09:50:00 GMT",
         bucket="starixs-downloads",
-        key="seeddive/v0.0.2/SeedDive-macOS.dmg",
+        key="stardive/v0.0.2/StarDive-macOS.dmg",
         access_key_id="LTAI_TEST_ID",
         access_key_secret="TEST_SECRET_VALUE",
     )
@@ -104,7 +104,7 @@ def test_oss_v1_signature_matches_spec():
         "1B2M2Y8AsgTpgAmY7PhCfg==\n"
         "application/x-apple-diskimage\n"
         "Sun, 20 Dec 2026 09:50:00 GMT\n"
-        "/starixs-downloads/seeddive/v0.0.2/SeedDive-macOS.dmg"
+        "/starixs-downloads/stardive/v0.0.2/StarDive-macOS.dmg"
     )
     expected_sig = base64.b64encode(
         hmac.new(b"TEST_SECRET_VALUE", expected_str.encode("utf-8"), hashlib.sha1).digest()
@@ -119,13 +119,13 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
 
     dist = tmp_path / "dist"
     dist.mkdir()
-    dmg = dist / "SeedDive-macOS.dmg"
-    msi = dist / "SeedDive-windows-x64.msi"
+    dmg = dist / "StarDive-macOS.dmg"
+    msi = dist / "StarDive-windows-x64.msi"
     dmg.write_bytes(b"dmg-payload-data" * 128)
     msi.write_bytes(b"msi-payload-data" * 64)
     (dist / "SHA256SUMS").write_text(
-        f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  SeedDive-macOS.dmg\n"
-        f"{hashlib.sha256(msi.read_bytes()).hexdigest()}  SeedDive-windows-x64.msi\n",
+        f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  StarDive-macOS.dmg\n"
+        f"{hashlib.sha256(msi.read_bytes()).hexdigest()}  StarDive-windows-x64.msi\n",
         encoding="utf-8",
     )
     manifest = signer.build_manifest(version="0.0.2", macos_dmg=dmg, windows_msi=msi, team_id="2AR7MGAGB6")
@@ -135,7 +135,7 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
         res = upload_oss.publish_dir(
             dist,
             bucket="starixs-downloads",
-            prefix="seeddive",
+            prefix="stardive",
             access_key_id="AK_TEST",
             access_key_secret="SK_TEST",
             keys_file=keys_file,
@@ -148,15 +148,15 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
     assert res["tag"] == "v0.0.2"
     paths = [req["path"] for req in srv.received]
     assert paths == [
-        "/seeddive/v0.0.2/SeedDive-macOS.dmg",
-        "/seeddive/SeedDive-macOS.dmg",
-        "/seeddive/v0.0.2/SeedDive-windows-x64.msi",
-        "/seeddive/SeedDive-windows-x64.msi",
-        "/seeddive/SHA256SUMS",
-        "/seeddive/v0.0.2/seeddive-update.json.sig",
-        "/seeddive/v0.0.2/seeddive-update.json",
-        "/seeddive/seeddive-update.json.sig",
-        "/seeddive/seeddive-update.json",
+        "/stardive/v0.0.2/StarDive-macOS.dmg",
+        "/stardive/StarDive-macOS.dmg",
+        "/stardive/v0.0.2/StarDive-windows-x64.msi",
+        "/stardive/StarDive-windows-x64.msi",
+        "/stardive/SHA256SUMS",
+        "/stardive/v0.0.2/stardive-update.json.sig",
+        "/stardive/v0.0.2/stardive-update.json",
+        "/stardive/stardive-update.json.sig",
+        "/stardive/stardive-update.json",
     ]
     # Immutable cache for versioned installers, no-cache for flat/manifest files.
     assert srv.received[0]["headers"]["cache-control"] == "public, max-age=31536000, immutable"
@@ -178,9 +178,9 @@ def test_publish_dir_refuses_tampered_binary(tmp_path):
 
     dist = tmp_path / "dist"
     dist.mkdir()
-    dmg = dist / "SeedDive-macOS.dmg"
+    dmg = dist / "StarDive-macOS.dmg"
     dmg.write_bytes(b"original-dmg")
-    (dist / "SHA256SUMS").write_text("0" * 64 + "  SeedDive-macOS.dmg\n", encoding="utf-8")
+    (dist / "SHA256SUMS").write_text("0" * 64 + "  StarDive-macOS.dmg\n", encoding="utf-8")
     manifest = signer.build_manifest(version="0.0.2", macos_dmg=dmg, team_id="2AR7MGAGB6")
     signer.sign_manifest(manifest, priv_path, dist, keys_file=keys_file)
     # Tamper after signing

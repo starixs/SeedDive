@@ -1,7 +1,7 @@
 import Foundation
 
 /// Pure policy decisions for install location checks and duplicate running
-/// copies of SeedDive.app. Kept in FreefallCore so every edge case is unit-tested
+/// copies of StarDive.app. Kept in FreefallCore so every edge case is unit-tested
 /// without launching processes or touching /Applications.
 public enum AppInstallGuard {
     public enum MoveReason: Equatable, Sendable {
@@ -63,7 +63,7 @@ public enum AppInstallGuard {
     }
 
     /// Choose `/Applications/<App>.app` when writable, falling back to `~/Applications/<App>.app`.
-    public static func preferredTargetPath(bundleName: String = "SeedDive.app",
+    public static func preferredTargetPath(bundleName: String = "StarDive.app",
                                            applicationsDir: String = "/Applications",
                                            applicationsWritable: Bool,
                                            userApplicationsDir: String?) -> String {
@@ -97,7 +97,7 @@ public enum AppInstallGuard {
         }
         let appName = URL(fileURLWithPath: p).lastPathComponent
         let target = preferredTargetPath(
-            bundleName: appName.isEmpty ? "SeedDive.app" : appName,
+            bundleName: appName.isEmpty ? "StarDive.app" : appName,
             applicationsDir: applicationsDir,
             applicationsWritable: applicationsWritable,
             userApplicationsDir: userApplicationsDir
@@ -130,7 +130,7 @@ public enum AppInstallGuard {
         return true
     }
 
-    /// Classify other running processes that share SeedDive's bundle identifier.
+    /// Classify other running processes that share StarDive's bundle identifier.
     public static func evaluateRunningConflict(currentPID: Int32,
                                                currentBundlePath: String,
                                                peers: [RunningPeer]) -> RunningConflict {

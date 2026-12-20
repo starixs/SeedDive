@@ -24,7 +24,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     shutil.copyfile(REPO / SCRIPT, script)
     (root / CHECK_MSI).parent.mkdir(parents=True)
     shutil.copyfile(REPO / CHECK_MSI, root / CHECK_MSI)
-    exe = root / "clients/target/release/seeddive-windows.exe"
+    exe = root / "clients/target/release/stardive-windows.exe"
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
@@ -37,8 +37,8 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     $ErrorActionPreference = 'Stop'
     function cargo {
         $global:LASTEXITCODE = 0
-        $exe = Join-Path $env:CHECKOUT 'clients\target\release\seeddive-windows.exe'
-        @{ reason = 'compiler-artifact'; target = @{ name = 'seeddive-windows' }; executable = $exe } |
+        $exe = Join-Path $env:CHECKOUT 'clients\target\release\stardive-windows.exe'
+        @{ reason = 'compiler-artifact'; target = @{ name = 'stardive-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }
     function Invoke-WebRequest { throw 'stopped before download' }

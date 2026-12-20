@@ -1,7 +1,7 @@
-"""Create the SeedDive onboarding sculpture in an empty Blender 4.5 LTS scene.
+"""Create the StarDive onboarding sculpture in an empty Blender 4.5 LTS scene.
 
 blender --background --factory-startup --python scripts/design/seed_sculpture.py -- \
-  --dest /tmp/SeedDive.png --size 1200 --samples 64
+  --dest /tmp/StarDive.png --size 1200 --samples 64
 """
 
 import argparse
@@ -178,7 +178,7 @@ c_data.type = "ORTHO"
 c_data.ortho_scale = 3.72
 scene.camera = camera
 if args.save:
-    scene.render.filepath = "//SeedDive.png"
+    scene.render.filepath = "//StarDive.png"
     bpy.ops.wm.save_as_mainfile(filepath=str(args.dest.with_suffix(".blend").resolve()), compress=True)
     scene.render.filepath = str(args.dest.resolve())
 bpy.ops.render.render(write_still=True)

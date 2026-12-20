@@ -34,7 +34,7 @@ SMOKE = Path(__file__).resolve().parents[1] / "tests/fixtures/bench/click-v1.jso
 CONTROLS = ("fake:scripted", "fake:fixed")
 ABSENT, AMBIGUOUS = "TARGET_ABSENT", "NEEDS_CLARIFICATION"
 INSTRUCTION = (
-    'Return one SeedDive command: click X Y in {space}. For a missing target use say "TARGET_ABSENT". '
+    'Return one StarDive command: click X Y in {space}. For a missing target use say "TARGET_ABSENT". '
     'For an ambiguous request use say "NEEDS_CLARIFICATION". Do not guess.'
 )
 

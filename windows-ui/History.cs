@@ -19,7 +19,7 @@ public sealed partial class Desktop {
     }
     List<Entry> records=new List<Entry>();
     readonly List<Entry> saved=new List<Entry>();
-    static readonly string Home=typeof(Desktop).Assembly!=System.Reflection.Assembly.GetEntryAssembly()?Path.Combine(Path.GetTempPath(),"ui-check"):Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SeedDiveIsland");
+    static readonly string Home=typeof(Desktop).Assembly!=System.Reflection.Assembly.GetEntryAssembly()?Path.Combine(Path.GetTempPath(),"ui-check"):Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"StarDiveIsland");
     static string Vault(string name){return Path.Combine(Home,name+".bin");}
     static string ReadVault(string name){
         if(!File.Exists(Vault(name)))return "";
@@ -51,7 +51,7 @@ public sealed partial class Desktop {
     void ShowHistory(){
         if(records==null){MessageBox.Show("本地历史无法解密。");return;}
         var panel=new DockPanel{Margin=new Thickness(20)};
-        var window=new Window{Title="任务记录 · SeedDive",Width=690,Height=540,MinWidth=450,MinHeight=360,Content=panel,
+        var window=new Window{Title="任务记录 · StarDive",Width=690,Height=540,MinWidth=450,MinHeight=360,Content=panel,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Owner=View,FontFamily=View.FontFamily,Icon=View.Icon,Background=View.Background,FontSize=14};
         var title=new TextBlock{Text="按任务、应用或结果搜索",Margin=new Thickness(0,0,0,8)};
         var query=new TextBox{Padding=new Thickness(7)};

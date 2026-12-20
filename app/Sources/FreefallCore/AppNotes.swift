@@ -46,7 +46,7 @@ public enum AppNotes {
     /// macOS reports them, which is also the name the client reports as the
     /// front app, so a note matches. They are localized ("Courrier" for Mail
     /// on a French Mac); nothing here is a hard-coded English name. Regular
-    /// apps only (no agents or helpers), SeedDive itself left out, each name
+    /// apps only (no agents or helpers), StarDive itself left out, each name
     /// once, sorted.
     public static func choices(running: [(name: String?, regular: Bool)], own: String?) -> [String] {
         var seen = Set<String>()

@@ -5,13 +5,13 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
-// SeedDive hosts one on-demand desktop surface and secondary utility windows.
+// StarDive hosts one on-demand desktop surface and secondary utility windows.
 //
-//   SeedDive.app                      normal launch
+//   StarDive.app                      normal launch
 //   FreefallApp --shot popover|onboarding|settings|history [--theme light|dark] [--frame-file PATH]
 //                                     render one window with sample data for screenshots
 //                                     (no brain connection, no microphone, no prompts)
-//   SeedDive --self-test DIR          onboarding to the Demo model and a dry run with the
+//   StarDive --self-test DIR          onboarding to the Demo model and a dry run with the
 //                                     app's own brain, settings isolated (see SelfTest.swift)
 //   FreefallApp --render-onboarding DIR
 //                                     every onboarding screen to PNG (ImageRenderer, light
@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateItem.action = #selector(UpdateController.menuAction)
         appMenu.addItem(updateItem)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: tr("退出 SeedDive", "Quit SeedDive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: tr("退出 StarDive", "Quit StarDive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
         let editItem = NSMenuItem()
@@ -80,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(toggleIsland)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        item.button?.setAccessibilityLabel("SeedDive")
+        item.button?.setAccessibilityLabel("StarDive")
         statusItem = item
 
         _ = islandPanel
@@ -106,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
-        state.recordStatus()  // what `seeddive-client doctor` reports for this app, not for a terminal
+        state.recordStatus()  // what `stardive-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         show("onboarding")
     }
 
-    /// Opening SeedDive again (Dock, Finder, Spotlight) opens the command box,
+    /// Opening StarDive again (Dock, Finder, Spotlight) opens the command box,
     /// so it is reachable even when the menu-bar icon hides behind the notch.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !state.onboarded { show("onboarding") } else { openCommandBox() }
@@ -239,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.length = NSStatusItem.squareLength
             b.title = ""
             b.imagePosition = .imageOnly
-            b.toolTip = tr("SeedDive 暂未发送数据。", "SeedDive is idle. ") + voiceHint
+            b.toolTip = tr("StarDive 暂未发送数据。", "StarDive is idle. ") + voiceHint
         }
         b.setAccessibilityLabel(state.menuBarAccessibilityLabel)
     }
@@ -261,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func statusMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        let title = NSMenuItem(title: "SeedDive  " + SeedDive.version, action: nil, keyEquivalent: "")
+        let title = NSMenuItem(title: "StarDive  " + StarDive.version, action: nil, keyEquivalent: "")
         title.image = SeedMark.menuIcon(active: false)
         title.isEnabled = false
         m.addItem(title)
@@ -285,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             check.isEnabled = u.menuEnabled
             m.addItem(check)
             if let old = u.installer.rollbackVersion {
-                let back = NSMenuItem(title: tr("退回 SeedDive \(old)…", "Go back to SeedDive \(old)…"), action: #selector(UpdateController.rollbackAction),
+                let back = NSMenuItem(title: tr("退回 StarDive \(old)…", "Go back to StarDive \(old)…"), action: #selector(UpdateController.rollbackAction),
                                       keyEquivalent: "")
                 back.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
                 back.target = u
@@ -301,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
         settings.target = self
         m.addItem(settings)
-        let exit = m.addItem(withTitle: tr("退出 SeedDive", "Quit SeedDive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let exit = m.addItem(withTitle: tr("退出 StarDive", "Quit StarDive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         exit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         return m
     }
@@ -350,7 +350,7 @@ enum AppWindows {
     static func make(_ name: String, state: AppState, onboardingDone: @escaping () -> Void = {}) -> NSWindow {
         let view: AnyView
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
-        var title = "SeedDive"
+        var title = "StarDive"
         switch name {
         case "onboarding":
             // A first run picks up where it left off (a relaunch for Screen
@@ -371,7 +371,7 @@ enum AppWindows {
             style.insert(.fullSizeContentView)
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))
-            title = tr("确认共享范围", "What SeedDive sends")
+            title = tr("确认共享范围", "What StarDive sends")
         default:
             view = AnyView(AgentIsland(state: state))
         }
@@ -380,7 +380,7 @@ enum AppWindows {
 
     /// Switching a titled window to full-size content after creation used
     /// to leave an extra title-bar strip under the SwiftUI hierarchy.
-    static func window<V: View>(_ view: V, title: String = "SeedDive",
+    static func window<V: View>(_ view: V, title: String = "StarDive",
                                 style: NSWindow.StyleMask = [.titled, .fullSizeContentView]) -> NSWindow {
         let host = NSHostingController(rootView: view)
         let fillsTitleBar = style.contains(.fullSizeContentView)

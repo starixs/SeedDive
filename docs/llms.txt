@@ -1,17 +1,17 @@
-# SeedDive by Starixs
+# StarDive by Starixs
 
-SeedDive 0.0.3 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. SeedDive is maintained independently of the upstream Freefall project.
+StarDive 0.0.3 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. StarDive is maintained independently of the upstream Freefall project.
 
 ## Product
 
-- [Current source and Chinese guide](https://github.com/starixs/SeedDive)
-- [English introduction](https://github.com/starixs/SeedDive/blob/main/README.en.md)
-- [Setup for Doubao on macOS](https://github.com/starixs/SeedDive/blob/main/DOUBAO.zh-CN.md)
-- [Windows client](https://github.com/starixs/SeedDive/blob/main/clients/windows/README.md)
-- [Linux and shared client options](https://github.com/starixs/SeedDive/blob/main/clients/README.md)
-- [MCP setup](https://github.com/starixs/SeedDive/blob/main/MCP-CLIENTS.md)
+- [Current source and Chinese guide](https://github.com/starixs/StarDive)
+- [English introduction](https://github.com/starixs/StarDive/blob/main/README.en.md)
+- [Setup for Doubao on macOS](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md)
+- [Windows client](https://github.com/starixs/StarDive/blob/main/clients/windows/README.md)
+- [Linux and shared client options](https://github.com/starixs/StarDive/blob/main/clients/README.md)
+- [MCP setup](https://github.com/starixs/StarDive/blob/main/MCP-CLIENTS.md)
 
-The macOS application is SeedDive.app. Its bundle identifier and Keychain service are com.starixs.SeedDive. First-run disclosures precede screen sharing. New users can choose a synthetic local example. Select Raixis Dive with coze-2-2-turbo-261215 and an authorized Volcengine Ark Beijing API key for the Seed profile. Other providers are optional. The interface uses the system language by default. Settings can select English or Simplified Chinese from the next launch. SEEDDIVE_LANGUAGE can override this for previews. Voice transcription and response language are separate settings.
+The macOS application is StarDive.app. Its bundle identifier and Keychain service are com.starixs.StarDive. First-run disclosures precede screen sharing. New users can choose a synthetic local example. Select Raixis Dive with coze-2-2-turbo-261215 and an authorized Volcengine Ark Beijing API key for the Seed profile. Other providers are optional. The interface uses the system language by default. Settings can select English or Simplified Chinese from the next launch. STARDIVE_LANGUAGE can override this for previews. Voice transcription and response language are separate settings.
 
 Guide explains, Dry run previews, Background uses app controls and Drive uses the device's real input. Stop or double Escape cancels work and closes the microphone. A timeout declines an unapproved operation. Doubao Live sends an audio clip after a pause and uses a current frame when a request is accepted. It can be interrupted. Guide and Dry run can still send real screen data to a chosen service.
 
@@ -19,12 +19,12 @@ The MCP server exposes 11 tools. Their identifiers retain the freefall_ prefix f
 
 ## Source and evidence
 
-- [Privacy and safety](https://github.com/starixs/SeedDive/blob/main/SECURITY.md)
-- [Interface principles](https://github.com/starixs/SeedDive/blob/main/docs/design/README.md)
-- [Source inventory](https://github.com/starixs/SeedDive/blob/main/docs/design/inventory.md)
-- [Pre-redesign branch](https://github.com/starixs/SeedDive/tree/base)
-- [Open contribution references](https://github.com/starixs/SeedDive/blob/main/docs/base/upstream.md)
-- [Historical album walkthrough](https://github.com/starixs/SeedDive/blob/main/docs/seeddive/DEMO.md)
-- [License scope and attribution](https://github.com/starixs/SeedDive/blob/main/NOTICE.md)
+- [Privacy and safety](https://github.com/starixs/StarDive/blob/main/SECURITY.md)
+- [Interface principles](https://github.com/starixs/StarDive/blob/main/docs/design/README.md)
+- [Source inventory](https://github.com/starixs/StarDive/blob/main/docs/design/inventory.md)
+- [Pre-redesign branch](https://github.com/starixs/StarDive/tree/base)
+- [Open contribution references](https://github.com/starixs/StarDive/blob/main/docs/base/upstream.md)
+- [Historical album walkthrough](https://github.com/starixs/StarDive/blob/main/docs/seeddive/DEMO.md)
+- [License scope and attribution](https://github.com/starixs/StarDive/blob/main/NOTICE.md)
 
 Version 0.5.x recordings and upstream benchmarks predate the 0.0.3 UI. Treat them as historical results. The upstream project retains its MIT license. Where Starixs can license its additions, PolyForm Noncommercial 1.0.0 applies.

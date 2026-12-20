@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import FreefallClient
 
-// FixtureApp: a tiny, deterministic target for SeedDive's input tests.
+// FixtureApp: a tiny, deterministic target for StarDive's input tests.
 // A search field, a Search button, a result label, and a Send button that asks
 // for confirmation. An Archive button, a More popover (with its own Archive
 // and a password field) and an Actions menu test transient targets; set
@@ -102,7 +102,7 @@ struct FixtureView: View {
                 SeedMark(size: 21)
                 Text("Fixture").font(.system(size: 18, weight: .semibold))
                 Spacer()
-                Text("SeedDive").font(.custom("AvenirNext-DemiBold", size: 13)).foregroundStyle(Theme.Palette.accent)
+                Text("StarDive").font(.custom("AvenirNext-DemiBold", size: 13)).foregroundStyle(Theme.Palette.accent)
             }.frame(height: 24)
             HStack(spacing: 8) {
                 TextField("Search", text: $model.query)
@@ -279,7 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// `FixtureApp --render out.png [--dark]`: draw the window's content offscreen
 /// (never shown, nothing on screen read) after a search for "invoice", and
 /// write the controls' frames (points, top-left) to out.json. Used by
-/// `seeddive-client draw-shots` to put drawings over the fixture in screenshots.
+/// `stardive-client draw-shots` to put drawings over the fixture in screenshots.
 func renderFixture(to path: String, dark: Bool) -> Int32 {
     _ = NSApplication.shared
     let model = FixtureModel()

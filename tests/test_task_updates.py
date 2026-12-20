@@ -187,7 +187,7 @@ def test_live_reports_the_outcome_of_a_delegated_task(monkeypatch, verb, outcome
                 backend.send_text.assert_not_awaited()
             else:
                 backend.send_text.assert_awaited_once_with(
-                    f"[SeedDive note] Delegated task #{key} {ending}: Which folder?"
+                    f"[StarDive note] Delegated task #{key} {ending}: Which folder?"
                 )
 
             await s.receive(json.dumps({"type": "task.dismiss", "data": {"task_id": key}}))

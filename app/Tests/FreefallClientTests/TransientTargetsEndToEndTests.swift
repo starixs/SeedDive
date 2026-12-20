@@ -35,7 +35,7 @@ import Testing
         try run("/usr/bin/open", ["-g", "-n", "--env", "FIXTURE_SCENARIO=\(scenario)", Self.fixture])
         for _ in 0..<50 {
             try await Task.sleep(nanoseconds: 100_000_000)
-            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.SeedDive.fixture").first { return app }
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.StarDive.fixture").first { return app }
         }
         throw CocoaError(.featureUnsupported)
     }

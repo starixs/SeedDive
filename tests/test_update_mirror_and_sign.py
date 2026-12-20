@@ -95,15 +95,15 @@ def test_starixs_mirror_host_allowlist_and_default_feeds():
     mirror = Feed.starixs_mirror()
     assert mirror.is_direct
     assert mirror.releases_page == update.OFFICIAL_MIRROR_NOTES
-    mirror.check_url("https://www.starixs.com/downloads/seeddive/seeddive-update.json")
-    mirror.check_url("https://starixs.com/downloads/seeddive/SeedDive-macOS.dmg")
-    mirror.check_url("https://downloads.starixs.com/seeddive/SeedDive-macOS.dmg")
-    mirror.check_url("https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/seeddive/v0.0.1/SeedDive-macOS.dmg")
+    mirror.check_url("https://www.starixs.com/downloads/stardive/stardive-update.json")
+    mirror.check_url("https://starixs.com/downloads/stardive/StarDive-macOS.dmg")
+    mirror.check_url("https://downloads.starixs.com/stardive/StarDive-macOS.dmg")
+    mirror.check_url("https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/v0.0.1/StarDive-macOS.dmg")
     for bad in (
-        "http://www.starixs.com/downloads/seeddive/seeddive-update.json",
-        "https://evil.example.com/SeedDive-macOS.dmg",
-        "https://www.starixs.com.evil.com/SeedDive-macOS.dmg",
-        "https://other-bucket.oss-cn-hangzhou.aliyuncs.com/seeddive/SeedDive-macOS.dmg",
+        "http://www.starixs.com/downloads/stardive/stardive-update.json",
+        "https://evil.example.com/StarDive-macOS.dmg",
+        "https://www.starixs.com.evil.com/StarDive-macOS.dmg",
+        "https://other-bucket.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg",
     ):
         with pytest.raises(UpdateError, match="Refused"):
             mirror.check_url(bad)
@@ -155,10 +155,10 @@ def test_sign_and_verify_manifest_and_direct_mirror_download(tmp_path):
     signer = _load_signer()
     priv_path, keys_file = _make_keypair(tmp_path)
 
-    site_dir = tmp_path / "site" / "downloads" / "seeddive"
+    site_dir = tmp_path / "site" / "downloads" / "stardive"
     site_dir.mkdir(parents=True)
-    dmg_bytes = b"notarized seeddive dmg payload " * 500
-    dmg = site_dir / "SeedDive-macOS.dmg"
+    dmg_bytes = b"notarized stardive dmg payload " * 500
+    dmg = site_dir / "StarDive-macOS.dmg"
     dmg.write_bytes(dmg_bytes)
 
     manifest = signer.build_manifest(version="0.7.1", macos_dmg=dmg, team_id="2AR7MGAGB6")
@@ -166,11 +166,11 @@ def test_sign_and_verify_manifest_and_direct_mirror_download(tmp_path):
     assert m_path.is_file() and s_path.is_file()
 
     verified = signer.verify_dir(site_dir, keys_file=keys_file)
-    assert verified == {"ok": True, "version": "0.7.1", "tag": "v0.7.1", "assets": ["SeedDive-macOS.dmg"]}
+    assert verified == {"ok": True, "version": "0.7.1", "tag": "v0.7.1", "assets": ["StarDive-macOS.dmg"]}
 
     # Serve over local loopback static HTTP mirror (flat file, no v0.7.1 subfolder -> tests fallback from versioned to flat!)
     with _StaticServer(tmp_path / "site") as srv:
-        direct_feed = Feed.loopback_direct(f"{srv.base}/downloads/seeddive", keys_file=keys_file)
+        direct_feed = Feed.loopback_direct(f"{srv.base}/downloads/stardive", keys_file=keys_file)
         info = update.check("0.7.0", "macos-arm64", feed=direct_feed)
         assert info["status"] == "available"
         assert info["version"] == "0.7.1"
@@ -186,8 +186,8 @@ def test_sign_and_verify_manifest_and_direct_mirror_download(tmp_path):
         assert dl["status"] == "downloaded"
         assert Path(dl["path"]).read_bytes() == dmg_bytes
         # Tried versioned path first, then fell back to flat path
-        assert "/downloads/seeddive/v0.7.1/SeedDive-macOS.dmg" in srv.requests
-        assert "/downloads/seeddive/SeedDive-macOS.dmg" in srv.requests
+        assert "/downloads/stardive/v0.7.1/StarDive-macOS.dmg" in srv.requests
+        assert "/downloads/stardive/StarDive-macOS.dmg" in srv.requests
 
 
 def test_mirror_404_falls_back_to_github_and_tampered_mirror_fails_closed(tmp_path, monkeypatch):
@@ -214,7 +214,7 @@ def test_mirror_404_falls_back_to_github_and_tampered_mirror_fails_closed(tmp_pa
     empty_site.mkdir()
 
     with _StaticServer(empty_site) as mirror_srv, FakeGitHub(gh_dir) as gh:
-        mirror_feed = Feed.loopback_direct(f"{mirror_srv.base}/downloads/seeddive", keys_file=keys_file)
+        mirror_feed = Feed.loopback_direct(f"{mirror_srv.base}/downloads/stardive", keys_file=keys_file)
         gh_feed = Feed.loopback(gh.base, keys_file=keys_file)
         monkeypatch.setattr(update, "default_feeds", lambda environ=None: [mirror_feed, gh_feed])
 
@@ -225,9 +225,9 @@ def test_mirror_404_falls_back_to_github_and_tampered_mirror_fails_closed(tmp_pa
         assert dl["status"] == "downloaded" and Path(dl["path"]).read_bytes() == dmg_bytes
 
         # 2. Tampered signature on mirror -> MUST fail closed (never silently fall back)
-        bad_dir = empty_site / "downloads" / "seeddive"
+        bad_dir = empty_site / "downloads" / "stardive"
         bad_dir.mkdir(parents=True)
-        bad_dmg = bad_dir / "SeedDive-macOS.dmg"
+        bad_dmg = bad_dir / "StarDive-macOS.dmg"
         bad_dmg.write_bytes(b"evil")
         m = signer.build_manifest(version="0.9.9", macos_dmg=bad_dmg, team_id="2AR7MGAGB6")
         (bad_dir / update.MANIFEST_NAME).write_text(json.dumps(m) + "\n", encoding="utf-8")
@@ -235,7 +235,7 @@ def test_mirror_404_falls_back_to_github_and_tampered_mirror_fails_closed(tmp_pa
             base64.b64encode(b"0" * 64).decode("ascii") + "\n", encoding="utf-8"
         )
 
-        with pytest.raises(UpdateError, match="not signed by SeedDive"):
+        with pytest.raises(UpdateError, match="not signed by StarDive"):
             update.check("0.7.0", "macos-arm64")
 
 
@@ -246,3 +246,25 @@ def test_signer_rejects_world_readable_private_key(tmp_path):
     os.chmod(priv_path, 0o644)
     with pytest.raises(SystemExit, match="overly permissive mode"):
         signer.load_private_key(priv_path, keys_file=keys_file)
+
+
+def test_signer_resolves_new_key_path_and_falls_back_to_legacy_seeddive_key(tmp_path):
+    signer = _load_signer()
+    home = tmp_path / "home"
+    legacy = home / ".seeddive-release-keys" / "release-ed25519.pk8.pem"
+    primary = home / ".stardive-release-keys" / "release-ed25519.pk8.pem"
+
+    assert signer.resolve_default_key_path({}, home=home) == primary
+
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("legacy", encoding="utf-8")
+    assert signer.resolve_default_key_path({}, home=home) == legacy
+
+    primary.parent.mkdir(parents=True)
+    primary.write_text("primary", encoding="utf-8")
+    assert signer.resolve_default_key_path({}, home=home) == primary
+
+    assert signer.resolve_default_key_path({"SEEDDIVE_RELEASE_KEY": "/tmp/old.pem"}, home=home) == Path("/tmp/old.pem")
+    assert signer.resolve_default_key_path(
+        {"SEEDDIVE_RELEASE_KEY": "/tmp/old.pem", "STARDIVE_RELEASE_KEY": "/tmp/new.pem"}, home=home
+    ) == Path("/tmp/new.pem")

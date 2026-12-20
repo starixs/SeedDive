@@ -5,7 +5,7 @@ import Testing
 
 @Suite struct LocalModelBaseURLTests {
     @Test @MainActor func localModelBaseURLFlowsIntoBrainEnvironmentAndDisclosure() {
-        let suite = "com.starixs.SeedDive.local-base-url.\(UUID().uuidString)"
+        let suite = "com.starixs.StarDive.local-base-url.\(UUID().uuidString)"
         guard let store = UserDefaults(suiteName: suite) else { return }
         store.removePersistentDomain(forName: suite)
         defer { store.removePersistentDomain(forName: suite) }

@@ -78,7 +78,7 @@ public sealed partial class Desktop {
         View.Loaded+=delegate{
             if(tray!=null)return;
             if(!onboarding){ShowIsland();View.Hide();}
-            tray=new Forms.NotifyIcon{Text="SeedDive 智能助手",Icon=System.Drawing.Icon.ExtractAssociatedIcon(Path.Combine(Root,"SeedDiveDesktop.exe")),Visible=true};
+            tray=new Forms.NotifyIcon{Text="StarDive 智能助手",Icon=System.Drawing.Icon.ExtractAssociatedIcon(Path.Combine(Root,"StarDiveDesktop.exe")),Visible=true};
             var menu=new Forms.ContextMenuStrip();
             menu.Items.Add("打开设置",null,delegate{ShowMain();});
             menu.Items.Add("检查更新",null,delegate{ShowMain();CheckUpdates(true);});

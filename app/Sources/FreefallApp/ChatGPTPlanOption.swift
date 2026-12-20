@@ -314,7 +314,7 @@ struct ChatGPTPlanRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             PreferenceSwitch(tr("使用 ChatGPT 订阅", "Use my ChatGPT plan"),
-                             tr("通过已登录的 Codex CLI 进行规划。无需单独的 API 密钥，SeedDive 不会读取登录凭据。", ChatGPTPlan.explainer),
+                             tr("通过已登录的 Codex CLI 进行规划。无需单独的 API 密钥，StarDive 不会读取登录凭据。", ChatGPTPlan.explainer),
                              Binding(get: { state.useChatGPTPlan }, set: { state.setUseChatGPTPlan($0) }))
                 .disabled(!state.useChatGPTPlan && !state.chatgptSignIn.usable)
             HStack(spacing: 9) {

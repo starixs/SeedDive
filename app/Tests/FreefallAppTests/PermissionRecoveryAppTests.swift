@@ -30,7 +30,7 @@ import Testing
 
         let entries = OBAccessibilityLog.entries
         let resetLabel = tr("重置\(ControlPermission.displayName())旧权限", "Reset stale \(ControlPermission.displayName()) permission")
-        let revealLabel = tr("在访达中显示 SeedDive", "Reveal SeedDive in Finder")
+        let revealLabel = tr("在访达中显示 StarDive", "Reveal StarDive in Finder")
         #expect(entries.contains { $0.control && $0.label == resetLabel && !($0.hint ?? "").isEmpty })
         #expect(entries.contains { $0.control && $0.label == revealLabel && !($0.hint ?? "").isEmpty })
         for e in entries where e.control {

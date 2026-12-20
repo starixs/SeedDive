@@ -44,7 +44,7 @@ import Testing
 
 @MainActor
 @Test func doubaoLiveIsAnExplicitChoiceForJustTheSeedPlanner() {
-    let suite = "com.starixs.SeedDive.doubao-live-choice"
+    let suite = "com.starixs.StarDive.doubao-live-choice"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }

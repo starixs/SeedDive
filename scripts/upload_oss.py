@@ -1,14 +1,14 @@
-"""Upload verified SeedDive release artifacts to Starixs's Aliyun OSS mirror.
+"""Upload verified StarDive release artifacts to Starixs's Aliyun OSS mirror.
 
 Zero third-party dependencies (Python stdlib only) so CI runners do not need
 unpinned external CLIs. Credentials are read strictly from environment
 variables (`OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`) and never logged.
 
 Upload order is intentional:
-  1. Re-verify `seeddive-update.json`, `.sig`, and every listed asset's SHA-256.
+  1. Re-verify `stardive-update.json`, `.sig`, and every listed asset's SHA-256.
   2. Upload immutable versioned installers (`<prefix>/<tag>/<asset>`) first,
      then flat latest installers (`<prefix>/<asset>`) and `SHA256SUMS`.
-  3. Upload `.sig` and `seeddive-update.json` LAST so auto-update clients never
+  3. Upload `.sig` and `stardive-update.json` LAST so auto-update clients never
      observe a manifest ahead of its binary.
 """
 
@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BUCKET = "starixs-downloads"
 DEFAULT_ENDPOINT = "oss-cn-hangzhou.aliyuncs.com"
-DEFAULT_PREFIX = "seeddive"
+DEFAULT_PREFIX = "stardive"
 CHUNK_BYTES = 1 << 20
 TIMEOUT_S = 120.0
 MAX_RETRIES = 3
@@ -87,8 +87,8 @@ def sign_v1(
 
 def upload_plan(dist_dir: Path, prefix: str = DEFAULT_PREFIX) -> tuple[str, list[tuple[Path, str, str, str]]]:
     """Return `(tag, [(local_path, object_key, content_type, cache_control), ...])`."""
-    manifest_path = dist_dir / "seeddive-update.json"
-    sig_path = dist_dir / "seeddive-update.json.sig"
+    manifest_path = dist_dir / "stardive-update.json"
+    sig_path = dist_dir / "stardive-update.json.sig"
     sums_path = dist_dir / "SHA256SUMS"
     for req in (manifest_path, sig_path, sums_path):
         if not req.is_file():
@@ -232,9 +232,18 @@ def publish_dir(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", type=Path, default=ROOT / "dist")
-    ap.add_argument("--bucket", default=os.environ.get("SEEDDIVE_OSS_BUCKET") or DEFAULT_BUCKET)
-    ap.add_argument("--endpoint", default=os.environ.get("SEEDDIVE_OSS_ENDPOINT") or DEFAULT_ENDPOINT)
-    ap.add_argument("--prefix", default=os.environ.get("SEEDDIVE_OSS_PREFIX") or DEFAULT_PREFIX)
+    ap.add_argument(
+        "--bucket",
+        default=os.environ.get("STARDIVE_OSS_BUCKET") or os.environ.get("SEEDDIVE_OSS_BUCKET") or DEFAULT_BUCKET,
+    )
+    ap.add_argument(
+        "--endpoint",
+        default=os.environ.get("STARDIVE_OSS_ENDPOINT") or os.environ.get("SEEDDIVE_OSS_ENDPOINT") or DEFAULT_ENDPOINT,
+    )
+    ap.add_argument(
+        "--prefix",
+        default=os.environ.get("STARDIVE_OSS_PREFIX") or os.environ.get("SEEDDIVE_OSS_PREFIX") or DEFAULT_PREFIX,
+    )
     ap.add_argument("--keys-file", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)

@@ -15,15 +15,15 @@ impl Drop for TempDir {
 
 #[test]
 fn a_build_without_pipewire_refuses_wayland_before_the_portal() {
-    let dir = TempDir(std::env::temp_dir().join(format!("seeddive-no-pipewire-{}", std::process::id())));
+    let dir = TempDir(std::env::temp_dir().join(format!("stardive-no-pipewire-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_seeddive-linux"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stardive-linux"))
         .arg("--text")
         .arg("hi")
         .env_remove("DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("XDG_SESSION_TYPE", "wayland")
-        .env("WAYLAND_DISPLAY", "wayland-seeddive-none")
+        .env("WAYLAND_DISPLAY", "wayland-stardive-none")
         .env("XDG_RUNTIME_DIR", &dir.0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
