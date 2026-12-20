@@ -47,8 +47,8 @@ extension LocalSpeechModel {
     public var displayNote: String {
         guard SeedLanguage.chinese else { return note }
         switch id {
-        case "parakeet:v3": return "适合 25 种欧洲语言。"
-        case "canary:180m-flash": return "英语、法语、德语和西班牙语。"
+        case "parakeet:v3": return "适合 25 种欧洲语言（不支持中文）。"
+        case "canary:180m-flash": return "仅支持英、法、德、西语（不支持中文）。"
         case "whisper:small": return "包体较小，支持中文等 99 种语言。"
         case "whisper:turbo": return "支持中文等 99 种语言，最多使用 4 GB 内存。"
         default: return note

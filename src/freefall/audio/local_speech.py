@@ -365,6 +365,83 @@ def language(supported: tuple[str, ...]) -> str:
     return supported[0]
 
 
+_WHISPER_MIN_RMS = 1e-3  # -60 dBFS: leave digital silence and room hiss untouched
+_WHISPER_TARGET_RMS = 0.1  # -20 dBFS: Whisper's log-mel preprocessor expects normal speech loudness
+_WHISPER_MAX_PEAK = 0.9
+_WHISPER_MAX_GAIN = 32.0  # +30 dB cap (-50 dBFS -> -20 dBFS)
+
+
+def _whisper_language_tokens(tokens: object) -> dict[str, int]:
+    """Map ISO language codes to Whisper special token ids, excluding <|nocaptions|> etc."""
+    if not isinstance(tokens, dict):
+        return {}
+    bos = tokens.get("<|startoftranscript|>")
+    translate = tokens.get("<|translate|>")
+    if not isinstance(bos, int) or not isinstance(translate, int) or translate <= bos + 1:
+        return {}
+    return {
+        tok[2:-2]: tid
+        for tok, tid in tokens.items()
+        if isinstance(tok, str)
+        and isinstance(tid, int)
+        and bos < tid < translate
+        and tok.startswith("<|")
+        and tok.endswith("|>")
+        and tok[2:-2].isalpha()
+    }
+
+
+def _constrain_whisper_language_detection(asr: object, np: object) -> frozenset[str]:
+    """Restrict onnx-asr Whisper's auto language detection to language tokens.
+
+    Without a mask, onnx-asr takes argmax over the full vocab after
+    <|startoftranscript|>, which often picks <|nocaptions|> on short Mandarin
+    utterances or quiet desktop microphones and yields an empty transcript.
+    """
+    backend = getattr(asr, "asr", None)
+    lang_map = _whisper_language_tokens(getattr(backend, "_tokens", None))
+    required_methods = ("_encode", "_decode", "_create_state", "_decoding", "_decode_tokens", "recognize_batch")
+    if (
+        not lang_map
+        or not all(callable(getattr(backend, attr, None)) for attr in required_methods)
+        or not hasattr(backend, "_transcribe_input")
+        or not hasattr(backend, "_detect_lang_input")
+    ):
+        return frozenset(lang_map)
+
+    orig_recognize_batch = backend.recognize_batch
+    lang_ids = np.array(sorted(lang_map.values()), dtype=np.int64)
+
+    def recognize_batch(waveforms, waveforms_len, /, **kwargs):
+        if kwargs.get("language"):
+            return orig_recognize_batch(waveforms, waveforms_len, **kwargs)
+        input_encoding = backend._encode(waveforms, waveforms_len)
+        input_tokens = np.repeat(backend._transcribe_input, len(waveforms), axis=0)
+        detect_input = np.repeat(backend._detect_lang_input, len(waveforms), axis=0)
+        logits, _ = backend._decode(detect_input, backend._create_state(), input_encoding)
+        best = logits[:, -1, lang_ids].argmax(axis=-1)
+        input_tokens[:, 1] = lang_ids[best]
+        return map(backend._decode_tokens, backend._decoding(input_encoding, input_tokens))
+
+    backend.recognize_batch = recognize_batch
+    return frozenset(lang_map)
+
+
+def _normalize_whisper_wave(wave, np):
+    """Lift quiet desktop speech (-39..-50 dBFS) into Whisper's log-mel range without boosting silence."""
+    ndarray_type = getattr(np, "ndarray", None)
+    if not isinstance(ndarray_type, type) or not isinstance(wave, ndarray_type) or wave.size == 0:
+        return wave
+    rms = float(np.sqrt(np.mean(wave * wave)))
+    peak = float(np.max(np.abs(wave)))
+    if rms < _WHISPER_MIN_RMS or rms >= _WHISPER_TARGET_RMS or peak <= 0:
+        return wave
+    gain = min(_WHISPER_TARGET_RMS / rms, _WHISPER_MAX_PEAK / peak, _WHISPER_MAX_GAIN)
+    if gain <= 1.0:
+        return wave
+    return (wave * np.float32(gain)).astype(np.float32)
+
+
 class Model:
     def __init__(self, spec: str):
         import numpy as np
@@ -375,11 +452,24 @@ class Model:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = min(THREADS, os.cpu_count() or 1)
         opts.log_severity_level = 3
-        self.np, self.spec = np, spec
+        self.np, self.spec, self.kind = np, spec, m.kind
         self.options = {"language": language(m.languages)} if m.languages else {}
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
+        self._whisper_languages = (
+            _constrain_whisper_language_detection(self.asr, np) if m.kind == "whisper" else frozenset()
+        )
+
+    def _recognize_options(self, language_hint: str) -> dict[str, str]:
+        m = MODELS[self.spec]
+        if m.languages:
+            # The loaded model is shared. Override its default only for this utterance.
+            return {"language": language_hint} if language_hint in m.languages else self.options
+        if m.kind == "whisper" and language_hint:
+            if not self._whisper_languages or language_hint in self._whisper_languages:
+                return {"language": language_hint}
+        return self.options
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
@@ -389,8 +479,9 @@ class Model:
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
         if len(wave) < RATE // 10:
             return ""
-        # The loaded model is shared. Override its default only for this utterance.
-        options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
+        if self.kind == "whisper":
+            wave = _normalize_whisper_wave(wave, np)
+        options = self._recognize_options(language_hint)
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 

@@ -184,6 +184,18 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
     /// The saved choice, or nil (cloud) when it names no model here.
     public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
 
+    /// Whether this on-device model can recognize Mandarin/Chinese speech.
+    /// Parakeet v3 and Canary 180M Flash only cover European languages.
+    public var supportsChinese: Bool { id.hasPrefix("whisper:") }
+
+    /// Returns the chosen model when a Chinese user or Chinese spoken-language
+    /// setting is paired with a European-only on-device model.
+    public static func chineseMismatch(modelID: String, voiceLanguage: String, chineseUI: Bool) -> LocalSpeechModel? {
+        guard let model = named(modelID), !model.supportsChinese else { return nil }
+        let wantsChinese = voiceLanguage == "zh" || (voiceLanguage.isEmpty && chineseUI)
+        return wantsChinese ? model : nil
+    }
+
     /// `speech-model status` lines: "<spec> ready" or "<spec> missing".
     public static func status(line: String) -> (id: String, state: SpeechModelState)? {
         let parts = line.split(separator: " ").map(String.init)

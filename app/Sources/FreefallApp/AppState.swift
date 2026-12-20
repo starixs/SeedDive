@@ -419,6 +419,15 @@ final class AppState: ObservableObject {
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
     private(set) var inputProblem: InputReadiness.Problem?
+    private(set) var problemPane: SettingsView.Pane?
+    var problemSettingsPane: SettingsView.Pane {
+        if arkCaptureIssue != nil { return .privacy }
+        if answerIsProblem, let problem = inputProblem, problem.full == answer { return .privacy }
+        if let problemPane { return problemPane }
+        if inputProblem != nil { return .privacy }
+        if menuBarMicWarning != nil { return .voice }
+        return .general
+    }
     var problemDescription: String? {
         guard answerIsProblem, let problem = inputProblem, problem.full == answer else { return answer }
         let message: String
@@ -467,6 +476,7 @@ final class AppState: ObservableObject {
         didSet { session?.confirmCountdown = confirmationWait }
     }
     @Published var liveDetail: String?
+    let speechModels = SpeechModels()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
         didSet {
@@ -474,6 +484,12 @@ final class AppState: ObservableObject {
             defaults.set(speechModel, forKey: "speechModel")
             if !speechModel.isEmpty && live { endLive(notify: true) }
             brainSettingsChanged()
+        }
+    }
+
+    func installSpeechModel(_ id: String) {
+        speechModels.install(id) { [weak self] in
+            self?.speechModel = id
         }
     }
     @Published var liveProvider: String { didSet { if liveProvider != oldValue { cancelLiveStart() }; defaults.set(liveProvider, forKey: "liveProvider") } }
@@ -1454,7 +1470,7 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 // endLive clears the overlay. Keep Doubao's refusal visible.
                 if self.usesDoubaoLive, LiveProviders.isDoubao(l.provider), let reason = l.error, !reason.isEmpty {
-                    self.notify(CompanionNotice(short: "Doubao Live is off", full: reason), state: .error)
+                    self.notify(CompanionNotice(short: "Doubao Live is off", full: reason), state: .error, pane: .voice)
                 }
             }
         }
@@ -1532,7 +1548,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             if self.usesArk {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
-                self.barDetail = e.message
+                self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
             }
             self.onSessionError(e)
         }
@@ -1543,12 +1559,41 @@ final class AppState: ObservableObject {
         s.events.log = { NSLog("StarDive: %@", $0) }
     }
 
+    private static let voiceErrorCodes: Set<String> = ["audio", "audio_busy", "audio_empty"]
+
+    func voiceErrorNotice(for e: ErrorEvent, chineseUI: Bool = SeedLanguage.chinese) -> CompanionNotice? {
+        guard e.code == "audio" else { return nil }
+        let msg = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard msg.caseInsensitiveCompare("No speech heard") == .orderedSame else { return nil }
+        let short = chineseUI ? "未识别到语音" : "No speech heard"
+        if let mismatch = LocalSpeechModel.chineseMismatch(modelID: speechModel, voiceLanguage: voiceLanguage, chineseUI: chineseUI) {
+            let full = chineseUI
+                ? "未识别到语音。当前使用的 \(mismatch.name) 仅支持欧洲语言，不支持中文；请在「设置 → 语音」中改选 Whisper 或云端。"
+                : "No speech heard. \(mismatch.name) supports European languages only, not Chinese. Switch to Whisper or Cloud in Settings > Voice."
+            return CompanionNotice(short: short, full: full)
+        }
+        let full = chineseUI
+            ? "未识别到语音。请靠近麦克风重试，或在「设置 → 语音」中检查麦克风与转写模型。"
+            : "No speech heard. Speak closer to the mic, or check your microphone and speech model in Settings > Voice."
+        return CompanionNotice(short: short, full: full)
+    }
+
     private func onSessionError(_ e: ErrorEvent) {
         if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false, dryRun: false) }
+        let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
+        if let notice = voiceErrorNotice(for: e) {
+            overlay.model.showError(notice.short)
+            showProblem(notice.full, pane: .voice)
+            return
+        }
         // A brief notice can temporarily cover a previous answer via the
         // observed overlay state. Preserve that answer for copying afterwards.
         let n = CompanionNotice.error(code: e.code, message: e.message)
-        if n.full != n.short || answer == nil { showProblem(n.full) }
+        if n.full != n.short || answer == nil {
+            showProblem(n.full, pane: pane)
+        } else {
+            problemPane = pane
+        }
     }
 
     /// `replay`: History's "Replay in Dry-run". The title may have been written
@@ -1987,7 +2032,7 @@ final class AppState: ObservableObject {
         if fallbackWhenNoMicrophone, !hasAvailableMicrophone() {
             return false
         }
-        if let refusal = doubaoLiveRefusal { notify(refusal, state: .error); return true }
+        if let refusal = doubaoLiveRefusal { notify(refusal, state: .error, pane: .voice); return true }
         guard !needsTarget else { showSettings(.privacy); return true }
         guard consent.covers(recipients(includeLive: true)) else {
             needsDisclosure = true
@@ -2047,12 +2092,12 @@ final class AppState: ObservableObject {
         // Both streams and clips send audio off this Mac. Refuse before consent.
         if let refusal = doubaoLiveRefusal {
             wantsLive = false
-            notify(refusal, state: .error)
+            notify(refusal, state: .error, pane: .voice)
             return .failed
         }
         if voiceKeptLocal || voiceStaysLocal {
             wantsLive = false
-            notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error)
+            notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error, pane: .voice)
             return .failed
         }
         // The Live model's company must be in what the user accepted; if it
@@ -2082,6 +2127,7 @@ final class AppState: ObservableObject {
             if silentWhenNoMicrophone, (error as? MicStreamer.StartError) == .noInputDevice {
                 return .noInputDevice
             }
+            problemPane = Self.microphoneFailurePane(error)
             overlay.model.showError(microphoneFailureMessage(error))
             return .failed
         }
@@ -2131,6 +2177,7 @@ final class AppState: ObservableObject {
             overlay.model.set(state: .listening)
         } catch {
             endAudioCapture()
+            problemPane = Self.microphoneFailurePane(error)
             overlay.model.showError(microphoneFailureMessage(error))
         }
     }
@@ -2167,19 +2214,28 @@ final class AppState: ObservableObject {
         return MicrophoneChoice.resolve(uid: companion.microphoneUID, in: microphones.inputDevices())?.id
     }
 
+    private static func microphoneFailurePane(_ error: Error) -> SettingsView.Pane {
+        switch error as? MicStreamer.StartError {
+        case .requested, .permission: return .privacy
+        default: return .voice
+        }
+    }
+
     func showAnswer(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
         inputProblem = nil
+        problemPane = nil
         answer = t
         answerNote = nil
         answerIsProblem = false
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
-    func showProblem(_ text: String) {
+    func showProblem(_ text: String, pane: SettingsView.Pane? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        problemPane = pane
         answer = t
         answerNote = nil
         answerIsProblem = true
@@ -2187,10 +2243,10 @@ final class AppState: ObservableObject {
 
     /// The companion says it in a few words (40 characters at most), the
     /// bubble next to it and the card say it in full.
-    func notify(_ n: CompanionNotice, state: BuddyState) {
+    func notify(_ n: CompanionNotice, state: BuddyState, pane: SettingsView.Pane? = nil) {
         overlay.model.set(state: state, text: n.short)
         overlay.model.say(n.full)
-        showProblem(n.full)
+        showProblem(n.full, pane: pane)
     }
 
     /// The connection dropped: say so, and try again by itself on the

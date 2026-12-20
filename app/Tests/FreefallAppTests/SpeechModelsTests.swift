@@ -72,4 +72,42 @@ import Testing
         #expect(!picked)
         #expect(m.state("whisper:turbo") == .missing)
     }
+
+    @Test func appStateOwnedInstallAutoSelectsAfterViewLeavesAndIgnoresMidDownloadRefresh() async throws {
+        let tool = dir.appendingPathComponent("app-tool").path
+        try """
+        #!/bin/sh
+        case "$2" in
+          status) echo "whisper:small missing";;
+          install) echo "progress 0.5"; sleep 0.25; echo "progress 1"; echo ready;;
+        esac
+        """.write(toFile: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool)
+
+        let state = onboardingState()
+        state.speechModel = ""
+        state.speechModels.tool = { (tool, $0) }
+
+        do {
+            let section = SpeechRecognitionSection(state: state)
+            #expect(section.models === state.speechModels)
+            state.installSpeechModel("whisper:small")
+        }
+        // View is gone (switched tab / closed window); refresh must not disrupt the download.
+        state.speechModels.refresh()
+        await wait(state.speechModels) { state.speechModel == "whisper:small" }
+        #expect(state.speechModel == "whisper:small")
+        #expect(state.speechModels.state("whisper:small") == .ready)
+    }
+
+    @Test func chineseMismatchNoteWarnsForEuropeanModelsOnlyWhenChineseExpected() {
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "", chineseUI: true)?.contains("不支持中文") == true)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "canary:180m-flash", voiceLanguage: "", chineseUI: true)?.contains("不支持中文") == true)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "zh", chineseUI: false)?.contains("cannot recognize Chinese") == true)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "en", chineseUI: true) == nil)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "parakeet:v3", voiceLanguage: "", chineseUI: false) == nil)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "whisper:small", voiceLanguage: "", chineseUI: true) == nil)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "whisper:turbo", voiceLanguage: "zh", chineseUI: true) == nil)
+        #expect(SpeechRecognitionSection.chineseMismatchNote(modelID: "", voiceLanguage: "zh", chineseUI: true) == nil)
+    }
 }

@@ -25,3 +25,14 @@ import Testing
     }
     #expect(suite.string(forKey: SeedLanguage.preferenceKey) == nil)
 }
+
+@Test func localSpeechModelChineseMismatchDetectsEuropeanModels() {
+    #expect(LocalSpeechModel.named("parakeet:v3")?.supportsChinese == false)
+    #expect(LocalSpeechModel.named("canary:180m-flash")?.supportsChinese == false)
+    #expect(LocalSpeechModel.named("whisper:small")?.supportsChinese == true)
+    #expect(LocalSpeechModel.named("whisper:turbo")?.supportsChinese == true)
+    #expect(LocalSpeechModel.chineseMismatch(modelID: "parakeet:v3", voiceLanguage: "", chineseUI: true)?.id == "parakeet:v3")
+    #expect(LocalSpeechModel.chineseMismatch(modelID: "canary:180m-flash", voiceLanguage: "zh", chineseUI: false)?.id == "canary:180m-flash")
+    #expect(LocalSpeechModel.chineseMismatch(modelID: "parakeet:v3", voiceLanguage: "en", chineseUI: true) == nil)
+    #expect(LocalSpeechModel.chineseMismatch(modelID: "whisper:small", voiceLanguage: "zh", chineseUI: true) == nil)
+}

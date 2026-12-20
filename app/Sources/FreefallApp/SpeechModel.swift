@@ -29,6 +29,7 @@ final class SpeechModels: ObservableObject {
     var working: String? { flow.working ?? removing }
 
     func refresh() {
+        guard process == nil else { return }
         needsRuntime = false
         run(["status"]) { [weak self] line in
             if line == "unavailable" { self?.available = false }
@@ -116,8 +117,27 @@ final class SpeechModels: ObservableObject {
 /// The service owns all downloads. Opening the panel only checks local status.
 struct SpeechRecognitionSection: View {
     @ObservedObject var state: AppState
-    @StateObject private var models = SpeechModels()
+    @ObservedObject var models: SpeechModels
     @Environment(\.onboardingStatic) var preview
+
+    init(state: AppState) {
+        self.state = state
+        self.models = state.speechModels
+    }
+
+    var chineseMismatchNote: String? {
+        Self.chineseMismatchNote(modelID: state.speechModel, voiceLanguage: state.voiceLanguage, chineseUI: SeedLanguage.chinese)
+    }
+
+    static func chineseMismatchNote(modelID: String, voiceLanguage: String, chineseUI: Bool) -> String? {
+        guard let m = LocalSpeechModel.chineseMismatch(modelID: modelID, voiceLanguage: voiceLanguage, chineseUI: chineseUI) else {
+            return nil
+        }
+        return chineseUI
+            ? "\(m.name) 仅支持欧洲语言，不支持中文。如需说中文，请改选 Whisper Small、Whisper Turbo 或云端。"
+            : "\(m.name) supports European languages only and cannot recognize Chinese. Choose Whisper Small, Whisper Turbo, or Cloud for Chinese."
+    }
+
     var body: some View {
         PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
             PreferenceRow(tr("识别方式", "Transcription")) {
@@ -130,6 +150,9 @@ struct SpeechRecognitionSection: View {
                     ?? (state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud"))).frame(width: 245)
             }
             PreferenceHint(note)
+            if let warning = chineseMismatchNote {
+                PreferenceHint(warning, color: P.hold)
+            }
             if !models.available || models.needsRuntime {
                 PreferenceHint(tr("本机转写需安装语音组件（Python 3.12/3.13）",
                                   "Local speech needs Python 3.12 or 3.13 and the speech runtime."), color: P.hold)
@@ -160,7 +183,7 @@ struct SpeechRecognitionSection: View {
                     switch preview ? OnboardingRender.speech(ready: ["whisper:small"]).state(m.id) : models.state(m.id) {
                     case .checking, .unavailable: ProgressView().controlSize(.small)
                     case .missing, .failed:
-                        Button { models.install(m.id) { state.speechModel = m.id } } label: {
+                        Button { state.installSpeechModel(m.id) } label: {
                             Label(tr("下载", "Download"), systemImage: "arrow.down")
                         }.disabled(models.working != nil)
                         .accessibilityLabel(tr("下载", "Download ") + m.name)
@@ -169,7 +192,14 @@ struct SpeechRecognitionSection: View {
                         Text("\(Int(progress * 100))%").font(T.mono.monospacedDigit())
                         Button(tr("取消", "Cancel")) { models.cancel() }
                     case .ready:
-                        if state.speechModel == m.id { StatusTag(text: tr("使用中", "Selected"), color: P.success) }
+                        if state.speechModel == m.id {
+                            StatusTag(text: tr("使用中", "Selected"), color: P.success)
+                        } else {
+                            Button(tr("使用", "Use")) {
+                                state.speechModel = m.id
+                            }.disabled(models.working != nil)
+                            .accessibilityLabel(tr("使用", "Use ") + m.name)
+                        }
                         Button(tr("移除", "Remove")) {
                             if state.speechModel == m.id { state.speechModel = "" }
                             models.remove(m.id)

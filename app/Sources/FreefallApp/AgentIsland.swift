@@ -407,7 +407,7 @@ struct AgentIsland: View {
                     .buttonStyle(SeedPrimaryButton())
             }
             Button(tr("查看设置", "Settings")) {
-                state.showSettings(state.arkCaptureIssue == nil && state.inputProblem == nil ? .general : .privacy)
+                state.showSettings(state.problemSettingsPane)
             }
             .buttonStyle(SeedActionLink())
             Spacer(minLength: 0)

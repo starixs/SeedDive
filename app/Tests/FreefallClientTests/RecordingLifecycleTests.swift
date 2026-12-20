@@ -236,4 +236,38 @@ import Testing
         #expect(caught?.localizedDescription == "input hw format invalid")
         #expect(caught?.userInfo["NSExceptionName"] as? String == "com.apple.coreaudio.avfaudio")
     }
+
+    @Test func engineBackendResetsOnStopAndRestoresSystemDefaultDevice() {
+        var events: [String] = []
+        var channelsByDevice: [UInt32: Int] = [49: 1, 75: 2]
+        let backend = AVAudioEngineInputBackend(
+            inputChannels: { channelsByDevice[$0] ?? 0 },
+            defaultDeviceID: { 49 },
+            applyDevice: { events.append("apply:\($0)") },
+            stopEngine: { events.append("stop") },
+            resetEngine: { events.append("reset") }
+        )
+
+        // Select an explicit microphone.
+        backend.selectDevice(75)
+        #expect(events == ["reset", "apply:75"])
+        events.removeAll()
+
+        // Stopping must reset the engine after stopping so stale AUHAL state is cleared.
+        backend.stop()
+        #expect(events == ["stop", "reset"])
+        events.removeAll()
+
+        // Switching back to system default (nil) resets and explicitly restores device 49.
+        backend.selectDevice(nil)
+        #expect(events == ["reset", "apply:49"])
+        events.removeAll()
+
+        // A vanished explicit device also restores the system default.
+        backend.selectDevice(75)
+        events.removeAll()
+        channelsByDevice[75] = 0
+        backend.selectDevice(75)
+        #expect(events == ["reset", "apply:49"])
+    }
 }

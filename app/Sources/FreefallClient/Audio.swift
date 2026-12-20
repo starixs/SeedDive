@@ -19,13 +19,20 @@ public final class PCMConverter {
     public static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
     let converter: AVAudioConverter
 
+    private static func isStandardStereo(_ format: AVAudioFormat) -> Bool {
+        guard format.channelCount == 2 else { return false }
+        guard let tag = format.channelLayout?.layoutTag else { return true }
+        return tag == kAudioChannelLayoutTag_Stereo
+            || tag == kAudioChannelLayoutTag_StereoHeadphones
+    }
+
     public init?(from input: AVAudioFormat) {
         guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
-        // A discrete microphone layout has no speaker positions for a mono
-        // downmix. Core Audio may return full buffers of zeros in that case.
-        // Take the first input channel, leaving standard layouts unchanged.
-        if input.channelCount > 1,
-           input.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | input.channelCount) {
+        // Core Audio only reliably downmixes standard stereo to mono; for
+        // discrete, unknown, channel-description, quadraphonic, or other
+        // multi-channel microphone layouts, AVAudioConverter outputs all zeros
+        // unless channelMap selects an input channel explicitly.
+        if input.channelCount > 1, !Self.isStandardStereo(input) {
             c.channelMap = [0]
         }
         converter = c
@@ -178,24 +185,66 @@ protocol AudioInputBackend: AnyObject {
 
 /// The real microphone input backed by `AVAudioEngine`.
 final class AVAudioEngineInputBackend: AudioInputBackend {
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
     private var lastDeviceID: UInt32?
+    private var appliedDeviceID: UInt32?
+    private let inputChannels: (UInt32) -> Int
+    private let defaultDeviceID: () -> UInt32?
+    private let applyDevice: (UInt32) -> Void
+    private let stopEngine: () -> Void
+    private let resetEngine: () -> Void
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
+    init(
+        inputChannels: @escaping (UInt32) -> Int = CoreAudioInputs.inputChannels,
+        defaultDeviceID: @escaping () -> UInt32? = CoreAudioInputs.defaultInputDeviceID,
+        applyDevice: ((UInt32) -> Void)? = nil,
+        stopEngine: (() -> Void)? = nil,
+        resetEngine: (() -> Void)? = nil
+    ) {
+        let engine = AVAudioEngine()
+        self.engine = engine
+        self.inputChannels = inputChannels
+        self.defaultDeviceID = defaultDeviceID
+        self.applyDevice = applyDevice ?? { deviceID in
+            var id = deviceID
+            _ = try? tryObjC {
+                guard let unit = engine.inputNode.audioUnit else { return }
+                _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                         &id, UInt32(MemoryLayout<UInt32>.size))
+            }
+        }
+        self.stopEngine = stopEngine ?? {
+            _ = try? tryObjC { engine.stop() }
+        }
+        self.resetEngine = resetEngine ?? {
+            _ = try? tryObjC { engine.reset() }
+        }
+    }
+
     func hasInputDevice(_ deviceID: UInt32?) -> Bool {
-        CoreAudioInputs.hasAvailableInputDevice(preferred: deviceID)
+        if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 { return true }
+        return defaultDeviceID() != nil
     }
 
     func selectDevice(_ deviceID: UInt32?) {
         lastDeviceID = deviceID
-        guard var id = deviceID, id != kAudioObjectUnknown, CoreAudioInputs.inputChannels(id) > 0 else { return }
-        _ = try? tryObjC {
-            guard let unit = self.engine.inputNode.audioUnit else { return }
-            // A device that vanished since Settings listed it: keep the default.
-            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &id, UInt32(MemoryLayout<UInt32>.size))
+        let target: UInt32?
+        if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 {
+            target = id
+        } else {
+            // System default requested (nil) or the previously chosen device
+            // vanished since Settings listed it: explicitly restore the default.
+            target = defaultDeviceID()
         }
+        if appliedDeviceID != target {
+            resetEngine()
+        }
+        if let target {
+            applyDevice(target)
+        }
+        appliedDeviceID = target
     }
 
     func tapFormat() -> AVAudioFormat {
@@ -244,7 +293,8 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
     }
 
     func stop() {
-        _ = try? tryObjC { self.engine.stop() }
+        stopEngine()
+        resetEngine()
     }
 
     func removeTap() {
