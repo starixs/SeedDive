@@ -59,6 +59,7 @@ def _matches_final(response: dict, digest: bytes, *, allow_missing: bool) -> boo
     if not isinstance(output, list):
         return False
     final = sha256()
+    has_text_part = False
     for item in output:
         if not isinstance(item, dict):
             return False
@@ -72,8 +73,9 @@ def _matches_final(response: dict, digest: bytes, *, allow_missing: bool) -> boo
         for part in content:
             if not isinstance(part, dict) or part.get("type") != "output_text" or not isinstance(part.get("text"), str):
                 return False
+            has_text_part = True
             final.update(part["text"].encode())
-    return final.digest() == digest
+    return has_text_part and final.digest() == digest
 
 
 class ArkProvider:
@@ -185,11 +187,11 @@ class ArkProvider:
                     counts = [(usage or {}).get(k) for k in ("input_tokens", "output_tokens")]
                     if any(n is not None and (type(n) is not int or n < 0) for n in counts):
                         break  # only validated counts enter the local timing log
-                    # Ark also emits status-only completions. Transcripts and
-                    # structured decisions must still have a matching final text.
-                    if timing.first_token_at is None or not _matches_final(
-                        response, received.digest(), allow_missing=part.done or buffered is None
-                    ):
+                    # Silence can have an explicit empty transcript and no text
+                    # deltas. A missing transcript is still an error.
+                    if not transcript and timing.first_token_at is None:
+                        break
+                    if not _matches_final(response, received.digest(), allow_missing=part.done or buffered is None):
                         break
                     timing.input_tokens, timing.output_tokens = counts
                     timing.mark_done()

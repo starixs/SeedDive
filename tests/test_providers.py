@@ -708,14 +708,61 @@ def test_ark_rejects_malformed_events(mock, monkeypatch, bad):
     assert provider.timing.done_at is None
 
 
-def ark_transcript(done, output):
-    events = [{"type": "response.output_text.delta", "delta": word} for word in ("搜索", "苹果")]
+def ark_transcript(done, output, *, words=("搜索", "苹果")):
+    events = [{"type": "response.output_text.delta", "delta": word} for word in words]
     response = {"status": "completed"}
     if done is not None:
         events.append({"type": "response.output_text.done", "text": done})
     if output is not None:
         response["output"] = [{"type": "message", "content": [{"type": "output_text", "text": output}]}]
     return [*events, {"type": "response.completed", "response": response}]
+
+
+@pytest.mark.parametrize("done,output", [("", ""), ("", None), (None, "")])
+def test_ark_accepts_explicit_silence(mock, monkeypatch, done, output):
+    from freefall.audio.stt import make_stt
+
+    seen = mock(lambda _: sse(ark_transcript(done, output, words=())))
+    stt = make_stt("ark:seed", cfg_with(monkeypatch, ARK_API_KEY="test"))
+    assert asyncio.run(stt.transcribe(bytes(960), 24000)) == ""
+    assert len(seen) == 1
+    assert stt.provider.timing.first_token_at is None and stt.provider.timing.done_at is not None
+
+
+@pytest.mark.parametrize(
+    "output",
+    [None, [], [{"type": "reasoning"}], [{"type": "message", "content": []}]],
+)
+def test_ark_missing_text_is_not_silence(mock, monkeypatch, output):
+    from freefall.audio.stt import make_stt
+
+    response = {"status": "completed"}
+    if output is not None:
+        response["output"] = output
+    mock(lambda _: sse([{"type": "response.completed", "response": response}]))
+    stt = make_stt("ark:seed", cfg_with(monkeypatch, ARK_API_KEY="test"))
+    with pytest.raises(ProviderError):
+        asyncio.run(stt.transcribe(bytes(960), 24000))
+
+
+def test_ark_empty_text_still_needs_a_completed_recording(mock, monkeypatch):
+    from freefall.audio.stt import make_stt
+
+    events = ark_transcript("", "", words=())
+    events[-1]["response"]["status"] = "incomplete"
+    mock(lambda _: sse(events))
+    stt = make_stt("ark:seed", cfg_with(monkeypatch, ARK_API_KEY="test"))
+    with pytest.raises(ProviderError):
+        asyncio.run(stt.transcribe(bytes(960), 24000))
+    assert stt.provider.timing.done_at is None
+
+
+def test_ark_empty_text_cannot_complete_a_plan_or_decision(mock, monkeypatch):
+    mock(lambda _: sse(ark_transcript("", "", words=())))
+    provider = get_provider("ark:seed", cfg_with(monkeypatch, ARK_API_KEY="test"))
+    for stream in (provider.stream, provider.stream_json):
+        with pytest.raises(ProviderError):
+            asyncio.run(anext(stream(MSGS)))
 
 
 @pytest.mark.parametrize(
