@@ -71,6 +71,7 @@ struct SettingsView: View {
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
     @ViewState var microphoneList: [AudioInputDevice] = []
+    @ViewState var microphonesLoaded = false
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
     @ViewState var memoryContents = MemoryStore.Contents()

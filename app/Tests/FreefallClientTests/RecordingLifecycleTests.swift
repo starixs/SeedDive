@@ -10,20 +10,27 @@ import Testing
         enum Failure: Error { case scripted }
 
         var permission: AVAuthorizationStatus = .authorized
+        var inputAvailable = true
+        var checkedDeviceIDs: [UInt32?] = []
+        var format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         var calls: [String] = []
         var taps: [(AVAudioPCMBuffer) -> Void] = []
+        var beforeInstall: (() throws -> Void)?
         var beforeStart: (() throws -> Void)?
         var onStop: (() -> Void)?
         var removed: (() -> Void)?
 
         func requestAccess() { calls.append("request") }
-        func selectDevice(_ id: UInt32?) { calls.append("select") }
-        func tapFormat() -> AVAudioFormat {
-            AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+        func hasInputDevice(_ deviceID: UInt32?) -> Bool {
+            checkedDeviceIDs.append(deviceID)
+            return inputAvailable
         }
+        func selectDevice(_ id: UInt32?) { calls.append("select") }
+        func tapFormat() -> AVAudioFormat { format }
 
-        func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) {
+        func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
             calls.append("install")
+            try beforeInstall?()
             taps.append(handler)
         }
 
@@ -174,5 +181,59 @@ import Testing
         #expect(captured.map(\.count) == Array(repeating: 1_920, count: 7) + [960])
         let expected = Array<Int16>(repeating: 0, count: 4_800) + Array(repeating: 16_384, count: 2_400)
         #expect(captured.reduce(Data(), +) == PCMChunker.littleEndian(expected))
+    }
+
+    @Test func invalidTapFormatRefusesToInstallTapAndStaysStopped() {
+        let backend = Input()
+        backend.format = AVAudioFormat()
+        let mic = MicStreamer(backend: backend)
+        #expect(throws: MicStreamer.StartError.noInputDevice) {
+            try mic.start()
+        }
+        #expect(!mic.running)
+        #expect(!backend.calls.contains("install") && !backend.calls.contains("start"))
+    }
+
+    @Test func missingInputDeviceThrowsBeforeSelectingOrInstallingTap() {
+        let backend = Input()
+        backend.inputAvailable = false
+        let mic = MicStreamer(backend: backend)
+        mic.deviceID = 42
+        #expect(!mic.hasInputDevice)
+        #expect(throws: MicStreamer.StartError.noInputDevice) {
+            try mic.start()
+        }
+        #expect(!mic.running)
+        #expect(backend.calls.isEmpty)
+        #expect(backend.checkedDeviceIDs == [42, 42])
+    }
+
+    @Test func installTapFailureLeavesStreamerStoppedWithoutStartingEngine() {
+        let backend = Input()
+        backend.beforeInstall = { throw MicStreamer.StartError.unavailable }
+        let mic = MicStreamer(backend: backend)
+        #expect(throws: MicStreamer.StartError.unavailable) {
+            try mic.start()
+        }
+        #expect(!mic.running)
+        #expect(backend.calls == ["select", "install"])
+    }
+
+    @Test func tryObjCConvertsNSExceptionToSwiftError() {
+        var caught: NSError?
+        do {
+            try tryObjC {
+                NSException(
+                    name: NSExceptionName("com.apple.coreaudio.avfaudio"),
+                    reason: "input hw format invalid",
+                    userInfo: nil
+                ).raise()
+            }
+        } catch let error as NSError {
+            caught = error
+        }
+        #expect(caught != nil)
+        #expect(caught?.localizedDescription == "input hw format invalid")
+        #expect(caught?.userInfo["NSExceptionName"] as? String == "com.apple.coreaudio.avfaudio")
     }
 }

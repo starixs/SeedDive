@@ -1,7 +1,18 @@
 import AudioToolbox
 import AVFoundation
 import Combine
+import CoreAudio
 import Foundation
+import FreefallObjCBridge
+
+/// Converts Objective-C `NSException` throws (such as AVFAudio's
+/// `installTapOnBus:` on Macs without an audio input device) into Swift errors.
+func tryObjC(_ body: () -> Void) throws {
+    var error: NSError?
+    guard FreefallTryObjC(body, &error) else {
+        throw error ?? NSError(domain: "com.starixs.StarDive.ObjCException", code: 1)
+    }
+}
 
 /// Converts any PCM buffer to 24 kHz mono 16-bit little-endian samples.
 public final class PCMConverter {
@@ -142,8 +153,13 @@ public protocol MicrophoneStreaming: AnyObject {
     var onChunk: ((Data) -> Void)? { get set }
     var onLevel: ((Double) -> Void)? { get set }
     var deviceID: UInt32? { get set }
+    var hasInputDevice: Bool { get }
     func start() throws
     func stop()
+}
+
+public extension MicrophoneStreaming {
+    var hasInputDevice: Bool { true }
 }
 
 /// The audio input calls `MicStreamer` makes, so tests can drive the
@@ -151,9 +167,10 @@ public protocol MicrophoneStreaming: AnyObject {
 protocol AudioInputBackend: AnyObject {
     var permission: AVAuthorizationStatus { get }
     func requestAccess()
+    func hasInputDevice(_ deviceID: UInt32?) -> Bool
     func selectDevice(_ deviceID: UInt32?)
     func tapFormat() -> AVAudioFormat
-    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void)
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws
     func start() throws
     func stop()
     func removeTap()
@@ -162,11 +179,19 @@ protocol AudioInputBackend: AnyObject {
 /// The real microphone input backed by `AVAudioEngine`.
 final class AVAudioEngineInputBackend: AudioInputBackend {
     private let engine = AVAudioEngine()
+    private var lastDeviceID: UInt32?
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
+    func hasInputDevice(_ deviceID: UInt32?) -> Bool {
+        CoreAudioInputs.hasAvailableInputDevice(preferred: deviceID)
+    }
+
     func selectDevice(_ deviceID: UInt32?) {
-        if var id = deviceID, let unit = engine.inputNode.audioUnit {
+        lastDeviceID = deviceID
+        guard var id = deviceID, id != kAudioObjectUnknown, CoreAudioInputs.inputChannels(id) > 0 else { return }
+        _ = try? tryObjC {
+            guard let unit = self.engine.inputNode.audioUnit else { return }
             // A device that vanished since Settings listed it: keep the default.
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &id, UInt32(MemoryLayout<UInt32>.size))
@@ -174,19 +199,57 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
     }
 
     func tapFormat() -> AVAudioFormat {
-        let input = engine.inputNode
-        return MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        var resolved: AVAudioFormat?
+        _ = try? tryObjC {
+            let input = self.engine.inputNode
+            resolved = MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        }
+        return resolved ?? AVAudioFormat()
     }
 
-    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) {
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw MicStreamer.StartError.noInputDevice
+        }
+        do {
+            try tryObjC {
+                self.engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+            }
+        } catch {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw MicStreamer.StartError.unavailable
+        }
     }
 
-    func start() throws { try engine.start() }
+    func start() throws {
+        var startError: Error?
+        do {
+            try tryObjC {
+                do { try self.engine.start() } catch { startError = error }
+            }
+        } catch {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw MicStreamer.StartError.unavailable
+        }
+        if let startError {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw startError
+        }
+    }
 
-    func stop() { engine.stop() }
+    func stop() {
+        _ = try? tryObjC { self.engine.stop() }
+    }
 
-    func removeTap() { engine.inputNode.removeTap(onBus: 0) }
+    func removeTap() {
+        _ = try? tryObjC { self.engine.inputNode.removeTap(onBus: 0) }
+    }
 }
 
 /// One recording owns one converter and one ordered stream of callbacks.
@@ -261,19 +324,22 @@ public final class MicStreamer: MicrophoneStreaming {
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public var deviceID: UInt32?
+    public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 
     public convenience init() { self.init(backend: AVAudioEngineInputBackend()) }
     init(backend: any AudioInputBackend) { self.backend = backend }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
-    public enum StartError: Error {
-        case requested, permission
+    public enum StartError: Error, Equatable {
+        case requested, permission, noInputDevice, unavailable
 
         public var message: String {
             switch self {
             case .requested: return "Allow microphone access, then try again"
             case .permission: return "Check Microphone in Privacy settings"
+            case .noInputDevice: return "No microphone found"
+            case .unavailable: return "Microphone unavailable"
             }
         }
     }
@@ -293,10 +359,12 @@ public final class MicStreamer: MicrophoneStreaming {
     public func start() throws {
         guard !running else { return }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
+        guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
         backend.selectDevice(deviceID)
         let format = backend.tapFormat()
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInputDevice }
         let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
-        backend.installTap(format: format) { [weak current] in current?.receive($0) }
+        try backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
             try backend.start()
         } catch {

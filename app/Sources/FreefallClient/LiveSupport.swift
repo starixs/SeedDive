@@ -225,6 +225,7 @@ public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    var attached = false
     var started = false
     public var onLevel: ((Double) -> Void)?
 
@@ -240,26 +241,41 @@ public final class VoicePlayer {
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
         if !started {
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            do { try engine.start() } catch { return }
-            node.play()
+            var startFailed = false
+            do {
+                try tryObjC {
+                    if !self.attached {
+                        self.engine.attach(self.node)
+                        self.attached = true
+                    }
+                    self.engine.connect(self.node, to: self.engine.mainMixerNode, format: self.format)
+                    do { try self.engine.start() } catch { startFailed = true }
+                    if !startFailed { self.node.play() }
+                }
+            } catch {
+                return
+            }
+            if startFailed { return }
             started = true
         }
-        node.scheduleBuffer(buf)
+        _ = try? tryObjC { self.node.scheduleBuffer(buf) }
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
         guard started else { return }
-        node.stop()
-        node.play()
+        _ = try? tryObjC {
+            self.node.stop()
+            self.node.play()
+        }
     }
 
     public func stop() {
         guard started else { return }
-        node.stop()
-        engine.stop()
+        _ = try? tryObjC {
+            self.node.stop()
+            self.engine.stop()
+        }
         started = false
     }
 }

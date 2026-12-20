@@ -26,7 +26,16 @@ extension SettingsView {
                     }
                 }.seedPicker(tr("麦克风", "Microphone"), value: microphoneName).frame(width: 244)
             }
-        }.onAppear { if !preview { microphoneList = state.microphones.inputDevices() } }
+            if !preview && microphonesLoaded && microphoneList.isEmpty {
+                PreferenceHint(tr("未检测到可用麦克风，仍可直接打字使用 StarDive。",
+                                  "No microphone detected. You can still type commands in StarDive."))
+            }
+        }.onAppear {
+            if !preview {
+                microphoneList = state.microphones.inputDevices()
+                microphonesLoaded = true
+            }
+        }
         PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
                 Picker(tr("口语语言", "Spoken language"), selection: Binding(get: { state.voiceLanguage }, set: { code in

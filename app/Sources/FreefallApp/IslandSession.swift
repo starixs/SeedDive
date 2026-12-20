@@ -283,6 +283,13 @@ final class IslandSession: ObservableObject {
             return
         }
         state.overlay.followQuestion = { [weak self] in self?.follow($0) }
+        state.fallbackToTypingForMissingMicrophone = { [weak self] in
+            guard let self else { return }
+            self.presented = true
+            self.invitation = false
+            self.editing = true
+            self.refresh()
+        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
@@ -342,8 +349,14 @@ final class IslandSession: ObservableObject {
                 latestAnswer = state.answer
             }
             if !editing, !dragging, !awaitingSpeech, state.canInvokeLive {
-                prepareRequest()
-                state.invokeLive()
+                if !state.hasAvailableMicrophone() {
+                    editing = state.answer == nil
+                } else {
+                    prepareRequest()
+                    if !state.invokeLive(fallbackWhenNoMicrophone: true) {
+                        editing = true
+                    }
+                }
             }
         case .edit:
             state.cancelLiveStart()

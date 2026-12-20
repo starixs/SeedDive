@@ -10,6 +10,7 @@ private final class FakeMic: MicrophoneStreaming {
     var onChunk: ((Data) -> Void)?
     var onLevel: ((Double) -> Void)?
     var deviceID: UInt32?
+    var hasInputDevice = true
     var startError: Error?
     private(set) var starts = 0
     private(set) var stops = 0
@@ -893,4 +894,77 @@ func arkVoiceChangesEndLiveUntilExplicitRestart(initiallyOn: Bool) throws {
     #expect(state.wantsLive)
     state.voiceOn.toggle()
     #expect(!state.wantsLive && !state.live && mic.starts == 0)
+}
+
+@MainActor @Test(arguments: [false, true])
+func automaticVoiceWakeFallsBackToTypingWithoutMicrophone(coldStart: Bool) {
+    let mic = FakeMic()
+    mic.hasInputDevice = false
+    mic.startError = MicStreamer.StartError.noInputDevice
+    let island = doubaoIsland(mic)
+    let state = island.state
+    state.draft = "保留草稿"
+    if coldStart {
+        state.status = .connecting
+        state.arkFrameReady = false
+    }
+    island.send(.invoke)
+    #expect(island.phase == .typing)
+    #expect(!state.live && !state.awaitingLiveStart && !state.answerIsProblem)
+    #expect(state.overlay.model.state != .error)
+    #expect(mic.starts == 0)
+    #expect(state.draft == "保留草稿")
+}
+
+@MainActor @Test(arguments: [false, true])
+func automaticVoiceWakeFallsBackToTypingWhenMicrophoneDisappearsAtStart(deferred: Bool) throws {
+    let mic = FakeMic()
+    mic.hasInputDevice = true
+    mic.startError = MicStreamer.StartError.noInputDevice
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    var now: TimeInterval = 0
+    state.audioClock = { now }
+    if deferred {
+        state.arkFrameReady = false
+        island.send(.invoke)
+        try #require(state.awaitingLiveStart && mic.starts == 0)
+        deliverWakeFrame(client)
+    } else {
+        island.send(.invoke)
+    }
+    #expect(island.phase == .typing)
+    #expect(!state.live && !state.awaitingLiveStart && !state.answerIsProblem)
+    #expect(state.overlay.model.state != .error)
+    #expect(mic.starts == 1)
+    now += 5
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.state != .error)
+}
+
+@MainActor @Test(arguments: [false, true])
+func explicitSpeechActionsReportMissingMicrophoneAndKeepKeyboardAvailable(useLive: Bool) {
+    let mic = FakeMic()
+    mic.hasInputDevice = false
+    mic.startError = MicStreamer.StartError.noInputDevice
+    let island = doubaoIsland(mic)
+    let state = island.state
+    var now: TimeInterval = 0
+    state.audioClock = { now }
+    if useLive {
+        island.toggleLive()
+    } else {
+        island.send(.beginSpeech)
+    }
+    let expected = tr("未检测到麦克风，可直接打字。", "No microphone found. Type your request instead.")
+    #expect(island.phase == .problem)
+    #expect(!state.live && !state.listening)
+    #expect(state.overlay.model.state == .error)
+    #expect(state.overlay.model.labelText == expected)
+    now += 5
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.labelText == expected)
+    island.send(.edit)
+    #expect(island.phase == .typing)
 }

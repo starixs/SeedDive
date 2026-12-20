@@ -1950,36 +1950,67 @@ final class AppState: ObservableObject {
         liveStartDeadline = nil
     }
 
+    /// Set by `IslandSession`: when an automatic-voice wake cannot open a
+    /// microphone because none is attached, open the typing box instead.
+    var fallbackToTypingForMissingMicrophone: (() -> Void)?
+
+    func hasAvailableMicrophone() -> Bool {
+        mic.deviceID = chosenMicrophone
+        return mic.hasInputDevice
+    }
+
+    func microphoneFailureMessage(_ error: Error) -> String {
+        guard let startError = error as? MicStreamer.StartError else {
+            return "Microphone unavailable"
+        }
+        switch startError {
+        case .requested:
+            return tr("请先允许麦克风权限后再试。", startError.message)
+        case .permission:
+            return tr("请在系统设置中检查麦克风权限。", startError.message)
+        case .noInputDevice:
+            return tr("未检测到麦克风，可直接打字。", "No microphone found. Type your request instead.")
+        case .unavailable:
+            return tr("麦克风暂不可用，可直接打字。", "Microphone unavailable. Type your request instead.")
+        }
+    }
+
     var canInvokeLive: Bool {
         onboarded && !firstLook && automaticIslandVoice && !canStop && !waitingForDecision
     }
 
-    func invokeLive() {
-        guard canInvokeLive else { return }
-        if let refusal = doubaoLiveRefusal { notify(refusal, state: .error); return }
-        guard !needsTarget else { showSettings(.privacy); return }
+    /// Returns false when automatic voice wake could not start because no
+    /// microphone is available and the caller asked to fall back to typing.
+    @discardableResult
+    func invokeLive(fallbackWhenNoMicrophone: Bool = false) -> Bool {
+        guard canInvokeLive else { return true }
+        if fallbackWhenNoMicrophone, !hasAvailableMicrophone() {
+            return false
+        }
+        if let refusal = doubaoLiveRefusal { notify(refusal, state: .error); return true }
+        guard !needsTarget else { showSettings(.privacy); return true }
         guard consent.covers(recipients(includeLive: true)) else {
             needsDisclosure = true
             showDisclosure()
-            return
+            return true
         }
         if status == .connected, session != nil, !usesArk || arkFrameReady, arkCaptureIssue == nil {
-            setLive(true)
-            return
+            return setLive(true, silentWhenNoMicrophone: fallbackWhenNoMicrophone) != .noInputDevice
         }
         // The local service may be holding the Keychain lock. Leave the
         // doctor snapshot to setLive's final check after connection.
         if let problem = checkReadiness(for: .spoken, record: false) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
-            return
+            return true
         }
         if status != .connected && status != .connecting { connect() }
-        guard status == .connected || status == .connecting, arkCaptureIssue == nil else { return }
+        guard status == .connected || status == .connecting, arkCaptureIssue == nil else { return true }
         let delay: TimeInterval = 8
         liveStartDeadline = audioClock() + delay
         let timeout = DispatchWorkItem { [weak self] in self?.expireLiveStart() }
         liveStartTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
+        return true
     }
 
     private func expireLiveStart() {
@@ -1995,25 +2026,34 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         guard canInvokeLive, !needsTarget, arkCaptureIssue == nil,
               consent.covers(recipients(includeLive: true)) else { return }
-        setLive(true)
+        if setLive(true, silentWhenNoMicrophone: true) == .noInputDevice {
+            fallbackToTypingForMissingMicrophone?()
+        }
     }
+
+    private enum LiveStartResult { case unchanged, started, failed, noInputDevice }
 
     /// Live on: the mic streams continuously to the brain, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
+        _ = setLive(on, silentWhenNoMicrophone: false)
+    }
+
+    @discardableResult
+    private func setLive(_ on: Bool, silentWhenNoMicrophone: Bool) -> LiveStartResult {
         cancelLiveStart()
-        if on == live { return }
-        if !on { wantsLive = false; endLive(notify: true); return }
+        if on == live { return .unchanged }
+        if !on { wantsLive = false; endLive(notify: true); return .unchanged }
         // Both streams and clips send audio off this Mac. Refuse before consent.
         if let refusal = doubaoLiveRefusal {
             wantsLive = false
             notify(refusal, state: .error)
-            return
+            return .failed
         }
         if voiceKeptLocal || voiceStaysLocal {
             wantsLive = false
             notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error)
-            return
+            return .failed
         }
         // The Live model's company must be in what the user accepted; if it
         // is new, ask first (accepting turns Live on). No audio or frame before.
@@ -2021,31 +2061,35 @@ final class AppState: ObservableObject {
             wantsLive = true
             needsDisclosure = true
             showDisclosure()
-            return
+            return .failed
         }
         if (usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
-            return
+            return .failed
         }
         if usesArk && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
             if needsTarget { showSettings(.privacy) }
             else if status != .connecting && status != .connected { connect() }
             barDetail = "画面就绪后，请再次开启麦克风。"
             showProblem(barDetail)
-            return
+            return .failed
         }
         if listening { stopListening() }
         mic.deviceID = chosenMicrophone
         beginAudioCapture(requiresLive: true)
         do { try mic.start() } catch {
             endAudioCapture()
-            overlay.model.showError((error as? MicStreamer.StartError)?.message ?? "Microphone unavailable")
-            return
+            if silentWhenNoMicrophone, (error as? MicStreamer.StartError) == .noInputDevice {
+                return .noInputDevice
+            }
+            overlay.model.showError(microphoneFailureMessage(error))
+            return .failed
         }
         live = true
         liveDetail = "Starting"
         if let session, status == .connected { session.startLive(provider: selectedLiveProvider) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
+        return .started
     }
 
     func endLive(notify: Bool) {
@@ -2087,7 +2131,7 @@ final class AppState: ObservableObject {
             overlay.model.set(state: .listening)
         } catch {
             endAudioCapture()
-            overlay.model.showError((error as? MicStreamer.StartError)?.message ?? "Microphone unavailable")
+            overlay.model.showError(microphoneFailureMessage(error))
         }
     }
 
