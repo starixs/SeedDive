@@ -505,6 +505,7 @@ class Brain:
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        self._held_reply = False  # a fully parsed reply with no actions or task changes
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -1868,6 +1869,7 @@ class Brain:
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
+        held_verbs: set[str] = set()
         watchers: list[asyncio.Task] = []
 
         async def dispatcher() -> None:
@@ -1931,6 +1933,8 @@ class Brain:
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                if self._hold is not None:
+                    held_verbs.add(p.verb)
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -1981,6 +1985,7 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
+                truncated = getattr(getattr(self.provider, "timing", None), "truncated", False)
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
@@ -1990,7 +1995,7 @@ class Brain:
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                elif truncated and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
                     # command the model never meant. The finished lines ran.
@@ -2004,6 +2009,14 @@ class Brain:
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+                    if self._hold is not None and not truncated and not rejected:
+                        # A question needs the user. A final answer needs delivery.
+                        # A bare done or any other command can still be discarded.
+                        self._held_reply = held_verbs == {"say"} or (
+                            "done" in held_verbs
+                            and len(held_verbs) > 1
+                            and held_verbs <= {"answer", "el_answer", "say", "done"}
+                        )
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -2465,6 +2478,7 @@ class Brain:
                 break
             turn += 1
             early = None
+            early_verified_p: float | None = None
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
@@ -2475,6 +2489,7 @@ class Brain:
             ):
                 # Overlap: the planner starts on the same frame while step_done
                 # judges it; the planner's commands wait for the answer.
+                self._held_reply = False
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
@@ -2500,14 +2515,21 @@ class Brain:
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
                 if p is not None and p >= self.cfg.early_done_threshold:
-                    turn_task.cancel()
-                    await asyncio.gather(turn_task, return_exceptions=True)
-                    self._hold = None
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
-                    turn -= 1  # that planner turn was abandoned before it acted
-                    break
+                    if not self._held_reply or self._stopping():
+                        turn_task.cancel()
+                        await asyncio.gather(turn_task, return_exceptions=True)
+                        self._hold = None
+                        if self.killswitch.stopped:
+                            result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                            break
+                        if self.interrupted.is_set():
+                            continue  # let the normal takeover path re-check the screen
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                        turn -= 1  # that planner turn was abandoned before it acted
+                        break
+                    early_verified_p = p
                 self._hold.set()
                 self._hold = None
             try:
@@ -2586,7 +2608,10 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                # A held answer did not change the frame that step_done just verified.
+                if self._turn_mutated:
+                    early_verified_p = None
+                if early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -2609,7 +2634,9 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                p = early_verified_p
+                if p is None and self.cfg.verify_done:
+                    p = await self._verify_done(summary)
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
