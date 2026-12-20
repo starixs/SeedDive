@@ -169,6 +169,7 @@ def test_concurrent_stop_keeps_stopping_flag_until_all_waiters_finish():
 
 def test_is_ark_live_spec_accepts_seed_and_endpoints():
     assert is_ark_live_spec(ARK_SEED) is True
+    assert is_ark_live_spec("ark:coze-2-3-turbo-261230") is True
     assert is_ark_live_spec("ark:doubao-seed-2-3-turbo-261230") is True
     assert is_ark_live_spec("ark:ep-20261220123456-abcde") is True
     assert is_ark_live_spec("ark:doubao-pro-32k") is False

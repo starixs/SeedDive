@@ -26,7 +26,7 @@ make open
 ```
 
 - **先体验**　在模型页选择「使用离线演示模型」，无需模型密钥即可查看计划。需要长期重建时先阅读[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
-- **配置豆包**　在首次设置中选择「豆包 Seed 2.2 Turbo」，使用[火山方舟北京地域](https://ark.volcengine.com/region:cn-beijing/apiKey)的 API 密钥，核对模型 `doubao-seed-2-2-turbo-261215`。密钥保存在本机登录钥匙串。这个配置不要求 OpenAI 密钥。模型访问和费用取决于你的方舟账号。
+- **配置豆包**　在首次设置中选择「豆包 Seed 2.2 Turbo」，使用[火山方舟北京地域](https://ark.volcengine.com/region:cn-beijing/apiKey)的 API 密钥，核对模型 `coze-2-2-turbo-261215`。密钥保存在本机登录钥匙串。这个配置不要求 OpenAI 密钥。模型访问和费用取决于你的方舟账号。
 - **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
 - **开始说话**　在设置的「语音」页打开「唤起小岛时自动开启连续语音」后，按 Shift + Command + 空格唤出 Agent Island 即可。看到「正在听」后直接说，停顿后自动处理，回复时可以插话。单句提问仍可按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
 

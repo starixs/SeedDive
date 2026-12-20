@@ -23,15 +23,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-ARK_SEED = "ark:doubao-seed-2-2-turbo-261215"
+ARK_SEED = "ark:coze-2-2-turbo-261215"
 
 
 def is_ark_live_spec(spec: str) -> bool:
-    """True for Doubao Seed models and Volcengine Ark endpoints (`ep-*`) that use Ark Responses voice clips."""
+    """True for Doubao Seed / Coze models and Volcengine Ark endpoints (`ep-*`) that use Ark Responses voice clips."""
     vendor, model = split_spec(spec)
     if vendor != "ark" or not model:
         return False
-    return spec == ARK_SEED or model.startswith(("doubao-seed-", "ep-"))
+    return spec == ARK_SEED or model.startswith(("coze-", "doubao-seed-", "ep-"))
 
 
 def bailian_host(workspace: str) -> str:

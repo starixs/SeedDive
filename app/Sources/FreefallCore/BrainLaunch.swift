@@ -4,7 +4,7 @@ import Foundation
 public enum Doubao {
     public static let key = "ARK_API_KEY"
     public static let name = "Doubao"
-    public static let model = "doubao-seed-2-2-turbo-261215"
+    public static let model = "coze-2-2-turbo-261215"
 }
 
 public enum Bailian {
@@ -62,7 +62,7 @@ public enum BrainLaunch {
         Provider(name: "Gemini", vendor: "gemini", keyAccount: "GEMINI_API_KEY",
                  defaultModel: "gemini-3.1-flash-lite", keyHint: "aistudio.google.com/apikey"),
         Provider(name: "Doubao", vendor: "ark", keyAccount: "ARK_API_KEY",
-                 defaultModel: "doubao-seed-2-2-turbo-261215", keyHint: "Volcengine Ark (Beijing): console.volcengine.com/ark"),
+                 defaultModel: "coze-2-2-turbo-261215", keyHint: "Volcengine Ark (Beijing): console.volcengine.com/ark"),
         Provider(name: Bailian.name, vendor: "bailian", keyAccount: Bailian.key,
                  defaultModel: "qwen3-vl-plus", keyHint: "千问 AI 平台 · maas.qianwenaiapi.com"),
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",

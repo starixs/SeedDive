@@ -66,7 +66,7 @@ def test_then_the_chatgpt_plan_other_keys_local_and_the_demo():
 
 
 def test_ark_matches_the_app_when_choosing_a_first_model():
-    seed = "ark:doubao-seed-2-2-turbo-261215"
+    seed = "ark:coze-2-2-turbo-261215"
     assert first_model.pick(keys("ark"), lambda: False, never) == seed
     assert first_model.pick(keys("ark", "deepseek"), lambda: False, never) == seed
     assert first_model.pick(keys("ark"), lambda: True, never) == "chatgpt:default"

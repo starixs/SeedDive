@@ -496,7 +496,7 @@ def test_ark_stream(mock, monkeypatch):
             ]
         )
     )
-    provider = get_provider("ark:doubao-seed-2-2-turbo-261215", cfg_with(monkeypatch, ARK_API_KEY="test"))
+    provider = get_provider("ark:coze-2-2-turbo-261215", cfg_with(monkeypatch, ARK_API_KEY="test"))
     assert collect(provider) == ["click 500 ", "500\n"]
     assert provider.coordinate_space == "norm1000"
     assert (provider.timing.input_tokens, provider.timing.output_tokens) == (24, 6)
@@ -505,7 +505,7 @@ def test_ark_stream(mock, monkeypatch):
     assert str(req.url) == "https://ark.cn-beijing.volces.com/api/v3/responses"
     assert req.headers["authorization"] == "Bearer test"
     body = json.loads(req.content)
-    assert body["model"] == "doubao-seed-2-2-turbo-261215"
+    assert body["model"] == "coze-2-2-turbo-261215"
     assert "text" not in body  # planner command lines stay plain text
     assert body["stream"] and body["store"] is False
     assert body["reasoning"] == {"effort": "minimal"} and body["max_output_tokens"] == 50

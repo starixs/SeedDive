@@ -414,7 +414,7 @@ def test_voice_that_stays_on_this_mac_is_never_moved_to_deepseek(monkeypatch):
 
 def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(monkeypatch):
     _clear_keys(monkeypatch)
-    seed = "ark:doubao-seed-2-2-turbo-261215"
+    seed = "ark:coze-2-2-turbo-261215"
     cfg = Config(provider=seed)
     serve_notes(cfg)
     assert cfg.stt == "off"
@@ -437,7 +437,7 @@ def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(mon
         cfg = Config(provider=planner)
         serve_notes(cfg)
         assert cfg.stt == "off"
-    for planner in ("ark:ep-custom", "ark:doubao-seed-2-3-turbo-261230"):
+    for planner in ("ark:ep-custom", "ark:coze-2-3-turbo-261230", "ark:doubao-seed-2-3-turbo-261230"):
         cfg = Config(provider=planner)
         serve_notes(cfg)
         assert cfg.stt == planner
@@ -480,8 +480,6 @@ def test_ark_does_not_reroute_an_explicit_default_stt(tmp_path, monkeypatch, sou
     path.write_text(f'stt = "{default}"' if source == "config" else "", encoding="utf-8")
     if source == "env":
         monkeypatch.setenv("FREEFALL_STT", default)
-    cfg = load_config(
-        path, {"provider": "ark:doubao-seed-2-2-turbo-261215", "stt": default if source == "flag" else None}
-    )
+    cfg = load_config(path, {"provider": "ark:coze-2-2-turbo-261215", "stt": default if source == "flag" else None})
     serve_notes(cfg)
     assert cfg.stt == (default if with_key else "off")

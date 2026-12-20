@@ -85,9 +85,11 @@ import Testing
         #expect(bubble.expired(at: 14.0), "bubble should still eventually expire")
     }
 
-    // #11: LiveProviders.isDoubao supports Seed models and Ark endpoints (`ep-*`)
+    // #11: LiveProviders.isDoubao supports Coze/Seed models and Ark endpoints (`ep-*`)
     @Test func doubaoLiveAcceptsArkEndpoints() {
         #expect(LiveProviders.isDoubao(LiveProviders.doubao))
+        #expect(LiveProviders.isDoubao("ark:coze-2-2-turbo-261215"))
+        #expect(LiveProviders.isDoubao("ark:coze-2-3-turbo-261230"))
         #expect(LiveProviders.isDoubao("ark:doubao-seed-2-2-turbo-261215"))
         #expect(LiveProviders.isDoubao("ark:ep-20261220-abc123"))
         #expect(!LiveProviders.isDoubao("ark:doubao-pro-32k"))

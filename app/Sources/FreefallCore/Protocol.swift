@@ -148,7 +148,7 @@ public enum LiveProviders {
     public static func isDoubao(_ spec: String?) -> Bool {
         guard let s = spec?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("ark:") else { return false }
         let model = String(s.dropFirst(4))
-        return s == doubao || model.hasPrefix("doubao-seed-") || model.hasPrefix("ep-")
+        return s == doubao || model.hasPrefix("coze-") || model.hasPrefix("doubao-seed-") || model.hasPrefix("ep-")
     }
 
     /// `spec` when the app may use it, else the default.

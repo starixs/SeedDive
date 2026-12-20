@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn doubao_names_one_recipient_for_all_three_jobs() {
-        let seed = "ark:doubao-seed-2-2-turbo-261215";
+        let seed = "ark:coze-2-2-turbo-261215";
         let c = created(seed, &format!("structured:{seed}"), seed, false);
         assert_eq!(recipients(&c, &none), ["Volcengine Ark (Doubao)"]);
         assert_eq!(

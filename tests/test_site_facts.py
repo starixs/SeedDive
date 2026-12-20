@@ -25,7 +25,7 @@ def test_bilingual_guides_identify_the_source_product_and_document_the_profile()
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         page = read(name)
         assert "SeedDive" in page and version in page, name
-        assert "doubao-seed-2-2-turbo-261215" in page, name
+        assert "coze-2-2-turbo-261215" in page, name
         assert "starixs/SeedDive" in page, name
 
 

@@ -17,7 +17,7 @@ import Testing
     }
 
     @Test func doubaoNamesTheRecipientAndOnlyAddsItsKeyWhenSelected() {
-        #expect(BrainLaunch.spec(provider: "Doubao", model: "") == "ark:doubao-seed-2-2-turbo-261215")
+        #expect(BrainLaunch.spec(provider: "Doubao", model: "") == "ark:coze-2-2-turbo-261215")
         let keys = BrainLaunch.brainKeyAccounts(provider: "Doubao", liveProvider: "gemini-live:x")
         #expect(keys.contains("ARK_API_KEY"))
         #expect(!BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "gemini-live:x").contains("ARK_API_KEY"))

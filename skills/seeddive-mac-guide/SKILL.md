@@ -20,7 +20,7 @@ For 0.7.0, check macOS 14+, Swift 6+, and Python 3.12 or 3.13. A one-off local b
 
 ## Diagnose the smallest failing step
 
-1. **Provider.** Select Doubao in the Mac app. The Beijing-region Volcengine Ark key must have access to `doubao-seed-2-2-turbo-261215`. The user enters the key locally in Keychain. Keep it out of chat, logs, screenshots and issues. A ChatGPT subscription does not pay Ark charges.
+1. **Provider.** Select Doubao in the Mac app. The Beijing-region Volcengine Ark key must have access to `coze-2-2-turbo-261215`. The user enters the key locally in Keychain. Keep it out of chat, logs, screenshots and issues. A ChatGPT subscription does not pay Ark charges.
 2. **Scope.** Check the recipient and choose one app before consent. A fresh installation can default to full-screen sharing. Use the sample FixtureApp for a first test. Exclude private material from other windows of the same app.
 3. **Screen.** With Screen Recording permission and the fixture visible, use a text-only Guide request such as “请指出搜索按钮，不要点击”. Verify the target is indicated and the fixture is unchanged. A scripted dry run does not validate the online provider.
 4. **Actions.** Guide indicates and Dry run previews. For an authorized Background trial, use “在搜索框输入苹果，再点击 Search” and check for `Results for 苹果`. Accessibility is required. Drive uses the physical keyboard and pointer and needs separate consent and working Input Monitoring. Do not switch to Drive to work around a failed test.

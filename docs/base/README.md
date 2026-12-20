@@ -23,7 +23,7 @@ cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux -- --fak
 模型服务切换至豆包时，先在系统环境中提供自己的 `ARK_API_KEY`，再显式选择模型。不要把密钥写入命令参数、日志、源码或公开问题。
 
 ```sh
-.venv/bin/seeddive serve --provider ark:doubao-seed-2-2-turbo-261215
+.venv/bin/seeddive serve --provider ark:coze-2-2-turbo-261215
 ```
 
 桌面应用内置的豆包配置将规划、视觉判断、按键语音和豆包连续语音指向火山方舟北京地域。连续语音先识别音频，在确认这是给助手的请求后取最新画面规划。旧版将音频和截图合在一起产生首批指令的捷径已停用。用户明确指定的本机语音优先。命令行、外接服务和单独选择的其他 Live 服务须分别核对接收方。个人密钥的计费依供应商而定。
