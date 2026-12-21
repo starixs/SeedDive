@@ -48,7 +48,6 @@ enum OverlayDemo {
 
         let overlay = OverlayController()
         overlay.show()
-        overlay.setVisibleToCapture(true)  // demo only: let screencapture see it
         keep.append(overlay)
         let m = overlay.model
         m.followPointer = false

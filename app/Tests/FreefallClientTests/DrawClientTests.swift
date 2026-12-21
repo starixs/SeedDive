@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -234,12 +235,26 @@ import Testing
         #expect(!ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
     }
 
-    @Test func hidingDrawingsFromTheModelReachesTheCaptureFilter() {
+    @Test func hidingDrawingsFromTheModelReachesTheCaptureFilter() throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let pointer = OverlayPanel(screen: screen, displayID: CGMainDisplayID())
+        let panel = DrawPanel(display: m.display, mainHeight: 500)
+        defer {
+            pointer.ignoresMouseEvents = false
+            panel.ignoresMouseEvents = false
+            pointer.close()
+            panel.close()
+        }
+        #expect(pointer.sharingType == .readOnly)
         let c = DrawOverlayController()
+        c.panels = [panel]
         c.setVisibleToModel(false)
+        #expect(panel.sharingType == .readOnly)
         #expect(OwnWindows.drawLayer().visible == false)
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: OwnWindows.drawLayer().visible, drawWindows: [77])
         #expect(!f.shows(77, isOurs: true))  // frames sent to the model exclude the drawing layer
+        c.panels = []
         c.setVisibleToModel(true)
         #expect(OwnWindows.drawLayer().visible)
     }

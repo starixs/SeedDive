@@ -562,6 +562,14 @@ import Testing
         s.inFlight = cmd
         s.finish(cmd, out)
         #expect(logged.contains("cmd c1: Blocked by Slack"))
+
+        var config = SessionConfig()
+        config.capture.includeOwnWindows = true
+        let overlay = OverlayController()
+        let shared = ClientSession(config: config, overlay: overlay)
+        shared.inFlight = cmd
+        shared.finish(cmd, out)
+        #expect(overlay.model.labelText == "Blocked by another app")
     }
 
     @Test func keychainInsertOnlyWhenMissing() {
