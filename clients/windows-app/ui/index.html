@@ -74,6 +74,17 @@
 <div class="actions"><button id="seedSave" disabled>保存语音密钥</button><button id="seedRemove" disabled>移除语音密钥</button></div>
 <p id="seedNote" role="status"></p>
 </div>
+<h3>个人声纹</h3>
+<label>只响应我的声音<input id="ownerOnly" type="checkbox" disabled></label>
+<p>可选。首次准备从 GitHub 和 Hugging Face 下载约 30 MB 模型。录制只在本机进行，仅保存加密的声纹特征。删除声纹会关闭过滤。</p>
+<p>开启后，转写和连续语音会先核对声纹，短句可能被漏听。声纹不能替代身份验证。紧急停止请连按两次 Esc。</p>
+<div class="actions">
+<button id="voicePrepare" disabled>准备声纹模型</button>
+<button id="voiceRecord" hidden>开始录制</button>
+<button id="voiceCancel" hidden>取消</button>
+<button id="voiceDelete" hidden>删除声纹</button>
+</div>
+<p id="voiceMessage" role="status"></p>
 <h3>语音输出</h3><label>朗读文字任务的回复<input id="read" type="checkbox"></label>
 </section>
 <section hidden>

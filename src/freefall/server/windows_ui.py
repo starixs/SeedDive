@@ -113,6 +113,19 @@ def save_context(session):
     send("private_context", value=dict(tasks=tasks, guide=guide))
 
 
+async def _filter_packets(session, agent):
+    # Keep stop requests and screen acknowledgements independent of CPU inference.
+    try:
+        while agent.mic_packets and session.live is agent and not session._closed:
+            pcm = await asyncio.to_thread(agent.windows_input.push, agent.mic_packets.popleft())
+            if session.live is agent and not session._closed and not agent.mic_overflow:
+                agent.feed_audio(pcm)
+    except Exception:
+        if session.live is agent:
+            send("problem", code="audio", text="本地语音过滤异常，已停止通话。")
+            await session.live_stop()
+
+
 def _receive(msg):
     if "pcm" in msg:
         session = _session
@@ -130,6 +143,21 @@ def _receive(msg):
             except ValueError:
                 return
             if len(pcm) == 2048:
+                stream = getattr(session.live, "windows_input", None)
+                if stream is not None:
+                    agent = session.live
+                    if agent.mic_overflow:
+                        return
+                    if len(agent.mic_packets) >= 8:
+                        agent.mic_overflow = True
+                        agent.mic_packets.clear()
+                        send("problem", code="audio", text="本机处理积压，已停止通话。")
+                        asyncio.create_task(session.live_stop())
+                        return
+                    agent.mic_packets.append(pcm)
+                    if agent.mic_task is None or agent.mic_task.done():
+                        agent.mic_task = asyncio.create_task(_filter_packets(session, agent))
+                    return
                 session.live.feed_audio(pcm)
         return
     key = msg.get("id")

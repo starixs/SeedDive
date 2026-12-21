@@ -883,6 +883,40 @@ def test_live_start_retry_and_stop_over_the_v1_wire(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("heard", ["", "嗯。", "打开日历", "停止"])
+def test_windows_candidate_pauses_before_cancelling(session, monkeypatch, heard):
+    async def run():
+        s = session
+        await s.live_start(ARK_SEED)
+        live = s.live
+        live.microphone = SimpleNamespace(process=lambda pcm: pcm)
+        s.job = live.job = asyncio.create_task(asyncio.sleep(30))
+        job = s.job
+        transcribing, resume = asyncio.Event(), asyncio.Event()
+
+        async def recognize(*_):
+            transcribing.set()
+            await resume.wait()
+            return heard
+
+        monkeypatch.setattr(ark, "recognize", recognize)
+        try:
+            microphone(s, WORD)
+            assert not live._listening.is_set() and not job.cancelling()
+            barrier = asyncio.create_task(live.wait_for_speech())
+            microphone(s, SILENCE)
+            await asyncio.wait_for(transcribing.wait(), 3)
+            assert not barrier.done() and not job.cancelling()
+            resume.set()
+            await asyncio.wait_for(barrier, 3)
+            assert bool(job.cancelling()) == (heard in {"打开日历", "停止"})
+        finally:
+            job.cancel()
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_background_voice_respects_the_acting_lock_and_releases_it_on_interruption(session, monkeypatch):
     from freefall.safety.acting import AgentActing, acting
 

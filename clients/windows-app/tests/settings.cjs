@@ -24,6 +24,16 @@ const assets=path.resolve(__dirname,"../ui");
         if(req.action==="remove")window.savedSpeaker=false;
         return {saved:window.savedSpeaker??true};
       }
+      if(req.op==="voice_profile"){
+        const state=window.owner??={enrolled:false,enabled:false};
+        if(req.action==="enroll"){
+          if(atob(req.pcm).length!==576000)throw Error("wrong enrollment length");
+          state.enrolled=true;
+        }
+        if(req.action==="delete")state.enrolled=state.enabled=false;
+        if(req.action==="toggle")state.enabled=req.enabled;
+        return {...state};
+      }
       if(req.op==="memory"){
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
@@ -125,6 +135,39 @@ const assets=path.resolve(__dirname,"../ui");
   await page.uncheck("#gatewaySpeak");
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
   await snap("gateway-voice");
+  await page.evaluate(()=>{
+    window.opened=window.closedCount=0;
+    Object.defineProperty(navigator,"mediaDevices",{value:{getUserMedia:async()=>{
+      ++opened;return {getTracks:()=>[{stop(){++closedCount;}}]};
+    }}});
+    window.MediaRecorder=class {
+      start(){this.state="recording";window.capture=this;}
+      stop(){this.state="inactive";queueMicrotask(()=>this.onstop());}
+    };
+    window.OfflineAudioContext=class {
+      async decodeAudioData(){return {getChannelData:()=>new Float32Array(288000)};}
+    };
+  });
+  assert.equal(await page.isDisabled("#ownerOnly"),true);
+  await page.click("#voicePrepare");
+  assert.equal(await page.evaluate(()=>opened),0);
+  await page.click("#voiceRecord");
+  await page.click("#voiceCancel");
+  assert.equal(await page.evaluate(()=>owner.enrolled),false);
+  assert.equal(await page.evaluate(()=>closedCount>0),true);
+  await page.click("#voiceRecord");
+  await page.evaluate(()=>capture.stop());
+  await page.waitForFunction(()=>!document.querySelector("#ownerOnly").disabled);
+  assert.equal(await page.isChecked("#ownerOnly"),false);
+  await page.check("#ownerOnly");
+  await page.waitForFunction(()=>owner.enabled);
+  await snap("voice-profile");
+  await page.click("#voiceDelete");
+  await page.click("#voiceCancel");
+  assert.equal(await page.evaluate(()=>owner.enabled),true);
+  await page.click("#voiceDelete");
+  await page.click("#voiceDelete");
+  assert.equal(await page.evaluate(()=>owner.enrolled),false);
   await page.selectOption("#speech","seed");
   await page.evaluate(()=>localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"deepseek"}));
   await page.reload();

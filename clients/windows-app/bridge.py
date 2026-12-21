@@ -1021,6 +1021,7 @@ class Task:
             FREEFALL_OWNER_BRAIN=url,
             STARDIVE_LIVE="1" if self.live_id else "0",
             STARDIVE_SPEAKER="off",
+            STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
@@ -1163,6 +1164,18 @@ def run(req):
             return dict(saved=profile_path().is_file())
         except (OSError, ValueError, RuntimeError):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
+    if op == "voice_profile":
+        from freefall.audio.windows_frontend import AudioError, profile
+
+        try:
+            raw = req.get("pcm", "")
+            if not isinstance(raw, str) or len(raw) > 960000:
+                raise AudioError("声纹录音长度无效。")
+            return profile(req.get("action"), base64.b64decode(raw, validate=True), req.get("enabled"))
+        except AudioError as exc:
+            raise Failure(str(exc)) from None
+        except Exception:
+            raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
     if op in (
         "seed_status",
         "seed_save",
@@ -1214,6 +1227,14 @@ def run(req):
         pcm = base64.b64decode(req["pcm"], validate=True)
         if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
             raise Failure("录音太短或声音太轻，请重试。")
+        from freefall.audio.windows_frontend import Microphone
+
+        try:
+            pcm = Microphone().process(pcm)
+        except Exception:
+            raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
+        if not pcm:
+            raise Failure("没有识别到语音或声纹不匹配，请重试。")
         model = "sensevoice:small"
         if req.get("speech") == "raixis":
             if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):

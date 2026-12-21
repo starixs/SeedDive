@@ -70,6 +70,7 @@ class EnergyVAD:
     _pre: list[bytes] = field(default_factory=list)
     _total_samples: int = 0
     guard_quiet_onsets: bool = False
+    pre_blocks: int = 10
 
     @property
     def _t(self) -> float:
@@ -120,7 +121,7 @@ class EnergyVAD:
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
         out: list[VADEvent] = []
         if not self._active:
-            self._pre = (self._pre + [pcm])[-10:]
+            self._pre = (self._pre + [pcm])[-self.pre_blocks :]
             self._voiced_samples = self._voiced_samples + samples if voiced else 0
             self._peak_db = max(self._peak_db, db) if voiced else -120.0
             if self._onset_ready(db):

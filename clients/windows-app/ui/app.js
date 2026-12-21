@@ -24,7 +24,95 @@ addEventListener("keydown", e=>{
   escapeAt=now;
 });
 
+const micOptions={audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}};
+function voiceProfile(){
+  const toggle=$("ownerOnly"),prepare=$("voicePrepare"),record=$("voiceRecord"),
+    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage");
+  let status={},prepared=false,deleting=false,active=null,pending=false;
+  function render(message){
+    const busy=pending||!!active;
+    toggle.disabled=busy||!status.enrolled||status.broken;
+    toggle.checked=!!status.enabled;
+    prepare.hidden=prepared||busy||deleting;
+    prepare.disabled=!status.loaded;
+    record.hidden=!prepared||busy||deleting;
+    record.textContent=status.enrolled?"重新录制":"开始录制";
+    cancel.hidden=!active&&!deleting;
+    remove.hidden=!status.enrolled||busy;
+    remove.textContent=deleting?"确认删除":"删除声纹";
+    note.textContent=message||(status.broken?"声纹无法读取，请删除并重新录制。":
+      status.enabled?"已开启，本机优先核对说话人。":status.enrolled?"已录制，过滤未开启。":"未录制，默认关闭。");
+  }
+  async function change(action,fields={}){
+    if(pending||active)return;
+    pending=true;deleting=false;
+    render(({prepare:"正在准备本机模型…",enroll:"正在本机核对声纹…"})[action]||"正在读取…");
+    try{
+      status={...await request("voice_profile",{action,...fields}),loaded:true};
+      if(action==="prepare")prepared=true;
+      render(action==="prepare"?"准备完成。点击录制后请独自朗读 12 秒。":"");
+    }catch(e){render(String(e));}
+    finally{pending=false;render(note.textContent);}
+  }
+  function release(take){
+    clearInterval(take.timer);
+    take.stream?.getTracks().forEach(t=>t.stop());
+    if(take.rec?.state==="recording")take.rec.stop();
+  }
+  function reset(){
+    const old=active;active=null;deleting=false;
+    if(old)release(old);
+    if(!pending)render();
+  }
+  prepare.onclick=()=>change("prepare");
+  toggle.onchange=()=>change("toggle",{enabled:toggle.checked});
+  remove.onclick=()=>{
+    if(deleting)return change("delete");
+    deleting=true;render("确认删除本机声纹并关闭过滤？");
+  };
+  cancel.onclick=reset;
+  record.onclick=async event=>{
+    if(!event.isTrusted||pending||active||!prepared)return;
+    if(localStorage.getItem("state")==="处理中"){render("请先停止小岛任务或通话。");return;}
+    const take=active={},chunks=[];
+    render("请允许麦克风访问，准备朗读。");
+    try{
+      take.stream=await navigator.mediaDevices.getUserMedia(micOptions);
+      if(active!==take){release(take);return;}
+      take.rec=new MediaRecorder(take.stream);
+      take.rec.ondataavailable=e=>chunks.push(e.data);
+      take.rec.onerror=()=>{if(active===take){reset();render("录音失败，请重试。");}};
+      take.rec.onstop=async()=>{
+        release(take);
+        if(active!==take)return;
+        try{
+          const data=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(chunks).arrayBuffer());
+          if(active!==take)return;
+          const pcm=Int16Array.from(data.getChannelData(0).subarray(0,288000),v=>Math.max(-1,Math.min(1,v))*32767);
+          const bytes=new Uint8Array(pcm.buffer);
+          let s="";
+          for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
+          active=null;
+          await change("enroll",{pcm:btoa(s)});
+        }catch{if(active===take){reset();render("未录到有效声音，请重试。");}}
+      };
+      let left=12;
+      const prompt=()=>render("录制中 · "+left+" 秒　请朗读“今天的阳光很好，我准备整理桌面上的文件，再打开日历，安排明天下午的工作。录制结束后，我可以随时关闭语音过滤。”");
+      take.rec.start();prompt();
+      take.timer=setInterval(()=>{if(--left<=0)release(take);else prompt();},1000);
+    }catch{if(active===take){reset();render("麦克风不可用，请检查权限。");}}
+  };
+  addEventListener("pagehide",reset);
+  addEventListener("visibilitychange",()=>{if(document.hidden)reset();});
+  addEventListener("blur",()=>{if(active?.rec)reset();});
+  addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")reset();});
+  listen("cancel",reset);
+  listen("cancel-recording",reset);
+  return selected=>{reset();if(selected)change("status");};
+}
+
 function settings(){
+  const showVoice=voiceProfile();
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
   const labels=nav.map(b=>b.textContent);
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
@@ -35,6 +123,7 @@ function settings(){
   function page(i){
     stopEnrollment();
     clearKey();
+    showVoice(i===3);
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
     document.querySelector("h1").textContent=labels[group];
@@ -543,7 +632,7 @@ function island(){
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
       if(!current())return;
-      mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+      mic=await navigator.mediaDevices.getUserMedia(micOptions);
       if(!current())return;
       mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
       processor=ctx.createScriptProcessor(1024,1,1);
@@ -646,7 +735,7 @@ function island(){
     edit(false);const gen=++generation;let stream;
     try{
       recording=true;
-      stream=await navigator.mediaDevices.getUserMedia({audio:true});
+      stream=await navigator.mediaDevices.getUserMedia(micOptions);
       if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;return;}
       const parts=[];recorder=new MediaRecorder(stream);
       recorder.ondataavailable=e=>parts.push(e.data);

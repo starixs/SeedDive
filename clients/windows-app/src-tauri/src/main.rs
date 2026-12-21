@@ -97,6 +97,7 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             let _ = app.emit_to("island", "input", ());
         }
         "hide" => {
+            let _ = app.emit_to("main", "cancel-recording", ());
             let _ = app.get_webview_window("main").unwrap().hide();
         }
         "clear" | "fade" => {
@@ -185,6 +186,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "task"
             | "live"
             | "voice"
+            | "voice_profile"
             | "seed_status"
             | "seed_save"
             | "seed_remove"
@@ -203,6 +205,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let memory_op = matches!(op, "memory" | "notes");
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
+        && !(op == "voice_profile" && req["action"] == "status")
         && !matches!(
             op,
             "screens" | "apps" | "whoami" | "seed_status" | "ark_status" | "deepseek_status"
@@ -369,6 +372,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
             req["op"].as_str(),
             Some(
                 "memory"
+                    | "voice_profile"
                     | "notes"
                     | "speaker"
                     | "ark_save"
@@ -455,6 +459,8 @@ fn main() {
                 api.prevent_close();
                 if window.label() == "island" {
                     stop(window.app_handle());
+                } else if window.label() == "main" {
+                    let _ = window.emit("cancel-recording", ());
                 }
                 let _ = window.hide();
             }

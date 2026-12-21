@@ -109,6 +109,12 @@ class ArkConversation:
         self.pending: set[asyncio.Task] = set()
         self.last_spoken = ""
         self.last_spoken_at = -100.0
+        self.microphone = None
+        self._candidate = None
+        self._listening = asyncio.Event()
+        self._listening.set()
+        self._checking = 0
+        self._check_lock = asyncio.Lock()
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -165,7 +171,11 @@ class ArkConversation:
                 continue
             for event in self.vad.feed(block, emit_speech=False, pause_complete=not self._pause_left):
                 if event.kind == "start":
-                    self._begin()
+                    if self.microphone is not None and self.confirmation is None:
+                        self._candidate = (self._scope(), self.s.job)
+                        self._listening.clear()
+                    else:
+                        self._begin()
                 elif event.kind == "end":
                     too_long = len(event.pcm) >= self.rate * 2 * self.max_seconds
                     if self.confirmation is not None:
@@ -176,7 +186,14 @@ class ArkConversation:
                             task.add_done_callback(self._answers.discard)
                         self.discard = self._pause_left > 0
                         continue
-                    self.turn = self._spawn(self._finish(self.generation, self.ready, None if too_long else event.pcm))
+                    if self.microphone is None:
+                        self.turn = self._spawn(
+                            self._finish(self.generation, self.ready, None if too_long else event.pcm)
+                        )
+                    elif self._candidate is not None:
+                        origin, self._candidate = self._candidate, None
+                        self._checking += 1
+                        self._spawn(self._check_phrase(origin, None if too_long else event.pcm))
                     # A forced cutoff is not a sentence boundary. Never run the tail alone.
                     self.discard = too_long and self._pause_left > 0
 
@@ -271,6 +288,10 @@ class ArkConversation:
             return
         try:
             async with asyncio.timeout(self.timeout) as deadline:
+                if self.microphone is not None:
+                    pcm = await asyncio.to_thread(self.microphone.process, pcm)
+                    if not pcm or not self._waiting(key):
+                        return
                 text = await recognize(self.backend, pcm, self.rate)
         except Exception:
             return  # Keep waiting for the explicit client decision.
@@ -300,6 +321,59 @@ class ArkConversation:
         if any(t is not asyncio.current_task() and not t.done() for t in self._answers):
             return
         await self.s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+
+    async def wait_for_speech(self):
+        if self.microphone is not None and self.job is self.s.job:
+            await self._listening.wait()
+
+    def _resume(self):
+        if self._candidate is None and not self._checking:
+            self._listening.set()
+
+    async def _check_phrase(self, origin, pcm):
+        # The microphone can fire on noise or the assistant's own playback.
+        # Hold new dispatches, leaving any in-flight receipt and Stop alone.
+        def current():
+            return (
+                not self.closed
+                and self.s.live is self
+                and not self.s.stopping
+                and not self.s.guard_tripped()
+                and self.confirmation is None
+                and self._scope() == origin[0]
+                and self.s.job in (None, origin[1])
+            )
+
+        try:
+            async with self._check_lock:
+                if not current():
+                    return
+                if pcm is None:
+                    await self.s.emit("error", code="audio", message="语音过长，请缩短后重试。")
+                    return
+                async with asyncio.timeout(self.timeout):
+                    pcm = await asyncio.to_thread(self.microphone.process, pcm)
+                    if not pcm or not current():
+                        return
+                    text = clean_transcript(await recognize(self.backend, pcm, self.rate))
+                if (
+                    not current()
+                    or not text
+                    or self._echo(text)
+                    or _ALLOW_ONCE.fullmatch(text.lower())
+                    or re.fullmatch(r"[嗯啊呃唔哦额\s，。！？、…]+", text)
+                ):
+                    return
+                before = self.generation
+                self._begin()
+                if self.generation != before:
+                    self.turn = self._spawn(self._finish(self.generation, self.ready, pcm, verified=text))
+        except Exception:
+            if current():
+                await self.s.emit("error", code="audio", message="语音核对失败，未提交此句。")
+        finally:
+            self._checking -= 1
+            self._resume()
 
     def _begin(self):
         if self.confirmation is not None:
@@ -363,7 +437,7 @@ class ArkConversation:
         heard = re.sub(r"[\W_]+", "", text.casefold())
         return self.s.clock.now() - self.last_spoken_at < 15 and len(heard) >= 3 and heard in self.last_spoken
 
-    async def _finish(self, generation, ready, pcm):
+    async def _finish(self, generation, ready, pcm, *, verified=None):
         s = self.s
         try:
             await asyncio.shield(ready)
@@ -380,10 +454,13 @@ class ArkConversation:
             await s.label("Thinking")
             if not self._current(generation):
                 return
-            async with asyncio.timeout(self.timeout) as deadline:
-                text = clean_transcript(await recognize(self.backend, pcm, self.rate))
-            if deadline.expired():
-                raise TimeoutError
+            if verified is None:
+                async with asyncio.timeout(self.timeout) as deadline:
+                    text = clean_transcript(await recognize(self.backend, pcm, self.rate))
+                if deadline.expired():
+                    raise TimeoutError
+            else:
+                text = verified
             if not text or not self._current(generation) or self._echo(text):
                 return
             await s.emit("live.transcript", role="user", text=text[:400], final=True)
@@ -411,6 +488,8 @@ class ArkConversation:
                 await s.label("Listening")
 
     def _discard_audio(self, *, gap: bool = False) -> None:
+        self._candidate = None
+        self._resume()
         if gap:
             self._pause_left = self._pause_samples
         else:
@@ -428,6 +507,7 @@ class ArkConversation:
     def cancel_tools(self) -> list[asyncio.Task]:
         self.generation += 1
         self._discard_audio()
+        self._listening.set()
         self._cancel_job()
         tasks = [task for task in self.pending if not task.done() and task is not asyncio.current_task()]
         for task in tasks:

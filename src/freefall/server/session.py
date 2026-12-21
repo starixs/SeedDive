@@ -675,6 +675,9 @@ class Session:
                     self.live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
+            if self.desktop and os.environ.get("STARDIVE_FILTER_MIC") == "1":
+                # This mode owns a single filtered input, the Windows UI pipe.
+                return
             if isinstance(self.live, ArkConversation):
                 self.live.feed_audio(payload, seq)
                 return
@@ -2200,6 +2203,16 @@ class Session:
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
         candidates = [spec]
+        microphone = None
+        if self.desktop and self.owner and os.environ.get("STARDIVE_FILTER_MIC") == "1":
+            try:
+                from ..audio.windows_frontend import Microphone
+
+                microphone = await asyncio.to_thread(Microphone)
+            except Exception:
+                why = "本地人声过滤初始化失败，请检查声纹设置与音频模型。"
+                await self.emit("live.state", on=False, provider=spec, error=why)
+                raise LiveStartError(why) from None
         for alt in fallbacks(spec):
             if not self.owner:
                 try:
@@ -2235,6 +2248,10 @@ class Session:
                         )
                     else:
                         agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                    if microphone is not None and speaker_mode == "off":
+                        agent.microphone = microphone
+                        agent.vad.pre_blocks = 13
+                        agent.vad.min_db = -58.0
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
                     break
@@ -2265,6 +2282,13 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate == SEED_REALTIME else LiveAgent
                 agent = agent_type(self, backend, resolver, decider, speak=speak)
+                if microphone is not None:
+                    from ..audio.windows_frontend import LiveInput
+
+                    agent.windows_input = LiveInput(microphone)
+                    agent.mic_packets = deque()
+                    agent.mic_task = None
+                    agent.mic_overflow = False
                 await agent.start()
                 break
             except Exception as exc:
