@@ -901,7 +901,7 @@ def test_native_cua_distinguishes_reference_interleaving_from_a_missing_foregrou
             )
             result = await d.result("linked")
             if change == "jev":
-                locate.assert_awaited_once_with("blue icon", d.s.ring.latest(2)[0])
+                locate.assert_awaited_once_with("blue icon", d.s.ring.latest(2)[0], hint=(22, 28))
             elif change == "jev_ref":
                 locate.assert_not_awaited()
             if change in ("between", "jev"):

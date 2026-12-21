@@ -450,7 +450,7 @@ def test_named_pixel_click_is_refined_once_or_stops(monkeypatch, kind):
             result = await d.result("a")
             assert result["ok"] == (kind == "near")
             assert [c["line"] for c in d.commands] == (["click 22 29 left"] if kind == "near" else [])
-            locate.assert_awaited_once_with("blue icon", d.s.ring.newest())
+            locate.assert_awaited_once_with("blue icon", d.s.ring.newest(), hint=(22, 28))
 
     asyncio.run(run())
 
@@ -1584,5 +1584,43 @@ def test_inspect_keeps_view_for_visual_click_when_ax_fails(monkeypatch, size, co
             d.call("click", "cua_run_code", view=info["latest_view"], code=code)
             assert (await d.result("click"))["ok"]
             assert [cmd["line"] for cmd in d.commands] == [expected]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "center,expected",
+    [
+        ((640, 755), ["click 640 755 left"]),  # inside
+        ((640, 774), ["click 640 774 left"]),  # just beyond the edge
+        ((665, 809), []),  # next row
+        ((680, 752), []),  # adjacent column
+    ],
+)
+def test_refinement_tracks_control_size_instead_of_screen_size(monkeypatch, center, expected):
+    from io import BytesIO
+
+    from PIL import Image
+
+    w, h = 1280, 831
+    buf = BytesIO()
+    Image.new("RGB", (w, h), "black").save(buf, "JPEG")
+    monkeypatch.setitem(globals(), "frame", lambda seq, color: HEADER.pack(1, 0.5, seq) + buf.getvalue())
+    x, y = center
+    box = dict(left=(x - 17) / w, top=(y - 17) / h, right=(x + 17) / w, bottom=(y + 17) / h)
+    answer = dict(type="box", confidence=0.99, box=box)
+    request = AsyncMock(return_value={"answers": {"target": answer}})
+    monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+    monkeypatch.setattr("freefall.decide.jev.JevDecider._request", request)
+
+    async def run():
+        async with desktop(monkeypatch, "drive", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.call("a", "cua_run_code", view=1, code="await cua.click(500, 905);", target="play")
+            result = await d.result("a")
+            request.assert_awaited_once()
+            assert [cmd["line"] for cmd in d.commands] == expected
+            assert result["ok"] == bool(expected)
+            if not expected:
+                assert "target_unverified" in str(result)
 
     asyncio.run(run())

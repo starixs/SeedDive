@@ -87,7 +87,7 @@ class JevDecider:
         reply = await self._request(systemone_questions(questions), evidence, images)
         return systemone_answers(questions, reply, self.name, start)
 
-    async def locate(self, target, frame):
+    async def locate(self, target, frame, *, hint: tuple[int, int] | None = None):
         """Jev boxes refer to the original shared JPEG."""
         if self.openrouter:
             raise ValueError("box requires the direct System One endpoint")
@@ -103,7 +103,16 @@ class JevDecider:
         left, top, right, bottom, confidence = values
         if confidence < 0.8 or left >= right or top >= bottom:
             return None
-        return int((left + right) * frame.width / 2), int((top + bottom) * frame.height / 2)
+        cx, cy = (left + right) * frame.width / 2, (top + bottom) * frame.height / 2
+        if hint is not None:
+            # Two equal boxes centered at the hint and the proposed control
+            # must overlap. Allow small misses without jumping a whole button.
+            if (
+                abs(cx - (hint[0] + 0.5)) >= (right - left) * frame.width
+                or abs(cy - (hint[1] + 0.5)) >= (bottom - top) * frame.height
+            ):
+                return None
+        return int(cx), int(cy)
 
     async def _request(self, questions, evidence, images):
         body = {"model": self.model, "state": evidence, "questions": questions}

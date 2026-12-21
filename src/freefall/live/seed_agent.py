@@ -1202,7 +1202,7 @@ class SeedRealtimeAgent(LiveAgent):
                     x, y = cmd.args["x"], cmd.args["y"]  # target accompanies numeric CUA grid clicks only
                     try:
                         async with asyncio.timeout(2.5):
-                            point = await self.decider.locate(target, frame)
+                            point = await self.decider.locate(target, frame, hint=(x, y))
                     except Exception:
                         point = None
                     if not action.valid():
