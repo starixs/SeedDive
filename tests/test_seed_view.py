@@ -220,3 +220,54 @@ def test_retina_crop_marker_maps_from_full_canvas_to_capture():
     cmd = parse_line(line, width=view.width, height=view.height)
     assert source_line(view, cmd) == "click 320 434 left"
     assert view.grid_line("click 250 950") is None
+
+
+@pytest.mark.parametrize(
+    ("size", "cursor"),
+    [
+        ((1920, 1080), (960, 540)),
+        ((1920, 1080), (1919, 1079)),
+        ((1440, 1800), (420, 300)),
+        ((400, 900), (350, 800)),
+    ],
+)
+def test_footer_cursor_and_click_area_use_full_canvas_grid_coordinates(monkeypatch, size, cursor):
+    import re
+    from freefall.commands import parse_line
+    from freefall.live.seed_view import source_line
+
+    text = ImageDraw.ImageDraw.text
+    lines = []
+
+    def record(self, xy, line, *args, **kw):
+        lines.append(line)
+        return text(self, xy, line, *args, **kw)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
+    view = encode_view(capture(size), DISPLAYS, private=False, cursor=cursor)
+
+    cursor_match = next(re.search(r"CURSOR (\d+),(\d+)", line) for line in lines if "CURSOR " in line)
+    assert cursor_match is not None
+    gx, gy = int(cursor_match.group(1)), int(cursor_match.group(2))
+    area_match = next(re.search(r"CLICK AREA 0\.\.(\d+) x 0\.\.(\d+)", line) for line in lines if "CLICK AREA" in line)
+    assert area_match is not None
+    max_gx, max_gy = int(area_match.group(1)), int(area_match.group(2))
+
+    assert 0 <= gx <= max_gx <= 999
+    assert 0 <= gy <= max_gy <= 999
+    # Exact boundary matches grid_line acceptance/rejection.
+    assert view.grid_line(f"click {max_gx} {max_gy}") is not None
+    if max_gx < 999:
+        assert view.grid_line(f"click {max_gx + 1} 0") is None
+    if max_gy < 999:
+        assert view.grid_line(f"click 0 {max_gy + 1}") is None
+
+    # CURSOR round-trips through grid_line back to the real source cursor within ~1 grid step.
+    converted = view.grid_line(f"click {gx} {gy}")
+    assert converted is not None
+    cmd = parse_line(converted, width=view.width, height=view.height)
+    sx, sy = map(int, source_line(view, cmd).split()[1:3])
+    tol_x = max(2, round(size[0] / 500) + 1)
+    tol_y = max(2, round(size[1] / 500) + 1)
+    assert abs(sx - cursor[0]) <= tol_x
+    assert abs(sy - cursor[1]) <= tol_y

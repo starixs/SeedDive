@@ -203,4 +203,96 @@ import FreefallCore
             try poster.processMouse(OSEvent(.mouseDrag), pid: 888, point: CGPoint(x: 10, y: 180), windows: [windows[1]])
         }
     }
+
+    @Test func matchingWindowsIncludesVisiblePopupsInZOrderAndSkipsTransparentOrExtremeLayers() throws {
+        func entry(id: CGWindowID, pid: pid_t = 888, layer: Int, alpha: Double = 1.0,
+                   onscreen: Bool = true, frame: CGRect) -> [String: Any] {
+            [
+                kCGWindowIsOnscreen as String: onscreen,
+                kCGWindowOwnerPID as String: pid,
+                kCGWindowLayer as String: layer,
+                kCGWindowAlpha as String: alpha,
+                kCGWindowNumber as String: id,
+                kCGWindowBounds as String: frame.dictionaryRepresentation as NSDictionary,
+            ]
+        }
+        let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let screenSaverLayer = Int(CGWindowLevelForKey(.screenSaverWindow))
+        let info: [[String: Any]] = [
+            entry(id: 1, layer: screenSaverLayer, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+            entry(id: 2, layer: 3, alpha: 0.0, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+            entry(id: 3, layer: popupLayer, frame: CGRect(x: 200, y: 200, width: 220, height: 180)),
+            entry(id: 4, layer: 0, frame: CGRect(x: 0, y: 0, width: 0, height: 0)),
+            entry(id: 5, pid: 999, layer: 0, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+            entry(id: 6, layer: 0, onscreen: false, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+            entry(id: 7, layer: 0, frame: CGRect(x: 100, y: 100, width: 600, height: 400)),
+            entry(id: 8, layer: -1, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+        ]
+        let matched = CGEventPoster.matchingWindows(from: info, pid: 888)
+        #expect(matched.map(\.id) == [3, 7])
+
+        let poster = CGEventPoster()
+        let onPopup = try poster.processMouse(OSEvent(.mouseDown), pid: 888, point: CGPoint(x: 240, y: 250), windows: matched)
+        #expect(try #require(NSEvent(cgEvent: onPopup)).windowNumber == 3)
+        #expect(onPopup.location == CGPoint(x: 40, y: 50))
+        _ = try poster.processMouse(OSEvent(.mouseUp), pid: 888, point: CGPoint(x: 240, y: 250), windows: matched)
+
+        let onMain = try poster.processMouse(OSEvent(.mouseDown), pid: 888, point: CGPoint(x: 120, y: 140), windows: matched)
+        #expect(try #require(NSEvent(cgEvent: onMain)).windowNumber == 7)
+        #expect(onMain.location == CGPoint(x: 20, y: 40))
+    }
+
+    @Test func axClickPreservesCoordinateClicksOnTextAndContainersWhilePressingExactButtons() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        let targetPID: pid_t = 9001
+        ex.lastPID = targetPID
+        let p = CGPoint(x: 120, y: 80)
+
+        func candidate(pid: pid_t = targetPID, role: String, frame: CGRect? = CGRect(x: 100, y: 60, width: 80, height: 40),
+                       enabled: Bool = true, canPress: Bool = false, result: AXError = .success,
+                       onPress: (() -> Void)? = nil) -> Executor.AXClickCandidate {
+            Executor.AXClickCandidate(
+                pid: pid, role: role, frame: { frame }, enabled: { enabled }, canPress: { canPress },
+                summary: { ["role": role] }, press: { onPress?(); return result }
+            )
+        }
+
+        // Text field hits must fall through to coordinate clicks (never replaced by AXFocus).
+        #expect(ex.resolveAXClick([candidate(role: "AXTextField", canPress: true)], planned: [], cursor: p) == nil)
+        #expect(ex.resolveAXClick([candidate(role: "AXSearchField")], planned: [], cursor: p) == nil)
+
+        // Passive label inside a button whose bounds contain the click presses the button once.
+        var presses = 0
+        let viaLeaf = ex.resolveAXClick([
+            candidate(role: "AXStaticText"),
+            candidate(role: "AXButton", canPress: true, onPress: { presses += 1 }),
+        ], planned: [], cursor: p)
+        #expect(viaLeaf?.ok == true && viaLeaf?.via == "ax-press" && presses == 1)
+
+        // Passive label inside a button whose bounds do NOT contain the click falls through.
+        let offBounds = ex.resolveAXClick([
+            candidate(role: "AXImage"),
+            candidate(role: "AXButton", frame: CGRect(x: 400, y: 400, width: 40, height: 20), canPress: true,
+                      onPress: { presses += 1 }),
+        ], planned: [], cursor: p)
+        #expect(offBounds == nil && presses == 1)
+
+        // Container hits never walk up to an unrelated enclosing button.
+        let viaContainer = ex.resolveAXClick([
+            candidate(role: "AXGroup"),
+            candidate(role: "AXButton", canPress: true, onPress: { presses += 1 }),
+        ], planned: [], cursor: p)
+        #expect(viaContainer == nil && presses == 1)
+
+        // Unsupported press falls back; uncertain press stops without replay; disabled stops.
+        #expect(ex.resolveAXClick([candidate(role: "AXButton", canPress: true, result: .actionUnsupported)],
+                                  planned: [], cursor: p) == nil)
+        let uncertain = ex.resolveAXClick([candidate(role: "AXButton", canPress: true, result: .cannotComplete)],
+                                          planned: [], cursor: p)
+        #expect(uncertain?.ok == false && uncertain?.error == "press_unverified")
+        let disabled = ex.resolveAXClick([candidate(role: "AXButton", enabled: false, canPress: true)],
+                                         planned: [], cursor: p)
+        #expect(disabled?.ok == false && disabled?.error == "element_disabled")
+    }
 }

@@ -220,12 +220,40 @@ import Testing
         let checker = UpdateInstall.SecSignatureChecker()
         let sig = checker.signature(of: app, team: nil)
         #expect(sig.valid && sig.adhoc && sig.teamID == nil)
+        let runningSig = checker.runningSignature(of: app)
+        #expect(runningSig == sig)
         // Signed, but not by an Apple-issued Developer ID of that team: refused.
         #expect(!checker.signature(of: app, team: "ABCDE12345").valid)
         #expect(!checker.signature(of: app, team: "bad\" or true").valid)  // never reaches the requirement text
         try "changed".write(to: app.appendingPathComponent("Contents/MacOS/StarDive"), atomically: true, encoding: .utf8)
         #expect(!checker.signature(of: app, team: nil).valid)
+        #expect(!checker.runningSignature(of: app).valid)
         #expect(!checker.signature(of: root.appendingPathComponent("missing.app"), team: nil).valid)
+    }
+
+    @Test func stageChecksSignaturePairOnlyOnce() throws {
+        final class CountingSigner: UpdateInstall.SignatureChecking {
+            let base = FileSigner()
+            var runningCalls = 0
+            var candidateCalls = 0
+            func runningSignature(of bundle: URL) -> UpdateInstall.Signature {
+                runningCalls += 1
+                return UpdateInstall.defaultRunningSignature(using: base, of: bundle)
+            }
+            func signature(of bundle: URL, team: String?) -> UpdateInstall.Signature {
+                candidateCalls += 1
+                return base.signature(of: bundle, team: team)
+            }
+        }
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid ABCDE12345")
+        let signer = CountingSigner()
+        let i = UpdateInstaller(profile: profile, signatures: signer, mounter: FolderMounter())
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid ABCDE12345"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        #expect(staged.note == nil)
+        #expect(signer.runningCalls == 1)
+        #expect(signer.candidateCalls == 1)
     }
 
     @Test func developerIDRequirementIsAppleAnchoredAndCompiles() throws {

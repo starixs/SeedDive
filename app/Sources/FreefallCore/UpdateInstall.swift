@@ -29,6 +29,17 @@ public enum UpdateInstall {
         /// (`developerIDRequirement`). A team ID read from a signature alone
         /// proves nothing: any self-made certificate can carry one.
         func signature(of bundle: URL, team: String?) -> Signature
+        /// Verifies the running app once, checking Apple's Developer ID anchor
+        /// directly when a non-ad-hoc team ID is declared.
+        func runningSignature(of bundle: URL) -> Signature
+    }
+
+    public static func defaultRunningSignature(using checker: some SignatureChecking, of bundle: URL) -> Signature {
+        var running = checker.signature(of: bundle, team: nil)
+        if let team = running.teamID, !running.adhoc, !checker.signature(of: bundle, team: team).valid {
+            running.teamID = nil
+        }
+        return running
     }
 
     /// The designated requirement for "Developer ID Application, this team":
@@ -46,6 +57,19 @@ public enum UpdateInstall {
     /// team is given), then the team ID and ad-hoc flag.
     public struct SecSignatureChecker: SignatureChecking {
         public init() {}
+
+        private static let strictFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+
+        private static func metadata(of code: SecStaticCode) -> (teamID: String?, adhoc: Bool, identifier: String?)? {
+            var info: CFDictionary?
+            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+                  let dict = info as? [String: Any] else { return nil }
+            let team = dict[kSecCodeInfoTeamIdentifier as String] as? String
+            let codeFlags = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+            let adhoc = codeFlags & SecCodeSignatureFlags.adhoc.rawValue != 0
+            return (team, adhoc, dict[kSecCodeInfoIdentifier as String] as? String)
+        }
+
         public func signature(of bundle: URL, team: String?) -> Signature {
             var code: SecStaticCode?
             guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code else { return .unsigned }
@@ -55,16 +79,32 @@ public enum UpdateInstall {
                       SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess
                 else { return .unsigned }
             }
-            let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
-            let valid = SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
-            var info: CFDictionary?
-            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-                  let dict = info as? [String: Any] else { return Signature(valid: false, teamID: nil, adhoc: false) }
-            let team = dict[kSecCodeInfoTeamIdentifier as String] as? String
-            let codeFlags = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
-            let adhoc = codeFlags & SecCodeSignatureFlags.adhoc.rawValue != 0
-            return Signature(valid: valid, teamID: team, adhoc: adhoc,
-                             identifier: dict[kSecCodeInfoIdentifier as String] as? String)
+            let valid = SecStaticCodeCheckValidity(code, Self.strictFlags, requirement) == errSecSuccess
+            guard let meta = Self.metadata(of: code) else { return Signature(valid: false, teamID: nil, adhoc: false) }
+            return Signature(valid: valid, teamID: meta.teamID, adhoc: meta.adhoc, identifier: meta.identifier)
+        }
+
+        /// Reads lightweight signing metadata first so a valid Developer ID
+        /// running bundle is deep-verified once with Apple's anchor instead of
+        /// scanning all nested files twice.
+        public func runningSignature(of bundle: URL) -> Signature {
+            var code: SecStaticCode?
+            guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code else { return .unsigned }
+            guard let meta = Self.metadata(of: code) else { return Signature(valid: false, teamID: nil, adhoc: false) }
+            if let team = meta.teamID, !meta.adhoc,
+               let text = UpdateInstall.developerIDRequirement(team: team) {
+                var requirement: SecRequirement?
+                if SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+                   SecStaticCodeCheckValidity(code, Self.strictFlags, requirement) == errSecSuccess {
+                    return Signature(valid: true, teamID: team, adhoc: false, identifier: meta.identifier)
+                }
+                // Either unanchored (self-signed, falls back to signed manifest)
+                // or tampered (valid stays false and update is refused).
+                let plainValid = SecStaticCodeCheckValidity(code, Self.strictFlags, nil) == errSecSuccess
+                return Signature(valid: plainValid, teamID: plainValid ? nil : team, adhoc: false, identifier: meta.identifier)
+            }
+            let valid = SecStaticCodeCheckValidity(code, Self.strictFlags, nil) == errSecSuccess
+            return Signature(valid: valid, teamID: meta.teamID, adhoc: meta.adhoc, identifier: meta.identifier)
         }
     }
 
@@ -117,7 +157,9 @@ public enum UpdateInstall {
     public struct Hdiutil: DiskImageMounting {
         public init() {}
         public func attach(_ dmg: URL, at mountPoint: URL) throws -> String? {
-            let (status, out) = Self.run(["attach", "-nobrowse", "-readonly", "-noautoopen", "-plist",
+            // The DMG's SHA-256 was already verified against the signed manifest
+            // before mounting, so skip hdiutil's redundant image checksum pass.
+            let (status, out) = Self.run(["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-plist",
                                           "-mountpoint", mountPoint.path, dmg.path])
             if status != 0 { throw Failure("The downloaded disk image could not be opened (hdiutil \(status)).") }
             return Self.wholeDisk(plist: out)
@@ -252,21 +294,19 @@ public final class UpdateInstaller {
             try? fm.removeItem(at: staged)
             throw UpdateInstall.Failure("Could not copy the new version next to StarDive: \(error.localizedDescription)")
         }
+        let note: String?
         do {
-            try check(staged: staged, runningApp: runningApp, expectedVersion: expectedVersion,
-                      manifestTeamID: manifestTeamID)
+            note = try check(staged: staged, runningApp: runningApp, expectedVersion: expectedVersion,
+                             manifestTeamID: manifestTeamID)
         } catch {
             try? fm.removeItem(at: staged)
             throw error
         }
-        let (running, candidate) = signaturePair(runningApp: runningApp, staged: staged)
-        let note: String?
-        if case .accept(let n) = UpdateInstall.trust(running: running, candidate: candidate,
-                                                      manifestTeamID: manifestTeamID) { note = n } else { note = nil }
         return Staged(app: staged, version: expectedVersion, note: note, manifestTeamID: manifestTeamID)
     }
 
-    func check(staged: URL, runningApp: URL, expectedVersion: String, manifestTeamID: String?) throws {
+    @discardableResult
+    func check(staged: URL, runningApp: URL, expectedVersion: String, manifestTeamID: String?) throws -> String? {
         let new = Self.bundleInfo(staged), old = Self.bundleInfo(runningApp)
         guard let id = new.id, id == old.id else {
             throw UpdateInstall.Failure("The downloaded app is not StarDive (\(new.id ?? "no bundle id")), so it was not installed.")
@@ -279,7 +319,7 @@ public final class UpdateInstaller {
         }
         let (running, candidate) = signaturePair(runningApp: runningApp, staged: staged)
         switch UpdateInstall.trust(running: running, candidate: candidate, manifestTeamID: manifestTeamID) {
-        case .accept: return
+        case .accept(let note): return note
         case .refuse(let why): throw UpdateInstall.Failure(why)
         }
     }
@@ -289,10 +329,7 @@ public final class UpdateInstaller {
     /// candidate must satisfy that same requirement. Otherwise the running
     /// app has no team (the ad-hoc rule: signed manifest plus SHA-256).
     func signaturePair(runningApp: URL, staged: URL) -> (UpdateInstall.Signature, UpdateInstall.Signature) {
-        var running = signatures.signature(of: runningApp, team: nil)
-        if let team = running.teamID, !running.adhoc, !signatures.signature(of: runningApp, team: team).valid {
-            running.teamID = nil
-        }
+        let running = signatures.runningSignature(of: runningApp)
         guard let team = running.adhoc ? nil : running.teamID else {
             return (running, signatures.signature(of: staged, team: nil))
         }
@@ -400,5 +437,11 @@ public final class UpdateInstaller {
     public func cleanDownloads(runningApp: URL) {
         try? fm.removeItem(at: updatesDir)
         try? fm.removeItem(at: Self.stagedApp(next: runningApp))
+    }
+}
+
+public extension UpdateInstall.SignatureChecking {
+    func runningSignature(of bundle: URL) -> UpdateInstall.Signature {
+        UpdateInstall.defaultRunningSignature(using: self, of: bundle)
     }
 }

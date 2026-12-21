@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 @testable import FreefallClient
-import FreefallCore
+@testable import FreefallCore
 import Testing
 @testable import FreefallApp
 
@@ -254,4 +254,70 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     #expect(presented.count == 1)
     #expect(presented[0].0 == "StarDive 0.0.2 is up to date.")
     #expect(presented[0].1 == [tr("好", "OK")])
+}
+
+@MainActor
+@Test func installRunsOffMainThreadDetachesSessionAndRelaunchesOnMain() async throws {
+    final class ThreadCheckingSigner: UpdateInstall.SignatureChecking, @unchecked Sendable {
+        var sawBackgroundThread = false
+        var calls = 0
+        func runningSignature(of bundle: URL) -> UpdateInstall.Signature {
+            calls += 1
+            if !Thread.isMainThread { sawBackgroundThread = true }
+            return UpdateInstall.Signature(valid: true, teamID: nil, adhoc: true)
+        }
+        func signature(of bundle: URL, team: String?) -> UpdateInstall.Signature {
+            calls += 1
+            if !Thread.isMainThread { sawBackgroundThread = true }
+            return UpdateInstall.Signature(valid: true, teamID: nil, adhoc: true)
+        }
+    }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ff-update-ctrl-\(UUID().uuidString.prefix(8))")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let apps = root.appendingPathComponent("Applications")
+    let profile = root.appendingPathComponent("profile")
+    let running = apps.appendingPathComponent("StarDive.app")
+    let stagedURL = UpdateInstaller.stagedApp(next: running)
+
+    func makeBundle(at url: URL, version: String) throws {
+        try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": "com.starixs.StarDive",
+                                    "CFBundleShortVersionString": version,
+                                    "CFBundleExecutable": "StarDive",
+                                    "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: url.appendingPathComponent("Contents/Info.plist"))
+    }
+    try makeBundle(at: running, version: "0.2.0")
+    try makeBundle(at: stagedURL, version: "0.3.0")
+
+    let suite = "com.starixs.StarDive.update-install-async-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let state = AppState(store: store)
+    var cfg = SessionConfig()
+    cfg.mode = .dryRun
+    state.session = ClientSession(config: cfg)
+
+    let signer = ThreadCheckingSigner()
+    let installer = UpdateInstaller(profile: profile, signatures: signer)
+    let u = UpdateController(state: state, appURL: running, current: "0.2.0", installer: installer)
+
+    let relaunchedOnMain = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+        u.relauncher = { cont.resume(returning: Thread.isMainThread) }
+        let staged = UpdateInstaller.Staged(app: stagedURL, version: "0.3.0", note: nil, manifestTeamID: nil)
+        u.install(staged)
+        // Immediately transitions to .installing and detaches session without waiting on the main thread.
+        #expect(u.phase == .installing)
+        #expect(!u.menuEnabled)
+        #expect(state.session == nil)
+    }
+
+    #expect(relaunchedOnMain)
+    #expect(signer.sawBackgroundThread)
+    #expect(signer.calls == 2)
+    #expect(UpdateInstaller.bundleInfo(running).version == "0.3.0")
 }

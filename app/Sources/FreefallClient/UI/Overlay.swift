@@ -362,7 +362,7 @@ public final class OverlayController {
         timer?.invalidate()
         timerInterval = interval
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.step() }
-        t.tolerance = interval >= 0.1 ? 0.05 : 0.002
+        t.tolerance = interval >= 0.1 ? 0.1 : 0.002
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -419,20 +419,22 @@ public final class OverlayController {
         let now = BuddyModel.now
         let pointer = Displays.pointer
         followQuestion?(pointer)
-        let pointerMoved = abs(pointer.x - lastPointer.x) > 0.5 || abs(pointer.y - lastPointer.y) > 0.5
+        let idle = model.isIdleStatic && drawing.store.items.isEmpty && model.pillRect == nil
+        let tracksPointer = !islandMode && model.showsPointer && model.followPointer
+        let pointerMoved = tracksPointer && (abs(pointer.x - lastPointer.x) > 0.5 || abs(pointer.y - lastPointer.y) > 0.5)
         if pointerMoved {
             lastPointer = pointer
             lastPointerMovedAt = now
         }
-        let idle = model.isIdleStatic && drawing.store.items.isEmpty && model.pillRect == nil
-        if !idle || pointerMoved || now - lastPointerMovedAt < 0.6 {
+        if !idle || pointerMoved || (tracksPointer && now - lastPointerMovedAt < 0.6) {
             model.advance(pointer: pointer, now: now)
             if !drawing.store.items.isEmpty { drawing.step(pointer: pointer, now: now) }
             schedule(interval: 1.0 / 60)
         } else {
-            // Keep idle polling light so an unused overlay does not burn 60 Hz CPU/SwiftUI redraws.
-            let restingRate: TimeInterval = model.visible && !Theme.Motion.reduce ? 1.0 / 12 : 0.25
-            if model.visible && !Theme.Motion.reduce { model.advance(pointer: pointer, now: now) }
+            // Keep idle polling light so an unused overlay does not burn 60 Hz or 12 Hz SwiftUI redraws.
+            let breathes = model.showsPointer && !islandMode && !Theme.Motion.reduce
+            let restingRate: TimeInterval = breathes ? 1.0 / 12 : 0.25
+            if breathes { model.advance(pointer: pointer, now: now) }
             schedule(interval: restingRate)
         }
         // Clicks pass through except over a pill.

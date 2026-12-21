@@ -812,36 +812,50 @@ public final class SecureFieldMask: @unchecked Sendable {
     enum FlagOutcome: Equatable {
         case flipped  // it was off and this app turned it on: ours to set back
         case alreadyOn  // another assistive app, or the user: not ours to turn off
-        case failed  // the set failed: asked again later
+        case unsupported  // the process does not implement AXManualAccessibility
+        case failed  // transient failure: asked again later
     }
 
     /// Which processes (by process instance, not pid: a process that reuses a
-    /// pid is asked again) were asked, skipped, refused the flag, or had it
-    /// turned on by this app. Kept apart from AX so its rules are tested.
+    /// pid is asked again) were asked, reported unsupported, failed transiently,
+    /// or had the flag turned on by this app. Kept apart from AX so its rules are tested.
     struct ManualLedger {
         var asked = Set<ProcessIdentity>()
-        /// Checked and not listed (not Electron, not a known Chromium browser).
-        var skipped = Set<ProcessIdentity>()
+        /// Returned attributeUnsupported / notImplemented on initial probe.
+        /// Not retried during routine scans; an empty web area may trigger one forced re-probe.
+        var unsupported = Set<ProcessIdentity>()
+        var forceTried = Set<ProcessIdentity>()
         var failedAt: [ProcessIdentity: Double] = [:]
         /// Turned on by this app: set back when capture stops and when the app quits.
         var flipped: [ProcessIdentity] = []
-        /// A process whose set failed is asked again after this many seconds.
+        /// A process whose set failed transiently is asked again after this many seconds.
         static let retryAfter = 2.0
 
-        func due(_ id: ProcessIdentity, now: Double) -> Bool {
+        func due(_ id: ProcessIdentity, now: Double, force: Bool = false) -> Bool {
             guard !asked.contains(id) else { return false }
+            if unsupported.contains(id) { return force && !forceTried.contains(id) }
             return failedAt[id].map { now - $0 >= Self.retryAfter } ?? true
         }
 
         /// Record an answer. True when the flipped list changed.
-        mutating func record(_ id: ProcessIdentity, _ outcome: FlagOutcome, now: Double) -> Bool {
+        mutating func record(_ id: ProcessIdentity, _ outcome: FlagOutcome, now: Double, force: Bool = false) -> Bool {
             switch outcome {
             case .flipped, .alreadyOn:
                 asked.insert(id)
+                unsupported.remove(id)
                 failedAt[id] = nil
                 guard outcome == .flipped else { return false }
                 flipped.append(id)
                 return true
+            case .unsupported:
+                failedAt[id] = nil
+                if force || unsupported.contains(id) {
+                    forceTried.insert(id)
+                    asked.insert(id)
+                } else {
+                    unsupported.insert(id)
+                }
+                return false
             case .failed:
                 failedAt[id] = now
                 return false
@@ -849,61 +863,41 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
-    /// Chromium browsers by bundle id: like Electron apps, they build the
-    /// accessibility tree of their web content only when asked.
-    static let chromiumBrowsers: Set<String> = [
-        "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
-        "org.chromium.Chromium",
-        "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev", "com.microsoft.edgemac.Canary",
-        "com.brave.Browser", "com.brave.Browser.beta", "com.brave.Browser.nightly",
-        "company.thebrowser.Browser",  // Arc
-        "com.vivaldi.Vivaldi",
-        "com.operasoftware.Opera", "com.operasoftware.OperaGX",
-    ]
-
-    /// Is this app asked for AXManualAccessibility: a Chromium browser, or an
-    /// app built on Electron.
-    static func wantsManualAccessibility(bundleID: String?, electron: Bool) -> Bool {
-        electron || bundleID.map(chromiumBrowsers.contains) ?? false
-    }
-
-    /// Turn the flag on unless it already is.
-    static func turnOn<E>(_ app: E, read: (E) -> AXRead<Bool>, set: (E) -> Bool) -> FlagOutcome {
+    /// Turn the flag on unless it already is. Processes that do not support
+    /// AXManualAccessibility answer attributeUnsupported / notImplemented and
+    /// are recorded without side effects.
+    static func turnOn<E>(_ app: E, read: (E) -> AXRead<Bool>, set: (E) -> AXError) -> FlagOutcome {
         if case .value(true) = read(app) { return .alreadyOn }
-        return set(app) ? .flipped : .failed
+        switch set(app) {
+        case .success: return .flipped
+        case .attributeUnsupported, .notImplemented, .actionUnsupported: return .unsupported
+        default: return .failed
+        }
     }
 
-    /// Electron apps and Chromium browsers build their accessibility tree only
-    /// when asked, through AXManualAccessibility. That costs the app some
-    /// memory and CPU while on, so the value is read first, set only when off,
-    /// and set back afterwards (`restoreManualAccessibility`). Once per
-    /// process, or again after `ManualLedger.retryAfter` when the set failed.
-    /// (AXEnhancedUserInterface is never set: it changes window behaviour.)
-    /// `force`: whatever the app (its focused page showed no content).
+    /// Chromium-based browsers, Electron apps, CEF shells, and other embedded
+    /// web runtimes build their accessibility tree only when asked, through
+    /// AXManualAccessibility. Probe by capability rather than bundle allowlist:
+    /// native apps answer unsupported once and are cached; supporting apps have
+    /// the flag read first, set only when off, and restored afterwards
+    /// (`restoreManualAccessibility`). (AXEnhancedUserInterface is never set:
+    /// it changes window behaviour.)
+    /// `force`: retry once even if an earlier probe returned unsupported (e.g.
+    /// an app whose embedded web view loaded lazily and showed an empty page).
     static func enableManualAccessibility(pid: pid_t, force: Bool = false) {
+        guard pid != getpid() else { return }
         manualLock.lock()
         defer { manualLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let id = ProcessIdentity.of(pid), manual.due(id, now: now) else { return }
-        if !force {
-            guard !manual.skipped.contains(id) else { return }
-            let running = NSRunningApplication(processIdentifier: pid)
-            let framework = running?.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
-            guard wantsManualAccessibility(bundleID: running?.bundleIdentifier,
-                                           electron: framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
-            else {
-                manual.skipped.insert(id)
-                return
-            }
-        }
+        guard let id = ProcessIdentity.of(pid), manual.due(id, now: now, force: force) else { return }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeout)
         let outcome = turnOn(app, read: { el in
             var current: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(el, manualAccessibility, &current)
             return AXRead(err, current as? Bool)
-        }, set: { AXUIElementSetAttributeValue($0, manualAccessibility, kCFBooleanTrue) == .success })
-        if manual.record(id, outcome, now: now), let file = manualStateFile {
+        }, set: { AXUIElementSetAttributeValue($0, manualAccessibility, kCFBooleanTrue) })
+        if manual.record(id, outcome, now: now, force: force), let file = manualStateFile {
             let list = manual.flipped
             saveQueue.async { saveFlipped(list, to: file) }  // enqueued in order; written off the lock
         }

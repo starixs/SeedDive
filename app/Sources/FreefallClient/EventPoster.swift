@@ -54,6 +54,26 @@ public final class CGEventPoster: EventPoster {
     private var presses: [pid_t: (id: CGWindowID, number: Int)] = [:]
     private var nextNumber = 0
 
+    /// Visible on-screen windows belonging to `pid` in front-to-back Z-order,
+    /// including floating panels, sheets, popovers, and dropdown menus up to
+    /// popup-menu level, while excluding desktop layers, overlays above popups,
+    /// invisible alpha-0 helpers, and degenerate bounds.
+    static func matchingWindows(from info: [[String: Any]], pid: pid_t) -> [Window] {
+        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        return info.compactMap { w in
+            guard (w[kCGWindowIsOnscreen as String] as? Bool) == true,
+                  (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                  ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
+                  let id = w[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = w[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds),
+                  frame.width >= 1, frame.height >= 1
+            else { return nil }
+            return (id, frame)
+        }
+    }
+
     private static func windows(pid: pid_t, pressed: CGWindowID? = nil) -> [Window] {
         // Keep checking the live bounds while dragging, without enumerating
         // every app's windows for each intermediate point.
@@ -61,15 +81,7 @@ public final class CGEventPoster: EventPoster {
         guard let info = CGWindowListCopyWindowInfo(options, pressed ?? kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-        return info.compactMap { w in
-            guard (w[kCGWindowIsOnscreen as String] as? Bool) == true,
-                (w[kCGWindowOwnerPID as String] as? pid_t) == pid, (w[kCGWindowLayer as String] as? Int) == 0,
-                let id = w[kCGWindowNumber as String] as? CGWindowID,
-                let bounds = w[kCGWindowBounds as String] as? NSDictionary,
-                let frame = CGRect(dictionaryRepresentation: bounds)
-            else { return nil }
-            return (id, frame)
-        }
+        return matchingWindows(from: info, pid: pid)
     }
 
     public static func windowID(pid: pid_t, at p: CGPoint) -> CGWindowID? {

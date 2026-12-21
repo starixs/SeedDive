@@ -165,11 +165,12 @@ public final class BuddyModel: ObservableObject {
     /// True when no animation, countdown, bubble, ink or pointer motion requires 60 Hz redraws.
     public var isIdleStatic: Bool {
         if flight != nil || tracePath != nil || !landing.isEmpty { return false }
+        if holdUntil != nil || landedUntil != nil { return false }
         if confirm != nil || bubble != nil || !ink.isEmpty || ripple != nil || burstStart != nil { return false }
         if errorStart != nil || stateReset != nil || rawLevel > 0.002 || micLevel > 0.002 { return false }
         if state != .idle { return false }
-        if visible && !Theme.Motion.reduce {
-            // When visible and idle with motion enabled, pointer spring must be settled.
+        if showsPointer && !islandMode && !Theme.Motion.reduce {
+            // When the companion pointer is shown and idle with motion enabled, its spring must be settled.
             return abs(velocity.x) < 0.5 && abs(velocity.y) < 0.5
         }
         return true
@@ -404,6 +405,7 @@ public final class BuddyModel: ObservableObject {
     // MARK: - Frame step
 
     public func advance(pointer: CGPoint, now t: Double = BuddyModel.now) {
+        let wasShowingPointer = showsPointer
         let dt = lastAdvance == 0 ? 1.0 / 60 : min(0.05, t - lastAdvance)
         lastAdvance = t
         var p = pose
@@ -437,7 +439,7 @@ public final class BuddyModel: ObservableObject {
                     ripple = (f.end, t)
                 }
             }
-        } else if followPointer && !(islandMode && presentingTarget) && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
+        } else if showsPointer && !islandMode && followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -453,8 +455,8 @@ public final class BuddyModel: ObservableObject {
             landing.removeAll { $0.0 <= t }
             due.forEach { $0.1() }
         }
-        // idle breathing 2 s after the last state change
-        if !Theme.Motion.reduce, flight == nil, t - lastStateChange > 2 {
+        // idle breathing 2 s after the last state change (only when the classic guide pointer is visible)
+        if showsPointer && !islandMode && !Theme.Motion.reduce, flight == nil, t - lastStateChange > 2 {
             p.breath = (1 - cos(2 * .pi * (t - lastStateChange - 2) / Theme.Buddy.breathPeriod)) / 2
         } else {
             p.breath = 0
@@ -470,17 +472,18 @@ public final class BuddyModel: ObservableObject {
         if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
+        if let l = landedUntil, t >= l { landedUntil = nil }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
         let timeDriven = flight != nil || tracePath != nil || confirm != nil || bubble != nil
             || !ink.isEmpty || ripple != nil || burstStart != nil || errorStart != nil
             || stateReset != nil || micLevel > 0.002 || rawLevel > 0.002
-            || (visible && state != .idle)
+            || (showsPointer && !islandMode && state != .idle)
         let moved = abs(p.tip.x - pose.tip.x) > 0.05 || abs(p.tip.y - pose.tip.y) > 0.05
             || abs(p.tilt - pose.tilt) > 0.05 || abs(p.scale - pose.scale) > 0.002
             || abs(p.shake - pose.shake) > 0.05 || p.trail != pose.trail
-        let breathChanged = visible && abs(p.breath - pose.breath) > 0.01
-        if timeDriven || moved || breathChanged || pose.time == 0 {
+        let breathChanged = showsPointer && !islandMode && abs(p.breath - pose.breath) > 0.01
+        if timeDriven || moved || breathChanged || wasShowingPointer != showsPointer || pose.time == 0 {
             pose = p
         }
     }

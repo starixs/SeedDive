@@ -604,37 +604,29 @@ import FreefallCore
         #expect(SecureFieldMask.checkPage(2, t.ops) == .clean)
     }
 
-    // MARK: AXManualAccessibility for Chromium browsers (b)
+    // MARK: AXManualAccessibility capability probing
 
-    @Test(arguments: ["com.google.Chrome", "com.google.Chrome.canary", "com.microsoft.edgemac", "com.brave.Browser",
-                      "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
-                      "org.chromium.Chromium"])
-    func chromiumBrowsersAreAskedForTheirTree(bundle: String) {
-        #expect(SecureFieldMask.wantsManualAccessibility(bundleID: bundle, electron: false))
-    }
-
-    @Test func otherAppsAreAskedOnlyWhenBuiltOnElectron() {
-        for bundle in ["com.apple.Safari", "org.mozilla.firefox", "com.apple.TextEdit", nil] {
-            #expect(!SecureFieldMask.wantsManualAccessibility(bundleID: bundle, electron: false))
-        }
-        #expect(SecureFieldMask.wantsManualAccessibility(bundleID: "com.tinyspeck.slackmacgap", electron: true))
-    }
-
-    @Test func theFlagIsSetOnlyWhenOffAndOnlyThenIsOursToSetBack() {
+    @Test func theFlagIsSetOnlyWhenOffAndUnsupportedIsDistinguishedFromTransientFailure() {
         var sets = 0
-        let set: (Int) -> Bool = { _ in sets += 1; return true }
-        #expect(SecureFieldMask.turnOn(1, read: { _ in .value(true) }, set: set) == .alreadyOn)  // not ours
+        let succeed: (Int) -> AXError = { _ in sets += 1; return .success }
+        #expect(SecureFieldMask.turnOn(1, read: { _ in .value(true) }, set: succeed) == .alreadyOn)  // not ours
         #expect(sets == 0)
         for current in [Read<Bool>.value(false), .absent, .failed(.cannotComplete)] {
-            #expect(SecureFieldMask.turnOn(1, read: { _ in current }, set: set) == .flipped)
+            #expect(SecureFieldMask.turnOn(1, read: { _ in current }, set: succeed) == .flipped)
         }
         #expect(sets == 3)
-        #expect(SecureFieldMask.turnOn(1, read: { _ in .value(false) }, set: { _ in false }) == .failed)
+        for err in [AXError.attributeUnsupported, .notImplemented, .actionUnsupported] {
+            #expect(SecureFieldMask.turnOn(1, read: { _ in .absent }, set: { _ in err }) == .unsupported)
+        }
+        for err in [AXError.cannotComplete, .apiDisabled, .failure] {
+            #expect(SecureFieldMask.turnOn(1, read: { _ in .value(false) }, set: { _ in err }) == .failed)
+        }
     }
 
-    /// A set that failed is asked again later, never marked as asked; an
-    /// answer (turned on, or already on) is final for that process.
-    @Test func aFailedSetIsAskedAgainLater() {
+    /// A transient failure is asked again later; an unsupported native app is
+    /// cached on routine scans and allows at most one forced re-probe; an
+    /// enabled answer (turned on or already on) is final for that process.
+    @Test func ledgerCachesUnsupportedAndRetriesTransientFailures() {
         var l = SecureFieldMask.ManualLedger()
         let id = ProcessIdentity(pid: 600, startSec: 1, startUsec: 0)
         #expect(l.due(id, now: 0))
@@ -644,11 +636,35 @@ import FreefallCore
         #expect(l.due(id, now: SecureFieldMask.ManualLedger.retryAfter))
         let flipped = l.record(id, .flipped, now: 2)
         #expect(flipped)  // the flipped list changed
-        #expect(l.flipped == [id] && !l.due(id, now: 100))
+        #expect(l.flipped == [id] && !l.due(id, now: 100) && !l.due(id, now: 100, force: true))
+
         let other = ProcessIdentity(pid: 601, startSec: 1, startUsec: 0)
         let alreadyOn = l.record(other, .alreadyOn, now: 3)
         #expect(!alreadyOn)
         #expect(!l.due(other, now: 100) && l.flipped == [id])  // not ours to set back
+
+        // A native process that reports unsupported is not re-probed on routine scans,
+        // allows one forced retry (e.g. lazy web view), and then stays cached permanently.
+        let native = ProcessIdentity(pid: 602, startSec: 1, startUsec: 0)
+        let nativeInitial = l.record(native, .unsupported, now: 4)
+        #expect(!nativeInitial)
+        #expect(!l.due(native, now: 100))
+        #expect(l.due(native, now: 100, force: true))
+        let nativeForced = l.record(native, .unsupported, now: 100, force: true)
+        #expect(!nativeForced)
+        #expect(!l.due(native, now: 200, force: true))
+        #expect(l.flipped == [id])
+
+        // A lazy embedded web engine that later accepts AXManualAccessibility on force retry is recorded.
+        let lazyWeb = ProcessIdentity(pid: 603, startSec: 1, startUsec: 0)
+        let lazyInitial = l.record(lazyWeb, .unsupported, now: 5)
+        #expect(!lazyInitial)
+        #expect(!l.due(lazyWeb, now: 10))
+        #expect(l.due(lazyWeb, now: 10, force: true))
+        let lazyForced = l.record(lazyWeb, .flipped, now: 10, force: true)
+        #expect(lazyForced)
+        #expect(l.flipped == [id, lazyWeb] && !l.due(lazyWeb, now: 20, force: true))
+
         // The same pid, another process instance: asked on its own.
         #expect(l.due(ProcessIdentity(pid: 600, startSec: 9, startUsec: 0), now: 100))
     }

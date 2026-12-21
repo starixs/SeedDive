@@ -16,6 +16,9 @@ enum AppInstallLifecycle {
         case terminateNow
     }
 
+    private static var isMoving = false
+    private static var progressPanel: NSPanel?
+
     private static var applicationsDir: String { "/Applications" }
 
     private static var userApplicationsDir: String? {
@@ -61,8 +64,9 @@ enum AppInstallLifecycle {
     }
 
     /// Runs early in `applicationDidFinishLaunching` before hotkeys, overlays, or the brain start.
-    /// Returns `.terminateNow` when an existing copy was activated or this copy is relaunching from Applications.
-    static func prepareLaunch() -> LaunchDecision {
+    /// Returns `.terminateNow` when an existing copy was activated or this copy is moving to
+    /// Applications in the background (invoking `onMoveFailed` if the copy fails).
+    static func prepareLaunch(onMoveFailed: @escaping @MainActor () -> Void = {}) -> LaunchDecision {
         // 1. Check duplicate running copies first so two StarDive instances never fight over permissions.
         switch currentRunningConflict() {
         case .none:
@@ -120,7 +124,7 @@ enum AppInstallLifecycle {
                 safeDefault: 0
             )
             if response == .alertFirstButtonReturn {
-                if moveToApplicationsAndRelaunch(targetPath: targetPath) {
+                if moveToApplicationsAndRelaunch(targetPath: targetPath, onFailure: onMoveFailed) {
                     return .terminateNow
                 }
             }
@@ -156,11 +160,13 @@ enum AppInstallLifecycle {
         return stopped
     }
 
-    /// Safely copies the running bundle to `targetPath` (trashing any older copy there only after the
-    /// copy succeeds), removes quarantine attributes, registers it with LaunchServices, and relaunches.
+    /// Safely copies the running bundle to `targetPath` on a background queue
+    /// (trashing any older copy there only after the copy succeeds), removes
+    /// quarantine attributes, registers it with LaunchServices, and relaunches
+    /// without blocking the main RunLoop.
     @discardableResult
-    static func moveToApplicationsAndRelaunch(targetPath: String) -> Bool {
-        let fm = FileManager.default
+    static func moveToApplicationsAndRelaunch(targetPath: String, onFailure: (@MainActor () -> Void)? = nil) -> Bool {
+        guard !isMoving else { return true }
         let sourceURL = Bundle.main.bundleURL
         let targetURL = URL(fileURLWithPath: targetPath)
         let targetDir = targetURL.deletingLastPathComponent()
@@ -181,45 +187,107 @@ enum AppInstallLifecycle {
             if !blocking.isEmpty { terminatePeers(blocking) }
         }
 
+        isMoving = true
+        showMoveProgress()
+        let readOnlySource = isReadOnlyVolume(sourceURL)
         let stagingURL = targetDir.appendingPathComponent(".StarDive-install-\(UUID().uuidString.prefix(8)).app")
-        do {
-            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: stagingURL.path) { try fm.removeItem(at: stagingURL) }
-            try fm.copyItem(at: sourceURL, to: stagingURL)
 
-            if fm.fileExists(atPath: targetURL.path) {
-                try fm.trashItem(at: targetURL, resultingItemURL: nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: stagingURL.path) { try fm.removeItem(at: stagingURL) }
+                try fm.copyItem(at: sourceURL, to: stagingURL)
+
+                if fm.fileExists(atPath: targetURL.path) {
+                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
+                }
+                try fm.moveItem(at: stagingURL, to: targetURL)
+            } catch {
+                try? fm.removeItem(at: stagingURL)
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    hideMoveProgress()
+                    isMoving = false
+                    _ = presentAlert(
+                        title: tr("无法移到「应用程序」", "Could not move StarDive to Applications"),
+                        info: tr(
+                            "请手动退出 StarDive，将它拖入「应用程序」文件夹后再打开。\n\n\(message)",
+                            "Quit StarDive, drag it into Applications manually, then open it from there.\n\n\(message)"
+                        ),
+                        buttons: [tr("好", "OK")]
+                    )
+                    onFailure?()
+                }
+                return
             }
-            try fm.moveItem(at: stagingURL, to: targetURL)
-        } catch {
-            try? fm.removeItem(at: stagingURL)
-            _ = presentAlert(
-                title: tr("无法移到「应用程序」", "Could not move StarDive to Applications"),
-                info: tr(
-                    "请手动退出 StarDive，将它拖入「应用程序」文件夹后再打开。\n\n\(error.localizedDescription)",
-                    "Quit StarDive, drag it into Applications manually, then open it from there.\n\n\(error.localizedDescription)"
-                ),
-                buttons: [tr("好", "OK")]
-            )
-            return false
+
+            clearQuarantine(at: targetURL)
+            LSRegisterURL(targetURL as CFURL, true)
+
+            if AppInstallGuard.shouldTrashSourceAfterInstall(
+                sourcePath: sourceURL.path,
+                targetPath: targetURL.path,
+                isReadOnlyVolume: readOnlySource
+            ) {
+                try? fm.trashItem(at: sourceURL, resultingItemURL: nil)
+            }
+
+            DispatchQueue.main.async {
+                hideMoveProgress()
+                isMoving = false
+                relaunch(at: targetURL)
+            }
         }
-
-        clearQuarantine(at: targetURL)
-        LSRegisterURL(targetURL as CFURL, true)
-
-        if AppInstallGuard.shouldTrashSourceAfterInstall(
-            sourcePath: sourceURL.path,
-            targetPath: targetURL.path,
-            isReadOnlyVolume: isReadOnlyVolume(sourceURL)
-        ) {
-            try? fm.trashItem(at: sourceURL, resultingItemURL: nil)
-        }
-
-        relaunch(at: targetURL)
         return true
     }
 
-    private static func clearQuarantine(at url: URL) {
+    private static func showMoveProgress() {
+        hideMoveProgress()
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 84),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "StarDive"
+        panel.level = .floating
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
+
+        let content = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.startAnimation(nil)
+
+        let label = NSTextField(labelWithString: tr("正在将 StarDive 移到「应用程序」…", "Moving StarDive to Applications…"))
+        label.font = NSFont.systemFont(ofSize: 13)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        content.addSubview(spinner)
+        content.addSubview(label)
+        NSLayoutConstraint.activate([
+            spinner.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            spinner.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: spinner.trailingAnchor, constant: 12),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -20),
+            label.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+        ])
+        panel.contentView = content
+        panel.center()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        progressPanel = panel
+    }
+
+    private static func hideMoveProgress() {
+        progressPanel?.orderOut(nil)
+        progressPanel = nil
+    }
+
+    nonisolated private static func clearQuarantine(at url: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         p.arguments = ["-dr", "com.apple.quarantine", url.path]

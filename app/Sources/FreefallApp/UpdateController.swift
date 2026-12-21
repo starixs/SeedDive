@@ -15,6 +15,7 @@ final class UpdateController: NSObject {
         case checking
         case available(UpdateCheck.Offer)
         case downloading(UpdateCheck.Offer, percent: Int)
+        case staging(UpdateCheck.Offer)
         case ready(UpdateCheck.Offer, UpdateInstaller.Staged)
         case installing
     }
@@ -30,6 +31,8 @@ final class UpdateController: NSObject {
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
+    /// Injectable relaunch hook for tests; production builds spawn open + terminate.
+    var relauncher: (() -> Void)?
     private var timer: Timer?
     private let work = DispatchQueue(label: "com.starixs.StarDive.update")
 
@@ -44,11 +47,12 @@ final class UpdateController: NSObject {
     }
 
     init(state: AppState, appURL: URL = Bundle.main.bundleURL,
-         current: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0") {
+         current: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0",
+         installer: UpdateInstaller? = nil) {
         self.state = state
         self.appURL = appURL
         self.current = current
-        installer = UpdateInstaller(profile: Self.profile)
+        self.installer = installer ?? UpdateInstaller(profile: Self.profile)
         super.init()
     }
 
@@ -100,6 +104,7 @@ final class UpdateController: NSObject {
         case .checking: return tr("正在检查更新…", "Checking for Updates…")
         case .available(let o): return tr("下载 StarDive \(o.version)…", "Download StarDive \(o.version)…")
         case .downloading(let o, let pct): return tr("正在下载 StarDive \(o.version)… \(pct)%", "Downloading StarDive \(o.version)… \(pct)%")
+        case .staging(let o): return tr("正在验证 StarDive \(o.version)…", "Verifying StarDive \(o.version)…")
         case .ready(let o, _): return tr("重启并安装 StarDive \(o.version)…", "Restart to Install StarDive \(o.version)…")
         case .installing: return tr("正在安装…", "Installing…")
         }
@@ -107,7 +112,7 @@ final class UpdateController: NSObject {
 
     var menuEnabled: Bool {
         switch phase {
-        case .checking, .downloading, .installing: return false
+        case .checking, .downloading, .staging, .installing: return false
         default: return true
         }
     }
@@ -212,6 +217,9 @@ final class UpdateController: NSObject {
                 }
                 return
             }
+            DispatchQueue.main.async { [weak self] in
+                self?.phase = .staging(got)
+            }
             let staged: Result<UpdateInstaller.Staged, Error> = Result {
                 try installer.stage(dmg: URL(fileURLWithPath: path), runningApp: app, expectedVersion: got.version,
                                     manifestTeamID: got.asset.teamID)
@@ -244,27 +252,53 @@ final class UpdateController: NSObject {
         }
     }
 
+    /// Stop active audio/capture and detach the session before swapping the bundle
+    /// off the main thread so `applicationWillTerminate` does not close it twice.
+    private func detachSessionForRestart() {
+        state.cancelLiveStart()
+        if state.live { state.endLive(notify: false) }
+        if state.listening { state.discardListening() }
+        let session = state.session
+        state.session = nil
+        session?.close()
+    }
+
     func install(_ s: UpdateInstaller.Staged) {
+        guard phase != .installing else { return }
         guard !appURL.path.contains("/AppTranslocation/") else {
             return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
         phase = .installing
-        state.session?.close()
-        state.brain.stop()
-        do {
-            try installer.install(s, runningApp: appURL)
-        } catch {
-            phase = .idle
-            installer.cleanDownloads(runningApp: appURL)
-            state.connect()  // nothing changed: bring the session back
-            return fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+        detachSessionForRestart()
+        let brain = state.brain
+        let installer = self.installer
+        let app = appURL
+        work.async { [weak self] in
+            brain.stop()
+            let outcome: Result<Void, Error> = Result {
+                _ = try installer.install(s, runningApp: app)
+            }
+            if case .failure = outcome {
+                installer.cleanDownloads(runningApp: app)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch outcome {
+                case .success:
+                    self.relaunch()
+                case .failure(let error):
+                    self.phase = .idle
+                    self.state.connect()  // nothing changed: bring the session back
+                    self.fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+                }
+            }
         }
-        relaunch()
     }
 
     /// Open the app again once this process has exited, so the new build
     /// never meets this one's brain or shortcuts, then quit.
     func relaunch() {
+        if let relauncher { relauncher(); return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"", "sh",
@@ -289,15 +323,33 @@ final class UpdateController: NSObject {
                      buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1) { [weak self] a in
             guard let self, a == .alertFirstButtonReturn else { return }
             if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) { return self.tell(why, releases: nil) }
-            self.state.session?.close()
-            self.state.brain.stop()
-            do {
-                try self.installer.rollback(runningApp: self.appURL)
-            } catch {
-                self.state.connect()
-                return self.fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+            self.rollback()
+        }
+    }
+
+    func rollback() {
+        guard phase != .installing else { return }
+        phase = .installing
+        detachSessionForRestart()
+        let brain = state.brain
+        let installer = self.installer
+        let app = appURL
+        work.async { [weak self] in
+            brain.stop()
+            let outcome: Result<Void, Error> = Result {
+                try installer.rollback(runningApp: app)
             }
-            self.relaunch()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch outcome {
+                case .success:
+                    self.relaunch()
+                case .failure(let error):
+                    self.phase = .idle
+                    self.state.connect()
+                    self.fail((error as? UpdateInstall.Failure)?.message ?? error.localizedDescription, releases: nil)
+                }
+            }
         }
     }
 

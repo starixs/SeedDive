@@ -242,16 +242,34 @@ def encode_view(
     ordinal = frame.meta.get("ordinal")
     if layout and type(ordinal) is int and 1 <= ordinal <= len(displays):
         screen = f"SCREEN {ordinal}"
-    pointer = ""
-    if not private and cursor and 0 <= cursor[0] < w and 0 <= cursor[1] < h:
-        pointer = f"    CURSOR {cursor[0] * width // w},{cursor[1] * height // h}"
-    lines = (
-        f"VIEW {seq}    {screen}    {round(stamp * 1000)} ms{pointer}",
-        "READ ONLY    NO INPUT" if context_only else f"TOP LEFT (0,0)    CLICK AREA {width} x {height} px",
-    )
     font = ImageFont.load_default(size=17)
-    minimum = math.ceil(max(map(font.getlength, lines))) + 24 + (148 if layout else 0)
-    canvas = Image.new("RGB", (max(width, minimum), height + _BAR), "#131c2a")
+    canvas_h = height + _BAR
+    has_cursor = not private and cursor is not None and 0 <= cursor[0] < w and 0 <= cursor[1] < h
+
+    def footer_lines(canvas_w: int) -> tuple[str, str]:
+        max_gx = (width * GRID - 1) // canvas_w
+        max_gy = (height * GRID - 1) // canvas_h
+        pointer = ""
+        if has_cursor:
+            assert cursor is not None
+            gx = min(max_gx, max(0, round((cursor[0] + 0.5) * width * GRID / (w * canvas_w))))
+            gy = min(max_gy, max(0, round((cursor[1] + 0.5) * height * GRID / (h * canvas_h))))
+            pointer = f"    CURSOR {gx},{gy}"
+        return (
+            f"VIEW {seq}    {screen}    {round(stamp * 1000)} ms{pointer}",
+            "READ ONLY    NO INPUT" if context_only else f"CLICK AREA 0..{max_gx} x 0..{max_gy} (0-1000)",
+        )
+
+    canvas_w = width
+    lines = footer_lines(canvas_w)
+    for _ in range(2):
+        minimum = math.ceil(max(map(font.getlength, lines))) + 24 + (148 if layout else 0)
+        next_w = max(canvas_w, minimum)
+        if next_w == canvas_w:
+            break
+        canvas_w = next_w
+        lines = footer_lines(canvas_w)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), "#131c2a")
     canvas.paste(pixels(jpeg, source, (width, height)), (0, 0))
     draw = ImageDraw.Draw(canvas)
     for i, line in enumerate(lines):

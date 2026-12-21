@@ -374,4 +374,30 @@ import Testing
             #expect(CGRect(x: 68, y: 58, width: 21, height: 21).contains(bounds))
         }
     }
+
+    @MainActor @Test func idleIslandModePublishesNoPoseUpdatesForPointerMotionOrBreathing() {
+        let model = BuddyModel(initialPointer: CGPoint(x: 100, y: 100))
+        let overlay = OverlayController(model: model)
+        overlay.islandMode = true
+        model.visible = true
+        model.followPointer = true
+        let base = BuddyModel.now
+        model.advance(pointer: CGPoint(x: 100, y: 100), now: base)
+        let settledPose = model.pose
+        #expect(!model.showsPointer)
+        #expect(model.isIdleStatic)
+
+        var publishes = 0
+        let token = model.$pose.dropFirst().sink { _ in publishes += 1 }
+        defer { token.cancel() }
+
+        // Moving the cursor or idling past the 2 s breathing delay must not republish pose while hidden.
+        for step in 1...10 {
+            model.advance(pointer: CGPoint(x: 100 + CGFloat(step * 40), y: 200), now: base + 3.0 + Double(step) * 0.1)
+        }
+        #expect(publishes == 0)
+        #expect(model.pose == settledPose)
+        #expect(model.pose.breath == 0)
+        #expect(model.isIdleStatic)
+    }
 }
