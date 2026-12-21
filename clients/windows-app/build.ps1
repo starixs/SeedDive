@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Brain,
     [Parameter(Mandatory)][string]$Output,
     [string]$CoreCargoHome,
+    [string]$SpeakerModels = (Join-Path $PSScriptRoot '..\..\.scratch\voice-tests'),
     [string]$BuildRoot = (Join-Path $PSScriptRoot '..\..\.scratch\tauri-007')
 )
 $ErrorActionPreference = 'Stop'
@@ -37,6 +38,14 @@ robocopy $brainDir "$dest/brain" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pyca
 if ($LASTEXITCODE -ge 8) {throw 'Runtime copy failed'}
 robocopy "$repo/src/freefall" "$dest/brain/python/Lib/site-packages/freefall" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pycache__ /XF *.pyc
 if ($LASTEXITCODE -ge 8) {throw 'Python source copy failed'}
+$assets = "$dest/brain/python/Lib/site-packages/freefall/audio/speaker_models"
+New-Item -ItemType Directory -Force -Path $assets | Out-Null
+foreach ($name in @("3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx", "silero_vad.onnx")) {
+    Copy-Item -LiteralPath (Join-Path $SpeakerModels $name) -Destination $assets
+}
+Copy-Item -LiteralPath (Join-Path $SpeakerModels 'SILERO-LICENSE.txt') -Destination "$dest/LICENSES/"
+& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.windows_speaker import Speaker, detector; Speaker(); detector()"
+if ($LASTEXITCODE) {throw 'Could not load speaker models'}
 & "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.config import RAIXIS_SEED; from freefall.server import windows_ui; print(RAIXIS_SEED)"
 if ($LASTEXITCODE) {throw 'Could not load the Python service'}
 Get-FileHash "$dest/StarDiveDesktop.exe","$dest/bin/stardive-windows.exe"

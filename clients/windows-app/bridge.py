@@ -737,6 +737,13 @@ class Task:
                     emit("pointer_end", verb=verb, ok=True)
             elif event == "speech_cancelled_job" and self.live_id:
                 self.record("speech_cancelled_job")
+            elif (
+                event == "speaker"
+                and self.live_id
+                and msg.get("state") in ("short", "other", "recognizing", "locked", "matched", "ignored", "retry")
+            ):
+                self.record("speaker_" + msg["state"])
+                emit("live", stream=self.live_id, kind="speaker", state=msg["state"])
             elif event == "caption" and msg.get("state") in (
                 "found",
                 "unclear",
@@ -978,11 +985,19 @@ class Task:
             FREEFALL_OWNER_TOKEN=secrets.token_hex(32),
             FREEFALL_OWNER_BRAIN=url,
             STARDIVE_LIVE="1" if self.live_id else "0",
+            STARDIVE_SPEAKER="off",
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        if self.live_id and self.provider == "raixis":
+            speaker = req.get("speaker", "session")
+            if speaker not in ("off", "session", "saved"):
+                raise Failure("请重新选择说话人校验模式。")
+            if speaker == "saved" and not (Path.home() / ".stardive" / "speaker-cam-v1.bin").is_file():
+                raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
+            env["STARDIVE_SPEAKER"] = speaker
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -1096,6 +1111,23 @@ class Task:
 
 def run(req):
     op = req["op"]
+    if op == "speaker":
+        from freefall.audio.windows_speaker import enroll, profile_path
+
+        try:
+            action = req.get("action")
+            if action == "enroll":
+                audio = req.get("pcm")
+                if not isinstance(audio, str) or len(audio) > 512000:
+                    raise ValueError
+                enroll(base64.b64decode(audio, validate=True))
+            elif action == "remove":
+                profile_path().unlink(missing_ok=True)
+            elif action != "read":
+                raise ValueError
+            return dict(saved=profile_path().is_file())
+        except (OSError, ValueError, RuntimeError):
+            raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
     if op in (
         "seed_status",
         "seed_save",

@@ -15,6 +15,16 @@
 - 语音转写保持独立。要在输入任务前避免上传声音，请在「语音」中使用本机 SenseVoice。
 - 选择「实时对话 · 豆包直连」需配合火山方舟直连和单独的豆包语音密钥。点击麦克风后持续传输所选画面和声音，最长 5 分钟。停止或双击 Esc 结束。前台整屏模式可执行语音任务。
 
+### 说话人校验（Windows 试用版）
+
+在「模型与语音 → 语音 → 连续语音 · 锐识网关」选择模式。只对新通话生效。键盘、本地转写和豆包直连不使用此过滤器。
+
+- **仅本次通话**默认开启。开始后请先独自说一句完整的指令。锁定前，足够长的候选语音会交给原有网关转写并判断是否在对助手说话。首条有效指令的说话人成为本次参考，结束通话即清除。旁人先说出有效指令也可能被锁定，遇到这种情况请停止并重开。
+- **使用本机声纹**需要点「录入 6 秒」并独自连续说话。声纹向量由当前 Windows 用户的 DPAPI 加密，存放在 `%LOCALAPPDATA%\StarDiveIslandTest007\Service\.stardive\speaker-cam-v1.bin`，与本机同一 Windows 用户的锐识账号共用。原始录音不写入文件。选择「删除本机声纹」并再次确认可移除它。关闭校验不会删除已保存的声纹。
+- **关闭校验**沿用原有网关语音流程。校验启用时，Silero VAD 检测语音，CAM++ 在本地计算相似度。已锁定后，不匹配的独立语句不送网关。等待校验时会暂缓下一次键鼠操作，并在继续前核对画面。若转写期间又说话，最多合并四段中的有效指令。
+
+此功能不能验证真实身份或分离同时说话的声音。短句、回放、重叠说话和环境噪声都可能误判。语音停止也受识别影响，紧急停止请连按两次 Esc 或点停止。原有共享、授权及任务执行规则不变。
+
 整屏操作和单应用操作使用仓库的通用命令。Windows 客户端暂不支持通过 open 命令直接启动应用或文件夹。任务执行结果需要结合实际画面核实。
 
 ## 使用
@@ -46,12 +56,17 @@
 使用 PowerShell 7、Rust MSVC、Windows SDK 和已经准备好的可信 Windows 0.0.7 内嵌 Python 运行时。参数 Brain 指向包含 python 和 models 的目录。构建脚本复用依赖并单独复制本仓库 src/freefall，要求输出目录未被占用。产物使用本地 dev 配置，未经签名。
 
 ```powershell
+# 先按下方说明准备本地模型。
 $runtime = 'clients/windows/packaging/out/stage/brain'
 $out = 'dist/StarDive-Windows-0.0.7-Tauri'
 & ./clients/windows-app/build.ps1 -Brain $runtime -Output $out
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
 ```
+
+把 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)的 `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`、[Silero VAD v5.1.2](https://github.com/snakers4/silero-vad/tree/v5.1.2) 的 `src/silero_vad/data/silero_vad.onnx` 和许可证（命名为 `SILERO-LICENSE.txt`）放在仓库的 `.scratch/voice-tests` 或用 `-SpeakerModels` 指定目录。构建时用内嵌 Python 核验模型摘要并加载。应用运行时不会自动下载。
+
+离线验证时另将发布页中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
 
 `tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
 

@@ -29,6 +29,11 @@ def start():
     # before starting the regular reader; history cannot be an approval/PCM message.
     if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
         _previous = json.loads(sys.stdin.buffer.readline(131072))
+    if os.environ.get("STARDIVE_SPEAKER", "off") != "off":
+        # Import native speech libraries before the input reader blocks in stdin.
+        from importlib import import_module
+
+        import_module("freefall.audio.windows_speaker")
 
     def reader():
         try:

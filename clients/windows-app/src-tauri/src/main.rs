@@ -178,6 +178,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "apps"
             | "memory"
             | "notes"
+            | "speaker"
             | "login"
             | "logout"
             | "whoami"
@@ -200,7 +201,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
-    let read_memory = memory_op && req["action"] == "read";
+    let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
         && !matches!(
             op,
@@ -369,6 +370,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
             Some(
                 "memory"
                     | "notes"
+                    | "speaker"
                     | "ark_save"
                     | "seed_save"
                     | "seed_status"

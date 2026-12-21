@@ -20,6 +20,10 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
+      if(req.op==="speaker"){
+        if(req.action==="remove")window.savedSpeaker=false;
+        return {saved:window.savedSpeaker??true};
+      }
       if(req.op==="memory"){
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
@@ -94,6 +98,19 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#routeState"),/手动/);
   await page.selectOption("#speech","raixis-live");
   assert.equal(await page.isVisible("#gatewayVoice"),true);
+  assert.equal(await page.inputValue("#speaker"),"session");
+  assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
+  await snap("speaker-session");
+  await page.selectOption("#speaker","saved");
+  await page.waitForSelector("#speakerRemove");
+  await snap("speaker-saved");
+  await page.click("#speakerRemove");
+  assert.equal(await page.innerText("#speakerRemove"),"确定删除");
+  await page.click("#speakerRemove");
+  assert.match(await page.innerText("#speakerStatus"),/尚未录入/);
+  await page.selectOption("#speaker","off");
+  assert.equal(await page.isVisible("#speakerSetup"),false);
+  await page.selectOption("#speaker","session");
   assert.equal(await page.isVisible("#realtime"),false);
   assert.doesNotMatch(await page.innerText("#gatewayState"),/手动/);
   assert.equal(await page.isChecked("#gatewaySpeak"),false);

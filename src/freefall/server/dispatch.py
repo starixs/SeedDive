@@ -630,6 +630,18 @@ class WireSink(Executor):
                 typed_table = _type_source(cmd, s.elements.for_frame(frame.width, frame.height))
         decided = s.clock.now()
         await s.label("Working")
+        live = getattr(s, "live", None)
+        if (
+            cmd.verb in MUTATING
+            and cmd.verb != "release"
+            and not self.releasing()
+            and getattr(live, "holding_input", lambda: False)()
+        ):
+            await live.wait_for_speech()
+            if self.stopping() or s.live is not live or s.job is not live.job or live.job.cancelling():
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if _approved_frame(frame, s.ring.newest(), s.clock.now()) is None:
+                return ExecResult(cmd, error="stale_target")
         action = self.live_action if cmd.verb != "release" and not self.releasing() else None
         if action and not await action.check_target(cmd):
             return ExecResult(cmd, error="stale_target")

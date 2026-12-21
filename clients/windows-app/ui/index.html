@@ -53,6 +53,12 @@
 <p id="speechHint"></p>
 <div id="gatewayVoice" hidden>
 <button class="row" data-jump="2">任务服务<span id="gatewayState"></span></button>
+<label>说话人校验<select id="speaker"><option value="session">仅本次通话 · 自动识别</option><option value="saved">使用本机声纹</option><option value="off">关闭校验</option></select></label>
+<p id="speakerHint"></p>
+<div id="speakerSetup" hidden>
+<p id="speakerStatus" role="status"></p>
+<button id="speakerEnroll">录入 6 秒</button> <button id="speakerRemove" hidden>删除本机声纹</button>
+</div>
 <label>豆包原声播报回复<input id="gatewaySpeak" type="checkbox"></label>
 <p>开启后，仅把本轮回复文字直传豆包 Seed-Realtime 合成语音，使用已保存的豆包语音密钥，可能另行计费。画面与录音仍只交给锐识网关。</p>
 <p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给锐识网关的豆包 Seed，可能消耗积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>

@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: {...options, op}});
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,gatewaySpeak:false,speech:"local",provider:"raixis"};
+  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,gatewaySpeak:false,speaker:"session",speech:"local",provider:"raixis"};
 function prefs() {
   const p={...defaults,...JSON.parse(localStorage.getItem("prefs") || "{}")};
   // An unavailable saved route must never silently send data to a different provider.
@@ -33,6 +33,7 @@ function settings(){
     "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5"];
   const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[]];
   function page(i){
+    stopEnrollment();
     clearKey();
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
@@ -58,6 +59,12 @@ function settings(){
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
     $("realtime").hidden=p.speech!=="seed";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
+    $("speakerSetup").hidden=p.speaker!=="saved";
+    $("speakerHint").textContent={
+      session:"请先独自说一句完整指令。首次有效指令经网关确认后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
+      saved:"请独自连续说话。录入时仅在本机处理，用 Windows 加密保存声纹特征，不保留录音。仅在此模式使用。",
+      off:"不区分说话人。"
+    }[p.speaker]+" 校验可能误判短句和重叠语音，紧急停止请连按两次 Esc。";
     $("gatewayState").textContent=p.provider==="raixis"?"锐识网关　〉":"需手动选择锐识网关　〉";
     $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后可编辑，最长 30 秒。",
       raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
@@ -93,10 +100,86 @@ function settings(){
     b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
     $("modes").append(b);
   }
-  for (const id of ["pace","drive","confirmRisky","read","gatewaySpeak","pointer","tolerance","speech"]){
+  let enrollment=null, speakerVersion=0, hasSpeaker=false;
+  function stopEnrollment(){
+    if(enrollment){
+      enrollment.cancelled=true;
+      enrollment.stream?.getTracks().forEach(t=>t.stop());
+      if(enrollment.recorder?.state==="recording")enrollment.recorder.stop();
+    }
+  }
+  async function speakerAction(action,pcm){
+    const version=++speakerVersion;
+    $("speakerRemove").hidden=true;
+    $("speakerEnroll").disabled=true;
+    try{
+      const result=await request("speaker",{action,pcm});
+      if(version!==speakerVersion)return;
+      hasSpeaker=result.saved;
+      $("speakerStatus").textContent=result.saved?"已加密保存在本机":"尚未录入，请先录入再开始通话。";
+      $("speakerEnroll").textContent=result.saved?"重新录入 6 秒":"录入 6 秒";
+      $("speakerRemove").hidden=!result.saved;
+    }catch(e){if(version===speakerVersion){
+      $("speakerStatus").textContent=String(e);
+      $("speakerRemove").hidden=!hasSpeaker;
+    }}
+    finally{if(version===speakerVersion)$("speakerEnroll").disabled=false;}
+  }
+  $("speakerRemove").onclick=async e=>{
+    if(!e.isTrusted||enrollment)return;
+    if($("speakerRemove").textContent!=="确定删除"){
+      $("speakerRemove").textContent="确定删除";
+      setTimeout(()=>{$("speakerRemove").textContent="删除本机声纹";},4000);
+      return;
+    }
+    await speakerAction("remove");
+    $("speakerRemove").textContent="删除本机声纹";
+  };
+  $("speakerEnroll").onclick=async e=>{
+    if(!e.isTrusted)return;
+    if(enrollment){stopEnrollment();return;}
+    const job=enrollment={};
+    const status=$("speakerStatus"),btn=$("speakerEnroll");
+    $("speakerRemove").hidden=true;
+    btn.textContent="取消录入";
+    status.textContent="正在打开麦克风…";
+    try{
+      job.stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+      if(job.cancelled)return;
+      const rec=job.recorder=new MediaRecorder(job.stream),parts=[];
+      rec.ondataavailable=e=>parts.push(e.data);
+      const stopped=new Promise((resolve,reject)=>{rec.onstop=resolve;rec.onerror=reject;});
+      rec.start();
+      status.textContent="录入中，请自然说话 6 秒。";
+      job.timer=setTimeout(()=>{if(rec.state==="recording")rec.stop();},6000);
+      await stopped;
+      job.stream.getTracks().forEach(t=>t.stop());
+      if(job.cancelled)return;
+      status.textContent="正在本机提取声纹…";
+      const buffer=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(parts).arrayBuffer());
+      const raw=new Uint8Array(Int16Array.from(buffer.getChannelData(0),v=>Math.max(-1,Math.min(1,v))*32767).buffer);
+      let s="";
+      for(let i=0;i<raw.length;i+=4096)s+=String.fromCharCode(...raw.subarray(i,i+4096));
+      if(!job.cancelled)await speakerAction("enroll",btoa(s));
+    }catch{status.textContent="录音未完成，请检查麦克风权限。";}
+    finally{
+      clearTimeout(job.timer);
+      job.stream?.getTracks().forEach(t=>t.stop());
+      if(job.cancelled)status.textContent="已取消录入";
+      if(btn.textContent==="取消录入")btn.textContent=hasSpeaker?"重新录入 6 秒":"录入 6 秒";
+      $("speakerRemove").hidden=!hasSpeaker;
+      enrollment=null;
+    }
+  };
+  addEventListener("pagehide",stopEnrollment);
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
+  listen("cancel",stopEnrollment);
+  for (const id of ["pace","drive","confirmRisky","read","gatewaySpeak","pointer","tolerance","speech","speaker"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
+      stopEnrollment();
       p[id]=id==="pace"?Number(el.value):el[key];
+      if(p.speaker==="saved"&&["speaker","speech"].includes(id))speakerAction("read");
       if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
@@ -364,6 +447,7 @@ function settings(){
   listen("cancel",()=>{$("service").textContent="已停止";});
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
   render();page(0);
+  if(p.speaker==="saved")speakerAction("read");
   if(p.provider==="raixis")accountAction("whoami");
 }
 
@@ -385,7 +469,8 @@ function island(){
   function ready(){
     const p=prefs(), realtime=p.speech==="seed", gateway=p.speech==="raixis-live";
     const mismatch=(gateway&&p.provider!=="raixis")||(realtime&&p.provider!=="ark");
-    $("mic").title=mismatch?"选择匹配的语音服务":gateway?"开始连续语音 · 锐识网关":realtime?"开始实时对话 · 豆包直连":"开始语音转写";
+    const check={session:" · 本次自动识别说话人",saved:" · 使用本机声纹",off:""}[p.speaker]||"";
+    $("mic").title=mismatch?"选择匹配的语音服务":gateway?"开始连续语音 · 锐识网关"+check:realtime?"开始实时对话 · 豆包直连":"开始语音转写";
     say(!p.provider?"请选择模型服务":mismatch?"请匹配语音服务":gateway?"连续语音":realtime?"实时对话":"随时听候",destination(p));
   }
   let live=null;
@@ -413,8 +498,11 @@ function island(){
       if(!current()||m.stream!==id)return;
       if(m.kind==="state"){
         connected=m.on;
-        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",destination(p));
+        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
         else flush();
+      }else if(m.kind==="speaker"&&gateway){
+        const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
+        if(hint[m.state])say(hint[m.state],destination(p));
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
