@@ -10,7 +10,7 @@ import base64
 import json
 import math
 import os
-from time import perf_counter
+from time import monotonic, perf_counter
 from uuid import uuid4
 
 import httpx
@@ -57,6 +57,26 @@ class JevDecider:
         # OpenRouter serves Jev as "typesafe/jev-x.y" on POST /decisions.
         self.openrouter = openrouter
         self.name = f"openrouter:{model}" if openrouter else f"typesafe:{model}"
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _borrow_client(self, *, timeout: float, follow_redirects: bool | None = None) -> tuple[httpx.AsyncClient, bool]:
+        kwargs: dict = {"timeout": timeout}
+        if follow_redirects is not None:
+            kwargs["follow_redirects"] = follow_redirects
+        # Tests patch httpx.AsyncClient with a MockTransport factory per context.
+        if type(httpx.AsyncClient) is not type:
+            return httpx.AsyncClient(**kwargs), True
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(**kwargs)
+            self._client_loop = loop
+        return self._client, False
+
+    async def aclose(self) -> None:
+        client, self._client, self._client_loop = self._client, None, None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def decide(self, questions, *, text="", images=(), state=None):
         if not questions:
@@ -116,37 +136,62 @@ class JevDecider:
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}",
-                json=body,
-                headers=headers,
-            )
-            response.raise_for_status()
-            return response.json()
+        client, ephemeral = self._borrow_client(timeout=30)
+        if ephemeral:
+            async with client:
+                response = await client.post(f"{self.base_url}/{path}", json=body, headers=headers)
+        else:
+            response = await client.post(f"{self.base_url}/{path}", json=body, headers=headers)
+        response.raise_for_status()
+        return response.json()
 
 
 class RaixisJevDecider(JevDecider):
     """Use the same desktop OAuth session as Raixis planning, never a vendor key."""
+
+    _TOKEN_CACHE_S = 15.0
 
     def __init__(self):
         from .. import raixis_auth
 
         super().__init__(base_url=raixis_auth.api_base() + "/api/seeddive/v1")
         self.name = "raixis:jev-latest"
+        self._cached_token: tuple[str, float] | None = None
 
-    async def _send(self, path, body, images):
+    async def _access_token(self, *, force_refresh: bool = False) -> tuple[str, bool]:
         from .. import raixis_auth
 
+        now = monotonic()
+        if not force_refresh and self._cached_token is not None and now < self._cached_token[1]:
+            return self._cached_token[0], True
         token = await asyncio.to_thread(raixis_auth.get_access_token, use_env_token=False)
         if not token:
+            self._cached_token = None
             raise ValueError("Raixis login required for Jev")
-        async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}", json=body, headers={"Authorization": f"Bearer {token}"}
-            )
-            response.raise_for_status()
-            return response.json()
+        self._cached_token = (token, monotonic() + self._TOKEN_CACHE_S)
+        return token, False
+
+    async def aclose(self) -> None:
+        self._cached_token = None
+        await super().aclose()
+
+    async def _send(self, path, body, images):
+        token, from_cache = await self._access_token()
+        url = f"{self.base_url}/{path}"
+        client, ephemeral = self._borrow_client(timeout=6, follow_redirects=False)
+        if ephemeral:
+            async with client:
+                response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+                if response.status_code == 401 and from_cache:
+                    token, _ = await self._access_token(force_refresh=True)
+                    response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+        else:
+            response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+            if response.status_code == 401 and from_cache:
+                token, _ = await self._access_token(force_refresh=True)
+                response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+        response.raise_for_status()
+        return response.json()
 
 
 def create(model, config):

@@ -184,6 +184,37 @@ class AdapterTests(IsolatedAsyncioTestCase):
             await RaixisJevDecider().decide(QUESTIONS[:1], text="test")
         client.assert_not_called()
 
+    async def test_jev_reuses_pooled_client_and_caches_raixis_token_with_401_retry(self):
+        jev = JevDecider(api_key="test")
+        c1, eph1 = jev._borrow_client(timeout=30)
+        c2, eph2 = jev._borrow_client(timeout=30)
+        self.assertFalse(eph1)
+        self.assertFalse(eph2)
+        self.assertIs(c1, c2)
+        await jev.aclose()
+        self.assertTrue(c1.is_closed)
+
+        calls = []
+
+        def handle(request):
+            calls.append(request.headers["authorization"])
+            if len(calls) == 2:
+                return httpx.Response(401, json={"error": "expired"})
+            return httpx.Response(200, json={"answers": {"done": {"type": "noul", "noul": 0.9}}})
+
+        decider = RaixisJevDecider()
+        tokens = iter(["tok-1", "tok-2"])
+        with patch("freefall.raixis_auth.get_access_token", side_effect=lambda **_: next(tokens)) as get_tok:
+            with mock_http(handle):
+                r1 = await decider.decide(QUESTIONS[:1], text="first")
+            with mock_http(handle):
+                r2 = await decider.decide(QUESTIONS[:1], text="second")
+        self.assertEqual(r1[0].probability, 0.9)
+        self.assertEqual(r2[0].probability, 0.9)
+        # First call loads tok-1; second call hits cached tok-1 -> 401 -> refreshes tok-2 and retries.
+        self.assertEqual(calls, ["Bearer tok-1", "Bearer tok-1", "Bearer tok-2"])
+        self.assertEqual(get_tok.call_count, 2)
+
     async def test_jev_openrouter(self):
         def handle(request):
             self.assertEqual(str(request.url), "https://openrouter.ai/api/v1/decisions")

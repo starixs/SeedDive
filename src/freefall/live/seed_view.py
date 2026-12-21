@@ -107,9 +107,17 @@ class SeedView:
         except (TypeError, ValueError, OverflowError):
             return False
 
-    def unchanged(self, frames: list[Frame], points: list[tuple[int, int]], *, include_scene: bool = False) -> bool:
+    def unchanged(
+        self,
+        frames: list[Frame],
+        points: list[tuple[int, int]],
+        *,
+        include_scene: bool = False,
+        base_jpeg: bytes | None = None,
+    ) -> bool:
         w, h = self._source.width, self._source.height
         boxes = [(max(0, x - 8), max(0, y - 8), min(w, x + 9), min(h, y + 9)) for x, y in points]
+        origin = self._jpeg if base_jpeg is None else base_jpeg
 
         def regions(jpeg):
             with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
@@ -118,8 +126,12 @@ class SeedView:
                     patches.append(image.resize((16, 12), Image.Resampling.BOX).convert("RGB"))
                 return patches
 
-        base = regions(self._jpeg)
+        base = regions(origin)
+        prev = origin
         for frame in frames:
+            if frame.jpeg == origin or frame.jpeg == prev:
+                continue
+            prev = frame.jpeg
             for a, b in zip(base, regions(frame.jpeg)):
                 delta = ImageChops.difference(a, b)
                 # Both inputs are RGB, so Pillow returns one pair per channel.
@@ -127,6 +139,36 @@ class SeedView:
                 if any(hi > 12 for _, hi in extrema):
                     return False
         return True
+
+
+def same_scene(
+    a_jpeg: bytes,
+    b_jpeg: bytes,
+    *,
+    mean_limit: float = 6.0,
+    cell_threshold: int = 24,
+    max_changed_cells: int = 6,
+) -> bool:
+    """Coarse 16x12 scene check: tolerates cursor blinks, clock ticks, and small badges while catching UI transitions."""
+    if a_jpeg == b_jpeg:
+        return True
+    try:
+        with (
+            Image.open(BytesIO(a_jpeg), formats=["JPEG"]) as ia,
+            Image.open(BytesIO(b_jpeg), formats=["JPEG"]) as ib,
+        ):
+            ta = ia.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+            tb = ib.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+    except (OSError, Image.DecompressionBombError):
+        return False
+    delta = ImageChops.difference(ta, tb)
+    raw = delta.tobytes()
+    if (sum(raw) / len(raw)) > mean_limit:
+        return False
+    changed = sum(
+        1 for i in range(0, len(raw), 3) if max(raw[i], raw[i + 1], raw[i + 2]) > cell_threshold
+    )
+    return changed <= max_changed_cells
 
 
 def _topology(draw: ImageDraw.ImageDraw, right: int, top: int, displays: dict, current: int) -> None:

@@ -663,6 +663,8 @@ class Session:
                 prev = self.ring.newest()
                 frame.changed = prev is None or frame.jpeg != prev.jpeg
                 self.ring.push(frame, seq=seq)
+                if isinstance(self.live, SeedRealtimeAgent):
+                    self.live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
             if isinstance(self.live, ArkConversation):
@@ -733,7 +735,7 @@ class Session:
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        self.ring.push(
+        pushed = self.ring.push(
             Frame(
                 payload,
                 w,
@@ -744,6 +746,8 @@ class Session:
             ),
             seq=seq,
         )
+        if isinstance(self.live, SeedRealtimeAgent):
+            self.live.record_frame(pushed)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)

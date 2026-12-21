@@ -6,6 +6,7 @@ import asyncio
 import re
 import time
 from collections import deque
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -22,7 +23,7 @@ from .base import LiveEvent
 from .cua import RUN, SPEC, compile_calls
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
 from .seed_metrics import SeedMetrics
-from .seed_view import SeedView, ViewEncoder, source_line
+from .seed_view import SeedView, ViewEncoder, same_scene, source_line
 
 if TYPE_CHECKING:
     from .seed_realtime import SeedRealtimeBackend
@@ -44,7 +45,7 @@ _INSTRUCTIONS = """你是 StarDive。只响应用户对你的请求，简短回�
 底栏、留白和多屏示意图不可操作，绿色标出共享屏。结合前后画面判断变化，不能猜测未共享区域。
 桌面操作只用 cua_run_code，稳定的连续动作写在一次调用里。优先 await cua.click("控件名称"); 客户端先查原生控件。仅画布等无名称目标使用整张图（含底栏）的0到1000相对坐标。不要把 inspect 的像素当作相对坐标。
 点击输入框后可紧接 await cua.type("文字"); 客户端核对焦点。若已点击但输入未执行，等新画面确认光标后只继续输入。等待用户新指令时保持安静，屏幕变化和自己的语音不构成请求。
-回执只代表已派发，核对画面效果再报完成。失败时不要重放已执行的步骤。用户接管或纠正时放弃过期动作。
+回执只代表已派发，核对画面效果再报完成。单步简单点击完成且画面正常时直接简短回复用户，无需额外检查。失败时不要重放已执行的步骤。用户接管或纠正时放弃过期动作。
 存在歧义时问用户。对名字简称先按原词搜索，再匹配当前可见的完整姓名。多个同名候选不得猜测。
 不要读出坐标或内部步骤。指导模式只讲解和标注，预演模式没有真实点击。"""
 
@@ -170,6 +171,7 @@ class SeedAction:
     explicit: bool
     needs_confirmation: bool = False
     verified_through: Frame | None = None
+    base_frame: Frame | None = None
     invalidated: bool = False
     display_versions: dict[int, int] | None = None
     # Session.live_act copies the action for each line. Only this batch can
@@ -266,14 +268,10 @@ class SeedAction:
     async def _valid_for_dispatch(self) -> bool:
         if not await self.agent.backend.allow_pending_action():
             return False
-        # A JPEG and its geometry arrive in separate messages. A confirmation
-        # can span many frames, so let the pending pair finish before testing
-        # continuity. Never skip the incomplete frame or trust its predecessor.
-        s = self.agent.s
-        if self.needs_confirmation and s.displays:
-            pending = s.ring.newest()
-            if pending is not None and not pending.meta.get("meta_received"):
-                await s.ring.wait_for(lambda f: f is pending and f.meta.get("meta_received"), timeout=0.1)
+        # A JPEG and its geometry arrive in separate messages. Let a pending
+        # pair finish before testing continuity, without skipping it or
+        # trusting its predecessor.
+        await self.agent._await_pending_meta()
         return self.valid()
 
     async def check_target(self, cmd: Command) -> bool:
@@ -285,16 +283,22 @@ class SeedAction:
         s = self.agent.s
         args = cmd.args
         points = [(args[x], args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2")) if x in args]
-        checked = (self.verified_through or self.sent.frame).seq
+        base = self.base_frame or self.sent.frame
+        base_jpeg = base.jpeg
+        checked = (self.verified_through or base).seq
         while True:
             snapshot = self.agent._evidence()
-            later = [f for f in snapshot if f.seq > checked and f.jpeg != self.sent.frame.jpeg]
+            later = [f for f in snapshot if f.seq > checked and f.jpeg != base_jpeg]
             if not later:
                 break
             # For a confirmation also check the surrounding scene. A Send
             # button can remain at the same position in a different chat.
             if not await asyncio.to_thread(
-                self.sent.view.unchanged, later, points, include_scene=self.needs_confirmation
+                self.sent.view.unchanged,
+                later,
+                points,
+                include_scene=self.needs_confirmation,
+                base_jpeg=base_jpeg,
             ):
                 self.agent.timing.count("stale")
                 return False
@@ -389,7 +393,7 @@ class SeedRealtimeAgent(LiveAgent):
         if self._jev and self._mode != "guide":
             instructions += (
                 "\n数字单击可见控件时填写 target，保留坐标作为附近位置提示。"
-                "在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面。"
+                "仅在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面，简单单击可留空。"
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
             )
         live_context = getattr(self.s, "live_context", None)
@@ -506,18 +510,44 @@ class SeedRealtimeAgent(LiveAgent):
                 return None
         return "frame_evicted"
 
+    async def close(self) -> None:
+        try:
+            await super().close()
+        finally:
+            aclose = getattr(self.decider, "aclose", None)
+            if callable(aclose):
+                with suppress(Exception):
+                    await aclose()
+
+    async def _await_pending_meta(self) -> None:
+        if not self.s.displays:
+            return
+        pending = self.s.ring.newest()
+        if pending is not None and not pending.meta.get("meta_received"):
+            await self.s.ring.wait_for(lambda f: f is pending and f.meta.get("meta_received"), timeout=0.1)
+
+    def record_frame(self, frame: Frame) -> None:
+        if not self._native or self.closed or frame.seq <= self._initial_seq:
+            return
+        self._record_evidence()
+
+    def _record_evidence(self) -> None:
+        if not self._native:
+            return
+        # Keep raw JPEG references, including captures skipped by the 2 fps wire
+        # or duplicate suppression, so ring eviction does not cause artificial frame_gap.
+        frames = self._evidence()
+        self._history.clear()
+        remaining = MAX_EVIDENCE_BYTES
+        for f in reversed(frames):
+            remaining -= len(f.jpeg)
+            if remaining < 0 or len(self._history) == self._history.maxlen or self._age(f) > MAX_AGE_S:
+                break
+            self._history.appendleft(f)
+
     def _remember_view(self, sent: SentView) -> None:
         if self._native:
-            # Keep raw JPEG references, including captures skipped by the 2 fps wire.
-            # Every dispatched point is checked against all intervening images.
-            frames = self._evidence()
-            self._history.clear()
-            remaining = MAX_EVIDENCE_BYTES
-            for f in reversed(frames):
-                remaining -= len(f.jpeg)
-                if remaining < 0 or len(self._history) == self._history.maxlen or self._age(f) > MAX_AGE_S:
-                    break
-                self._history.appendleft(f)
+            self._record_evidence()
             self._views.append(sent)
             self._view_sent.set()
             return
@@ -591,6 +621,7 @@ class SeedRealtimeAgent(LiveAgent):
             if self.s.displays and not frame.meta.get("meta_received"):
                 await ring.wait_for(lambda f, n=frame.seq: f.seq >= n and f.meta.get("meta_received"), timeout=0.1)
                 frame = ring.newest()
+            self._record_evidence()
             previous = seq
             active = frame
             if inbox:
@@ -657,6 +688,7 @@ class SeedRealtimeAgent(LiveAgent):
                     and self._shared_batch(active, previous)[0] is frame
                 )
             else:
+                await self._await_pending_meta()
                 valid = self.current(sent)
             if not valid or not view.matches(frame):
                 self.metrics.frames_skipped += 1
@@ -670,12 +702,14 @@ class SeedRealtimeAgent(LiveAgent):
                 inbox.sent_live(frame)
             elif inbox:
                 allow_context = True
-            if not context_only and self.current(sent):
-                last_cursor = cursor
-                if self._views and not self.current(self._views[-1]):
-                    self.refs.clear()
-                self._remember_view(sent)
-                self._record("view_sent", view=sent.view.seq, age_ms=round(self._age(frame) * 1000))
+            if not context_only:
+                await self._await_pending_meta()
+                if self.current(sent):
+                    last_cursor = cursor
+                    if self._views and not self.current(self._views[-1]):
+                        self.refs.clear()
+                    self._remember_view(sent)
+                    self._record("view_sent", view=sent.view.seq, age_ms=round(self._age(frame) * 1000))
 
     async def takeover(self) -> None:
         self._record("takeover")
@@ -893,7 +927,7 @@ class SeedRealtimeAgent(LiveAgent):
         ring = self.s.ring
         client_t = self._last_posted_client_t
         frame = await ring.wait_for(
-            lambda f: f.t > after + 0.1 and self._ready(f) and shows_after(f, after, client_t), timeout=1.5
+            lambda f: f.t > after + 0.1 and self._ready(f) and shows_after(f, after, client_t), timeout=1.2
         )
         if (
             not frame
@@ -912,7 +946,17 @@ class SeedRealtimeAgent(LiveAgent):
                     text=f"Expected visible result of this batch: {description}",
                     images=[frame],
                 )
+            await self._await_pending_meta()
             latest = ring.newest()
+            same_geom = (
+                latest is not None
+                and latest.width == frame.width
+                and latest.height == frame.height
+                and latest.meta.get("display") == frame.meta.get("display")
+                and latest.meta.get("region") == frame.meta.get("region")
+                and latest.meta.get("scale") == frame.meta.get("scale")
+                and latest.meta.get("hold_generation") == frame.meta.get("hold_generation")
+            )
             if (
                 self.backend.response_id != reply
                 or self._superseded
@@ -920,7 +964,8 @@ class SeedRealtimeAgent(LiveAgent):
                 or not self._ready(frame)
                 or not latest
                 or not self._ready(latest)
-                or latest.jpeg != frame.jpeg
+                or not same_geom
+                or (latest.jpeg != frame.jpeg and not await asyncio.to_thread(same_scene, frame.jpeg, latest.jpeg))
             ):
                 return unknown
             changed = replan.probability >= 0.6
@@ -1032,6 +1077,7 @@ class SeedRealtimeAgent(LiveAgent):
         action = current_action.get()
         if not action or not action.valid():
             return None, "stale_view"
+        action.base_frame = None
         view = action.sent.view
         cmd = parse_line(line, width=view.width, height=view.height)
         if action.after_click and (not isinstance(cmd, Command) or cmd.verb != "press"):
@@ -1105,7 +1151,18 @@ class SeedRealtimeAgent(LiveAgent):
             if cmd.verb in {"type", "press", "wait"}:
                 return cmd.raw, None
         if REF.search(line) and line.split()[0] in _POINTER:
-            return await super()._resolve_line(line)
+            resolved, err = await super()._resolve_line(line)
+            if err is None and resolved:
+                await self._await_pending_meta()
+                newest = self.s.ring.newest()
+                if (
+                    newest is not None
+                    and self._ready(newest)
+                    and action.sent.view.same_surface(newest)
+                    and action.valid()
+                ):
+                    action.base_frame = newest
+            return resolved, err
         return None, "invalid_action_or_missing_view"
 
     def diagnostics(self):

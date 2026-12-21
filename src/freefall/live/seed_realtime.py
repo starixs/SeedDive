@@ -44,12 +44,18 @@ class _SpeechOnset:
     def feed(self, packet: bytes, protect: bool) -> bytes:
         if not protect and not self.pending:
             return packet
-        if not protect and not self.speaking and not any(packet) and not any(map(any, self.pending)):
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            # Protection ended with no active or pending speech onset; drop
+            # trailing/ambient silence immediately so idle audio has 0 ms lag.
             self.pending.clear()
             self.vad.clear_utterance()
             return packet
         for event in self.vad.feed(packet, emit_speech=False):
             self.speaking = event.kind == "start"
+        if not protect and not self.speaking and self.vad._voiced_samples == 0:
+            self.pending.clear()
+            self.vad.clear_utterance()
+            return packet
         self.pending.append(packet)
         if len(self.pending) <= 5:
             return bytes(_PACKET)
@@ -94,6 +100,7 @@ class _Phase(Enum):
 
 
 _MAX_PENDING = 64
+_MAX_EARLY_EVENTS = 1024
 _MAX_IDS = 16384
 
 
@@ -574,7 +581,7 @@ class SeedRealtimeBackend:
             ):
                 # Some streams start generation before the final transcript.
                 # Never play or dispatch this reply until that utterance is accepted.
-                if len(replies.early) >= _MAX_PENDING:
+                if len(replies.early) >= _MAX_EARLY_EVENTS:
                     raise ValueError("too many responses before transcription")
                 replies.early.append(event)
                 return []
