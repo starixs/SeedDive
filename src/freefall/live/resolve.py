@@ -118,9 +118,7 @@ ORDINALS = {
     "第十": 10,
     "最后": -1,
 }
-_ZH_ORDINAL_RE = re.compile(
-    r"(第[一二三四五六七八九十]|第(?:10|[1-9])|首个|头一个|最后一个|最后)(?:个|条|项|行)?"
-)
+_ZH_ORDINAL_RE = re.compile(r"(第[一二三四五六七八九十]|第(?:10|[1-9])|首个|头一个|最后一个|最后)(?:个|条|项|行)?")
 _ZH_ORDINAL_MAP = {
     "第一": 1,
     "第1": 1,
@@ -320,7 +318,9 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             if w in cw:
                 hit += 1.0
             elif _is_cjk(w):
-                if any(w in x for x in cw if _is_cjk(x)) or (len(w) >= 2 and any(x in w for x in cw if _is_cjk(x) and len(x) >= 2)):
+                if any(w in x for x in cw if _is_cjk(x)) or (
+                    len(w) >= 2 and any(x in w for x in cw if _is_cjk(x) and len(x) >= 2)
+                ):
                     # Partial CJK match scores strictly below exact match even after role bonus (+0.3).
                     hit += 0.65
             elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2 and not _is_cjk(x)):
@@ -357,7 +357,10 @@ def _direct_ax(
     if not isinstance(result, tuple) or result[0].get("enabled") is False:
         return result
     text = " ".join(target.casefold().split()).rstrip(".!?。！？")
-    named = re.fullmatch(r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|(?:(?:点击|点一下|按一下|点|按))?(.+?)(?:的)?按钮", text)
+    named = re.fullmatch(
+        r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|(?:(?:点击|点一下|按一下|点|按))?(.+?)(?:的)?按钮",
+        text,
+    )
     if not named:
         return result
     raw_name = named[1] or named[2] or named[3]

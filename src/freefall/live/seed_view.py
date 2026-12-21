@@ -165,9 +165,7 @@ def same_scene(
     raw = delta.tobytes()
     if (sum(raw) / len(raw)) > mean_limit:
         return False
-    changed = sum(
-        1 for i in range(0, len(raw), 3) if max(raw[i], raw[i + 1], raw[i + 2]) > cell_threshold
-    )
+    changed = sum(1 for i in range(0, len(raw), 3) if max(raw[i], raw[i + 1], raw[i + 2]) > cell_threshold)
     return changed <= max_changed_cells
 
 
