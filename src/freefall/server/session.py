@@ -2206,9 +2206,9 @@ class Session:
         microphone = None
         if self.desktop and self.owner and os.environ.get("STARDIVE_FILTER_MIC") == "1":
             try:
-                from ..audio.windows_frontend import Microphone
+                from .windows_ui import take_microphone
 
-                microphone = await asyncio.to_thread(Microphone)
+                microphone = await asyncio.to_thread(take_microphone)
             except Exception:
                 why = "本地人声过滤初始化失败，请检查声纹设置与音频模型。"
                 await self.emit("live.state", on=False, provider=spec, error=why)

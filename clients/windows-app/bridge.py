@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, screens, u
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
 from freefall.raixis_auth import _windows_session_bytes
+from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
 CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
@@ -78,8 +79,7 @@ def read_request():
             continue
         body.extend(stream.read(end + 1))
         req = json.loads(body)
-        # Other operations continue to use the buffered stream as before.
-        extra = stream.read(len(block) - end - 1) if req.get("op") == "voice" else b""
+        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task") else b""
         return req, extra
     raise EOFError
 
@@ -455,7 +455,10 @@ def terminal(output, code):
 
 
 class Task:
-    def __init__(self):
+    def __init__(self, extra=b""):
+        self.extra = extra
+        self.startup_lock = threading.Lock()
+        self.awaiting_live = True
         self.service = self.client = None
         self.cancelled = threading.Event()
         self.failure = ""
@@ -541,7 +544,7 @@ class Task:
     def commands(self):
         reason = "pipe"
         try:
-            for line in sys.stdin.buffer:
+            for line in lines(sys.stdin.buffer, self.extra):
                 data = json.loads(line)
                 if data.get("stop"):
                     reason = "manual"
@@ -647,6 +650,15 @@ class Task:
             # The service can exit while the dialog is closing. Never retry.
             self.record("approval_pipe_closed")
 
+    def expire_live_start(self):
+        with self.startup_lock:
+            if not self.awaiting_live or self.cancelled.is_set() or self.client.poll() is not None:
+                return
+            self.awaiting_live = False
+            self.live_error = "连续语音启动超时，已停止。请检查语音服务后重试。"
+            self.record("live_start_timeout")
+            self.client.kill()
+
     def events(self):
         try:
             self.read_events()
@@ -670,7 +682,13 @@ class Task:
             msg = json.loads(line[5:])
             event, ident = msg.get("event"), msg.get("id")
             text = str(msg.get("text", ""))
-            if event == "private_context":
+            if event in ("mic_loading", "mic_ready", "mic_failed") and self.live_id:
+                self.record(event)
+                if event == "mic_failed":
+                    self.live_error = "本机人声模型加载失败，请检查声纹设置和模型文件。"
+                elif event == "mic_loading":
+                    emit("status", text="正在加载本机人声模型")
+            elif event == "private_context":
                 emit("private_context", value=msg["value"])
             elif event == "live" and self.live_id:
                 kind = msg.get("kind")
@@ -684,7 +702,11 @@ class Task:
                     if self.reply_voice and self.live_ready and answer:
                         self.queue_reply(answer)
                 if kind == "state":
-                    self.live_ready = msg.get("on") is True
+                    with self.startup_lock:
+                        if not self.awaiting_live and self.live_error:
+                            continue
+                        self.awaiting_live = False
+                        self.live_ready = msg.get("on") is True
                     self.record("live_on" if self.live_ready else "live_off")
                     emit("live", stream=self.live_id, kind="state", on=self.live_ready)
                     if not self.live_ready:
@@ -1070,8 +1092,12 @@ class Task:
         try:
             deadline = time.monotonic() + 35
             while True:
-                if self.service.poll() is not None or time.monotonic() >= deadline:
-                    raise Failure("本机服务启动失败。")
+                if self.service.poll() is not None:
+                    reader.join(timeout=1)
+                    raise Failure(self.live_error or "本机服务启动失败。")
+                if time.monotonic() >= deadline:
+                    self.record("service_start_timeout")
+                    raise Failure("本机服务启动超时，已停止。")
                 try:
                     with socket.create_connection(("127.0.0.1", int(port)), 0.2):
                         break
@@ -1122,11 +1148,16 @@ class Task:
                     self.client.kill()
 
             timer = threading.Timer(345 if self.live_id else 220, expire)
+            startup = threading.Timer(25, self.expire_live_start) if self.live_id else None
+            if startup:
+                startup.start()
             timer.start()
             try:
                 output = self.client.stdout.read().decode("utf8", "replace")
                 code = self.client.wait()
             finally:
+                if startup:
+                    startup.cancel()
                 timer.cancel()
             self.live_ready = False
             self.service.kill()
@@ -1145,7 +1176,7 @@ class Task:
             self.service.wait()
 
 
-def run(req):
+def run(req, extra=b""):
     op = req["op"]
     if op == "speaker":
         from freefall.audio.windows_speaker import enroll, profile_path
@@ -1218,7 +1249,7 @@ def run(req):
     if op == "apps":
         return apps()
     if op in ("task", "live"):
-        return Task().run(req)
+        return Task(extra).run(req)
     if op == "voice":
         import asyncio
         from freefall.audio.utterance import clean_transcript
@@ -1265,7 +1296,7 @@ if __name__ == "__main__":
             "deepseek_verify",
         ):
             threading.Thread(target=watch_shutdown, daemon=True).start()
-        emit("result", value=run(request))
+        emit("result", value=run(request, extra))
     except Failure as exc:
         emit("failure", text=str(exc))
     except sp.TimeoutExpired:

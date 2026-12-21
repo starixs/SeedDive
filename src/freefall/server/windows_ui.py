@@ -15,20 +15,44 @@ import sys
 import threading
 import uuid
 
+from ..windows_pipe import lines
+
 _enabled = False
 _loop = None
 _session = None
 _pending = {}
 _previous = None
+_prepared_mic = None
+
+
+def take_microphone():
+    """Each live agent gets a fresh detector, never a previous call's buffers."""
+    global _prepared_mic
+    if _prepared_mic is not None:
+        mic, _prepared_mic = _prepared_mic, None
+        return mic
+    from ..audio.windows_frontend import Microphone
+
+    return Microphone()
 
 
 def start():
-    global _enabled, _previous
+    global _enabled, _previous, _prepared_mic
     _enabled = True
+    if os.environ.get("STARDIVE_FILTER_MIC") == "1":
+        # No dependency on the UI sending PCM: the island waits for live_on.
+        send("mic_loading")
+        try:
+            _prepared_mic = take_microphone()
+        except Exception:
+            send("mic_failed")
+            raise RuntimeError("Windows microphone initialization failed") from None
+        send("mic_ready")
+    incoming = lines(sys.stdin.buffer)
     # One launcher-owned pipe per job. Consume the optional private preamble
     # before starting the regular reader; history cannot be an approval/PCM message.
     if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
-        _previous = json.loads(sys.stdin.buffer.readline(131072))
+        _previous = json.loads(next(incoming))
     if os.environ.get("STARDIVE_SPEAKER", "off") != "off":
         # Import native speech libraries before the input reader blocks in stdin.
         from importlib import import_module
@@ -37,7 +61,7 @@ def start():
 
     def reader():
         try:
-            for line in sys.stdin.buffer:
+            for line in incoming:
                 if not _loop or len(line) > 4096:
                     continue
                 try:
