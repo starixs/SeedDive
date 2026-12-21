@@ -303,8 +303,21 @@ def problem(message, provider="raixis"):
     return "模型请求未完成，请检查网络和服务状态。"
 
 
+REFUSAL_DETAILS = {
+    "hit": "点击位置在共享范围外，或被其他窗口遮挡。已停止，请核对目标。",
+    "landing": "实际光标偏离目标，已阻止按下。请核对已执行的步骤。",
+    "changed": "落点处的窗口已变化，已阻止按下。请核对已执行的步骤。",
+    "keys": "目标未取得前台焦点，按键未发送。",
+    "typing": "输入时窗口发生切换，已停止。请检查已输入的内容。",
+    "interrupted": "检测到接管或窗口变化，已停止操作。",
+    "element_disabled": "目标控件当前不可用，已停止操作。",
+}
+
+
 def live_problem(code, message, refusal=None):
     """The desktop may refuse an action after a valid response from the gateway."""
+    if refusal in REFUSAL_DETAILS:
+        return REFUSAL_DETAILS[refusal]
     if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
         return "画面已变化，未执行该步。请核对当前画面，已执行的步骤不会自动撤销。"
     if refusal == "ambiguous_app":
@@ -494,7 +507,15 @@ class Task:
         for line in output.splitlines():
             if line in ("SD verified", "SD accepted", "SD refused"):
                 self.record(line[3:])
+            elif line in ("SD landing uia_focus", "SD landing uia_hit", "SD landing visual_hit", "SD landing settled"):
+                self.record(line[3:].replace(" ", "_"))
+        if expired and self.live_id:
+            self.record("live_watchdog")
+            raise Failure("本机执行端在 345 秒内未退出，已停止通话。最后一步结果待核对，请勿重复提交。")
         state = "timeout" if expired else terminal(output, code)
+        if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
+            self.record("live_limit")
+            return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
         if state == "task_stopped":
             if self.approval_error:
                 state = self.approval_error
@@ -505,6 +526,8 @@ class Task:
                 raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
+            if state in ("refused", "task_stopped") and self.refusal in REFUSAL_DETAILS:
+                raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
         self.record("needs_input" if self.needs_input else "done")
         return dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
@@ -713,9 +736,15 @@ class Task:
                 self.begin_prompt(ident, msg)
             elif event == "dismiss" and ident:
                 self.dismiss_prompt(ident)
+            elif event in ("readback_begin", "readback_only"):
+                self.record(event)
+            elif event == "post_frame":
+                self.record("fresh_after_input" if msg.get("fresh") is True else "missing_after_input")
             elif event in ("approval_pending", "ack"):
                 if event == "ack":
                     self.refusal = None
+                    if msg.get("channel") in ("uia", "postmessage", "sendinput"):
+                        self.record("via_" + msg["channel"])
                 verb = msg.get("verb")
                 if verb not in (
                     "open",
@@ -776,7 +805,10 @@ class Task:
                     "modifier_held",
                 ):
                     reason = "other"
-                self.refusal = reason
+                detail = msg.get("detail")
+                self.refusal = detail if isinstance(detail, str) and detail in REFUSAL_DETAILS else reason
+                if self.refusal != reason:
+                    self.record("guard_" + self.refusal)
                 self.record("refused_" + reason)
             elif event in ("approval_timeout", "approval_stale"):
                 if ident:
@@ -793,20 +825,22 @@ class Task:
                 self.failure = problem(text, self.provider)
                 if self.live_id and self.provider == "raixis":
                     self.record("live_turn_error")
+                    if self.problem_code == "timeout":
+                        self.record("live_turn_timeout")
                     self.failure = live_problem(self.problem_code, text, self.refusal)
                     self.voice_answer = ""
                     emit("live", stream=self.live_id, kind="turn_error", text=self.failure)
                     if self.reply_voice and self.live_ready:
-                        notice = (
-                            "目标窗口不在当前操作范围内，这一步没有完成。"
-                            if self.refusal == "off_target_window"
-                            else "这一步没有完成，请查看小岛提示。"
-                        )
+                        notice = REFUSAL_DETAILS.get(self.refusal, "这一步没有完成，请查看小岛提示。")
                         self.queue_reply(notice)
             elif event == "task":
                 self.needs_input = msg.get("needs_input") is True
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
+            elif event == "summary" and not self.live_id:
+                if text and not self.answers:
+                    self.answers.append(text)
+                    self.record("summary_received")
             elif event == "say":
                 self.answer(text)
             elif event == "step":
@@ -955,6 +989,7 @@ class Task:
             if not voice_key:
                 raise Failure("请在「模型与语音」保存豆包实时音视频密钥。")
             service_keys["SEED_REALTIME_API_KEY"] = check_key_format(voice_key)
+            self.record("seed_realtime_key")
         if self.live_id:
             self.record("live_connect")
         self.record(mode)

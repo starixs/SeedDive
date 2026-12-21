@@ -5,6 +5,7 @@ pub mod ax;
 pub mod capture;
 pub mod input;
 pub mod jpeg;
+mod landing;
 pub mod monitor;
 pub mod probe;
 

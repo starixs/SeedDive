@@ -5,7 +5,7 @@ from io import BytesIO
 import pytest
 from PIL import Image, ImageDraw
 
-from freefall.live.seed_view import encode_view
+from freefall.live.seed_view import encode_view, majority_rgb, visible_change
 from freefall.types import DisplayGeometry, Frame
 
 DISPLAYS = {
@@ -34,6 +34,21 @@ def capture(size=(800, 500), background="#f0f4f7"):
 
 def decode(view):
     return Image.open(BytesIO(base64.b64decode(view.image, validate=True)))
+
+
+def test_visible_change_is_only_a_comparison_of_shared_pixels():
+    before = encode_view(capture(), DISPLAYS, private=True)
+    after = encode_view(capture(background="#10df22"), DISPLAYS, private=True)
+    assert visible_change(before, before) == {"changed_percent": 0}
+    change = visible_change(before, after)
+    assert 75 < change["changed_percent"] < 95
+    red, green, blue = change["new_majority_rgb"]
+    assert green > 200 and red < 50 and blue < 50
+    assert majority_rgb(base64.b64decode(after.image)) == [red, green, blue]
+    assert majority_rgb(b"invalid") is None
+    assert not visible_change(before, replace(after, context_only=True))
+    assert not visible_change(before, replace(after, image="not-a-jpeg"))
+    assert not visible_change(before, encode_view(capture((320, 240)), DISPLAYS, private=True))
 
 
 def test_shared_screen_has_only_desktop_pixels():

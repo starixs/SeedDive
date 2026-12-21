@@ -1952,6 +1952,22 @@ class Session:
                     if not b.said and answer and answer not in ("done", "answered", "asked"):
                         await self.emit("say", text=answer[:400])
                     self.desktop.send("live", kind="turn", state=result.status)
+                elif (
+                    self.desktop
+                    and self.platform == "windows"
+                    and self.owner
+                    and self.live is None
+                    and not self.stopping
+                    and not b.cfg.guide
+                    and t.id in self.user_tasks
+                    and result.status == "done"
+                    and not b.said
+                ):
+                    # Typed and transcribed island tasks can also end with just
+                    # a done summary. Keep the answer local to the owning UI.
+                    answer = (result.summary or "").strip()
+                    if answer and answer not in ("done", "answered", "asked"):
+                        self.desktop.send("summary", text=answer[:400])
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)

@@ -59,6 +59,7 @@ function settings(){
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
     $("realtime").hidden=p.speech!=="seed";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
+    $("voiceCredentials").hidden=!(p.speech==="seed" || (p.speech==="raixis-live" && p.gatewaySpeak));
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
       session:"请先独自说一句完整指令。首次有效指令经网关确认后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
@@ -68,7 +69,7 @@ function settings(){
     $("gatewayState").textContent=p.provider==="raixis"?"锐识网关　〉":"需手动选择锐识网关　〉";
     $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后可编辑，最长 30 秒。",
       raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
-      "raixis-live":"锐识账号支持自动断句、按句处理任务和文字回复。启用豆包原声播报另需豆包语音密钥。",
+      "raixis-live":p.gatewaySpeak?"锐识网关负责听写和执行。豆包语音密钥仅用于播报回复。":"当前听写和执行使用锐识账号。开启下方原声播报后，才会使用豆包语音密钥。",
       seed:p.provider==="raixis"?"当前任务走锐识网关。请将语音服务改为「连续语音 · 锐识网关」，或选择火山方舟直连。":"实时对话使用独立的豆包语音密钥，支持前台、指导和预演。"}[p.speech];
     $("routeState").textContent=direct?"火山方舟直连　〉":"需手动选择火山方舟直连　〉";
     $("chooseProvider").hidden=!!p.provider;
@@ -566,8 +567,8 @@ function island(){
       processor.connect(ctx.destination);
       unlisten=await listen("live",receive);
       if(!current())return;
-      await request("live",{...p,stream:id});
-      if(current())say("通话已结束","已停止语音和画面共享");
+      const end=await request("live",{...p,stream:id});
+      if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
     }catch(e){if(current())say(gateway?"连续语音中断":"实时音视频中断",String(e));}
     finally{close();live=null;state(false);}
   }

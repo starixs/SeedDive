@@ -206,6 +206,43 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
         raise ValueError("invalid JPEG") from exc
 
 
+def _preview(jpeg: bytes) -> Image.Image:
+    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
+        return image.convert("RGB").resize((64, 64), Image.Resampling.BOX)
+
+
+def _majority(image: Image.Image):
+    count, color = max(image.getcolors(4096))
+    return list(color) if count > 2048 else None
+
+
+def majority_rgb(jpeg: bytes) -> list[int] | None:
+    """Local evidence for a readback, only if more than half the grid is uniform."""
+    try:
+        return _majority(_preview(jpeg))
+    except (ValueError, OSError):
+        return None
+
+
+def visible_change(before: SeedView, after: SeedView) -> dict:
+    """Describe only pixels in the transmitted views. Never infer task success."""
+    if before.context_only or after.context_only or before._source != after._source:
+        return {}
+    try:
+        first = _preview(base64.b64decode(before.image, validate=True))
+        last = _preview(base64.b64decode(after.image, validate=True))
+        # Summarise substantial channel changes on a coarse grid. No OCR or
+        # private metadata. A uniform majority is useful for large state changes.
+        delta = ImageChops.difference(first, last)
+        changed = sum(n for n, rgb in delta.getcolors(4096) if max(rgb) >= 32)
+        summary: dict[str, object] = {"changed_percent": round(100 * changed / 4096)}
+        if changed > 2048 and (color := _majority(last)):
+            summary["new_majority_rgb"] = color
+        return summary
+    except (ValueError, OSError):
+        return {}
+
+
 class ViewEncoder:
     """One bounded pixel cache per stream. Each capture retains its own VIEW."""
 
