@@ -164,7 +164,7 @@ async def inspect_view(s, view, *, query: str = "", limit: int = 16) -> dict:
         history = s.ring.latest(s.cfg.ring_size)
         start = next((i for i, f in enumerate(history) if f is frame), None)
         if (
-            time.monotonic() - started > 2
+            (elements is not None and time.monotonic() - started > 2)
             or start is None
             or scope != (s.capture_mode, s.target_app, s.state.get("frontmost_app"), s.mode)
         ):
