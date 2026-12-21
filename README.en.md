@@ -3,7 +3,7 @@
 <p align="center">Ask by voice or text. See the next step, decide who clicks, and take over whenever you need to.</p>
 <p align="center"><a href="README.md">中文</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
 
-**StarDive 0.0.3** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
+**StarDive 0.0.10** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. Agent Island now brings voice, commands and approvals together. Release packages and recordings from the 0.5.x series show the previous interface.
 
 ## Start on a Mac
 
@@ -36,11 +36,15 @@ Choose System, 简体中文 or English in Settings → General → Interface lan
 | Background | Use controls in the selected app, subject to its Accessibility support. |
 | Drive | Use real mouse and keyboard input after separately allowing and selecting Drive. Move the pointer to take over. |
 
-With Doubao Live enabled in Settings, press Shift + Command + Space to open Agent Island and wait for **Listening**. Doubao Live sends a clip to Ark after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. A local speech model keeps hands-free voice off. The Doubao profile uses system speech for spoken replies. For a single question, hold Control + Space and release to send.
+With Doubao Live enabled in Settings, press Shift + Command + Space to open Agent Island and wait for **Listening**. The Ark clips option sends a clip to Ark after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. A local speech model keeps hands-free voice off. Ark clips uses system speech for spoken replies. For a single question, hold Control + Space and release to send.
 
 <p align="center"><img width="312" src="assets/stardive-island-en.png" alt="Agent Island listening, with a Stop button"></p>
 
 For a sensitive step, read the action before approving it. On Doubao Live, only cards showing the voice prompt accept “allow once” or “reject”. The phrase must start after the card appears. Voice recognition does not identify the speaker. Live approvals time out after 30 seconds by default and decline on timeout. Hovering pauses the countdown. **Use Stop or press Esc twice to end the task and turn off the mic.** Stopping cannot undo actions already sent. Saying “stop” can interrupt a task while leaving hands-free voice available.
+
+**Optional Doubao Live A/V on macOS** requires a separate Doubao Voice key with [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) access. Select it under Models & Voice. After confirmation, an active session continuously sends microphone audio and the selected view to Doubao Voice, even in silence. In Background and Drive modes the local service executes actions, including sending messages, without asking for approval at each step. If you enable Jev, StarDive may send interruption transcripts, target descriptions, control details or the shared view to TypeSafe. Click Stop or press Esc twice to end streaming.
+
+**Linked displays in the macOS source build.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
 
 ## Other platforms and integrations
 

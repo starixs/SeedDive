@@ -334,6 +334,9 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
+    /// Owner-only opt-in for segmented views. Absent for single-display clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_segments: Option<bool>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -376,6 +379,8 @@ pub struct ElementRef {
 pub struct WireCommand {
     pub cmd_id: String,
     pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_click: Option<String>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]

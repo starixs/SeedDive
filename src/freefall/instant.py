@@ -73,21 +73,179 @@ _PAGE_SCROLL = re.compile(
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
-# Exact Mandarin dictation only. Reuse the same platform and browser checks.
+# Natural Mandarin dictation mapped onto the same platform and browser checks.
+_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:星潜|豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
 _ZH_COMMANDS = {
+    # Scroll
     "向下滚动": "scroll down",
+    "往下滚动": "scroll down",
+    "向下滚": "scroll down",
+    "往下滚": "scroll down",
+    "向下滑": "scroll down",
+    "往下滑": "scroll down",
+    "下滑": "scroll down",
+    "滑下去": "scroll down",
+    "往下翻": "scroll down",
+    "向下翻": "scroll down",
+    "往下拉": "scroll down",
+    "向下拉": "scroll down",
     "向上滚动": "scroll up",
+    "往上滚动": "scroll up",
+    "向上滚": "scroll up",
+    "往上滚": "scroll up",
+    "向上滑": "scroll up",
+    "往上滑": "scroll up",
+    "上滑": "scroll up",
+    "滑上去": "scroll up",
+    "往上翻": "scroll up",
+    "向上翻": "scroll up",
+    "往上拉": "scroll up",
+    "向上拉": "scroll up",
+    "往下滑一点": "scroll down a little",
+    "往下滚一点": "scroll down a little",
+    "向下滑一点": "scroll down a little",
+    "往下翻一点": "scroll down a little",
+    "往上滑一点": "scroll up a little",
+    "往上滚一点": "scroll up a little",
+    "向上滑一点": "scroll up a little",
+    "往上翻一点": "scroll up a little",
+    "往下多滑一点": "scroll down a lot",
+    "往下多滚一点": "scroll down a lot",
+    "往下多翻一点": "scroll down a lot",
+    "往上多滑一点": "scroll up a lot",
+    "往上多滚一点": "scroll up a lot",
+    "往上多翻一点": "scroll up a lot",
+    # Page scroll
     "向下翻页": "page down",
+    "往下翻页": "page down",
+    "往下翻一页": "page down",
+    "向下翻一页": "page down",
+    "翻下一页": "page down",
+    "下一页": "page down",
     "向上翻页": "page up",
+    "往上翻页": "page up",
+    "往上翻一页": "page up",
+    "向上翻一页": "page up",
+    "翻上一页": "page up",
+    "上一页": "page up",
+    "往下翻半页": "scroll down half a page",
+    "向下翻半页": "scroll down half a page",
+    "翻半页": "scroll down half a page",
+    "往上翻半页": "scroll up half a page",
+    "向上翻半页": "scroll up half a page",
+    # Repeat scroll (only runs within REPEAT_WINDOW_S of a prior scroll)
+    "再滑一下": "again",
+    "再滚一下": "again",
+    "再翻一下": "again",
+    "继续滑": "again",
+    "继续滚": "again",
+    "继续翻": "again",
+    "再来一次": "again",
+    "再滑一点": "a little more",
+    "再滚一点": "a little more",
+    "再翻一点": "a little more",
+    "稍微再滑一点": "a little more",
+    # Tabs & zoom
     "下一个标签页": "next tab",
+    "下一个标签": "next tab",
+    "下个标签页": "next tab",
+    "下个标签": "next tab",
+    "切到下一个标签页": "next tab",
+    "切到下一个标签": "next tab",
     "上一个标签页": "previous tab",
-    "放大": "zoom in",
-    "缩小": "zoom out",
-    "在本页查找": "find",
-    "刷新页面": "reload",
+    "上一个标签": "previous tab",
+    "上个标签页": "previous tab",
+    "上个标签": "previous tab",
+    "切到上一个标签页": "previous tab",
+    "切到上一个标签": "previous tab",
     "新建标签页": "new tab",
+    "新建标签": "new tab",
+    "开个新标签": "new tab",
+    "打开新标签页": "new tab",
+    "新标签页": "new tab",
+    "放大": "zoom in",
+    "放大一点": "zoom in",
+    "放大页面": "zoom in",
+    "缩小": "zoom out",
+    "缩小一点": "zoom out",
+    "缩小页面": "zoom out",
+    # Browser nav, find & undo
+    "在本页查找": "find",
+    "页内查找": "find",
+    "页面查找": "find",
+    "查找本页": "find",
+    "搜索本页": "find",
+    "刷新页面": "reload",
+    "刷新": "reload",
+    "刷新一下": "reload",
+    "重新加载": "reload",
+    "重新加载页面": "reload",
+    "后退": "go back",
+    "返回上一页": "go back",
+    "退回上一页": "go back",
+    "前进": "go forward",
+    "前进一页": "go forward",
     "撤销": "undo",
+    "撤回": "undo",
+    "撤销一下": "undo",
+    # Pointer clicks
+    "点一下": "click",
+    "单击": "click",
+    "点这里": "click",
+    "点击这里": "click",
+    "双击": "double click",
+    "双击这里": "double click",
+    "点两下": "double click",
+    "右键": "right click",
+    "右键点击": "right click",
+    "右键这里": "right click",
+    "点右键": "right click",
 }
+_ZH_OPEN = re.compile(r"^(?:打开|切换到|切到)\s*(.+)$")
+_ZH_OPEN_TASKY = re.compile(
+    r"[，,。；;！？!?]|然后|并且|接着|再去|去查|去搜|去看|发消息|发送|输入|点击|新建|创建|删除|下载|导出|并|里|中的"
+)
+_ZH_KNOWN_APPS = frozenset(
+    {
+        "飞书",
+        "微信",
+        "企业微信",
+        "钉钉",
+        "备忘录",
+        "日历",
+        "邮件",
+        "访达",
+        "终端",
+        "音乐",
+        "照片",
+        "提醒事项",
+        "信息",
+        "地图",
+        "天气",
+        "计算器",
+        "系统设置",
+        "文本编辑",
+        "预览",
+        "活动监视器",
+        "快捷指令",
+        "播客",
+        "图书",
+        "语音备忘录",
+        "时钟",
+        "无边记",
+        "腾讯会议",
+        "网易云音乐",
+        "金山文档",
+        "剪映",
+        "百度网盘",
+        "阿里云盘",
+        "小红书",
+        "抖音",
+        "哔哩哔哩",
+    }
+)
+_ZH_EXPLICIT_APP_SUFFIX = re.compile(r"(?:应用|软件|客户端|程序|app)$", re.I)
+_ASCII_APP_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9 .'&+-]{0,40}$")
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
@@ -252,8 +410,36 @@ def match(
                     link = retry
             if link:
                 return Intent("open", text=link)
-    s = request.replace("’", "'").rstrip(" .!").strip()
-    s = _ZH_COMMANDS.get(s.removesuffix("。"), s)
+    s = request.replace("’", "'").rstrip(" .!。！").strip()
+    zh_candidate = _ZH_POLITE_PREFIX.sub("", s).strip()
+    if zh_mapped := _ZH_COMMANDS.get(s) or _ZH_COMMANDS.get(zh_candidate):
+        s = zh_mapped
+    elif m_zh_open := _ZH_OPEN.fullmatch(zh_candidate):
+        target = m_zh_open.group(1).strip()
+        target_quoted = _quoted(target)
+        raw_target = target_quoted or target
+        if target_quoted is not None or not any(c.isspace() for c in raw_target):
+            link = instant_link(raw_target)
+            if link:
+                return Intent("open", text=link)
+        explicit_app = bool(_ZH_EXPLICIT_APP_SUFFIX.search(raw_target))
+        name = _ZH_EXPLICIT_APP_SUFFIX.sub("", raw_target).strip()
+        is_known_or_explicit = (
+            name in _ZH_KNOWN_APPS
+            or bool(_ASCII_APP_NAME.match(name))
+            or (explicit_app and name not in {"这个", "那个", "它"})
+        )
+        if (
+            name
+            and is_known_or_explicit
+            and len(name) <= MAX_OPEN_CHARS
+            and len(name.split()) <= 3
+            and not _ZH_OPEN_TASKY.search(name)
+            and not _ARTICLE.match(name)
+            and not _TASKY.search(name)
+            and _OPEN_NAME.match(name)
+        ):
+            return Intent("open", text=name)
     if not s:
         return None
     low = s.lower()

@@ -58,13 +58,27 @@ extension SettingsView {
     }
 
     var captureNote: String {
+        if state.linkedDisplays != nil {
+            let scope = tr("仅操作屏可接收输入。参考屏的可见内容可能发给所选模型。镜像共享同一画面，麦克风只采集一次。",
+                           "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
+            return state.liveAudioNote + " " + scope
+        }
+        if state.usesSeedRealtime {
+            let scope = state.captureMode == .app
+                ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
+                : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
+            return state.seedRealtimeNote + " " + scope
+        }
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
                       "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")
         }
         if state.usesDoubaoLive {
-            return tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
-                      "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
+            return state.usesRaixis
+                ? tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
+                : tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
         }
         return tr("共享时，当前显示器上所有可见窗口和前台应用文字都可能发给模型。语音按当前转写设置处理。",
                   "Screen sharing streams the visible windows and current app text to the model. Audio follows your speech settings.")
@@ -254,18 +268,59 @@ extension SettingsView {
                                 "Stored in ~/.stardive/memory.json, readable by you. A short summary is included in each request to your model."), $state.companion.memoryEnabled)
             if memoryContents.isEmpty { PreferenceHint(tr("还没有保存的记忆。", "Nothing remembered yet.")) }
             ForEach(memoryContents.preferences) { entry in
-                PreferenceRow(tr("偏好", "Preference")) { Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
+                PreferenceRow(tr("偏好", "Preference")) {
+                    Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryPreference(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条偏好", "Remove preference"))
+                    .help(tr("删除这条偏好", "Remove preference"))
+                }
             }
             ForEach(memoryContents.tasks) { entry in
                 PreferenceRow(tr("任务", "Task")) {
                     Text(entry.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Button {
+                        state.removeMemoryTask(id: entry.id)
+                        memoryContents = state.memory.load()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(SeedIconButton(size: 22))
+                    .accessibilityLabel(tr("删除这条任务记录", "Remove task memory"))
+                    .help(tr("删除这条任务记录", "Remove task memory"))
                 }
             }
+            HStack(spacing: 8) {
+                TextField(tr("添加一条偏好，例如：默认用中文回复", "Add a preference, e.g. Always reply concisely"), text: $memoryPreferenceDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { saveMemoryPreference() }
+                Button(tr("添加", "Add")) { saveMemoryPreference() }
+                    .disabled(memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let memoryDraftError { PreferenceHint(memoryDraftError, color: P.danger) }
             Button(tr("清空记忆", "Clear memory")) {
                 state.clearMemory()
                 memoryContents = state.memory.load()
+                memoryDraftError = nil
             }.disabled(memoryContents.isEmpty)
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
+    }
+
+    private func saveMemoryPreference() {
+        let trimmed = memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if state.addMemoryPreference(trimmed) {
+            memoryPreferenceDraft = ""
+            memoryDraftError = nil
+            memoryContents = state.memory.load()
+        } else {
+            memoryDraftError = tr("包含疑似密钥或密码，未保存。", "Looks like a secret or password; not saved.")
+        }
     }
 
     var appNotesSection: some View {

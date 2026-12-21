@@ -20,12 +20,9 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
-#   STARDIVE_EDITION=opensource|official
-#                                      opensource (default): keep all upstream providers,
-#                                      ChatGPT plan (Codex CLI) and local CLI account checks.
-#                                      official: stamp StarDiveEdition=official into the
-#                                      signed Info.plist to hide ChatGPT/OpenAI entries and
-#                                      third-party CLI probing in official release packages.
+# All builds are unified: every packaged StarDive.app supports both Raixis
+# account sign-in and all open-source providers (BYOK API keys, local models,
+# ChatGPT/Codex CLI, etc.) without distinguishing official vs self-built editions.
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -34,11 +31,6 @@ cd "$(dirname "$0")/.."
 
 CONFIG="${FREEFALL_CONFIG:-release}"
 SIGN_ID="${FREEFALL_SIGN_ID:-}"
-EDITION="${STARDIVE_EDITION:-opensource}"
-case "$EDITION" in
-  opensource|official) ;;
-  *) echo "error: STARDIVE_EDITION must be opensource or official, not $EDITION" >&2; exit 2 ;;
-esac
 OUT="build"
 # A secure timestamp needs a certificate Apple's timestamp server accepts; a local one has none.
 TIMESTAMP="--timestamp"
@@ -122,13 +114,13 @@ make_app() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
   cp "$plist" "$app/Contents/Info.plist"
+  if [ "$name" = StarDive ] && [ "${STARDIVE_TEST_GATEWAY:-0}" = 1 ]; then
+    plutil -insert StarDiveTestGateway -bool true "$app/Contents/Info.plist"
+  fi
   if [ -n "$icon" ]; then
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
   if [ "$name" = StarDive ]; then
-    if [ "$EDITION" = official ]; then
-      plutil -replace StarDiveEdition -string official "$app/Contents/Info.plist"
-    fi
     # The benchmark's model picks (best overall, best value, best local per
     # provider), read by the app for its defaults and the Models page.
     ditto Resources/StarDive "$app/Contents/Resources/StarDive"
@@ -162,7 +154,7 @@ else
 fi
 
 plutil -lint "$OUT/StarDive.app/Contents/Info.plist" "$OUT/FixtureApp.app/Contents/Info.plist" >/dev/null
-echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client (edition=$EDITION)"
+echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client"
 if [ -z "$SIGN_ID" ]; then
   echo "    signing: ad hoc. Each rebuild drops macOS permissions (Screen Recording, Accessibility, Microphone)."
   echo "    make app signs with a stable identity so they stay; FREEFALL_SIGN_ID signs with a Developer ID (docs/app.md)."

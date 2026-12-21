@@ -21,8 +21,8 @@ import Testing
 
     @Test func aSpeechModelIsNamedInsteadOfTheSwitch() {
         for brain in [nil, false, true] as [Bool?] {
-            let said = refused(model: "whisper:small", brain: brain)
-            #expect(said.short == "Whisper Small is picked: Live is off")
+            let said = refused(model: "sensevoice:small", brain: brain)
+            #expect(said.short == "SenseVoice Small is picked: Live is off")
             #expect(said.full.contains("Settings > Voice > Speech recognition") && said.full.contains("Cloud"))
             #expect(!said.full.contains("Voice stays on this Mac"))  // that switch is off already
             // A brain someone else started ignores the picked model: no promise about where the voice goes.
@@ -38,8 +38,8 @@ import Testing
 
     /// Changing only one of them would leave Live refused.
     @Test func bothAreNamedWhenBothAreOn() {
-        let said = refused(model: "parakeet:v3", voiceLocal: true)
-        #expect(said.short == "Parakeet v3 is picked: Live is off")
+        let said = refused(model: "qwen3-asr:1.7b", voiceLocal: true)
+        #expect(said.short == "Qwen3-ASR 1.7B is picked: Live is off")
         #expect(said.full.contains("Cloud") && said.full.contains("turn off Voice stays on this Mac"))
     }
 
@@ -55,7 +55,7 @@ import Testing
     @Test func onboardingSaysASpeechModelKeepsLiveOff() {
         let state = onboardingState()
         #expect(!OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains(tr("连续语音", "Live")))
-        state.speechModel = "whisper:small"
+        state.speechModel = "sensevoice:small"
         #expect(OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains(tr("连续语音关闭", "Live mode stays off")))
     }
 }

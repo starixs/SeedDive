@@ -31,8 +31,8 @@ def test_desktop_seed_roles_and_destinations(tmp_path, monkeypatch):
     assert cfg.decider == f"structured:{ARK_SEED}"
     assert cfg.base_url("ark") == "https://ark.cn-beijing.volces.com/api/v3"
     assert cfg.allowed_providers == [] and cfg.confirmations
-    local = _config_from_args(build_parser().parse_args(args + ["--stt", "parakeet:v3"]))
-    assert local.stt == "parakeet:v3"
+    local = _config_from_args(build_parser().parse_args(args + ["--stt", "sensevoice:small"]))
+    assert local.stt == "sensevoice:small"
 
 
 def test_manual_seed_keeps_explicit_choices_and_supports_endpoint_audio(tmp_path, monkeypatch):

@@ -108,7 +108,7 @@ def test_named_and_kept_local_cannot_be_set_from_outside(env, tmp_path):
     assert "x" not in cfg.kept_local
 
 
-@pytest.mark.parametrize("stt", ["parakeet:v3", "whisper-local:base", "fake:hello", "off"])
+@pytest.mark.parametrize("stt", ["sensevoice:small", "whisper-local:base", "fake:hello", "off"])
 def test_speech_on_this_computer_is_kept(env, stt):
     cfg = load_config(overrides={"provider": "ollama:m"})
     cfg.stt, cfg.named = stt, frozenset()

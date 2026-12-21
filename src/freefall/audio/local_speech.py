@@ -1,50 +1,88 @@
-"""Speech-to-text on this computer: a small catalog of open models, run by
-ONNX Runtime on the CPU through onnx-asr.
+"""Speech-to-text on this computer: SenseVoice Small (bundled default, CPU via
+sherpa-onnx) and Qwen3-ASR 1.7B (Apple Silicon GPU via mlx-qwen3-asr).
 
-Specs: `parakeet:v3`, `canary:180m-flash`, `whisper:small`, `whisper:turbo`.
-A model is fetched once with `stardive speech-model install <spec>`, pinned to
-one revision and checked against the hashes below. After that nothing leaves
-the machine to transcribe.
+Specs: `sensevoice:small`, `qwen3-asr:1.7b`.
+SenseVoice Small ships inside StarDive.dmg and works offline out of the box.
+Any model can also be fetched with `stardive speech-model install <spec>`,
+pinned to one revision and checked against the SHA-256 hashes below. After
+that nothing leaves the machine to transcribe.
 
-Needs the `local-stt` extra (onnx-asr, onnxruntime, numpy). StarDive.dmg's
-brain ships with it (hashed in scripts/brain-lock.txt) and install.sh adds it
-on Python 3.12 or 3.13. Nothing installs Python packages at runtime: only
-the model files are downloaded, each checked against its SHA-256.
+Needs the `local-stt` extra (`sherpa-onnx`, `numpy`, and on Apple Silicon
+`mlx-qwen3-asr`). StarDive.dmg's brain ships with it (hashed in
+scripts/brain-lock.txt) and install.sh adds it on Python 3.12 or 3.13. Nothing
+installs Python packages at runtime: only model files are downloaded, each
+checked against its SHA-256.
 """
 
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import cache
 import hashlib
+import importlib
 import importlib.metadata
 import os
+from pathlib import Path
+import platform
 import shutil
 import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
-from functools import cache
-from pathlib import Path
 from typing import Callable, Iterable
 
 import httpx
 
 RATE = 16_000
-THREADS = 4  # more is slower for Parakeet on the machines measured
+THREADS = 4
 CHUNK = 1 << 20
 
+DOWNLOAD_HOSTS = ("https://huggingface.co", "https://hf-mirror.com")
 
 UNSUPPORTED = (
     "On-device speech needs Python 3.12 or 3.13; StarDive runs on "
     f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the StarDive folder, then run: make app"
 )
 
-
 NO_RUNTIME = (
     "On-device speech is not part of this brain (the local-stt extra). StarDive.dmg includes it; "
     "for a source install with Python 3.12 or 3.13, run in the StarDive folder: make app"
 )
+
+QWEN_LANG_NAMES = {
+    "zh": "Chinese",
+    "en": "English",
+    "yue": "Cantonese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "ar": "Arabic",
+    "hi": "Hindi",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "id": "Indonesian",
+    "ms": "Malay",
+    "tr": "Turkish",
+    "nl": "Dutch",
+    "sv": "Swedish",
+    "da": "Danish",
+    "fi": "Finnish",
+    "pl": "Polish",
+    "cs": "Czech",
+    "el": "Greek",
+    "hu": "Hungarian",
+    "ro": "Romanian",
+    "fa": "Persian",
+    "fil": "Filipino",
+    "mk": "Macedonian",
+}
 
 
 class LocalSpeechError(RuntimeError):
@@ -64,115 +102,114 @@ class LocalModel:
     repo: str
     revision: str
     files: dict[str, tuple[str, int, str]]  # saved name: (name in the repo, bytes, sha256)
-    kind: str  # onnx-asr's model type
-    variant: str  # the file name suffix onnx-asr looks for
-    languages: tuple[str, ...] = ()  # must be told the language, one of these; () detects it
+    backend: str  # "sherpa-sensevoice" | "mlx-qwen3-asr"
+    languages: tuple[str, ...] = ()  # known language codes; () detects automatically
+    platforms: tuple[str, ...] = ()  # () = any platform; else e.g. ("darwin-arm64",)
+    bundled: bool = False  # shipped inside StarDive.dmg
+    copy_folders: tuple[str, ...] = ()  # alternate folder names in other local apps (e.g. Blurt)
 
 
 MODELS = {
-    "parakeet:v3": LocalModel(
-        "parakeet-tdt-0.6b-v3-int8",
-        "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "676e7dfc730a954fba4463b3c03611ab513fa273",
+    "sensevoice:small": LocalModel(
+        "sensevoice-small",
+        "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "2365baeacb507f821a0c8120fcee3d484dba7a07",
         {
-            "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
-            "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
-            "decoder_joint-model.int8.onnx": (
-                "decoder_joint-model.int8.onnx",
-                18202004,
-                "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+            "model.int8.onnx": (
+                "model.int8.onnx",
+                239233841,
+                "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
             ),
-            "encoder-model.int8.onnx": (
-                "encoder-model.int8.onnx",
-                652183999,
-                "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+            "tokens.txt": (
+                "tokens.txt",
+                315894,
+                "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
             ),
         },
-        "nemo-conformer-tdt",
-        "int8",
+        backend="sherpa-sensevoice",
+        languages=("zh", "en", "ja", "ko", "yue"),
+        bundled=True,
+        copy_folders=("sensevoice",),
     ),
-    # The int8 encoder invents text on CPUs without VNNI (Intel Macs), so this
-    # pairs the full-precision encoder with the int8 decoder.
-    "canary:180m-flash": LocalModel(
-        "canary-180m-flash-mix",
-        "istupakov/canary-180m-flash-onnx",
-        "a9b578f6113a23995e1e75224ead44db1582e74b",
+    "qwen3-asr:1.7b": LocalModel(
+        "qwen3-asr-1.7b-8bit",
+        "mlx-community/Qwen3-ASR-1.7B-8bit",
+        "a8379a2e2f9e313c9292cdf1af4055ab56d50d55",
         {
-            "config.json": ("config.json", 193, "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"),
-            "vocab.txt": ("vocab.txt", 53555, "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"),
-            "decoder-model.mix.onnx": (
-                "decoder-model.int8.onnx",
-                85218444,
-                "e606b2a5560c1d6f2438c81bca47788ba2a23fa084d2175bb3671d164dc80a2a",
+            "chat_template.json": (
+                "chat_template.json",
+                1161,
+                "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff",
             ),
-            "encoder-model.mix.onnx": (
-                "encoder-model.onnx",
-                497039619,
-                "412ba7a5e2c8c4b925ac3a3d7c2447e631c4d19c7908311a0709c3db36eb051f",
+            "config.json": (
+                "config.json",
+                7188,
+                "1b76b3b6c655fc54595da025f7a96474ad9fa86363303fbdd61a7d8483ccfaf7",
+            ),
+            "generation_config.json": (
+                "generation_config.json",
+                142,
+                "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c",
+            ),
+            "merges.txt": (
+                "merges.txt",
+                1671853,
+                "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            ),
+            "model.safetensors": (
+                "model.safetensors",
+                2463307541,
+                "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c",
+            ),
+            "model.safetensors.index.json": (
+                "model.safetensors.index.json",
+                78968,
+                "0a5d0ec11188602242ff81a9969883d0fdeb98cd5d85cd1413089d897c201af5",
+            ),
+            "preprocessor_config.json": (
+                "preprocessor_config.json",
+                330,
+                "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d",
+            ),
+            "tokenizer_config.json": (
+                "tokenizer_config.json",
+                12487,
+                "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+            ),
+            "vocab.json": (
+                "vocab.json",
+                2776833,
+                "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
             ),
         },
-        "nemo-conformer-aed",
-        "mix",
-        ("en", "de", "es", "fr"),
-    ),
-    "whisper:small": LocalModel(
-        "whisper-small-quantized",
-        "onnx-community/whisper-small",
-        "36050c46d777d46dc4b5f43f6d90574fc38f8732",
-        {
-            "config.json": ("config.json", 2227, "457854d452f17661e197d74aee12b8e74fb75ba30ebfaa7426d0d61ea1e08a18"),
-            "vocab.json": ("vocab.json", 1036584, "50d6a919f0a0601d56a04eb583c780d18553aa388254ba3158eb6a00f13e2c1a"),
-            "added_tokens.json": (
-                "added_tokens.json",
-                34604,
-                "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1",
-            ),
-            "encoder_model_quantized.onnx": (
-                "onnx/encoder_model_quantized.onnx",
-                92326160,
-                "a43a83f3c5361cd591cfa7c36f14b43cf7cb22f47a415cc14a8d557be800fa92",
-            ),
-            "decoder_model_merged_quantized.onnx": (
-                "onnx/decoder_model_merged_quantized.onnx",
-                156750845,
-                "ec07c3cbb64172c39791e26ee870a65ac22b458c36722bfe2776b3dbf741e0c9",
-            ),
-        },
-        "whisper",
-        "quantized",
-    ),
-    "whisper:turbo": LocalModel(
-        "whisper-large-v3-turbo-quantized",
-        "onnx-community/whisper-large-v3-turbo",
-        "360ebcde2559d60bb474678be3c1de9ef347d01a",
-        {
-            "config.json": ("config.json", 1332, "35cd83669f75bc2867f3b3a4461850392d5e308cd6ea951c3700539883c28df1"),
-            "vocab.json": ("vocab.json", 1036558, "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387"),
-            "added_tokens.json": (
-                "added_tokens.json",
-                34648,
-                "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
-            ),
-            "encoder_model_quantized.onnx": (
-                "onnx/encoder_model_quantized.onnx",
-                644822195,
-                "d2f853dc3254fdc0079f55dd4433ea716ac98ec5574d3b475f288f2a77cebba9",
-            ),
-            "decoder_model_merged_quantized.onnx": (
-                "onnx/decoder_model_merged_quantized.onnx",
-                439936716,
-                "61481bd3be3a445d5a4b9070e8f8b2c6cc4fbbbbdc9f0e7ed048a132b8b84e0d",
-            ),
-        },
-        "whisper",
-        "quantized",
+        backend="mlx-qwen3-asr",
+        platforms=("darwin-arm64",),
+        copy_folders=("asr/Qwen3-ASR-1.7B-8bit",),
     ),
 }
-DEFAULT = "parakeet:v3"
+DEFAULT = "sensevoice:small"
+BUNDLED_DEFAULT = "sensevoice:small"
+
+BACKEND_REQUIREMENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "sherpa-sensevoice": (("sherpa-onnx", "numpy"), ("numpy", "sherpa_onnx")),
+    "mlx-qwen3-asr": (("mlx-qwen3-asr", "mlx", "numpy"), ("numpy", "mlx.core", "mlx_qwen3_asr")),
+}
 
 
 def is_local(spec: str) -> bool:
     return spec in MODELS
+
+
+def platform_key() -> str:
+    arch = platform.machine().lower()
+    arch = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(arch, arch)
+    osname = "darwin" if sys.platform == "darwin" else "windows" if sys.platform == "win32" else "linux"
+    return f"{osname}-{arch}"
+
+
+def platform_supported(spec: str) -> bool:
+    model = MODELS[spec]
+    return not model.platforms or platform_key() in model.platforms
 
 
 def models_root() -> Path:
@@ -184,13 +221,32 @@ def models_root() -> Path:
     return Path.home() / ".stardive/models"
 
 
+def bundled_models_root() -> Path | None:
+    """Read-only models directory shipped inside StarDive.app's bundled brain."""
+    override = os.environ.get("FREEFALL_BUNDLED_MODELS_DIR")
+    if override is not None:
+        return Path(override).expanduser() if override.strip() else None
+    candidate = Path(sys.prefix).parent / "models"
+    return candidate if candidate.is_dir() else None
+
+
 def model_dir(spec: str) -> Path:
     return models_root() / MODELS[spec].folder
 
 
+def bundled_model_dir(spec: str) -> Path | None:
+    root = bundled_models_root()
+    return root / MODELS[spec].folder if root is not None else None
+
+
 def other_copies() -> list[Path]:
-    """Model folders of another app that may hold the same files (Handy)."""
-    return [Path.home() / "Library/Application Support/com.pais.handy/models"] if sys.platform == "darwin" else []
+    """Model folders of other local apps that may already hold identical files."""
+    if sys.platform == "darwin":
+        return [
+            Path.home() / ".blurt/models",
+            Path.home() / "Library/Application Support/com.pais.handy/models",
+        ]
+    return [Path.home() / ".blurt/models"]
 
 
 def python_supported() -> bool:
@@ -202,10 +258,11 @@ _runtime_lock = threading.Lock()
 
 
 @cache
-def _runtime_imports() -> bool:
+def _runtime_imports(backend: str = "sherpa-sensevoice") -> bool:
     """Check once per brain, without loading a model or retrying broken native imports on every utterance."""
+    _, modules = BACKEND_REQUIREMENTS[backend]
     try:
-        for module in ("numpy", "onnx_asr", "onnxruntime"):
+        for module in modules:
             importlib.import_module(module)
     except Exception:
         # Native extensions can fail to load even after a complete install.
@@ -213,22 +270,60 @@ def _runtime_imports() -> bool:
     return True
 
 
-def runtime_available() -> bool:
-    """Whether the local speech packages are installed and can load."""
+def runtime_available(spec: str | None = None) -> bool:
+    """Whether the local speech packages for `spec` (or the base runtime) are installed and can load."""
     if not python_supported():
         return False
+    if spec is not None:
+        if spec not in MODELS or not platform_supported(spec):
+            return False
+        backend = MODELS[spec].backend
+    else:
+        backend = MODELS[DEFAULT].backend
+    dists, _ = BACKEND_REQUIREMENTS[backend]
     # pip and uv write INSTALLER last. Avoid importing a partial installation.
     try:
-        if not all(
-            importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
-        ):
+        if not all(importlib.metadata.distribution(d).read_text("INSTALLER") for d in dists):
             return False
     except importlib.metadata.PackageNotFoundError:
         return False
     # Concurrent cache misses can both run the imports. Keep this lock
     # separate because _run already holds the model lock here.
     with _runtime_lock:
-        return _runtime_imports()
+        return _runtime_imports(backend)
+
+
+def _folder_complete(folder: Path | None, model: LocalModel) -> bool:
+    if folder is None:
+        return False
+    return all(
+        (folder / n).is_file() and (folder / n).stat().st_size == size for n, (_, size, _) in model.files.items()
+    )
+
+
+def user_installed(spec: str) -> bool:
+    """Sizes only: the hashes were checked when the files were written."""
+    return _folder_complete(model_dir(spec), MODELS[spec])
+
+
+def is_bundled(spec: str) -> bool:
+    """Whether a verified copy of `spec` ships inside the app bundle."""
+    return _folder_complete(bundled_model_dir(spec), MODELS[spec])
+
+
+def installed(spec: str) -> bool:
+    """Whether `spec` is ready on disk (downloaded by the user or bundled)."""
+    return user_installed(spec) or is_bundled(spec)
+
+
+def resolved_model_dir(spec: str) -> Path:
+    """Directory to load `spec` from: user copy first, then bundled copy."""
+    if user_installed(spec):
+        return model_dir(spec)
+    bundled = bundled_model_dir(spec)
+    if bundled is not None and _folder_complete(bundled, MODELS[spec]):
+        return bundled
+    return model_dir(spec)
 
 
 def problem(spec: str) -> str | None:
@@ -236,7 +331,9 @@ def problem(spec: str) -> str | None:
     fix = f"Download it in Settings > Voice, or run: stardive speech-model install {spec}"
     if not python_supported():
         return UNSUPPORTED
-    if not runtime_available():
+    if not platform_supported(spec):
+        return f"The speech model {spec} requires Apple Silicon (arm64)."
+    if not runtime_available(spec):
         return NO_RUNTIME
     if not installed(spec):
         return f"The speech model {spec} is not downloaded. {fix}"
@@ -248,17 +345,18 @@ def downloaded(exclude: str = "") -> str | None:
     push to talk's fallback when the configured speech-to-text cannot work."""
     for spec in MODELS:
         if spec != exclude and installed(spec):
-            # All four models use the same runtime. Skip imports if none are here.
-            return spec if runtime_available() else None
+            if runtime_available(spec):
+                return spec
     return None
 
 
-def installed(spec: str) -> bool:
-    """Sizes only: the hashes were checked when the files were written."""
-    folder = model_dir(spec)
-    return all(
-        (folder / n).is_file() and (folder / n).stat().st_size == size for n, (_, size, _) in MODELS[spec].files.items()
-    )
+def _candidate_sources(target: Path, model: LocalModel, remote: str, copies: Iterable[Path]) -> list[Path]:
+    folders = (model.folder, *model.copy_folders)
+    out = [target]
+    for root in copies:
+        for folder in folders:
+            out.append(root / folder / remote)
+    return out
 
 
 def install(
@@ -267,11 +365,13 @@ def install(
     *,
     copies: Iterable[Path] | None = None,
     http: httpx.Client | None = None,
+    dest: Path | None = None,
+    hosts: tuple[str, ...] | None = None,
 ) -> Path:
     """Copy or download the model. A file appears under its name only after
     its hash matched, so a stopped download never looks installed."""
     model = MODELS[spec]
-    folder = model_dir(spec)
+    folder = dest if dest is not None else model_dir(spec)
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -279,6 +379,9 @@ def install(
     total = sum(size for _, size, _ in model.files.values())
     done = 0
     client = http or httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0))
+    # When a caller passes a custom httpx.Client (tests), query only the primary host unless overridden.
+    active_hosts = hosts if hosts is not None else (DOWNLOAD_HOSTS[:1] if http is not None else DOWNLOAD_HOSTS)
+    extra_copies = list(other_copies() if copies is None else copies)
     try:
         for name, (remote, size, sha) in model.files.items():
             target = folder / name
@@ -309,15 +412,30 @@ def install(
                     while chunk := f.read(CHUNK):
                         yield chunk
 
-            sources = [target, *(d / model.folder / remote for d in (other_copies() if copies is None else copies))]
+            sources = _candidate_sources(target, model, remote, extra_copies)
             try:
                 ok = any(p.is_file() and p.stat().st_size == size and save(read(p)) for p in sources)
                 if not ok:
-                    with client.stream(
-                        "GET", f"https://huggingface.co/{model.repo}/resolve/{model.revision}/{remote}"
-                    ) as resp:
-                        resp.raise_for_status()
-                        ok = save(resp.iter_bytes(CHUNK))
+                    last_exc: Exception | None = None
+                    for idx, host in enumerate(active_hosts):
+                        url = f"{host.rstrip('/')}/{model.repo}/resolve/{model.revision}/{remote}"
+                        try:
+                            with client.stream("GET", url) as resp:
+                                resp.raise_for_status()
+                                ok = save(resp.iter_bytes(CHUNK))
+                            if ok:
+                                break
+                        except httpx.HTTPStatusError as exc:
+                            last_exc = exc
+                            # Client errors (404, 403, ...) on primary fail directly unless a mirror can still serve it.
+                            if exc.response.status_code < 500 and idx == len(active_hosts) - 1:
+                                raise
+                            if exc.response.status_code < 500 and http is not None:
+                                raise
+                        except httpx.HTTPError as exc:
+                            last_exc = exc
+                    if not ok and last_exc is not None:
+                        raise last_exc
             except httpx.HTTPStatusError as exc:
                 raise LocalSpeechError(
                     f"Download failed for {name} (HTTP {exc.response.status_code} from Hugging Face)."
@@ -339,12 +457,14 @@ def install(
 
 def remove(spec: str) -> None:
     folder = model_dir(spec)
+    had_user_copy = folder.exists()
     try:
         shutil.rmtree(folder)
     except OSError as exc:
-        if isinstance(exc, FileNotFoundError) and not folder.exists():
-            return
-        raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
+        if not (isinstance(exc, FileNotFoundError) and not folder.exists()):
+            raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
+    if not had_user_copy and is_bundled(spec):
+        raise LocalSpeechError("This speech model is bundled with StarDive and cannot be removed.")
 
 
 def language(supported: tuple[str, ...]) -> str:
@@ -365,21 +485,85 @@ def language(supported: tuple[str, ...]) -> str:
     return supported[0]
 
 
+class _SherpaSenseVoice:
+    def __init__(self, folder: Path, languages: tuple[str, ...]):
+        import sherpa_onnx
+
+        self._sherpa = sherpa_onnx
+        self._folder = folder
+        self._languages = languages
+        self._threads = min(THREADS, os.cpu_count() or 1)
+        self._recognizers: dict[str, object] = {}
+        # Warm the default auto-detect recognizer now so the first utterance is immediate.
+        self._get("auto")
+
+    def _get(self, lang: str):
+        rec = self._recognizers.get(lang)
+        if rec is None:
+            rec = self._sherpa.OfflineRecognizer.from_sense_voice(
+                model=str(self._folder / "model.int8.onnx"),
+                tokens=str(self._folder / "tokens.txt"),
+                num_threads=self._threads,
+                use_itn=True,
+                language=lang,
+            )
+            self._recognizers[lang] = rec
+        return rec
+
+    def recognize(self, wave, language_hint: str = "") -> str:
+        lang = language_hint if language_hint in self._languages else "auto"
+        rec = self._get(lang)
+        stream = rec.create_stream()
+        stream.accept_waveform(RATE, wave)
+        rec.decode_stream(stream)
+        return str(stream.result.text).strip()
+
+    def close(self) -> None:
+        self._recognizers.clear()
+
+
+class _MlxQwen3Asr:
+    """Qwen3-ASR via mlx-qwen3-asr on a dedicated thread (MLX streams are thread-affine)."""
+
+    def __init__(self, folder: Path):
+        self._folder = str(folder)
+        self._ex = ThreadPoolExecutor(1, thread_name_prefix="mlx-asr")
+        self._ex.submit(self._load).result()
+
+    def _load(self) -> None:
+        import mlx.core as mx
+        import mlx_qwen3_asr
+        from mlx_qwen3_asr.load_models import _ModelHolder
+
+        self._mod = mlx_qwen3_asr
+        self._mx = mx
+        _ModelHolder.get(self._folder, dtype=mx.float16)
+
+    def _decode(self, wave, language_hint: str) -> str:
+        lang = QWEN_LANG_NAMES.get(language_hint) if language_hint else None
+        result = self._mod.transcribe(wave, model=self._folder, language=lang)
+        return str(getattr(result, "text", result) or "").strip()
+
+    def recognize(self, wave, language_hint: str = "") -> str:
+        return self._ex.submit(self._decode, wave, language_hint).result()
+
+    def close(self) -> None:
+        self._ex.shutdown(wait=False)
+
+
 class Model:
     def __init__(self, spec: str):
         import numpy as np
-        import onnx_asr
-        import onnxruntime as ort
 
         m = MODELS[spec]
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = min(THREADS, os.cpu_count() or 1)
-        opts.log_severity_level = 3
+        folder = resolved_model_dir(spec)
         self.np, self.spec = np, spec
-        self.options = {"language": language(m.languages)} if m.languages else {}
-        self.asr = onnx_asr.load_model(
-            m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
-        )
+        if m.backend == "sherpa-sensevoice":
+            self._engine = _SherpaSenseVoice(folder, m.languages)
+        elif m.backend == "mlx-qwen3-asr":
+            self._engine = _MlxQwen3Asr(folder)
+        else:
+            raise LocalSpeechError(f"Unsupported local speech backend: {m.backend}")
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
@@ -389,9 +573,10 @@ class Model:
             wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
         if len(wave) < RATE // 10:
             return ""
-        # The loaded model is shared. Override its default only for this utterance.
-        options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
-        return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
+        return self._engine.recognize(wave, language_hint)
+
+    def close(self) -> None:
+        self._engine.close()
 
 
 _model: Model | None = None
@@ -404,6 +589,8 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
         if _model is None or _model.spec != spec:
             if why := problem(spec):
                 raise LocalSpeechError(why)
+            if _model is not None:
+                _model.close()
             _model = None  # free the other one first
             _model = Model(spec)
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""

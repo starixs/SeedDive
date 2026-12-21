@@ -29,6 +29,7 @@ final class SpeechModels: ObservableObject {
     var working: String? { flow.working ?? removing }
 
     func refresh() {
+        guard process == nil else { return }
         needsRuntime = false
         run(["status"]) { [weak self] line in
             if line == "unavailable" { self?.available = false }
@@ -60,7 +61,7 @@ final class SpeechModels: ObservableObject {
                 self?.removalErrors[id] = why
                 self?.refresh()
             } else {
-                self?.flow.removed(id)
+                self?.flow.removed(id, bundled: output.last == "bundled")
             }
         }
     }
@@ -116,14 +117,20 @@ final class SpeechModels: ObservableObject {
 /// The service owns all downloads. Opening the panel only checks local status.
 struct SpeechRecognitionSection: View {
     @ObservedObject var state: AppState
-    @StateObject private var models = SpeechModels()
+    @ObservedObject var models: SpeechModels
     @Environment(\.onboardingStatic) var preview
+
+    init(state: AppState) {
+        self.state = state
+        self.models = state.speechModels
+    }
+
     var body: some View {
         PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
             PreferenceRow(tr("识别方式", "Transcription")) {
                 Picker(tr("识别方式", "Transcription"), selection: $state.speechModel) {
                     Text(state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud")).tag("")
-                    ForEach(LocalSpeechModel.all.filter { models.state($0.id) == .ready || $0.id == state.speechModel }) {
+                    ForEach(LocalSpeechModel.all.filter { models.state($0.id).isReady || $0.id == state.speechModel }) {
                         Text($0.name + tr("（本机）", " (on this Mac)")).tag($0.id)
                     }
                 }.seedPicker(tr("识别方式", "Transcription"), value: LocalSpeechModel.named(state.speechModel)?.name
@@ -157,10 +164,12 @@ struct SpeechRecognitionSection: View {
                 if !models.available || models.needsRuntime {
                     StatusTag(text: tr("需要本机转写组件", "Requires local speech"), color: P.hold)
                 } else {
-                    switch preview ? OnboardingRender.speech(ready: ["whisper:small"]).state(m.id) : models.state(m.id) {
+                    switch preview ? OnboardingRender.speech(bundled: ["sensevoice:small"]).state(m.id) : models.state(m.id) {
                     case .checking, .unavailable: ProgressView().controlSize(.small)
+                    case .unsupported:
+                        StatusTag(text: tr("需 Apple 芯片", "Apple Silicon only"), color: P.ink3)
                     case .missing, .failed:
-                        Button { models.install(m.id) { state.speechModel = m.id } } label: {
+                        Button { state.installSpeechModel(m.id) } label: {
                             Label(tr("下载", "Download"), systemImage: "arrow.down")
                         }.disabled(models.working != nil)
                         .accessibilityLabel(tr("下载", "Download ") + m.name)
@@ -168,8 +177,22 @@ struct SpeechRecognitionSection: View {
                         ProgressView(value: progress).frame(width: 90)
                         Text("\(Int(progress * 100))%").font(T.mono.monospacedDigit())
                         Button(tr("取消", "Cancel")) { models.cancel() }
+                    case .bundled:
+                        if state.speechModel == m.id {
+                            StatusTag(text: tr("使用中", "Selected"), color: P.success)
+                        } else {
+                            StatusTag(text: tr("已内置", "Built-in"), color: P.accent)
+                            Button(tr("使用", "Use")) { state.speechModel = m.id }
+                                .accessibilityLabel(tr("使用", "Use ") + m.name)
+                        }
                     case .ready:
-                        if state.speechModel == m.id { StatusTag(text: tr("使用中", "Selected"), color: P.success) }
+                        if state.speechModel == m.id {
+                            StatusTag(text: tr("使用中", "Selected"), color: P.success)
+                        } else {
+                            Button(tr("使用", "Use")) { state.speechModel = m.id }
+                                .disabled(models.working != nil)
+                                .accessibilityLabel(tr("使用", "Use ") + m.name)
+                        }
                         Button(tr("移除", "Remove")) {
                             if state.speechModel == m.id { state.speechModel = "" }
                             models.remove(m.id)

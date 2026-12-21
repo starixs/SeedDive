@@ -108,7 +108,7 @@ def test_restricted_audio_path_and_duration(tmp_path):
 def test_unavailable_local_model_does_not_install(monkeypatch, tmp_path):
     monkeypatch.setattr(bench.local_speech, "problem", lambda spec: "not installed")
     monkeypatch.setattr(bench.local_speech, "install", lambda *a, **kw: pytest.fail("install"))
-    assert asyncio.run(bench.recognize("parakeet:v3", tmp_path, {})) is None
+    assert asyncio.run(bench.recognize("sensevoice:small", tmp_path, {})) is None
 
 
 def test_local_adapter_forwards_language_and_warms_once(monkeypatch, tmp_path):
@@ -128,7 +128,9 @@ def test_local_adapter_forwards_language_and_warms_once(monkeypatch, tmp_path):
     monkeypatch.setattr(bench.local_speech, "problem", lambda _: None)
     monkeypatch.setattr(bench.local_speech, "LocalTranscription", Local)
     record = wav_record(tmp_path, 24000)
-    predictions = asyncio.run(bench.recognize("parakeet:v3", tmp_path, {"x": record, "y": dict(record, language="ru")}))
+    predictions = asyncio.run(
+        bench.recognize("sensevoice:small", tmp_path, {"x": record, "y": dict(record, language="ru")})
+    )
     assert events == ["warm", ("en", 24000), ("ru", 24000)]
     assert predictions["x"]["elapsed_ms"] == 123
 
@@ -171,11 +173,11 @@ def test_local_startup_failure_preserves_saved_results(where, english, monkeypat
     result = tmp_path / "saved.jsonl"
     manifest.write_text(json.dumps(english))
     result.write_text(json.dumps(english))
-    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "parakeet:v3"]) == 1
+    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "sensevoice:small"]) == 1
     captured = capsys.readouterr()
     assert "private model directory" not in captured.out + captured.err
     groups = json.loads(captured.out)["backends"]
-    assert groups["parakeet:v3"] == {"status": "initialization_error"}
+    assert groups["sensevoice:small"] == {"status": "initialization_error"}
     assert groups["saved"]["groups"][0]["observed"] == 1
 
 
@@ -256,7 +258,7 @@ def test_comparison_replays_local_audio_and_distinguishes_a_missing_end(monkeypa
         assert row["boundaries_changed"] and row["last_end_delta_ms"] is None
 
 
-@pytest.mark.parametrize("option", [["--local", "parakeet:v3"], ["--results", "a.jsonl"], ["--endpoint", "20"]])
+@pytest.mark.parametrize("option", [["--local", "sensevoice:small"], ["--results", "a.jsonl"], ["--endpoint", "20"]])
 def test_endpoint_comparison_never_starts_a_model_or_combines_modes(option):
     with pytest.raises(SystemExit) as ex:
         bench.main(["--compare-endpoints", "--manifest", "some.jsonl", *option])

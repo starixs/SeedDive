@@ -134,16 +134,37 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     pins = dmg.check_target_lock("windows")  # raises on any difference
     lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text())
     assert set(lock) == set(pins) and lock["pywin32"][0] == "312" and "setuptools" in lock
-    assert not any(n.startswith("pyobjc") for n in lock) and "onnxruntime" not in lock
-    # The macOS lock is unchanged: pywin32 only applies on win32.
+    assert {"sherpa-onnx", "sherpa-onnx-core", "numpy"} <= set(lock)
+    assert not any(n.startswith(("pyobjc", "mlx")) for n in lock) and "onnxruntime" not in lock
+    # pywin32 only applies on Windows. The Mac speech runtime pins MLX and Metal together.
     assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text())
-    dmg.check_target_lock("macos")
+    macos = dmg.check_target_lock("macos")
+    assert macos["mlx"] == macos["mlx-metal"]
+
+
+def test_macos_lock_uses_the_apps_deployment_target(dmg, tmp_path, monkeypatch):
+    import plistlib
+
+    minimum = plistlib.loads((ROOT / "app/Resources/StarDive-Info.plist").read_bytes())["LSMinimumSystemVersion"]
+    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+    (tmp_path / "scripts").mkdir()
+
+    def compile_lock(args, *, check, env):
+        assert check and env["MACOSX_DEPLOYMENT_TARGET"] == minimum
+        Path(args[args.index("-o") + 1]).write_bytes(dmg.LOCK.read_bytes())
+
+    monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "13.0")
+    monkeypatch.setattr(dmg.subprocess, "run", compile_lock)
+    dmg.write_lock(tmp_path)
 
 
 def test_markers_are_evaluated_strictly(dmg):
     assert dmg._for_platform("pywin32==312; sys_platform == 'win32'", "win32", "3.13")
     assert not dmg._for_platform("pywin32==312; sys_platform == 'win32'", "darwin", "3.13")
-    both = "onnx-asr==0.10.0; python_version >= '3.12' and python_version < '3.14'"
+    both = "sherpa-onnx==1.13.8; python_version >= '3.12' and python_version < '3.14'"
     assert dmg._for_platform(both, "win32", "3.13") and not dmg._for_platform(both, "win32", "3.14")
+    mlx = "mlx==0.30.6; sys_platform == 'darwin' and platform_machine == 'arm64'"
+    assert dmg._for_platform(mlx, "darwin", "3.13", machine="arm64")
+    assert not dmg._for_platform(mlx, "darwin", "3.13", machine="x86_64")
     with pytest.raises(SystemExit, match="unsupported marker"):
-        dmg._for_platform("x==1; platform_machine == 'arm64'", "darwin", "3.13")
+        dmg._for_platform("x==1; os_name == 'posix'", "darwin", "3.13")

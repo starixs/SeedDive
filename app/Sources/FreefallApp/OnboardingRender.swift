@@ -38,10 +38,13 @@ enum OnboardingRender {
         Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, signedIn.contains($0) ? .signedIn : .missing) })
     }
 
-    /// A fake installer state: `ready` installed, `downloading` at `progress`.
-    nonisolated static func speech(ready: [String] = [], downloading: String? = nil, progress: Double = 0) -> SpeechInstall {
+    /// A fake installer state: `bundled` built-in, `ready` installed, `downloading` at `progress`.
+    nonisolated static func speech(bundled: [String] = [], ready: [String] = [], downloading: String? = nil, progress: Double = 0) -> SpeechInstall {
         var s = SpeechInstall()
-        for m in LocalSpeechModel.all { s.status(line: "\(m.id) \(ready.contains(m.id) ? "ready" : "missing")") }
+        for m in LocalSpeechModel.all {
+            let status = ready.contains(m.id) ? "ready" : bundled.contains(m.id) ? "bundled" : "missing"
+            s.status(line: "\(m.id) \(status)")
+        }
         if let downloading, s.begin(downloading) { s.install(line: "progress \(progress)") }
         return s
     }

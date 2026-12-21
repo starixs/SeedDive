@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         state.releaseCommandFocus = { [weak self] in self?.islandPanel.finishEditing() }
+        state.dismissIsland = { [weak self] in self?.island.send(.dismiss) }
         state.showSettings = { [weak self] pane in
             self?.state.settingsPane = pane
             self?.show("settings")
@@ -111,6 +112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or without a key is offered the ChatGPT plan without opening Settings.
         // A provider the user never chose is the first model that works here
         // (ModelChoice.firstWorking); the slow checks finish before connecting.
+        if state.usesRaixis || state.usesHostedJev {
+            state.refreshRaixisAccount()
+        }
         if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
@@ -209,6 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
+        state.cancelRaixisSignIn()  // a `stardive login` still waiting stops with the app
+        state.cancelRaixisRefresh()  // an in-flight `stardive whoami` stops with the app
         HistoryStore.shared.flush()
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were

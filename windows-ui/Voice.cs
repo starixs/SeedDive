@@ -59,6 +59,7 @@ public sealed partial class Desktop {
         StopSpeech();ShowIsland();
         continuous=live; sentence="";uncertain=false;
         if(Check("CloudVoice").IsChecked==true)return StartCloud(live);
+        if(HasBundledSenseVoice())return StartLocalSpeech(live);
         try{
             mic=Recognizer();var source=mic;
             mic.SpeechRecognized+=delegate(object sender,SpeechRecognizedEventArgs e){

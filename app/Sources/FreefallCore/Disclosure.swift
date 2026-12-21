@@ -4,6 +4,7 @@ import Foundation
 /// the wording is tested and the same in onboarding, the popover and the
 /// menu bar.
 public enum Disclosure {
+    public static let seedRealtimeRecipient = "Doubao Voice (Seed-Realtime)"
     /// The company that receives data for a brain vendor prefix; nil when
     /// nothing leaves the Mac (a local model, the scripted Demo).
     public static func company(vendor: String) -> String? {
@@ -17,7 +18,10 @@ public enum Disclosure {
         case "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
         case "bailian", "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
+        case "seed-realtime": return seedRealtimeRecipient
         case "ark": return "Volcengine Ark (Doubao)"
+        case "raixis": return "Raixis (Doubao Seed)"
+        case "raixis-jev": return "Raixis (Jev)"
         case "vercel": return "Vercel"
         case "groq": return "Groq"  // speech-to-text
         case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
@@ -59,7 +63,7 @@ public enum Disclosure {
     /// scripted fakes, push to talk turned off, the loopback Whisper server and
     /// the speech models the brain runs itself (audio/local_speech.py).
     private static let offlineSpecs: Set<String> = [
-        "local", "heuristic", "none", "fake", "off", "whisper-local", "parakeet", "canary", "whisper",
+        "local", "heuristic", "none", "fake", "off", "whisper-local", "sensevoice", "qwen3-asr",
     ]
     /// Servers the user runs: named only when their address is not loopback.
     private static let selfHosted: [String: String] = [

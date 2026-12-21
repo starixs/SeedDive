@@ -8,6 +8,9 @@ import json
 import math
 import os
 import sys
+
+# Bind to_thread directly so callers/tests that stub `mcp.asyncio` with a fake clock still work.
+from asyncio import to_thread as _to_thread
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -18,6 +21,7 @@ from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
+from .. import raixis_auth
 from ..config import load_config
 from ..server import Session, _task_id_start, active_control_path, socket_path
 
@@ -314,13 +318,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_status() -> dict:
         """Return the mode, the menu bar label, whether a task is running, whether the app is
-        holding the screen back, and the model specs in use, plus the `providers` and `deciders`
-        freefall_run_task accepts. No screenshot is taken or sent: use it before acting, and
-        freefall_observe when you need the screen. With the app connected, the app's brain
-        answers, so it must be new enough to have this tool too (v0.3.0 is not); an older one
-        gives an error that says to update it."""
+        holding the screen back, whether Raixis is signed in (`raixis_logged_in`), and the model
+        specs in use, plus the `providers` and `deciders` freefall_run_task accepts. No screenshot
+        is taken or sent: use it before acting, and freefall_observe when you need the screen.
+        With the app connected, the app's brain answers, so it must be new enough to have this
+        tool too (v0.3.0 is not); an older one gives an error that says to update it."""
         try:
-            return await bridge.call("status")
+            status = await bridge.call("status")
         except ValueError as exc:
             if str(exc) != "unknown operation":
                 raise
@@ -331,6 +335,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
                 "the running StarDive brain is older than this MCP server and has no status: "
                 "update the app or the brain to the same version, or use freefall_observe"
             ) from None
+        if not isinstance(status, dict):
+            raise ValueError("invalid response from brain: expected a JSON object")
+        logged_in = bool(await _to_thread(raixis_auth.is_logged_in))
+        return {**status, "raixis_logged_in": logged_in}
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:

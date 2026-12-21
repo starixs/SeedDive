@@ -315,12 +315,20 @@ final class FakeSink: PCMSink {
         let sink = FakeSink()
         let reqs = Box<[URLRequest]>([])
         let chunk = Data(repeating: 1, count: 4_800)
-        let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink,
-                               fetch: Self.slowFetch([chunk, chunk, chunk, Data([1, 2, 3])], requests: reqs))
+        let (stream, source) = AsyncThrowingStream<Data, Error>.makeStream()
+        let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink, fetch: { req in
+            reqs.value.append(req)
+            return stream
+        })
         tts.speak("Search is at the top.")
+        // Hold back the rest until the first chunk plays, independent of scheduling.
+        source.yield(chunk)
         await waitUntil { !sink.chunks.isEmpty }
-        // Playing before the stream is done: only the first chunk so far.
-        #expect(sink.chunks.count < 4)
+        #expect(sink.chunks == [chunk])
+        source.yield(chunk)
+        source.yield(chunk)
+        source.yield(Data([1, 2, 3]))
+        source.finish()
         await waitUntil { sink.chunks.count == 4 }
         #expect(sink.chunks.map(\.count) == [4_800, 4_800, 4_800, 2])  // the odd tail byte is dropped
         let req = try #require(reqs.value.first)

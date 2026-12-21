@@ -3,9 +3,9 @@
 <p align="center">用中文语音操作 Mac。先让它指给你看，再决定哪一步交给它。</p>
 <p align="center"><a href="README.en.md">English</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
-**StarDive 0.0.3 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
+**StarDive 0.0.10 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
 
-在「指导」模式下说 **「搜索框在哪儿？指给我看，先别点。」** StarDive 会在共享画面上标出位置。你可以自己输入，也可以切到「后台」，说「输入苹果并搜索」。需要发送或删除时，先在 Agent Island 核对操作和对象。**超时会拒绝，连按两次 Esc 可以紧急停止。**
+在「指导」模式下说 **「搜索框在哪儿？指给我看，先别点。」** StarDive 会在共享画面上标出位置。你可以自己输入，也可以切到「后台」，说「输入苹果并搜索」。出现审批卡时，请在 Agent Island 核对操作和对象，超时会拒绝。**本机豆包实时音视频会直接执行，连按两次 Esc 可以紧急停止。**
 
 <a id="install"></a>
 
@@ -38,13 +38,17 @@ make open
 | 后台 | 「在搜索框输入苹果，然后搜索。」 | 通过目标应用的控件实际执行，取决于其辅助功能支持。 |
 | 前台 | 「只点击一次搜索。」 | 需要单独允许前台控制并选中该模式，使用真实键盘和鼠标。 |
 
-连续语音开启后，豆包会在停顿时收到录音片段。识别为请求后，再使用当前画面和控件文字规划。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。使用外接服务、其他模型或语音引擎时，重新核对共享对象。[了解数据去向](SECURITY.md)
+选择「方舟按句」后，豆包会在停顿时收到录音片段。识别为请求后，再使用当前画面和控件文字规划。直接说话可以打断，单独说「停一下」可取消当前任务。**要关麦，请点「停止」或连按两次 Esc。** 已经执行的操作不会自动撤销。使用外接服务、其他模型或语音引擎时，重新核对共享对象。[了解数据去向](SECURITY.md)
 
 <p align="center"><img src="assets/stardive-approval-zh.jpg" width="100%" alt="发不发，听你的。Agent Island 询问是否将设计评审纪要发送给林小满，30 秒后自动拒绝。图中使用示例数据。"></p>
 
-比如你说「把设计评审纪要发给林小满」。在上图的示例中，StarDive 会在发送前停下来，等你核对内容和收件人。使用豆包连续语音时，只有审批卡显示语音口令，才能单独说「允许本次」或「拒绝」。每次只决定当前一步。语音识别无法核验说话人，请留意周围人声和外放。
+上图以「把设计评审纪要发给林小满」为例。使用「方舟按句」连续语音时，如果发送前出现审批卡，请先核对内容和收件人。只有卡片显示语音口令时，才能单独说「允许本次」或「拒绝」。每次只决定当前一步。语音识别无法核验说话人，请留意周围人声和外放。
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
+
+**豆包实时音视频（可选，仅 macOS）**　在「模型与语音」选择「豆包实时音视频」，单独保存有 [Seed-Realtime](https://docs.volcengine.com/docs/doubao-voice/seedrealtime?lang=zh) 权限的豆包语音密钥。确认共享并启动后，即使不说话，麦克风和所选画面也会持续发给豆包语音。本机后台和前台模式直接执行，包括发送消息，不逐步确认。启用 Jev 后，TypeSafe 可按需收到插话转写、目标描述、控件信息或共享画面。点「停止」或连按两次 Esc 结束传输。[配置说明](DOUBAO.zh-CN.md)
+
+**多屏联动（macOS 源码版）**　在「设置 → 隐私与共享 → 多屏联动」选择操作屏和只读参考屏。镜像显示器共用一个画面。可以问「比较第 1 屏和第 2 屏的金额」，或者先把需要输入的屏幕选为操作屏。布局变化后请重新确认。[共享范围与测试方法](docs/linked-displays.md)
 
 ## 跨平台
 
@@ -68,7 +72,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.3。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.10。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 

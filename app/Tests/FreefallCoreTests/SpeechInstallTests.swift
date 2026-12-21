@@ -13,53 +13,64 @@ private func ended(_ s: inout SpeechInstall) -> String? { s.ended() }
         #expect(s.working == nil)
         for m in LocalSpeechModel.all { s.status(line: "\(m.id) missing") }
         #expect(s.installed.isEmpty)
-        #expect(s.state("parakeet:v3") == .missing)
+        #expect(s.state("sensevoice:small") == .missing)
 
-        #expect(begin(&s, "parakeet:v3"))
-        #expect(s.progress("parakeet:v3") == 0)
-        #expect(!begin(&s, "whisper:small"))  // one at a time
+        #expect(begin(&s, "sensevoice:small"))
+        #expect(s.progress("sensevoice:small") == 0)
+        #expect(!begin(&s, "qwen3-asr:1.7b"))  // one at a time
         s.install(line: "progress 0.25")
         s.install(line: "progress 0.68")
         s.install(line: "progress 0.5")  // never goes back
-        #expect(s.progress("parakeet:v3") == 0.68)
-        s.status(line: "parakeet:v3 missing")  // a status refresh does not reset a running download
-        #expect(s.progress("parakeet:v3") == 0.68)
+        #expect(s.progress("sensevoice:small") == 0.68)
+        s.status(line: "sensevoice:small missing")  // a status refresh does not reset a running download
+        #expect(s.progress("sensevoice:small") == 0.68)
         s.install(line: "ready")
-        #expect(ended(&s) == "parakeet:v3")
+        #expect(ended(&s) == "sensevoice:small")
         #expect(s.working == nil)
-        #expect(s.installed == ["parakeet:v3"])
-        #expect(!begin(&s, "parakeet:v3"))  // already here: never downloaded again
+        #expect(s.installed == ["sensevoice:small"])
+        #expect(!begin(&s, "sensevoice:small"))  // already here: never downloaded again
+    }
+
+    @Test func bundledModelsCountAsInstalledAndCannotBeRedownloaded() {
+        var s = SpeechInstall()
+        s.status(line: "sensevoice:small bundled")
+        s.status(line: "qwen3-asr:1.7b unsupported")
+        #expect(s.state("sensevoice:small") == .bundled)
+        #expect(s.state("sensevoice:small").isReady)
+        #expect(s.installed == ["sensevoice:small"])
+        #expect(!begin(&s, "sensevoice:small"))
+        #expect(!begin(&s, "qwen3-asr:1.7b"))
     }
 
     @Test func aHashMismatchFailsAndCanBeRetried() {
         var s = SpeechInstall()
-        #expect(begin(&s, "whisper:small"))
+        #expect(begin(&s, "sensevoice:small"))
         s.install(line: "progress 0.4")
-        s.install(line: "error The downloaded file encoder_model_quantized.onnx is not the expected one. Try again.")
+        s.install(line: "error The downloaded file model.int8.onnx is not the expected one. Try again.")
         #expect(ended(&s) == nil)
-        #expect(s.state("whisper:small") == .failed("The downloaded file encoder_model_quantized.onnx is not the expected one. Try again."))
-        #expect(begin(&s, "whisper:small"))  // Try again
+        #expect(s.state("sensevoice:small") == .failed("The downloaded file model.int8.onnx is not the expected one. Try again."))
+        #expect(begin(&s, "sensevoice:small"))  // Try again
     }
 
     @Test func aDownloadThatStopsEarlyIsAFailure() {
         var s = SpeechInstall()
-        #expect(begin(&s, "canary:180m-flash"))
+        #expect(begin(&s, "qwen3-asr:1.7b"))
         s.install(line: "progress 0.1")
         #expect(ended(&s) == nil)  // the tool exited without "ready"
-        #expect(s.state("canary:180m-flash") == .failed("The download stopped. Try again."))
+        #expect(s.state("qwen3-asr:1.7b") == .failed("The download stopped. Try again."))
     }
 
     @Test func cancelLeavesTheModelMissing() {
         var s = SpeechInstall()
-        #expect(begin(&s, "whisper:turbo"))
+        #expect(begin(&s, "qwen3-asr:1.7b"))
         s.install(line: "progress 0.3")
         s.cancel()
         #expect(s.working == nil)
-        #expect(s.state("whisper:turbo") == .missing)
+        #expect(s.state("qwen3-asr:1.7b") == .missing)
         #expect(ended(&s) == nil)  // a late end after cancel changes nothing
-        #expect(s.state("whisper:turbo") == .missing)
+        #expect(s.state("qwen3-asr:1.7b") == .missing)
         s.install(line: "ready")  // nor a late line
-        #expect(s.state("whisper:turbo") == .missing)
+        #expect(s.state("qwen3-asr:1.7b") == .missing)
     }
 
     @Test func unknownModelsAndLinesAreIgnored() {

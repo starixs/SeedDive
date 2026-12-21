@@ -226,5 +226,49 @@ import Testing
         #expect(MemoryStore.statedPreference(in: "I prefer dark mode") == "I prefer dark mode")
         #expect(MemoryStore.statedPreference(in: "Always reply in French") == "Always reply in French")
         #expect(MemoryStore.statedPreference(in: "open Safari") == nil)
+        // Chinese preferences
+        #expect(MemoryStore.statedPreference(in: "记住我用飞书") == "我用飞书")
+        #expect(MemoryStore.statedPreference(in: "请记住：以后都用中文回复") == "以后都用中文回复")
+        #expect(MemoryStore.statedPreference(in: "我习惯暗黑模式") == "我习惯暗黑模式")
+        #expect(MemoryStore.statedPreference(in: "以后不要自动发送邮件") == "以后不要自动发送邮件")
+        #expect(MemoryStore.statedPreference(in: "叫我陈刚") == "叫我陈刚")
+        #expect(MemoryStore.statedPreference(in: "默认用中文回复") == "默认用中文回复")
+        // Ordinary Chinese tasks and bare triggers must not be saved as preferences
+        #expect(MemoryStore.statedPreference(in: "打开微信") == nil)
+        #expect(MemoryStore.statedPreference(in: "不要点发送按钮") == nil)
+        #expect(MemoryStore.statedPreference(in: "记住：") == nil)
+    }
+
+    @Test func chineseSecretsAndSingleItemEdits() throws {
+        let dir = scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let m = MemoryStore(directory: dir)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        m.record(task: "输入我的密码 123456", at: t0)
+        m.record(task: "填写验证码 884812", at: t0.addingTimeInterval(1))
+        m.record(task: "记住我的密钥是 abc", at: t0.addingTimeInterval(2))
+        #expect(m.contents.isEmpty)
+
+        m.record(task: "paste ghp_1234567890 into box", at: t0.addingTimeInterval(3))
+        #expect(m.contents.tasks.first?.text == "paste into box")
+
+        #expect(!m.addPreference("记住我的密码是 secret"))
+        #expect(m.addPreference("记住：默认用飞书沟通", at: t0.addingTimeInterval(4)))
+        #expect(m.addPreference("我习惯简洁回答", at: t0.addingTimeInterval(5)))
+        #expect(m.contents.preferences.map(\.text) == ["我习惯简洁回答", "默认用飞书沟通"])
+
+        let prefID = try #require(m.contents.preferences.first?.id)
+        #expect(m.removePreference(id: prefID))
+        #expect(m.contents.preferences.map(\.text) == ["默认用飞书沟通"])
+
+        let taskID = try #require(m.contents.tasks.first?.id)
+        #expect(m.removeTask(id: taskID))
+        #expect(m.contents.tasks.isEmpty)
+
+        let lastPrefID = try #require(m.contents.preferences.first?.id)
+        #expect(m.removePreference(id: lastPrefID))
+        #expect(m.contents.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: m.url.path))
     }
 }

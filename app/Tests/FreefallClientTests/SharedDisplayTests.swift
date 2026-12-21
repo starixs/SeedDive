@@ -11,6 +11,22 @@ import FreefallCore
     let process = ProcessIdentity(pid: 27, startSec: 100, startUsec: 0)
     typealias Window = (x: Double, y: Double, w: Double, h: Double)
 
+    @Test func unplugToMainRevalidatesCropAndCoordinates() {
+        let current: Window = (100, 75, 420, 320)
+        #expect(ScreenCapturer.movedDisplay(from: left.id, displays: [main], windows: [current]) == main.id)
+        #expect(ScreenCapturer.viewOwner(displays: [main], windows: [current]) == main.id)
+        #expect(ScreenCapturer.viewOwner(displays: [main], windows: [(-1400, 10, 320, 200)]) == nil)
+        #expect(!ScreenCapturer.validRegion(left, capturedOn: left, active: [main]))
+        var moved = left
+        moved.x = 1440
+        #expect(!ScreenCapturer.validRegion(left, capturedOn: left, active: [main, moved]))
+        #expect(!ScreenCapturer.validRegion(left, capturedOn: moved, active: [main, moved]))
+        #expect(ScreenCapturer.validRegion(moved, capturedOn: moved, active: [main, moved]))
+        var scaled = moved
+        scaled.scale = 2
+        #expect(!ScreenCapturer.validRegion(moved, capturedOn: moved, active: [main, scaled]))
+    }
+
     @Test func onlyMovesWhenTheWholeAppHasOneDestination() {
         let a: Window = (120, 100, 420, 368)
         let b: Window = (-900, 200, 420, 368)

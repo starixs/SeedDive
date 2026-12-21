@@ -111,6 +111,20 @@ def _no_installed_freefall_app(tmp_path_factory: pytest.TempPathFactory, monkeyp
 
 
 @pytest.fixture(autouse=True)
+def _isolate_raixis_credentials_in_tests(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Existing MCP/server tests must not depend on this machine's Keychain Raixis login state.
+
+    Isolate default Raixis credential lookups to an empty per-test file and clear any
+    ambient RAIXIS_ACCESS_TOKEN so tests are deterministic on both signed-in and
+    signed-out machines. Tests exercising default_store() explicitly override these env vars.
+    """
+    cred_path = str(tmp_path_factory.mktemp("raixis-creds") / "raixis_session.json")
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
+    monkeypatch.setenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
+
+
+@pytest.fixture(autouse=True)
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 

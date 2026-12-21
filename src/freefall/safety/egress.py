@@ -91,11 +91,11 @@ def keep_local(cfg: Config) -> list[str]:
     if not is_local("provider", cfg.provider, cfg):
         return []
     return keep_unnamed_local(
-        cfg, f"your model {cfg.provider} runs on this computer", "Settings > Voice, or --stt parakeet:v3"
+        cfg, f"your model {cfg.provider} runs on this computer", "Settings > Voice, or --stt sensevoice:small"
     )
 
 
-def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3") -> list[str]:
+def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt sensevoice:small") -> list[str]:
     """The safety check and speech-to-text the user did not name stay on this
     computer: the offline 'local' checker, and push to talk off. Used by
     keep_local, and by `serve --only-named-hosted` (the Windows client's

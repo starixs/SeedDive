@@ -31,7 +31,7 @@ struct AgentIsland: View {
         case .unreachable: return ("Not reachable", P.danger)
         case .connected:
             if let warning = state.menuBarMicWarning { return (warning, P.danger) }
-            if state.usesArk && !state.arkFrameReady { return ("Waiting for screen", P.hold) }
+            if state.usesSeedModel && !state.arkFrameReady { return ("Waiting for screen", P.hold) }
             let s = state.menuBarActivity.displayLabel
             return s == .idle ? ("Ready", P.success) : (s.word, s.dot)
         }
@@ -44,7 +44,7 @@ struct AgentIsland: View {
         case .unreachable: return tr("连接中断", statusText.0)
         case .connected:
             if state.menuBarMicWarning != nil { return tr("未收到声音", statusText.0) }
-            if state.usesArk && !state.arkFrameReady { return tr("等待画面", "Waiting for screen") }
+            if state.usesSeedModel && !state.arkFrameReady { return tr("等待画面", "Waiting for screen") }
             return state.menuBarActivity.displayLabel.localizedWord
         }
     }
@@ -311,13 +311,28 @@ struct AgentIsland: View {
                     Button(tr("发送", "Send")) { session.send(.endSpeech) }.buttonStyle(SeedActionLink())
                 }
             case .reply, .problem:
-                Text(phase == .problem ? tr("需要你处理", "Needs attention")
+                let problemTitle: String = {
+                    guard state.needsRaixisSignIn else { return tr("需要你处理", "Needs attention") }
+                    return state.raixisStatus == .signingIn
+                        ? tr("正在登录锐识账号", "Signing in to Raixis")
+                        : tr("登录锐识账号", "Sign in to Raixis")
+                }()
+                let problemColor: Color = {
+                    guard state.needsRaixisSignIn else { return P.danger }
+                    if case .failed = state.raixisStatus { return P.danger }
+                    return P.ink
+                }()
+                Text(phase == .problem ? problemTitle
                      : state.turnProgress == .question ? tr("等你回答", "Waiting for your answer")
                      : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
-                    .font(T.title).foregroundStyle(phase == .problem ? P.danger : P.ink)
+                    .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
                 Spacer(minLength: 0)
                 if phase == .reply {
                     if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1) }
+                    if state.turnProgress == .question {
+                        Button(tr("回答", "Answer")) { session.send(.edit) }
+                            .buttonStyle(SeedActionLink())
+                    }
                     Button {
                         copiedReply = state.copyAnswer()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copiedReply = false }
@@ -332,7 +347,7 @@ struct AgentIsland: View {
                     typeButton
                     more
                 } else {
-                    typeButton
+                    if !state.needsRaixisSignIn { typeButton }
                     more
                 }
             default:
@@ -351,9 +366,15 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
             }
             if state.live && phase != .listening {
-                Image(systemName: "mic.fill").font(T.caption)
-                    .foregroundStyle(isCompactPill ? P.signal : P.success)
-                    .accessibilityLabel(tr("麦克风开", "Microphone on"))
+                if (phase == .processing || phase == .working) && state.liveReady &&
+                    state.micBars != nil && state.menuBarMicWarning == nil && !state.waitingForDecision {
+                    Label(tr("仍在听", "Listening"), systemImage: "mic.fill")
+                        .font(T.caption).foregroundStyle(P.signal).fixedSize()
+                } else {
+                    Image(systemName: "mic.fill").font(T.caption)
+                        .foregroundStyle(isCompactPill ? P.signal : P.success)
+                        .accessibilityLabel(tr("麦克风开", "Microphone on"))
+                }
             }
             if state.canStop || phase == .processing || phase == .working {
                 StopControl { session.send(.stop) }
@@ -402,17 +423,47 @@ struct AgentIsland: View {
 
     private var problemActions: some View {
         HStack(spacing: 10) {
-            if state.status == .off || retry {
-                Button(tr("重新连接", "Reconnect")) { state.retryArkAccess() }
-                    .buttonStyle(SeedPrimaryButton())
-            }
-            Button(tr("查看设置", "Settings")) {
-                state.showSettings(state.arkCaptureIssue == nil && state.inputProblem == nil ? .general : .privacy)
-            }
-            .buttonStyle(SeedActionLink())
-            Spacer(minLength: 0)
-            if state.status == .connecting {
-                Text(statusLabel).font(T.caption).foregroundStyle(P.hold).fixedSize()
+            if state.needsRaixisSignIn {
+                switch state.raixisStatus {
+                case .signingIn:
+                    if !still { ProgressView().controlSize(.small) }
+                    Button(tr("取消", "Cancel")) { state.cancelRaixisSignIn() }
+                        .buttonStyle(SeedActionLink())
+                    Button(tr("账号设置", "Account settings")) { state.showSettings(.models) }
+                        .buttonStyle(SeedActionLink())
+                case .failed:
+                    Button(tr("重试登录锐识账号", "Retry Raixis sign-in")) { state.signInRaixis() }
+                        .buttonStyle(SeedPrimaryButton())
+                    Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
+                        .buttonStyle(SeedActionLink())
+                    Button(tr("账号设置", "Account settings")) { state.showSettings(.models) }
+                        .buttonStyle(SeedActionLink())
+                case .signedOut, .unchecked, .signedIn:
+                    Button(tr("登录锐识账号", "Sign in with Raixis")) { state.signInRaixis() }
+                        .buttonStyle(SeedPrimaryButton())
+                    Button(tr("账号设置", "Account settings")) { state.showSettings(.models) }
+                        .buttonStyle(SeedActionLink())
+                }
+                Spacer(minLength: 0)
+            } else {
+                if state.needsTarget {
+                    Button(tr("选择应用…", "Choose app…")) { state.showSettings(.privacy) }
+                        .buttonStyle(SeedPrimaryButton())
+                } else if state.status == .off || retry {
+                    Button(tr("重新连接", "Reconnect")) { state.retryArkAccess() }
+                        .buttonStyle(SeedPrimaryButton())
+                } else if state.canRetryLastRequest {
+                    Button(tr("重试上次指令", "Retry request")) { state.retryLastFailedRequest() }
+                        .buttonStyle(SeedPrimaryButton())
+                }
+                Button(tr("查看设置", "Settings")) {
+                    state.showSettings(state.problemSettingsPane)
+                }
+                .buttonStyle(SeedActionLink())
+                Spacer(minLength: 0)
+                if state.status == .connecting {
+                    Text(statusLabel).font(T.caption).foregroundStyle(P.hold).fixedSize()
+                }
             }
         }
     }

@@ -75,7 +75,11 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// A check of one web page (by `identity`) for password fields.
     var checkPage: (Int) -> PageCheck = { SecureFieldMask.checkRememberedPage($0) }
     /// Local log lines (the client log, never the brain).
-    public var onLog: ((String) -> Void)?
+    private var logger: ((String) -> Void)?
+    public var onLog: ((String) -> Void)? {
+        get { lock.withLock { logger } }
+        set { lock.withLock { logger = newValue } }
+    }
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }
@@ -974,13 +978,22 @@ public final class SecureFieldMask: @unchecked Sendable {
 /// most `limit` seconds. A probe still running (a hung app) means the next
 /// frames get `unknown` until it returns, so they are held, never sent blind.
 final class Prober: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.starixs.StarDive.secure-focus")
+    private let queue = DispatchQueue(label: "com.starixs.StarDive.secure-focus", qos: .userInitiated)
+    private let admission = DispatchSemaphore(value: 1)
     private let lock = NSLock()
     private var busy = false
 
     final class Box: @unchecked Sendable { var value = SecureFieldMask.FocusedField.unknown }
 
     func run(limit: Double, _ work: @escaping () -> SecureFieldMask.FocusedField) -> SecureFieldMask.FocusedField {
+        // Display streams can sample on the same refresh. Give each caller
+        // its own probe within one budget, including time in the queue.
+        // If the previous probe timed out and is still running, busy keeps
+        // rejecting new work immediately. Never reuse a password verdict.
+        let deadline = DispatchTime.now() + limit
+        guard admission.wait(timeout: deadline) == .success else { return .unknown }
+        defer { admission.signal() }
+        guard DispatchTime.now() < deadline else { return .unknown }
         lock.lock()
         if busy {
             lock.unlock()
@@ -998,7 +1011,7 @@ final class Prober: @unchecked Sendable {
             lock.unlock()
             done.signal()
         }
-        guard done.wait(timeout: .now() + limit) == .success else { return .unknown }
+        guard done.wait(timeout: deadline) == .success else { return .unknown }
         lock.lock()
         defer { lock.unlock() }
         return box.value

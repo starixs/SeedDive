@@ -73,6 +73,26 @@ public final class CoreAudioInputs: AudioInputListing {
         let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
         return list.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
+
+    /// System default input device when it exists and exposes input channels.
+    public static func defaultInputDeviceID() -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var id: AudioDeviceID = kAudioObjectUnknown
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown,
+              inputChannels(id) > 0 else { return nil }
+        return id
+    }
+
+    /// True when the preferred input device (or, if unset/unplugged, the system
+    /// default input device) exists with at least one input channel.
+    public static func hasAvailableInputDevice(preferred deviceID: AudioDeviceID? = nil) -> Bool {
+        if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 { return true }
+        return defaultInputDeviceID() != nil
+    }
 }
 
 // MARK: - Launch at login

@@ -1,8 +1,8 @@
 import Foundation
 
 extension LocalSpeechModel {
-    /// The model onboarding suggests (local_speech.DEFAULT in the brain).
-    public static let defaultID = "parakeet:v3"
+    /// The default on-device model shipped in StarDive.dmg (local_speech.DEFAULT in the brain).
+    public static let defaultID = "sensevoice:small"
     public var isDefault: Bool { id == Self.defaultID }
 }
 
@@ -21,10 +21,10 @@ public struct SpeechInstall: Equatable, Sendable {
 
     public func state(_ id: String) -> SpeechModelState { states[id] ?? .checking }
 
-    /// Downloaded and checked on this Mac.
-    public var installed: [String] { LocalSpeechModel.all.map(\.id).filter { states[$0] == .ready } }
+    /// Ready on this Mac (bundled in the app or downloaded).
+    public var installed: [String] { LocalSpeechModel.all.map(\.id).filter { states[$0]?.isReady == true } }
 
-    /// A `speech-model status` line ("<spec> ready" or "<spec> missing").
+    /// A `speech-model status` line ("<spec> bundled|ready|missing|unsupported").
     /// The model being downloaded keeps its progress.
     public mutating func status(line: String) {
         guard let s = LocalSpeechModel.status(line: line), s.id != working else { return }
@@ -32,10 +32,11 @@ public struct SpeechInstall: Equatable, Sendable {
     }
 
     /// The user picked a model to download. Refused while another one is
-    /// downloading, for an unknown model, or for one already here.
+    /// downloading, for an unknown model, for an unsupported platform, or for one already here.
     @discardableResult
     public mutating func begin(_ id: String) -> Bool {
-        guard working == nil, LocalSpeechModel.named(id) != nil, states[id] != .ready else { return false }
+        guard working == nil, LocalSpeechModel.named(id) != nil,
+              states[id]?.isReady != true, states[id] != .unsupported else { return false }
         working = id
         states[id] = .downloading(0)
         return true
@@ -70,10 +71,10 @@ public struct SpeechInstall: Equatable, Sendable {
         states[id] = .missing
     }
 
-    /// The model was removed from disk.
-    public mutating func removed(_ id: String) {
+    /// The user copy of the model was removed from disk.
+    public mutating func removed(_ id: String, bundled: Bool = false) {
         guard id != working else { return }
-        states[id] = .missing
+        states[id] = bundled ? .bundled : .missing
     }
 
     /// The row's progress, 0...1, while downloading.

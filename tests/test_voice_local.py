@@ -274,7 +274,7 @@ def test_whisper_local_is_the_default_loopback_spec():
     assert stt.base_url == "http://127.0.0.1:8178/v1" and stt.language == "es"
     assert make_stt("whisper-local:Systran/faster-whisper-small", cfg).model == "Systran/faster-whisper-small"
     assert voice_stays_local(cfg) and not voice_stays_local(Config())
-    for spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
+    for spec in ("sensevoice:small", "qwen3-asr:1.7b"):
         assert voice_stays_local(Config(stt=spec)), spec
 
 
@@ -452,13 +452,13 @@ def test_doctor_checks_on_device_stt_models(monkeypatch):
     from freefall.audio import local_speech
 
     monkeypatch.setattr(local_speech, "problem", lambda spec: f"The speech model {spec} is not downloaded.")
-    line, fix = voice_check(Config(stt="parakeet:v3"))
+    line, fix = voice_check(Config(stt="sensevoice:small"))
     assert "sent to" not in line
     assert "audio stays on this device: not ready" in line
-    assert fix == "The speech model parakeet:v3 is not downloaded."
+    assert fix == "The speech model sensevoice:small is not downloaded."
 
     monkeypatch.setattr(local_speech, "problem", lambda spec: None)
-    line, fix = voice_check(Config(stt="parakeet:v3"))
+    line, fix = voice_check(Config(stt="sensevoice:small"))
     assert "audio stays on this device: ready" in line
     assert fix is None
 
@@ -660,7 +660,7 @@ def test_live_refusal_names_the_speech_model_in_use():
 
     async def run():
         ws = WS()
-        s = Session(Config(stt="whisper:small", live_provider="gemini-live:gemini-4-live"), ws=ws)
+        s = Session(Config(stt="sensevoice:small", live_provider="gemini-live:gemini-4-live"), ws=ws)
         with pytest.raises(ValueError):
             await s.live_start()
         assert s.live is None
@@ -668,7 +668,7 @@ def test_live_refusal_names_the_speech_model_in_use():
 
     last = asyncio.run(run())[-1]
     assert last["type"] == "live.state" and last["data"]["on"] is False
-    assert "whisper:small" in last["data"]["error"]
+    assert "sensevoice:small" in last["data"]["error"]
     assert "Voice stays on this Mac" not in last["data"]["error"]
 
 
@@ -758,7 +758,7 @@ def test_session_created_reports_whether_voice_stays_local():
     # A speech model the brain runs itself (public #115) keeps the voice here too.
     cases = (
         ("whisper-local", True),
-        ("parakeet:v3", True),
+        ("sensevoice:small", True),
         ("openai:gpt-4o-mini-transcribe", False),
         ("fake:x", False),
     )

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from typing import AsyncIterator, Sequence
 
-from .base import Delta, Frame, Message, StreamTiming, ToolSpec
+from .base import Delta, Frame, Message, StreamTiming, ToolSpec, coordinate_frame
 
 DEFAULT_SCRIPT = 'open "Safari"\nwait 500\ndone "opened Safari (scripted)"\n'
 
@@ -96,10 +96,7 @@ class FakeProvider:
         idx = min(len(self.calls) - 1, len(self.scripts) - 1)
         text = self.scripts[idx]
         if self.model == "demo" and text == DEMO_SCRIPT and images:
-            # The size comes from the last image sent. That is the screenshot
-            # on the demo's first turn; after an inspect it would be the zoom
-            # crop, so the fallback point is the crop's centre, not the screen's.
-            text = _demo_script(images[-1])
+            text = _demo_script(coordinate_frame(images))
         if self.first_token_s:
             await asyncio.sleep(self.first_token_s)
         self.timing.mark_headers()

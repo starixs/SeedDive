@@ -24,6 +24,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     environment: release
+    # GitHub restricts unpublished draft attachments to release editors.
+    # Keep the extra permission scoped to this protected tag job.
+    permissions:
+      contents: write
     env:
       PYTHONPATH: ${{ github.workspace }}/src
       INSTALLER: StarDive-windows-x64.exe
@@ -41,12 +45,13 @@ jobs:
           EXPECTED: ${{ inputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:GITHUB_REF_NAME -notmatch '^vwindows-(\d+\.\d+\.\d+)$') { throw 'Invalid tag' }
+          if ($env:GITHUB_REF_NAME -cnotmatch '^vwindows-(\d+\.\d+\.\d+)(?:-r[1-9]\d*)?$') { throw 'Invalid tag' }
           $version = $Matches[1]
-          if ($env:ASSET -notmatch '^\d+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid asset or digest' }
+          if ($env:ASSET -notmatch '^[0-9]+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid asset or digest' }
           New-Item -ItemType Directory -Path dist | Out-Null
           $file = "dist/$env:INSTALLER"
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/octet-stream" }
+          # Use the fixed GitHub API host. Never forward the token on redirects.
           Invoke-WebRequest -Headers $headers -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET" -OutFile $file
           $hash = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
           if ($hash -ne $env:EXPECTED) { throw 'Digest mismatch' }
@@ -81,4 +86,21 @@ jobs:
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
-        run: python scripts/upload_oss.py --dir dist --prefix stardive/windows
+        run: python scripts/upload_oss.py --dir dist --prefix stardive/windows --public-windows
+      - name: Verify public download and signed update feed
+        run: |
+          @'
+          import os
+          import tempfile
+          from pathlib import Path
+          from freefall import update
+
+          feed = update.Feed.starixs_mirror("https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows")
+          with tempfile.TemporaryDirectory() as tmp:
+              result = update.download("0.0.0", tmp, "windows-x64", feed=feed, timeout=60)
+              asset = result["asset"]
+              expected = Path("dist/SHA256SUMS").read_text(encoding="ascii").split()[0]
+              if (result["version"] != os.environ["VERSION"] or asset["sha256"] != expected
+                      or asset["name"] != os.environ["INSTALLER"] or asset["publisher"] != os.environ["PUBLISHER"]):
+                  raise SystemExit("Public Windows feed differs from the approved release")
+          '@ | python -

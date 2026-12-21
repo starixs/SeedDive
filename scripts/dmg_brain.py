@@ -138,7 +138,7 @@ def _norm(name: str) -> str:
 BRAIN_EXTRAS = ("local-stt",)
 # What each shipped extra must import in the staged brain (smoke): a broken
 # speech engine then fails the build instead of the first on-device request.
-EXTRA_IMPORTS = {"local-stt": ("onnxruntime", "onnx_asr", "numpy")}
+EXTRA_IMPORTS = {"local-stt": ("sherpa_onnx", "mlx_qwen3_asr", "numpy")}
 
 
 _OPS = {
@@ -151,21 +151,26 @@ _OPS = {
 }
 
 
-def _for_platform(dep: str, platform: str, py_minor: str) -> bool:
-    """Whether a dependency applies on sys.platform `platform` with Python
-    `py_minor`. Understood: `sys_platform == / != '...'` and
-    `python_version <op> 'X.Y'` clauses joined by `and`; any other marker stops
-    the build rather than guess."""
+def _for_platform(dep: str, platform: str, py_minor: str, machine: str = "arm64") -> bool:
+    """Whether a dependency applies on sys.platform `platform`, platform.machine
+    `machine` with Python `py_minor`. Understood: `sys_platform == / != '...'`,
+    `platform_machine == / != '...'`, and `python_version <op> 'X.Y'` clauses
+    joined by `and`; any other marker stops the build rather than guess."""
     if ";" not in dep:
         return True
     ok = True
     for clause in re.split(r"\s+and\s+", dep.split(";", 1)[1].strip()):
-        m = re.fullmatch(r"(sys_platform|python_version)\s*(==|!=|>=|<=|>|<)\s*['\"]([A-Za-z0-9.]+)['\"]", clause)
-        if not m or (m.group(1) == "sys_platform" and m.group(2) not in ("==", "!=")):
+        m = re.fullmatch(
+            r"(sys_platform|platform_machine|python_version)\s*(==|!=|>=|<=|>|<)\s*['\"]([A-Za-z0-9._]+)['\"]",
+            clause,
+        )
+        if not m or (m.group(1) in ("sys_platform", "platform_machine") and m.group(2) not in ("==", "!=")):
             raise SystemExit(f"error: unsupported marker in dependency {dep!r}")
         key, op, value = m.groups()
         if key == "sys_platform":
             ok &= _OPS[op](platform, value)
+        elif key == "platform_machine":
+            ok &= _OPS[op](machine, value)
         else:
             ok &= _OPS[op](tuple(map(int, py_minor.split("."))), tuple(map(int, value.split("."))))
     return ok
@@ -177,11 +182,12 @@ def pinned(
     platform: str = "darwin",
     extras: tuple[str, ...] = BRAIN_EXTRAS,
     py_minor: str = PY_MINOR,
+    machine: str = "arm64",
 ) -> dict[str, str]:
     """Exact pins of the brain's runtime dependencies and `extras` (name ->
-    version) that apply on sys.platform `platform` with Python `py_minor` (the
-    DMG: darwin, its runtime), or with build=True of its build backend
-    (build-system.requires)."""
+    version) that apply on sys.platform `platform` / machine `machine` with
+    Python `py_minor` (the DMG: darwin/arm64, its runtime), or with build=True
+    of its build backend (build-system.requires)."""
     import tomllib
 
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -192,7 +198,7 @@ def pinned(
         deps = data["project"]["dependencies"] + [d for name in extras for d in optional[name]]
     out = {}
     for d in deps:
-        if not _for_platform(d, platform, py_minor):
+        if not _for_platform(d, platform, py_minor, machine=machine):
             continue
         spec = d.split(";")[0].strip()
         m = re.fullmatch(r"([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.+\-]+)", spec)
@@ -241,19 +247,19 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
 
 
 # Each hash lock: file, uv's --python-platform, sys.platform for the markers,
-# the extras it ships, and the Python minor version it installs into.
+# the extras it ships, the Python minor version, and platform.machine.
 TARGETS = {
-    "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR),
-    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
+    "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR, "arm64"),
+    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", BRAIN_EXTRAS, WINDOWS_PY_MINOR, "AMD64"),
 }
 
 
 def target_pins(target: str, root: Path = ROOT) -> dict[str, str]:
     """Runtime and build-backend pins for one TARGETS entry."""
-    _, _, platform, extras, minor = TARGETS[target]
+    _, _, platform, extras, minor, machine = TARGETS[target]
     pyproject = root / "pyproject.toml"
-    return pinned(pyproject, platform=platform, extras=extras, py_minor=minor) | pinned(
-        pyproject, build=True, platform=platform, extras=extras, py_minor=minor
+    return pinned(pyproject, platform=platform, extras=extras, py_minor=minor, machine=machine) | pinned(
+        pyproject, build=True, platform=platform, extras=extras, py_minor=minor, machine=machine
     )
 
 
@@ -269,7 +275,7 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     """Regenerate a hash lock (scripts/brain-lock.txt for the DMG,
     scripts/brain-lock-windows.txt for the MSI) from pyproject.toml's exact pins
     with uv (hashes from PyPI only, no config files, no resolution of extra deps)."""
-    lock_path, uv_platform, _, _, minor = TARGETS[target]
+    lock_path, uv_platform, _, _, minor, _ = TARGETS[target]
     lock_file = root / lock_path.relative_to(ROOT)
     pins = target_pins(target, root)
     work = root / "build" / "dmg" / "lock"
@@ -277,6 +283,10 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     req = work / f"in-{target}.txt"
     req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())), encoding="utf-8")
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
+    if target == "macos":
+        # Match the app's deployment target. uv defaults to 13.0 for Darwin,
+        # which excludes the MLX wheels required by the local speech extra.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
     subprocess.run(
         [
             "uv",
@@ -488,16 +498,86 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         if script.is_file() and not script.is_symlink() and script.name not in ("python3", f"python{PY_MINOR}"):
             script.unlink()  # console scripts carry this build machine's absolute path
 
+    # Model staging imports freefall.audio. Only the bundled interpreter has
+    # the hash-locked runtime dependencies on a clean macOS runner.
+    model_report = work / "models.json"
+    subprocess.run(
+        [
+            py,
+            "-I",
+            "-B",
+            str(Path(__file__).resolve()),
+            "stage-models",
+            "--brain",
+            str(brain),
+            "--cache",
+            str(cache),
+            "--report",
+            str(model_report),
+        ],
+        check=True,
+        env=env,
+    )
+    bundled_models = json.loads(model_report.read_text(encoding="utf-8"))
     manifest = {
         "runtime": dict(RUNTIME, url=RUNTIME_URL),
         "python": PY_REL,
         "freefall": {"version": _project_version(root), "commit": git_head(root)},
         "dependencies": rows,
+        "bundled_models": bundled_models,
     }
     (brain / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     shutil.rmtree(work, ignore_errors=True)  # manifest.json keeps what the pip report said
     smoke(py)
     return brain
+
+
+def stage_bundled_models(brain: Path, cache: Path, root: Path = ROOT) -> list[dict]:
+    """Bundle the default offline speech model (SenseVoice Small) inside
+    Contents/Resources/brain/models/, verified against its pinned SHA-256 hashes."""
+    src_dir = str(root / "src")
+    added = src_dir not in sys.path
+    if added:
+        sys.path.insert(0, src_dir)
+    try:
+        from freefall.audio import local_speech
+    finally:
+        if added and src_dir in sys.path:
+            sys.path.remove(src_dir)
+
+    bundled_specs = [spec for spec, model in local_speech.MODELS.items() if model.bundled]
+    cache_models = cache / "models"
+    copies = [cache_models, local_speech.models_root(), *local_speech.other_copies()]
+    rows = []
+    for spec in bundled_specs:
+        model = local_speech.MODELS[spec]
+        cached_dir = cache_models / model.folder
+        # Download once into build/dmg/cache/models (or copy from an already-verified local copy).
+        local_speech.install(spec, copies=copies, dest=cached_dir)
+        dest_dir = brain / "models" / model.folder
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        file_rows = []
+        for name, (_, size, expected_sha) in model.files.items():
+            src_file = cached_dir / name
+            dst_file = dest_dir / name
+            shutil.copy2(src_file, dst_file)
+            got = sha256(dst_file)
+            if dst_file.stat().st_size != size or got != expected_sha:
+                raise SystemExit(f"error: bundled speech model {spec}/{name} failed SHA-256 check")
+            file_rows.append({"name": name, "bytes": size, "sha256": expected_sha})
+        rows.append(
+            {
+                "spec": spec,
+                "folder": model.folder,
+                "repo": model.repo,
+                "revision": model.revision,
+                "files": file_rows,
+            }
+        )
+        log(f"bundled speech model {spec} ({sum(f['bytes'] for f in file_rows) // (1 << 20)} MiB, sha256 ok)")
+    return rows
 
 
 def _project_version(root: Path) -> str:
@@ -602,7 +682,10 @@ SMOKE_IMPORTS = (
 def smoke_code() -> str:
     return (
         f"import {', '.join(SMOKE_IMPORTS)}; "
-        "assert sys.prefix.endswith('/brain/python'), sys.prefix; print(sys.version.split()[0])"
+        "from freefall.audio import local_speech; "
+        "assert sys.prefix.endswith('/brain/python'), sys.prefix; "
+        "assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; "
+        "print(sys.version.split()[0])"
     )
 
 
@@ -846,6 +929,10 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("stage")
     s.add_argument("--app", type=Path, required=True)
     s.add_argument("--cache", type=Path, required=True)
+    sm = sub.add_parser("stage-models")
+    sm.add_argument("--brain", type=Path, required=True)
+    sm.add_argument("--cache", type=Path, required=True)
+    sm.add_argument("--report", type=Path)
     g = sub.add_parser("sign")
     g.add_argument("--app", type=Path, required=True)
     g.add_argument("--identity", default="")
@@ -865,13 +952,17 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("leaks")
     k.add_argument("--app", type=Path, required=True)
     a = ap.parse_args(argv)
-    for name in ("app", "cache", "work"):
+    for name in ("app", "brain", "cache", "work"):
         if getattr(a, name, None) is not None:
             setattr(a, name, getattr(a, name).resolve())
     if a.cmd == "fetch":
         fetch(a.cache)
     elif a.cmd == "stage":
         stage(a.app, a.cache)
+    elif a.cmd == "stage-models":
+        models = stage_bundled_models(a.brain, a.cache)
+        if a.report is not None:
+            a.report.write_text(json.dumps(models), encoding="utf-8")
     elif a.cmd == "sign":
         sign(a.app, a.identity or None, a.work)
     elif a.cmd == "lock":

@@ -42,6 +42,17 @@ public sealed partial class Desktop {
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h,uint flags);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
+    IntPtr lastApp,islandHandle;
+    string LastAppName(){
+        int pid;
+        if(lastApp==IntPtr.Zero||GetWindowThreadProcessId(lastApp,out pid)==0)return null;
+        try{using(var p=Process.GetProcessById(pid))return p.ProcessName;}
+        catch(ArgumentException){return null;}
+        catch(InvalidOperationException){return null;}
+        catch(System.ComponentModel.Win32Exception){return null;}
+    }
     [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint pt);
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint {public int X,Y;}
     static string Str(Map data,string k){object value;return data.TryGetValue(k,out value)?Convert.ToString(value):"";}
@@ -51,7 +62,10 @@ public sealed partial class Desktop {
         island.Icon=View.Icon;
         var area=SystemParameters.WorkArea;
         island.Left=Math.Max(area.Left,area.Right-island.Width-22); island.Top=area.Top+22;
-        island.SourceInitialized+=delegate{SetWindowDisplayAffinity(new WindowInteropHelper(island).Handle,17);};
+        island.SourceInitialized+=delegate{
+            islandHandle=new WindowInteropHelper(island).Handle;
+            SetWindowDisplayAffinity(islandHandle,17);
+        };
         island.Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e){if(!shutting){e.Cancel=true;Cancel();island.Hide();}};
         At<StackPanel>("Grip").MouseLeftButtonDown+=delegate{island.DragMove();};
         IslandEvents();
@@ -123,6 +137,10 @@ public sealed partial class Desktop {
         return IntPtr.Zero;
     }
     void Tick(object sender,EventArgs args){
+        if(!busy&&modeIndex>=2){
+            var front=GetForegroundWindow();
+            if(front!=IntPtr.Zero&&front!=hwnd&&front!=islandHandle)lastApp=front;
+        }
         if(heldMouse&&GetAsyncKeyState(1)>=0){heldMouse=false;ReleaseVoice();}
         if(hotMic&&GetAsyncKeyState(voiceKey)>=0){hotMic=false;VoicePin(true);ReleaseVoice();}
         bool down=GetAsyncKeyState(27)<0;
@@ -211,7 +229,7 @@ public sealed partial class Desktop {
                 if(n>=0){
                     string verb=words[n];
                     steps+=(steps.Length==0?"":" → ")+verb;
-                    Caption(verb+"    "+Choice("Target").Text);
+                    Caption(verb+"    "+CurrentTarget);
                 }
                 if(msg["point"]!=null&&msg["surface"]!=null){
                     var shape=(Map)msg["surface"];shape["shape"]="point";shape["args"]=msg["point"];

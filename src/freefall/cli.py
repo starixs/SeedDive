@@ -1,4 +1,4 @@
-"""stardive run | doctor | replay | bench | serve | mcp | update"""
+"""stardive run | doctor | replay | bench | serve | mcp | update | login | logout | whoami"""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ import textwrap
 import time
 from contextlib import aclosing
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from . import __version__, app_status
-from .config import ARK_SEED, Config, ConfigError, is_ark_live_spec, load_config, split_spec
+from .config import ARK_SEED, RAIXIS_SEED, Config, ConfigError, is_ark_live_spec, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -25,6 +25,7 @@ DEFAULT_PING_MODELS = {
     "gemini": "gemini:gemini-3.1-flash-lite",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
     "ark": ARK_SEED,
+    "raixis": RAIXIS_SEED,
     "bailian": "bailian:qwen3-vl-plus",
     "deepseek": "deepseek:deepseek-flash",
 }
@@ -120,9 +121,9 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
-    if vendor not in ("ark", "bailian"):
+    if vendor not in ("ark", "raixis", "bailian"):
         return
-    seed = vendor == "ark"
+    seed = vendor in ("ark", "raixis")
     if app:
         cfg.provider = spec
         cfg.provider_note = ""
@@ -130,9 +131,10 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.confirmations = True
         cfg.allowed_providers = []
         cfg.allowed_deciders = []
-        if seed:
+        if vendor == "ark":
             cfg.key_envs["ark"] = ["ARK_API_KEY"]
-        else:
+            cfg.key_envs["seed-realtime"] = ["SEED_REALTIME_API_KEY"]
+        elif vendor == "bailian":
             cfg.key_envs["bailian"] = cfg.key_envs["dashscope"] = ["DASHSCOPE_API_KEY"]
     if app or "decider" not in cfg.named:
         cfg.decider = f"structured:{spec}"
@@ -140,13 +142,21 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.grounder = spec
     if app or "live_provider" not in cfg.named:
         cfg.live_provider = spec if seed else "qwen:qwen3.8-omni-flash-realtime"
-    # A local-voice selection always wins. Doubao Seed models and Ark endpoints (`ep-*`) support voice clips.
-    if "stt" not in cfg.named or (app and not overrides["stt"] and _key_vendor(cfg.stt) is not None):
+    # A local-voice selection always wins. Doubao Seed models and Ark / Raixis endpoints (`ep-*`) support voice clips.
+    hosted_stt = _key_vendor(cfg.stt) is not None or _is_raixis_spec(cfg.stt)
+    if "stt" not in cfg.named or (app and not overrides.get("stt") and hosted_stt):
         cfg.stt = (spec if is_ark_live_spec(spec) else "off") if seed else "bailian:qwen3-asr-flash"
     if "live_silence_ms" not in cfg.named:
         cfg.live_silence_ms = 700
     if "risk_timeout_s" not in cfg.named and cfg.decider.startswith("structured:"):
         cfg.risk_timeout_s = 8.0
+
+
+def _is_raixis_spec(spec: str) -> bool:
+    vendor, rest = split_spec(spec)
+    if vendor == "structured":
+        return _is_raixis_spec(rest)
+    return vendor == "raixis"
 
 
 def _key_vendor(spec: str) -> str | None:
@@ -166,9 +176,9 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
-        "parakeet",
-        "canary",
-        "whisper",
+        "raixis",
+        "sensevoice",
+        "qwen3-asr",
     }:
         return None
     if vendor == "structured":
@@ -194,6 +204,10 @@ def _key_vendor(spec: str) -> str | None:
 
 
 def _vendor_has_key(cfg: Config, spec: str) -> bool:
+    if _is_raixis_spec(spec):
+        from . import raixis_auth
+
+        return raixis_auth.is_logged_in()
     key_vendor = _key_vendor(spec)
     return key_vendor is None or cfg.api_key(key_vendor) is not None
 
@@ -312,6 +326,7 @@ def _perm_checks() -> list[tuple[str, str, str]]:
 
 
 def _ping_specs(cfg: Config) -> list[str]:
+    from . import raixis_auth
     from .providers import VENDORS
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
@@ -319,7 +334,7 @@ def _ping_specs(cfg: Config) -> list[str]:
     return [
         cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
         for vendor, default in DEFAULT_PING_MODELS.items()
-        if cfg.api_key(vendor)
+        if (raixis_auth.is_logged_in() if vendor == "raixis" else cfg.api_key(vendor))
     ]
 
 
@@ -436,6 +451,7 @@ APP_PROVIDERS = {
     "gemini": "gemini",
     "doubao": "ark",
     "doubao (ark)": "ark",
+    "raixis": "raixis",
     "qwen (china)": "bailian",
     "deepseek": "deepseek",
     "vercel": "vercel",
@@ -471,7 +487,22 @@ def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
     if r is None or r.returncode != 0 or not r.stdout.strip():
         return None, None
     name = r.stdout.strip()
-    account = KEY_ENV_FOR.get(APP_PROVIDERS.get(name.lower(), ""))
+    vendor = APP_PROVIDERS.get(name.lower(), "")
+    if vendor == "raixis":
+        from . import raixis_auth
+
+        k = run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                app_keychain_service(),
+                "-a",
+                raixis_auth.KEYCHAIN_ACCOUNT,
+            ]
+        )
+        return name, (None if k is None else k.returncode == 0)
+    account = KEY_ENV_FOR.get(vendor)
     if account is None:
         return name, None
     k = run(["/usr/bin/security", "find-generic-password", "-s", app_keychain_service(), "-a", account])
@@ -482,7 +513,12 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
     """Plain words: the selected model, and whether its key is available. Never a key value."""
     lines = []
     key_vendor = _key_vendor(cfg.provider)
-    if key_vendor is None:
+    if _is_raixis_spec(cfg.provider):
+        if _vendor_has_key(cfg, cfg.provider):
+            lines.append(f"Selected model: {cfg.provider} (signed in to Raixis).")
+        else:
+            lines.append(f"Selected model: {cfg.provider}. FAIL: not signed in to Raixis; run `stardive login`.")
+    elif key_vendor is None:
         lines.append(f"Selected model: {cfg.provider} (needs no key)")
     else:
         env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
@@ -494,8 +530,20 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
             "request to a brain started here fails."
         )
     if app_provider:
-        account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
-        if account is None:
+        app_vendor = APP_PROVIDERS.get(app_provider.lower(), "")
+        account = KEY_ENV_FOR.get(app_vendor)
+        if app_vendor == "raixis":
+            from . import raixis_auth
+
+            signed_in = raixis_auth.is_logged_in() if app_key_saved is None else bool(app_key_saved)
+            if signed_in:
+                lines.append(f"StarDive.app uses {app_provider} (signed in to Raixis).")
+            else:
+                lines.append(
+                    f"FAIL: StarDive.app uses {app_provider}, but no Raixis login is saved yet, so every "
+                    "request in the app fails. Sign in via StarDive > Settings > Models or run `stardive login`."
+                )
+        elif account is None:
             lines.append(f"StarDive.app uses {app_provider}, which needs no key.")
         elif app_key_saved:
             lines.append(
@@ -611,17 +659,20 @@ def _model_fixes(
 ) -> None:
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
-    if not usable and sys.platform == "win32":
+    if _is_raixis_spec(cfg.provider) and not _vendor_has_key(cfg, cfg.provider):
+        fixes.append(f"The configured model {cfg.provider} needs a Raixis login. Run `stardive login` to sign in.")
+    elif not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
-            "For an offline demo run stardive run --provider fake:demo --text hi"
+            "No model is reachable. Run `stardive login` (Raixis account), set $env:OPENROUTER_API_KEY in PowerShell, "
+            "or start Ollama. For an offline demo run stardive run --provider fake:demo --text hi"
         )
     elif not usable:
         fixes.append(
-            "No model is reachable: no API key in the environment and no local server running. Pick one: "
+            "No model is reachable: no Raixis login, no API key in the environment, and no local server running. "
+            "Pick one: run `stardive login` (Raixis account, then --provider raixis:doubao-seed-2-2-turbo), "
             "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
-            "Using the app instead? Paste the key in StarDive.app > Settings > Models; the app hands it "
+            "Using the app instead? Sign in or paste a key in StarDive.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
             "stardive run --provider fake:demo --text hi"
         )
@@ -653,8 +704,18 @@ def _model_fixes(
             f"Start it ({start}) and load a model{hint}."
         )
     app_name, app_key_saved = app
-    app_account = KEY_ENV_FOR.get(APP_PROVIDERS.get((app_name or "").lower(), ""))
-    if app_name and app_account and app_key_saved is False:
+    app_vendor = APP_PROVIDERS.get((app_name or "").lower(), "")
+    app_account = KEY_ENV_FOR.get(app_vendor)
+    if app_name and app_vendor == "raixis":
+        from . import raixis_auth
+
+        signed_in = raixis_auth.is_logged_in() if app_key_saved is None else bool(app_key_saved)
+        if not signed_in:
+            fixes.append(
+                f"StarDive.app uses {app_name}, which needs a Raixis login, but none is saved yet, so "
+                "every request in the app fails. Sign in via StarDive > Settings > Models or run `stardive login`."
+            )
+    elif app_name and app_account and app_key_saved is False:
         fixes.append(
             f"StarDive.app uses {app_name}, which needs {app_account}, but none is saved in the app, so "
             f"every request in the app fails. Paste the key in StarDive > Settings > Models, or pick "
@@ -666,13 +727,19 @@ def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
-        # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
-        vendor = _key_vendor(cfg.decider) or "openai"
-        env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
-        notes.append(
-            f"The safety checker {cfg.decider} has no key, so StarDive uses the offline 'local' checker. "
-            f"That works; set {env} for a smarter one."
-        )
+        if _is_raixis_spec(cfg.decider):
+            notes.append(
+                f"The safety checker {cfg.decider} is not signed in to Raixis, so StarDive uses the offline 'local' "
+                "checker. That works; run `stardive login` for a smarter one."
+            )
+        else:
+            # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
+            vendor = _key_vendor(cfg.decider) or "openai"
+            env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
+            notes.append(
+                f"The safety checker {cfg.decider} has no key, so StarDive uses the offline 'local' checker. "
+                f"That works; set {env} for a smarter one."
+            )
     return notes
 
 
@@ -719,7 +786,7 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     if vendor == "off":
         # Not a problem to fix: typing works, and no audio goes anywhere.
         return (
-            "off (your model runs on this computer; pick a speech model here with --stt parakeet:v3 "
+            "off (your model runs on this computer; pick a speech model here with --stt sensevoice:small "
             "or Settings > Voice, or set stt to choose a hosted one)",
             None,
         )
@@ -730,6 +797,16 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
         where = "sent to " + (cfg.base_url(vendor) or vendor)
+        if vendor == "raixis":
+            missing = not _vendor_has_key(cfg, cfg.stt)
+            line = f"{cfg.stt}, audio is {where}{lang}" + (" (not signed in)" if missing else "")
+            fix = (
+                f"Voice uses {cfg.stt}, which needs a Raixis login. Run `stardive login`, or keep "
+                "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                if missing
+                else None
+            )
+            return line, fix
         key = _key_vendor(cfg.stt)
         missing = key is not None and cfg.api_key(key) is None
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
@@ -894,6 +971,10 @@ def cmd_doctor(args) -> int:
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    from . import raixis_auth
+
+    if raixis_auth.is_logged_in():
+        up.add("raixis")
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `stardive run` in this terminal, never StarDive.app.
@@ -966,7 +1047,10 @@ async def _run_async(args, cfg: Config) -> int:
         out(f"note: {note}")
     decider_spec = cfg.decider
     if not _vendor_has_key(cfg, decider_spec):
-        out(f"decider {decider_spec}: key missing, using offline 'local' decider")
+        if _is_raixis_spec(decider_spec):
+            out(f"decider {decider_spec}: not signed in to Raixis, using offline 'local' decider")
+        else:
+            out(f"decider {decider_spec}: key missing, using offline 'local' decider")
         decider_spec = "local"
     decider = get_decider(decider_spec, cfg)
     out(f"provider={provider.name} decider={getattr(decider, 'name', decider_spec)}")
@@ -1183,7 +1267,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         # public #1220: refuse before recording anything.
         raise SystemExit(
             f"speech-to-text: your model {cfg.provider} runs on this computer, so voice is not sent to a hosted "
-            "service. Pass --stt with a speech model on this computer (parakeet:v3) or the hosted one you want."
+            "service. Pass --stt with a speech model on this computer (sensevoice:small) or the hosted one you want."
         )
     try:
         stt = make_stt(cfg.stt, cfg)
@@ -1193,6 +1277,11 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         # Listening without a key turns every utterance into a failure that a
         # live microphone never reports: refuse before recording anything.
         vendor = split_spec(stt.name)[0]
+        if vendor == "raixis":
+            raise SystemExit(
+                f"Not signed in to Raixis for speech to text {stt.name}, so nothing was recorded. "
+                "Run `stardive login`, pick another --stt, or run stardive doctor."
+            )
         raise SystemExit(
             f"No key for speech to text {stt.name}, so nothing was recorded. Set "
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run stardive doctor."
@@ -1528,7 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
+        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or sensevoice:small or "
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
@@ -1622,8 +1711,8 @@ def build_parser() -> argparse.ArgumentParser:
     speech.add_argument(
         "model",
         nargs="?",
-        default="parakeet:v3",
-        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+        default="sensevoice:small",
+        choices=["sensevoice:small", "qwen3-asr:1.7b"],
     )
     speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -1645,6 +1734,19 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    login = sub.add_parser("login", help="sign in to a Raixis account in the browser")
+    login.add_argument("--no-browser", action="store_true", help="print the sign-in URL without opening a browser")
+    login.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    login.set_defaults(func=cmd_login)
+
+    logout_p = sub.add_parser("logout", help="sign out of the saved Raixis account")
+    logout_p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    logout_p.set_defaults(func=cmd_logout)
+
+    whoami = sub.add_parser("whoami", help="show the signed-in Raixis account and credit balance")
+    whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    whoami.set_defaults(func=cmd_whoami)
     return p
 
 
@@ -1752,7 +1854,10 @@ def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
     notes = list(cfg.kept_local)  # public #1220, applied by load_config
     if not _vendor_has_key(cfg, cfg.decider):
-        notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
+        if _is_raixis_spec(cfg.decider):
+            notes.append(f"safety checker {cfg.decider} is not signed in to Raixis, using the offline 'local' checker")
+        else:
+            notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
     if (
         not _vendor_has_key(cfg, cfg.stt)
@@ -1777,34 +1882,47 @@ def serve_notes(cfg: Config) -> list[str]:
         # As the checker above: a speech-to-text without its key is never
         # reported in session.created as a company the app must name (public
         # #1250), and push to talk says to pick a speech model instead.
-        notes.append(
-            f"speech-to-text {cfg.stt} has no key, so push to talk is off until you pick a speech model "
-            "on this computer or give it its key"
-        )
+        if _is_raixis_spec(cfg.stt):
+            notes.append(
+                f"speech-to-text {cfg.stt} is not signed in to Raixis, so push to talk is off until you "
+                "sign in (`stardive login`) or pick a speech model on this computer"
+            )
+        else:
+            notes.append(
+                f"speech-to-text {cfg.stt} has no key, so push to talk is off until you pick a speech model "
+                "on this computer or give it its key"
+            )
         cfg.stt = "off"
     from_app = os.environ.get(APP_KEYS_ENV)
     key_vendor = _key_vendor(cfg.provider)
     if not _vendor_has_key(cfg, cfg.provider):
-        env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
-        if from_app is not None:
+        if _is_raixis_spec(cfg.provider):
             notes.append(
-                f"model {cfg.provider} needs {env}, which is not saved in StarDive.app: tasks will fail "
-                "until you paste it in Settings > Models or pick another model"
-            )
-        elif sys.platform == "win32":
-            notes.append(
-                f"model {cfg.provider} needs {env}, which is not set. Tasks will fail until you add "
-                f"{env} to your user environment variables and restart both the brain and StarDive, "
-                "or pick another model."
+                f"model {cfg.provider} needs a Raixis login: tasks will fail until you sign in (`stardive login`)"
             )
         else:
-            note = (
-                f"model {cfg.provider} needs {env}, which is not set: tasks will fail until you export "
-                f"{env}=... before starting this brain, or pick another model."
-            )
-            if sys.platform == "darwin":
-                note += " Keys saved in StarDive.app reach only the brain the app starts"
-            notes.append(note)
+            env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
+            if from_app is not None:
+                notes.append(
+                    f"model {cfg.provider} needs {env}, which is not saved in StarDive.app: tasks will fail "
+                    "until you paste it in Settings > Models or pick another model"
+                )
+            elif sys.platform == "win32":
+                notes.append(
+                    f"model {cfg.provider} needs {env}, which is not set. Tasks will fail until you add "
+                    f"{env} to your user environment variables and restart both the brain and StarDive, "
+                    "or pick another model."
+                )
+            else:
+                note = (
+                    f"model {cfg.provider} needs {env}, which is not set: tasks will fail until you export "
+                    f"{env}=... before starting this brain, or pick another model."
+                )
+                if sys.platform == "darwin":
+                    note += " Keys saved in StarDive.app reach only the brain the app starts"
+                notes.append(note)
+    elif _is_raixis_spec(cfg.provider):
+        notes.append(f"model {cfg.provider} uses saved Raixis session")
     elif key_vendor is not None:
         src = cfg.api_key_source(key_vendor)
         supplied = set(filter(None, (from_app or "").split(",")))
@@ -2000,9 +2118,9 @@ def cmd_serve(args):
 def cmd_speech_model(args):
     """Short lines StarDive.app reads. status: "unavailable" (wrong Python), or
     "needs-runtime" if the local-stt extra is missing, then "<spec>
-    ready|missing" per model. install: "progress 0.42" lines, then "ready"
-    or "error <why>". The local-stt extra ships with the brain; nothing here
-    installs Python packages."""
+    bundled|ready|missing|unsupported" per model. install: "progress 0.42"
+    lines, then "ready" or "error <why>". The local-stt extra ships with the
+    brain; nothing here installs Python packages."""
     import signal
     import threading
 
@@ -2014,18 +2132,29 @@ def cmd_speech_model(args):
         except local_speech.LocalSpeechError as exc:
             print(f"error {exc}", flush=True)
             return 1
-        print("missing", flush=True)
+        print("bundled" if local_speech.is_bundled(args.model) else "missing", flush=True)
         return 0
-    runtime = local_speech.runtime_available()
     if args.action == "status":
         if not local_speech.python_supported():
             print("unavailable", flush=True)
             print(local_speech.UNSUPPORTED, file=sys.stderr)
             return 0
-        if not runtime:
+        base_runtime = local_speech.runtime_available()
+        if not base_runtime:
             print("needs-runtime", flush=True)
         for spec in local_speech.MODELS:
-            print(spec, "ready" if runtime and local_speech.installed(spec) else "missing", flush=True)
+            if not local_speech.platform_supported(spec):
+                print(spec, "unsupported", flush=True)
+                continue
+            spec_runtime = local_speech.runtime_available(spec) if base_runtime else False
+            if not spec_runtime:
+                print(spec, "missing", flush=True)
+            elif local_speech.user_installed(spec):
+                print(spec, "ready", flush=True)
+            elif local_speech.is_bundled(spec):
+                print(spec, "bundled", flush=True)
+            else:
+                print(spec, "missing", flush=True)
         return 0
     # Cancel in the app is a SIGTERM: exit through the cleanup, which deletes
     # the partial file.
@@ -2042,7 +2171,9 @@ def cmd_speech_model(args):
     try:
         if not local_speech.python_supported():
             raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
-        if not runtime:
+        if not local_speech.platform_supported(args.model):
+            raise local_speech.LocalSpeechError(f"The speech model {args.model} requires Apple Silicon (arm64).")
+        if not local_speech.runtime_available(args.model):
             raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
         local_speech.install(args.model, progress)
     except local_speech.LocalSpeechError as exc:
@@ -2075,6 +2206,115 @@ def _mcp_http(value: str) -> str:
     if not 0 <= number <= 65535:
         raise argparse.ArgumentTypeError(f"the port must be 0-65535, not {number}")
     return value
+
+
+def _print_raixis_account(account: dict[str, Any], *, heading: str | None = None) -> None:
+    email = str(account.get("email") or "")
+    display = str(account.get("display_name") or "")
+    who = (
+        f"{display} ({email})"
+        if display and email and display != email
+        else (display or email or str(account.get("user_id") or "unknown"))
+    )
+    print(f"{heading}: {who}" if heading else f"Account: {who}")
+    if tier := account.get("tier"):
+        print(f"Tier: {tier}")
+    if account.get("credits") is not None:
+        credits_line = str(account["credits"])
+        sub = account.get("subscription_credits")
+        perm = account.get("permanent_credits")
+        if sub is not None and perm is not None:
+            credits_line += f" (subscription {sub}, permanent {perm})"
+        print(f"Credits: {credits_line}")
+    if model := account.get("default_model"):
+        print(f"Default model: {model}")
+    if recharge := account.get("recharge_url"):
+        print(f"Recharge: {recharge}")
+
+
+def cmd_login(args) -> int:
+    from . import raixis_auth
+
+    def show_url(url: str) -> None:
+        if args.json:
+            if args.no_browser:
+                print(f"Open this URL in your browser to sign in: {url}", file=sys.stderr, flush=True)
+            return
+        if args.no_browser:
+            print(f"Open this URL in your browser to sign in:\n  {url}", flush=True)
+        else:
+            print(
+                f"Opening browser to sign in to Raixis...\nIf it does not open automatically, visit:\n  {url}",
+                flush=True,
+            )
+
+    def show_open_fallback(url: str) -> None:
+        print(f"Could not open browser automatically. Open this URL to sign in: {url}", file=sys.stderr, flush=True)
+
+    try:
+        account = raixis_auth.login_via_browser(
+            open_browser=not args.no_browser,
+            on_authorize_url=show_url,
+            on_browser_open_failed=show_open_fallback,
+        )
+    except KeyboardInterrupt:
+        if args.json:
+            print(json.dumps({"ok": False, "authenticated": False, "error": "sign-in canceled"}, ensure_ascii=True))
+            return 3
+        print("\nsign-in canceled", file=sys.stderr)
+        return 130
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "authenticated": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        return 0
+    _print_raixis_account(account, heading="Signed in to Raixis")
+    return 0
+
+
+def cmd_whoami(args) -> int:
+    from . import raixis_auth
+
+    try:
+        account = raixis_auth.fetch_account()
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "authenticated": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        return 0
+    _print_raixis_account(account)
+    return 0
+
+
+def cmd_logout(args) -> int:
+    from . import raixis_auth
+
+    try:
+        result = raixis_auth.logout()
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "logged_out": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**result, "ok": True, "authenticated": False}, ensure_ascii=True))
+        return 0
+    print("Signed out of Raixis." if result.get("had_session") else "Already signed out of Raixis.")
+    if os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip():
+        print(
+            "note: RAIXIS_ACCESS_TOKEN is set in this shell; unset it to stop overriding saved credentials.",
+            file=sys.stderr,
+        )
+    return 0
 
 
 def cmd_mcp(args):

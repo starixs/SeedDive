@@ -5,8 +5,10 @@ model through OpenRouter's Decisions API (`jev:openrouter:typesafe/jev-1.14`,
 POST /decisions), so one OpenRouter key covers planner and decider.
 """
 
+import asyncio
 import base64
 import json
+import math
 import os
 from time import perf_counter
 from uuid import uuid4
@@ -60,10 +62,31 @@ class JevDecider:
         if not questions:
             return []
         validate(questions)
-        key = self.api_key or os.environ["OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"]
         start = perf_counter()
         evidence = {"text": text, "context": state or {}}
-        body = {"model": self.model, "state": evidence, "questions": systemone_questions(questions)}
+        reply = await self._request(systemone_questions(questions), evidence, images)
+        return systemone_answers(questions, reply, self.name, start)
+
+    async def locate(self, target, frame):
+        """Jev boxes refer to the source JPEG, without the realtime VIEW footer."""
+        if self.openrouter:
+            raise ValueError("box requires the direct System One endpoint")
+        query = {"target": {"type": "box", "instructions": target}}
+        reply = await self._request(query, {}, [frame])
+        answer = reply["answers"]["target"]
+        if answer.get("type") != "box" or not answer.get("box"):
+            return None
+        box = answer["box"]
+        values = [box[k] for k in ("left", "top", "right", "bottom")] + [answer.get("confidence")]
+        if not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in values):
+            return None
+        left, top, right, bottom, confidence = values
+        if confidence < 0.8 or left >= right or top >= bottom:
+            return None
+        return int((left + right) * frame.width / 2), int((top + bottom) * frame.height / 2)
+
+    async def _request(self, questions, evidence, images):
+        body = {"model": self.model, "state": evidence, "questions": questions}
         path = "systemone"
         if self.openrouter:
             # OpenRouter takes inline image parts in a `state` array.
@@ -86,6 +109,10 @@ class JevDecider:
             }
             evidence["frames"] = list(assets)
             body["assets"] = assets
+        return await self._send(path, body, bool(images))
+
+    async def _send(self, path, body, images):
+        key = self.api_key or os.environ["OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"]
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
@@ -96,7 +123,30 @@ class JevDecider:
                 headers=headers,
             )
             response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+            return response.json()
+
+
+class RaixisJevDecider(JevDecider):
+    """Use the same desktop OAuth session as Raixis planning, never a vendor key."""
+
+    def __init__(self):
+        from .. import raixis_auth
+
+        super().__init__(base_url=raixis_auth.api_base() + "/api/seeddive/v1")
+        self.name = "raixis:jev-latest"
+
+    async def _send(self, path, body, images):
+        from .. import raixis_auth
+
+        token = await asyncio.to_thread(raixis_auth.get_access_token, use_env_token=False)
+        if not token:
+            raise ValueError("Raixis login required for Jev")
+        async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+            response = await client.post(
+                f"{self.base_url}/{path}", json=body, headers={"Authorization": f"Bearer {token}"}
+            )
+            response.raise_for_status()
+            return response.json()
 
 
 def create(model, config):

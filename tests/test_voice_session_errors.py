@@ -58,7 +58,7 @@ def test_transcription_failure_and_retry(session, monkeypatch, failure, reason):
 
 
 def test_on_device_failure_hides_model_details_but_keeps_setup_advice(session):
-    session.cfg.stt = "whisper:small"
+    session.cfg.stt = "sensevoice:small"
     for failure, message in (
         (RuntimeError("private path"), "On-device speech failed. Try typing."),
         (local_speech.LocalSpeechError("Download the model"), "Download the model"),

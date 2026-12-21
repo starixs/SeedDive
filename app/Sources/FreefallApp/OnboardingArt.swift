@@ -5,7 +5,7 @@ import SwiftUI
 extension OnboardingTab {
     var titleForSetup: String {
         switch self {
-        case .agent: return tr("模型与密钥", "Model & API key")
+        case .agent: return tr("模型与接入方式", "Model & connection")
         case .permissions: return tr("权限与共享范围", "Permissions & sharing")
         }
     }

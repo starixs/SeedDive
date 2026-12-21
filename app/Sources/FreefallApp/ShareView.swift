@@ -5,7 +5,15 @@ import SwiftUI
 
 extension AppState {
     var sharingScope: String {
-        if captureMode == .screen { return tr("整个屏幕", "Entire screen") }
+        if captureMode == .screen {
+            if reviewDisplays { return tr("请重新确认共享范围", "Review sharing") }
+            if let linkedDisplays {
+                let n = linkedDisplays.sources.count - 1
+                return tr("操作屏 \(linkedDisplays.foreground) 和 \(n) 块只读参考屏",
+                          "Input display \(linkedDisplays.foreground) and \(n) read-only displays")
+            }
+            return sharedDisplayID.map { tr("显示器 \($0)", "Display \($0)") } ?? tr("整个屏幕", "Entire screen")
+        }
         guard let app = sharedApp else { return tr("请选择要共享的应用", "Choose an app to share") }
         return tr("仅共享「\(app)」", "Share only \(app)")
     }
@@ -14,12 +22,30 @@ extension AppState {
 struct SharingControls: View {
     @ObservedObject var state: AppState
     let apps: [String]
+    @ViewState private var layout: DisplayTopology?
+    private struct Draft: Identifiable {
+        let id = UUID()
+        let layout: DisplayTopology
+    }
+    @ViewState private var draft: Draft?
+    private var screens: [UInt32] { layout?.sources ?? [] }
+    @Environment(\.onboardingStatic) private var isStatic
+
+    private func name(_ id: UInt32?) -> String {
+        guard let id else { return tr("开始共享时鼠标所在屏幕", "Pointer screen at start") }
+        let title = Displays.screen(for: id)?.localizedName ?? tr("未连接", "Disconnected")
+        return "\(title) · \(id)"
+    }
 
     var body: some View {
         SetupSegments(label: tr("共享范围", "Sharing scope"), options: [
             (CaptureMode.screen, tr("整个屏幕", "Entire screen")),
             (CaptureMode.app, tr("仅一个应用", "One app"))
         ], selection: $state.captureMode)
+        .onAppear { if !isStatic { layout = Displays.inventory() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            if !isStatic { layout = Displays.inventory() }
+        }
         if state.captureMode == .app {
             PreferenceRow(tr("共享应用", "App to share")) {
                 Picker(tr("共享应用", "App to share"), selection: $state.privateApp) {
@@ -30,6 +56,34 @@ struct SharingControls: View {
                             value: state.privateApp.isEmpty ? tr("选择应用", "Choose an app") : state.privateApp)
                 .frame(width: 240)
                 .accessibilityLabel(tr("选择仅共享的应用", "App to share in Private mode"))
+            }
+        } else if state.linkedDisplays == nil && !state.reviewDisplays && (screens.count > 1 || state.sharedDisplayID != nil) {
+            PreferenceRow(tr("共享显示器", "Display to share")) {
+                Picker(tr("共享显示器", "Display to share"), selection: $state.sharedDisplayID) {
+                    Text(name(nil)).tag(UInt32?.none)
+                    ForEach(screens, id: \.self) { id in Text(name(id)).tag(Optional(id)) }
+                    if let id = state.sharedDisplayID, !screens.contains(id) {
+                        Text(name(id)).tag(Optional(id)).disabled(true)
+                    }
+                }
+                .seedPicker(tr("共享显示器", "Display to share"), value: name(state.sharedDisplayID))
+                .frame(width: 260)
+            }
+        }
+        if state.captureMode == .screen, let layout,
+           layout.members.count > 1 || state.reviewDisplays || state.linkedDisplays != nil {
+            PreferenceRow(tr("多屏联动", "Linked displays")) {
+                Button(state.linkedDisplays == nil ? tr("选择共享屏幕…", "Select displays…") : tr("调整共享范围…", "Edit selection…")) {
+                    draft = Draft(layout: layout)
+                }
+                .sheet(item: $draft) { snapshot in
+                    DisplaySelectionView(state: state, layout: snapshot.layout) { draft = nil }
+                }
+            }
+            if layout.members.count > layout.sources.count || state.linkedDisplays != nil {
+                Text(tr("\(layout.members.count) 台显示器，\(layout.sources.count) 个独立画面。镜像只采集一次。",
+                        "\(layout.members.count) displays, \(layout.sources.count) distinct views. Mirrors share one capture."))
+                    .font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }
@@ -50,7 +104,7 @@ struct DisclosureView: View {
                         .font(T.display).accessibilityAddTraits(.isHeader)
                     PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "macwindow") {
                         SharingControls(state: state, apps: apps)
-                        Text(state.captureMode == .app ? state.sendingText :
+                        Text(state.captureMode == .app || state.linkedDisplays != nil || state.reviewDisplays ? state.sendingText :
                                 tr("会共享当前显示器的可见窗口。要缩小范围，请选「仅一个应用」。",
                                    "Visible windows on the current display may be included. Choose One app to limit sharing."))
                             .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)

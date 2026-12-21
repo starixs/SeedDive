@@ -10,7 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -27,6 +27,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
             out.append({"role": "user", "content": ""})
         text = out[-1]["content"]
         parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
+        parts = label_views(images, parts, type="text")
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts

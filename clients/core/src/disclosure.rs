@@ -23,9 +23,8 @@ const OFFLINE: &[&str] = &[
     "fake",
     "off",
     "whisper-local",
-    "parakeet",
-    "canary",
-    "whisper",
+    "sensevoice",
+    "qwen3-asr",
 ];
 
 fn company(vendor: &str) -> Option<&'static str> {
@@ -217,6 +216,7 @@ mod tests {
         SessionCreated {
             session: "s".into(),
             brain: "freefall/0.2".into(),
+            display_segments: None,
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(recipient("jev", &none).as_deref(), Some("TypeSafe"));
         assert_eq!(recipient("groq:whisper-large-v3", &none).as_deref(), Some("Groq"));
         assert_eq!(recipient("whisper-local", &none), None);
-        for local in ["parakeet:v3", "canary:180m-flash", "whisper:small", "off"] {
+        for local in ["sensevoice:small", "qwen3-asr:1.7b", "off"] {
             assert_eq!(recipient(local, &none), None, "{local}");
         }
         assert_eq!(recipient("someco:model", &none).as_deref(), Some("someco"));

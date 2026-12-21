@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Awaitable, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -481,6 +481,7 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
+        self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -1795,14 +1796,43 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
+        references = await self.display_context() if self.display_context else []
+        if self.display_context and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
+            return 0, False
+        # Transport priority determines which views arrive. Stable screen
+        # numbers determine presentation. Do not turn the fastest reference
+        # into the first screen when a model counts attachments in order.
+        references.sort(key=lambda f: f.meta.get("ordinal", 65))
+        coordinate_image = len(frames)
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
-                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
+                f"Image {i} shows {crop.label}"
+                for i, crop in enumerate(self.extra_images, coordinate_image + len(references) + 1)
             )
             self.feedback.append(
-                f"Use image {len(frames)} for screen coordinates. "
+                f"Use image {coordinate_image} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
+            )
+        if references:
+            labels = ", ".join(
+                f"image {i} = thumbnail index for screens {f.meta['overview']}. Ask for the screen number if details are too small"
+                if "overview" in f.meta
+                else f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
+                for i, f in enumerate(references, coordinate_image + 1)
+            )
+            history = (
+                f"The first {coordinate_image - 1} images show earlier states of screen 1. "
+                if coordinate_image > 1
+                else ""
+            )
+            self.feedback.append(
+                history
+                + f"Use only image {coordinate_image} (screen 1, display {frame.meta['display']}, origin {frame.meta['origin']}) for input and coordinates. "
+                f"Other shared screens are read-only context ({labels}). Never click or type into them. "
+                "When comparing screens, report each requested screen with its own number and visible contents. "
+                "If the target is on another screen, ask the user to select it for input. "
+                "If more than one screen matches, ask which. Screens may have different capture times."
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
@@ -1832,7 +1862,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = list(frames) + references + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -1847,6 +1877,11 @@ class Brain:
         )
         if note := getattr(self.provider, "planner_note", ""):
             prompt += "\n" + note
+        if self.display_context and not self.cfg.guide and not self.cfg.draw:
+            prompt += (
+                '\nFor a screen-reading question, put the complete answer in one done "answer" line. '
+                'Use say "question" if you need clarification. Do not act to answer a read-only question.'
+            )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "

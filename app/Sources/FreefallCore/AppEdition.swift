@@ -1,21 +1,18 @@
 import Foundation
 
-/// Distinguishes open-source source builds from official Starixs release packages.
+/// Build edition metadata for `StarDive.app`.
 ///
-/// Open-source builds default to `.openSource` and keep every upstream capability
-/// (including the ChatGPT plan / Codex CLI, OpenAI provider and speech options, and
-/// local third-party CLI detection). Official release packaging stamps
-/// `StarDiveEdition = official` into the signed `StarDive.app/Contents/Info.plist`,
-/// which disables ChatGPT/OpenAI entries and third-party CLI probing while keeping
-/// the underlying source code intact for open-source contributors.
+/// Official release packages and open-source source builds are unified: every
+/// build supports Raixis account sign-in as well as all open-source providers
+/// (BYOK API keys, ChatGPT plan / Codex CLI, OpenAI, local Ollama, and Demo).
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
 
-    /// Key written into `StarDive.app/Contents/Info.plist` when packaging an official build.
+    /// Legacy `Info.plist` key retained for compatibility with older bundles.
     public static let infoPlistKey = "StarDiveEdition"
 
-    /// Resolves the edition from a bundle's `Info.plist` dictionary.
+    /// Resolves the edition marker from a bundle's `Info.plist` dictionary.
     /// Defaults to `.openSource` when absent or unrecognised.
     public static func from(infoDictionary: [String: Any]?) -> AppEdition {
         guard let raw = (infoDictionary?[infoPlistKey] as? String)
@@ -26,43 +23,24 @@ public enum AppEdition: String, Equatable, Sendable {
         }
     }
 
-    /// Edition of the currently running process bundle. Source builds and tests default to `.openSource`.
+    /// Edition of the currently running process bundle.
     public static let current: AppEdition = from(infoDictionary: Bundle.main.infoDictionary)
 
-    /// Whether the ChatGPT subscription ("订阅账号" / Codex CLI) is exposed or probed.
-    public var supportsChatGPTPlan: Bool { self == .openSource }
+    /// Unified builds always expose the ChatGPT subscription ("订阅账号" / Codex CLI).
+    public var supportsChatGPTPlan: Bool { true }
 
-    /// Whether OpenAI (GPT) planner, `OPENAI_API_KEY`, OpenAI cloud TTS, and OpenAI Realtime are exposed.
-    public var supportsOpenAI: Bool { self == .openSource }
+    /// Unified builds always expose OpenAI (GPT) planner, `OPENAI_API_KEY`, OpenAI cloud TTS, and OpenAI Realtime.
+    public var supportsOpenAI: Bool { true }
 
-    /// Whether onboarding scans for third-party local agent CLIs (Codex / Claude / Antigravity).
-    public var supportsLocalAgentAccounts: Bool { self == .openSource }
+    /// Unified builds always allow onboarding to detect local agent CLIs (Codex / Claude / Antigravity).
+    public var supportsLocalAgentAccounts: Bool { true }
 
-    /// Whether a provider in `BrainLaunch.providers` is enabled in this edition.
-    public func allows(provider: BrainLaunch.Provider) -> Bool {
-        if !supportsChatGPTPlan && (provider.vendor == "chatgpt" || provider.name == ChatGPTPlan.providerName) {
-            return false
-        }
-        if !supportsOpenAI && (provider.vendor == "openai" || provider.name == "OpenAI") {
-            return false
-        }
-        return true
-    }
+    /// All providers in `BrainLaunch.providers` are enabled in unified builds.
+    public func allows(provider: BrainLaunch.Provider) -> Bool { true }
 
-    /// Whether a provider name (case-insensitive) is enabled in this edition.
-    public func allows(providerName: String) -> Bool {
-        let lower = providerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !supportsChatGPTPlan && (lower == ChatGPTPlan.providerName.lowercased() || lower == "chatgpt" || lower == "codex") {
-            return false
-        }
-        if !supportsOpenAI && lower == "openai" {
-            return false
-        }
-        return true
-    }
+    /// All provider names are enabled in unified builds.
+    public func allows(providerName: String) -> Bool { true }
 
-    /// Fallback provider when a stored or requested provider is unavailable in this edition.
-    public var fallbackProvider: String {
-        self == .official ? Doubao.name : ModelChoice.defaultProvider
-    }
+    /// Fallback provider when a previous provider is unavailable.
+    public var fallbackProvider: String { ModelChoice.defaultProvider }
 }

@@ -53,10 +53,14 @@ import Testing
     }
 
     @Test func readsTheSpeechModelTool() {
-        let s = LocalSpeechModel.status(line: "whisper:turbo missing")
-        #expect(s?.id == "whisper:turbo" && s?.state == .missing)
+        let s = LocalSpeechModel.status(line: "qwen3-asr:1.7b missing")
+        #expect(s?.id == "qwen3-asr:1.7b" && s?.state == .missing)
+        let b = LocalSpeechModel.status(line: "sensevoice:small bundled")
+        #expect(b?.id == "sensevoice:small" && b?.state == .bundled && b?.state.isReady == true)
+        let u = LocalSpeechModel.status(line: "qwen3-asr:1.7b unsupported")
+        #expect(u?.id == "qwen3-asr:1.7b" && u?.state == .unsupported)
         #expect(LocalSpeechModel.status(line: "other:model ready") == nil && LocalSpeechModel.status(line: "unavailable") == nil)
-        #expect(LocalSpeechModel.named("") == nil && LocalSpeechModel.named("canary:180m-flash") != nil)
+        #expect(LocalSpeechModel.named("") == nil && LocalSpeechModel.named("sensevoice:small") != nil)
         #expect(SpeechModelState(line: "runtime") == nil && LocalSpeechModel.status(line: "needs-runtime") == nil)
         #expect(SpeechModelState(line: "progress 0.42") == .downloading(0.42))
         #expect(SpeechModelState(line: "ready") == .ready && SpeechModelState(line: "missing") == .missing)

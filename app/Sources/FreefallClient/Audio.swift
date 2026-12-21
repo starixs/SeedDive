@@ -1,20 +1,39 @@
+import Accelerate
 import AudioToolbox
 import AVFoundation
 import Combine
+import CoreAudio
 import Foundation
+import FreefallObjCBridge
+
+/// Converts Objective-C `NSException` throws (such as AVFAudio's
+/// `installTapOnBus:` on Macs without an audio input device) into Swift errors.
+func tryObjC(_ body: () -> Void) throws {
+    var error: NSError?
+    guard FreefallTryObjC(body, &error) else {
+        throw error ?? NSError(domain: "com.starixs.StarDive.ObjCException", code: 1)
+    }
+}
 
 /// Converts any PCM buffer to 24 kHz mono 16-bit little-endian samples.
 public final class PCMConverter {
     public static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
     let converter: AVAudioConverter
 
+    private static func isStandardStereo(_ format: AVAudioFormat) -> Bool {
+        guard format.channelCount == 2 else { return false }
+        guard let tag = format.channelLayout?.layoutTag else { return true }
+        return tag == kAudioChannelLayoutTag_Stereo
+            || tag == kAudioChannelLayoutTag_StereoHeadphones
+    }
+
     public init?(from input: AVAudioFormat) {
         guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
-        // A discrete microphone layout has no speaker positions for a mono
-        // downmix. Core Audio may return full buffers of zeros in that case.
-        // Take the first input channel, leaving standard layouts unchanged.
-        if input.channelCount > 1,
-           input.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | input.channelCount) {
+        // Core Audio only reliably downmixes standard stereo to mono; for
+        // discrete, unknown, channel-description, quadraphonic, or other
+        // multi-channel microphone layouts, AVAudioConverter outputs all zeros
+        // unless channelMap selects an input channel explicitly.
+        if input.channelCount > 1, !Self.isStandardStereo(input) {
             c.channelMap = [0]
         }
         converter = c
@@ -142,8 +161,13 @@ public protocol MicrophoneStreaming: AnyObject {
     var onChunk: ((Data) -> Void)? { get set }
     var onLevel: ((Double) -> Void)? { get set }
     var deviceID: UInt32? { get set }
+    var hasInputDevice: Bool { get }
     func start() throws
     func stop()
+}
+
+public extension MicrophoneStreaming {
+    var hasInputDevice: Bool { true }
 }
 
 /// The audio input calls `MicStreamer` makes, so tests can drive the
@@ -151,9 +175,10 @@ public protocol MicrophoneStreaming: AnyObject {
 protocol AudioInputBackend: AnyObject {
     var permission: AVAuthorizationStatus { get }
     func requestAccess()
+    func hasInputDevice(_ deviceID: UInt32?) -> Bool
     func selectDevice(_ deviceID: UInt32?)
     func tapFormat() -> AVAudioFormat
-    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void)
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws
     func start() throws
     func stop()
     func removeTap()
@@ -161,32 +186,121 @@ protocol AudioInputBackend: AnyObject {
 
 /// The real microphone input backed by `AVAudioEngine`.
 final class AVAudioEngineInputBackend: AudioInputBackend {
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
+    private var lastDeviceID: UInt32?
+    private var appliedDeviceID: UInt32?
+    private let inputChannels: (UInt32) -> Int
+    private let defaultDeviceID: () -> UInt32?
+    private let applyDevice: (UInt32) -> Void
+    private let stopEngine: () -> Void
+    private let resetEngine: () -> Void
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
-    func selectDevice(_ deviceID: UInt32?) {
-        if var id = deviceID, let unit = engine.inputNode.audioUnit {
-            // A device that vanished since Settings listed it: keep the default.
-            _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &id, UInt32(MemoryLayout<UInt32>.size))
+    init(
+        inputChannels: @escaping (UInt32) -> Int = CoreAudioInputs.inputChannels,
+        defaultDeviceID: @escaping () -> UInt32? = CoreAudioInputs.defaultInputDeviceID,
+        applyDevice: ((UInt32) -> Void)? = nil,
+        stopEngine: (() -> Void)? = nil,
+        resetEngine: (() -> Void)? = nil
+    ) {
+        let engine = AVAudioEngine()
+        self.engine = engine
+        self.inputChannels = inputChannels
+        self.defaultDeviceID = defaultDeviceID
+        self.applyDevice = applyDevice ?? { deviceID in
+            var id = deviceID
+            _ = try? tryObjC {
+                guard let unit = engine.inputNode.audioUnit else { return }
+                _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                         &id, UInt32(MemoryLayout<UInt32>.size))
+            }
+        }
+        self.stopEngine = stopEngine ?? {
+            _ = try? tryObjC { engine.stop() }
+        }
+        self.resetEngine = resetEngine ?? {
+            _ = try? tryObjC { engine.reset() }
         }
     }
 
+    func hasInputDevice(_ deviceID: UInt32?) -> Bool {
+        if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 { return true }
+        return defaultDeviceID() != nil
+    }
+
+    func selectDevice(_ deviceID: UInt32?) {
+        lastDeviceID = deviceID
+        let target: UInt32?
+        if let id = deviceID, id != kAudioObjectUnknown, inputChannels(id) > 0 {
+            target = id
+        } else {
+            // System default requested (nil) or the previously chosen device
+            // vanished since Settings listed it: explicitly restore the default.
+            target = defaultDeviceID()
+        }
+        if appliedDeviceID != target {
+            resetEngine()
+        }
+        if let target {
+            applyDevice(target)
+        }
+        appliedDeviceID = target
+    }
+
     func tapFormat() -> AVAudioFormat {
-        let input = engine.inputNode
-        return MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        var resolved: AVAudioFormat?
+        _ = try? tryObjC {
+            let input = self.engine.inputNode
+            resolved = MicStreamer.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        }
+        return resolved ?? AVAudioFormat()
     }
 
-    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) {
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+    func installTap(format: AVAudioFormat, handler: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw MicStreamer.StartError.noInputDevice
+        }
+        do {
+            try tryObjC {
+                self.engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in handler(buf) }
+            }
+        } catch {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw MicStreamer.StartError.unavailable
+        }
     }
 
-    func start() throws { try engine.start() }
+    func start() throws {
+        var startError: Error?
+        do {
+            try tryObjC {
+                do { try self.engine.start() } catch { startError = error }
+            }
+        } catch {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw MicStreamer.StartError.unavailable
+        }
+        if let startError {
+            if !hasInputDevice(lastDeviceID) {
+                throw MicStreamer.StartError.noInputDevice
+            }
+            throw startError
+        }
+    }
 
-    func stop() { engine.stop() }
+    func stop() {
+        stopEngine()
+        resetEngine()
+    }
 
-    func removeTap() { engine.inputNode.removeTap(onBus: 0) }
+    func removeTap() {
+        _ = try? tryObjC { self.engine.inputNode.removeTap(onBus: 0) }
+    }
 }
 
 /// One recording owns one converter and one ordered stream of callbacks.
@@ -261,19 +375,22 @@ public final class MicStreamer: MicrophoneStreaming {
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public var deviceID: UInt32?
+    public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 
     public convenience init() { self.init(backend: AVAudioEngineInputBackend()) }
     init(backend: any AudioInputBackend) { self.backend = backend }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
-    public enum StartError: Error {
-        case requested, permission
+    public enum StartError: Error, Equatable {
+        case requested, permission, noInputDevice, unavailable
 
         public var message: String {
             switch self {
             case .requested: return "Allow microphone access, then try again"
             case .permission: return "Check Microphone in Privacy settings"
+            case .noInputDevice: return "No microphone found"
+            case .unavailable: return "Microphone unavailable"
             }
         }
     }
@@ -293,10 +410,12 @@ public final class MicStreamer: MicrophoneStreaming {
     public func start() throws {
         guard !running else { return }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
+        guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
         backend.selectDevice(deviceID)
         let format = backend.tapFormat()
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInputDevice }
         let current = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
-        backend.installTap(format: format) { [weak current] in current?.receive($0) }
+        try backend.installTap(format: format) { [weak current] in current?.receive($0) }
         do {
             try backend.start()
         } catch {
@@ -393,5 +512,76 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
         guard now - (lastPCM ?? start) >= timeout else { return false }
         warned = true
         return true
+    }
+}
+
+/// Main-queue playback reference for Seed's 24 kHz mono stream. Match the
+/// waveform, never gate the mic on playback time or microphone volume alone.
+struct PlaybackEcho {
+    private let rate = 24_000.0
+    private let history = 12_000 // half a second at 24 kHz
+    private var reference: [Double] = []
+    private var end = 0.0
+
+    mutating func append(_ pcm: Data, at now: Double) {
+        guard pcm.count.isMultiple(of: 2) else { return }
+        if now > end {
+            // Keep short gaps on the playback timeline for delayed taps.
+            let gap = Int((now - end) * rate)
+            if gap >= history { reference.removeAll() }
+            else { reference.append(contentsOf: repeatElement(0, count: gap)) }
+            end = now
+        }
+        // Retire old playback even if the microphone stops delivering.
+        let queued = Int((end - now) * rate)
+        reference.removeFirst(max(0, reference.count - queued - history))
+        reference += samples(pcm)
+        end += Double(pcm.count / 2) / rate
+    }
+
+    private func samples(_ pcm: Data) -> [Double] {
+        pcm.withUnsafeBytes { bytes in
+            stride(from: 0, to: bytes.count, by: 2).map {
+                Double(bytes.loadUnaligned(fromByteOffset: $0, as: Int16.self))
+            }
+        }
+    }
+
+    mutating func subtract(from pcm: Data, capturedAt time: Double) -> Data {
+        guard !reference.isEmpty else { return pcm }
+        // Search only the last half second (output latency, room and tap
+        // buffering). Exclude audio queued for playback after capture.
+        let played = reference.count - Int((end - time) * rate)
+        reference.removeFirst(min(reference.count, max(0, played - history)))
+        let available = min(played, history, reference.count)
+        let n = pcm.count / 2
+        guard pcm.count.isMultiple(of: 2), (480...960).contains(n), available >= n else { return pcm }
+        let mic = samples(pcm)
+        let energy = vDSP.sumOfSquares(mic)
+        guard energy > 0 else { return pcm }
+
+        // Sliding normalized correlation across packet boundaries. Only
+        // subtract a fitted copy when it explains most of the mic energy.
+        var dots = [Double](repeating: 0, count: available - n + 1)
+        vDSP_convD(reference, 1, mic, 1, &dots, 1, vDSP_Length(dots.count), vDSP_Length(n))
+        var power = vDSP.sumOfSquares(reference.prefix(n))
+        var best = energy * 0.8
+        var match: (offset: Int, gain: Double)?
+        for i in dots.indices {
+            if i > 0 {
+                let old = reference[i - 1], new = reference[i + n - 1]
+                power += new * new - old * old
+            }
+            guard power > 0 else { continue }
+            let explained = dots[i] * dots[i] / power
+            if explained > best {
+                best = explained
+                match = (i, dots[i] / power)
+            }
+        }
+        guard let match else { return pcm }
+        return PCMChunker.littleEndian(mic.indices.map {
+            Int16(clamping: Int((mic[$0] - match.gain * reference[match.offset + $0]).rounded()))
+        })
     }
 }

@@ -127,7 +127,7 @@ def test_local_whisper_failures_fit(offline, monkeypatch, fake, message):  # noq
     ids=lambda e: type(e).__name__,
 )
 def test_every_transcription_failure_fits(monkeypatch, capsys, exc):
-    for stt in ("openai:gpt-4o-mini-transcribe", "whisper-local", "parakeet"):
+    for stt in ("openai:gpt-4o-mini-transcribe", "whisper-local", "sensevoice:small"):
         err, last_error = _listen(
             Config(stt=stt, provider="fake:scripted", decider="local"), monkeypatch, stt=_Raises(exc)
         )
