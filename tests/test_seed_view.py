@@ -167,27 +167,16 @@ def test_reused_pixels_keep_distinct_frame_ids_and_cannot_cross_geometry():
 
 @pytest.mark.parametrize("width,height", [(1280, 540), (720, 640), (1453, 863), (600, 1300)])
 def test_visual_coordinates_use_the_whole_wire_image_and_only_the_shared_area(width, height):
-    from freefall.commands import parse_line
-    from freefall.live.seed_view import source_line
-
     view = encode_view(capture((width, height)), {}, private=False)
     with decode(view) as image:
-        x, y = image.width * 3 // 4, image.height // 2
-    converted = view.grid_line("click 750 500")
-    assert converted == f"click {x} {y} left"
-    cmd = parse_line(converted, width=view.width, height=view.height)
-    sx, sy = map(int, source_line(view, cmd).split()[1:3])
-    assert abs(sx - x * width / view.width) <= 1
-    assert abs(sy - y * height / view.height) <= 1
-    # The inclusive endpoint selects the final thousandth of each axis.
-    assert view.grid_line("drag 90 100 1000 1000").endswith(f" {999 * view.width // 1000} {999 * view.height // 1000}")
+        assert image.size == (view.width, view.height)
+    x, y = width * 3 // 4, height // 2
+    assert view.grid_line("click 750 500") == f"click {x} {y} left"
+    assert view.grid_line("drag 90 100 1000 1000").endswith(f" {999 * width // 1000} {999 * height // 1000}")
     assert view.grid_line("scroll 750 500 -12 15") == f"scroll {x} {y} -12 15"
 
 
 def test_retina_crop_marker_maps_from_full_canvas_to_capture():
-    from freefall.commands import parse_line
-    from freefall.live.seed_view import source_line
-
     # Same fixture as BackgroundMouseTests.retinaCropMarkerHitsWindowLocalPoint.
     image = Image.new("RGB", (1280, 800), "black")
     ImageDraw.Draw(image).rectangle((310, 424, 330, 444), fill="white")
@@ -211,25 +200,20 @@ def test_retina_crop_marker_maps_from_full_canvas_to_capture():
         x = round(500 * (left + right) / wire.width)
         y = round(500 * (top + bottom) / wire.height)
     line = view.grid_line(f"click {x} {y}")
-    cmd = parse_line(line, width=view.width, height=view.height)
-    sx, sy = map(int, source_line(view, cmd).split()[1:3])
+    sx, sy = map(int, line.split()[1:3])
     assert abs(sx - 320) <= 1 and abs(sy - 434) <= 1
-    assert view.grid_line("click 250 950") == "click 288 684 left"
+    assert view.grid_line("click 250 950") == "click 320 760 left"
 
 
 @pytest.mark.parametrize("y", [1784, 180, 982])
 def test_desktop_grid_hits_retina_marker(y):
-    from freefall.commands import parse_line
-    from freefall.live.seed_view import source_line
-
     image = Image.new("RGB", (3024, 1964), "black")
     ImageDraw.Draw(image).rectangle((1502, y - 10, 1522, y + 10), fill="white")
     buf = BytesIO()
     image.save(buf, "JPEG")
     view = encode_view(Frame(buf.getvalue(), *image.size, 1.0, seq=17), {}, private=False)
     line = view.grid_line(f"click 500 {round(y * 1000 / image.height)}")
-    cmd = parse_line(line, width=view.width, height=view.height)
-    x_hit, y_hit = map(int, source_line(view, cmd).split()[1:3])
+    x_hit, y_hit = map(int, line.split()[1:3])
     assert abs(y_hit - y) <= 2 and abs(x_hit - 1512) <= 2
     with decode(view) as wire:
         assert wire.size == (view.width, view.height)

@@ -16,7 +16,7 @@ public struct ExecOutcome: Sendable {
     public var observed: [String: String]
     /// The OS events this command maps to (always filled, also in dry-run).
     public var planned: [OSEvent]
-    /// Global point the companion should fly to, if any.
+    /// Global target point, when the command has one.
     public var cursor: CGPoint?
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".

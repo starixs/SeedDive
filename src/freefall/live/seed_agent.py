@@ -171,6 +171,7 @@ class SeedAction:
     batch: object = field(default_factory=object)
     after_click: str | None = None
     pixel_target: str = ""
+    from_grid: bool = False
     step: int = 0
     grid_points: dict[int, tuple[int, int]] = field(default_factory=dict)
 
@@ -1117,7 +1118,7 @@ class SeedRealtimeAgent(LiveAgent):
             ]
             if None in batch:
                 return {"ok": False, "done": [], "error": "invalid_grid_or_outside_shared_pixels"}
-        action = SeedAction(self, sent, reply, pixel_target=pixel_target)
+        action = SeedAction(self, sent, reply, pixel_target=pixel_target, from_grid=commands is not None)
         # Keep only original numeric clicks. Different grid points can round to the same pixel.
         if commands is not None and not drawing and self.probe.store:
             for step, raw in enumerate(commands, 1):
@@ -1129,11 +1130,12 @@ class SeedRealtimeAgent(LiveAgent):
         try:
             if drawing:
                 ready = []
+                space = sent.frame if action.from_grid else sent.view
                 for item in batch:
-                    cmd = parse_line(item, width=sent.view.width, height=sent.view.height)
+                    cmd = parse_line(item, width=space.width, height=space.height)
                     if not isinstance(cmd, Command) or cmd.verb not in draw.DRAW_VERBS or REF.search(item):
                         return {"ok": False, "error": "use_view_and_draw_pixels"}
-                    ready.append(source_line(sent.view, cmd))
+                    ready.append(cmd.raw if action.from_grid else source_line(sent.view, cmd))
                 result = await super().tool_draw(ready)
             else:
                 # Serialize the batch and check each target before dispatch.
@@ -1173,7 +1175,8 @@ class SeedRealtimeAgent(LiveAgent):
         action.step += 1
         action.base_frame = None
         view = action.sent.view
-        cmd = parse_line(line, width=view.width, height=view.height)
+        space = action.sent.frame if action.from_grid else view
+        cmd = parse_line(line, width=space.width, height=space.height)
         if action.after_click and (not isinstance(cmd, Command) or cmd.verb != "press"):
             return None, "Check the new VIEW after typing before continuing."
         if isinstance(cmd, Command) and cmd.verb == "open":
@@ -1196,7 +1199,7 @@ class SeedRealtimeAgent(LiveAgent):
                 if action.pixel_target:
                     target, action.pixel_target = action.pixel_target, ""
                     frame = action.sent.frame
-                    x, y = view.to_source(cmd.args["x"], cmd.args["y"])
+                    x, y = cmd.args["x"], cmd.args["y"]  # target accompanies numeric CUA grid clicks only
                     try:
                         async with asyncio.timeout(2.5):
                             point = await self.decider.locate(target, frame)
@@ -1210,7 +1213,7 @@ class SeedRealtimeAgent(LiveAgent):
                         return None, "target_unverified: check the new VIEW, do not guess a nearby button"
                     self._record("jev_point", decision="located", view=view.seq)
                     return f"click {point[0]} {point[1]} left", None
-                return source_line(view, cmd), None
+                return (cmd.raw if action.from_grid else source_line(view, cmd)), None
             if cmd.verb == "type" and self._click is not None:
                 click = self._click
                 before, point = click.before, click.point

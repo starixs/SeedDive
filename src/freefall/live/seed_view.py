@@ -75,16 +75,17 @@ class SeedView:
         return f"frame_{self.seq}"
 
     def grid_line(self, line: str) -> str | None:
-        """Grid spans the transmitted JPEG. Only its shared pixels may be targeted."""
+        """Project the grid directly onto the capture, without rounding at the JPEG preview size."""
         if self.context_only:
             return None
         cmd = parse_line(line, width=GRID + 1, height=GRID + 1)
         if not isinstance(cmd, Command):
             return None
-        converted = grid_to_frame(cmd, self.width, self.height)
+        w, h = self._source.width, self._source.height
+        converted = grid_to_frame(cmd, w, h)
         if not isinstance(converted, Command):
             return None
-        if not isinstance(parse_line(converted.raw, width=self.width, height=self.height), Command):
+        if not isinstance(parse_line(converted.raw, width=w, height=h), Command):
             return None
         return converted.raw
 

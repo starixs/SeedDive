@@ -1528,3 +1528,27 @@ def test_duplicate_skipped_frames_preserve_evidence_across_ring_eviction(monkeyp
             assert [c["frame_seq"] for c in d.commands] == [11]
 
     asyncio.run(run())
+
+
+def test_scaled_grid_goes_straight_to_capture_but_legacy_pixels_still_use_view(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (3024, 1964), "black").save(buf, "JPEG")
+    monkeypatch.setitem(globals(), "frame", lambda seq, color: HEADER.pack(1, 0.5, seq) + buf.getvalue())
+
+    async def run():
+        async with desktop(monkeypatch) as d:
+            d.call("scaled", "cua_run_code", view=1, code="cua.click(500,908); cua.drag(120,462,808,992)")
+            assert (await d.result("scaled"))["ok"]
+            d.call("legacy", view=1, lines=["click 0 0"])
+            assert (await d.result("legacy"))["ok"]
+            assert [cmd["line"] for cmd in d.commands] == [
+                "click 1512 1783 left",
+                "drag 362 907 2443 1948",
+                "click 1 1 left",
+            ]
+
+    asyncio.run(run())
