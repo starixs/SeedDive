@@ -147,15 +147,21 @@ def test_exact_view_inspect_and_no_repeat_before_feedback(monkeypatch):
         async with desktop(monkeypatch) as d:
             tools = d.peer.sent[0]["session"]["tools"]
             assert {"inspect", "cua_run_code", "draw"} <= {t["name"] for t in tools}
+            instructions = d.peer.sent[0]["session"]["instructions"]
+            assert "frame_id" in instructions and "latest_view" in instructions and "底栏" not in instructions
             d.s.capabilities.add("ax.query")
             d.call("read", "inspect", query="保存")
             info = await d.result("read")
+            assert info["latest_view"] == info["seq"] == 1
             assert info["controls"] == [dict(role="AXButton", name="保存", x=30, y=15)]
             assert "private" not in str(info)
+            d.call("missing-view", "cua_run_code", code="cua.click(500,500);")
+            assert not (await d.result("missing-view"))["ok"]
             for cid, args in [
                 ("no-id", dict(line="click 30 15")),
+                ("no-id-key", dict(line="press enter")),
                 ("unknown", dict(view=3, line="click 30 15")),
-                ("footer", dict(view=1, line="click 30 96")),
+                ("outside", dict(view=1, line="click 30 96")),
                 ("multi", dict(view=1, line="click 30 15\npress enter")),
                 ("hold", dict(view=1, line="hold cmd")),
             ]:
@@ -436,7 +442,7 @@ def test_named_pixel_click_is_refined_once_or_stops(monkeypatch, kind):
         locate = AsyncMock(return_value=point, side_effect=TimeoutError() if kind == "timeout" else None)
         monkeypatch.setattr("freefall.decide.jev.JevDecider.locate", locate)
         async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
-            d.call("a", "cua_run_code", view=1, code="cua.click(60,250);", target="blue icon")
+            d.call("a", "cua_run_code", view=1, code="cua.click(172,302);", target="blue icon")
             result = await d.result("a")
             assert result["ok"] == (kind == "near")
             assert [c["line"] for c in d.commands] == (["click 22 29 left"] if kind == "near" else [])
@@ -513,7 +519,7 @@ def test_direct_cua_batch_keeps_hard_denials_and_skips_action_reviews(monkeypatc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("suffix", ["process.exit(0)", "cua.click(500,1000)", 'cua.open("Example")', "cua.type(x)"])
+@pytest.mark.parametrize("suffix", ["process.exit(0)", "cua.click(500,1001)", 'cua.open("Example")', "cua.type(x)"])
 def test_cua_rejects_the_whole_invalid_batch(monkeypatch, suffix):
     async def run():
         async with desktop(monkeypatch) as d:
@@ -877,6 +883,27 @@ def test_native_parallel_calls_wait_for_ack_and_recheck_each_target(monkeypatch,
     asyncio.run(run())
 
 
+def test_inspect_does_not_pair_old_controls_with_a_new_view(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            d.s.capabilities.add("ax.query")
+            query = d.s.ax_query
+
+            async def refresh():
+                elements = await query()
+                await d.picture(2, "blue")
+                await until(lambda: d.s.live._views[-1].view.seq == 2)
+                return elements
+
+            monkeypatch.setattr(d.s, "ax_query", refresh)
+            d.call("refresh", "inspect")
+            result = await d.result("refresh")
+            assert result["error"] == "stale_view" and result["latest_view"] == 2
+            assert "controls" not in result and not d.commands
+
+    asyncio.run(run())
+
+
 def test_inspect_ignores_animation_but_cannot_authorize_changed_pixels(monkeypatch):
     from io import BytesIO
     from PIL import Image, ImageDraw
@@ -1024,12 +1051,11 @@ def test_grid_batch_and_raw_pixels_have_distinct_units_without_ax(monkeypatch):
 
     async def run():
         async with desktop(monkeypatch) as d:
-            # This tiny canvas has both right padding and a footer. Measure
-            # the sent image, independently of the command translator.
+            # Measure the sent image independently of the command translator.
             with Image.open(BytesIO(base64.b64decode(d.sent("input_image_buffer.append")[0]["image"]))) as im:
                 w, h = im.size
-            assert w > 128 and h > 96
-            for i, line in enumerate(["click -1 20", "move 1001 0", "click 900 20", "drag 10 20 100 999"]):
+            assert (w, h) == (128, 96)
+            for i, line in enumerate(["click -1 20", "move 1001 0", "click 900 -1", "drag 10 20 100 1001"]):
                 d.call(str(i), view=1, commands=["move 10 10", line])
                 assert not (await d.result(str(i)))["ok"]
             d.call("mixed", view=1, commands=["move 10 10"], lines=["move 20 20"])
@@ -1070,7 +1096,7 @@ def test_act_waits_for_split_frame_metadata(monkeypatch, change):
     asyncio.run(run())
 
 
-def test_native_heartbeat_skips_the_footer_but_sends_actual_changes(monkeypatch):
+def test_native_heartbeat_skips_identical_pixels_but_sends_actual_changes(monkeypatch):
     async def run():
         async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
             d.s.media(frame(2, "red"))
@@ -1331,6 +1357,8 @@ def test_only_explicit_simultaneous_screen_groups_can_send_read_only_views(monke
             await until(lambda: d.sent(images)[-1]["frame_id"] == "frame_3")
             ids = [m["frame_id"] for m in d.sent(images)][1:]
             assert ids == (["frame_2", "frame_3"] if mode == "shared" else ["frame_3"])
+            d.call("metadata", "inspect")
+            assert (await d.result("metadata"))["latest_view"] == 3
             d.call("other", view=2, line="move 10 10")
             assert not (await d.result("other"))["ok"] and not d.commands
             d.call("current", view=3, line="move 10 10")
@@ -1432,7 +1460,7 @@ def test_named_click_tolerates_prior_hover_pixel_change_but_numeric_still_checks
             await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
             # Named click resolves fresh via AX on frame 2 and succeeds; numeric click on the
             # changed region in the same batch must still reject stale VIEW 1 pixels.
-            d.call("batch", "cua_run_code", view=1, code='await cua.click("保存"); await cua.click(60, 100);')
+            d.call("batch", "cua_run_code", view=1, code='await cua.click("保存"); await cua.click(235, 157);')
             result = await d.result("batch")
             assert not result["ok"]
             assert len(d.commands) == 1

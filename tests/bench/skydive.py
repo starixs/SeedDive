@@ -65,12 +65,9 @@ async def show(d, seq, second, *, screen=0, wait=True):
         await until(lambda: any(m["frame_id"] == f"frame_{seq}" for m in d.sent(IMAGE)))
 
 
-# The original 1280x720 content occupies 1180x664 px above the VIEW footer.
-# Labels below are measured in the original clip, independently of source_line.
+# The 1280x720 clip and the transmitted desktop now share pixel coordinates.
 def at(verb, *xy):
-    return (
-        verb + " " + " ".join(str(round(v * scale)) for v, scale in zip(xy, (1180 / 1280, 664 / 720) * 2, strict=False))
-    )
+    return " ".join((verb, *map(str, xy)))
 
 
 def point(cmd):
