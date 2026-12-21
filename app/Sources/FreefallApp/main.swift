@@ -8,7 +8,7 @@ import SwiftUI
 // StarDive hosts one on-demand desktop surface and secondary utility windows.
 //
 //   StarDive.app                      normal launch
-//   FreefallApp --shot popover|onboarding|settings|history [--theme light|dark] [--frame-file PATH]
+//   FreefallApp --shot island|popover|onboarding|settings|privacy|history [--theme light|dark] [--frame-file PATH]
 //                                     render one window with sample data for screenshots
 //                                     (no brain connection, no microphone, no prompts)
 //   StarDive --self-test DIR          onboarding to the Demo model and a dry run with the
@@ -484,7 +484,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
-    Shots.run(name: argv[i + 1], argv: argv)
+    MainActor.assumeIsolated { Shots.run(name: argv[i + 1], argv: argv) }
 } else if let i = argv.firstIndex(of: "--self-test"), i + 1 < argv.count {
     SelfTest.run(outDir: argv[i + 1])
 } else {

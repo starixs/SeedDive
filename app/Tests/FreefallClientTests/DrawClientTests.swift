@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -234,28 +235,40 @@ import Testing
         #expect(!ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
     }
 
-    @Test func hidingDrawingsFromTheModelReachesTheCaptureFilter() {
+    @Test func hidingDrawingsFromTheModelReachesTheCaptureFilter() throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let pointer = OverlayPanel(screen: screen, displayID: CGMainDisplayID())
+        let panel = DrawPanel(display: m.display, mainHeight: 500)
+        defer {
+            pointer.ignoresMouseEvents = false
+            panel.ignoresMouseEvents = false
+            pointer.close()
+            panel.close()
+        }
+        #expect(pointer.sharingType == .readOnly)
         let c = DrawOverlayController()
+        c.panels = [panel]
         c.setVisibleToModel(false)
+        #expect(panel.sharingType == .readOnly)
         #expect(OwnWindows.drawLayer().visible == false)
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: OwnWindows.drawLayer().visible, drawWindows: [77])
         #expect(!f.shows(77, isOurs: true))  // frames sent to the model exclude the drawing layer
+        c.panels = []
         c.setVisibleToModel(true)
         #expect(OwnWindows.drawLayer().visible)
     }
 
-    @Test func theCompanionFollowsThePen() {
-        let b = BuddyModel()
-        let pts = [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 100)]
-        let delay = b.trace(pts, duration: 1)
-        guard !Theme.Motion.reduce else { #expect(delay == 0); return }
-        #expect(delay > 0.5)
-        let t0 = BuddyModel.now + delay
-        b.advance(pointer: .zero, now: t0 + 0.5)
-        #expect(abs(b.pose.tip.x - 200) < 2 && abs(b.pose.tip.y - 100) < 2)
-        b.advance(pointer: .zero, now: t0 + 1.2)
-        b.advance(pointer: .zero, now: t0 + 1.3)  // done: it stays where the pen stopped
-        #expect(abs(b.pose.tip.x - 300) < 2)
+    @Test func penStartsByAcknowledgementWithoutMovingThePointer() async throws {
+        let (s, done, _) = session()
+        let overlay = try #require(s.overlay)
+        overlay.islandMode = true
+        var acknowledged = 0.0
+        s.events.guide = { _ in acknowledged = BuddyModel.now }
+        try await run(s, done, ["pen 100 400 100 0 0 -50"])
+        let pen = try #require(overlay.drawing.store.items.first)
+        #expect(pen.start <= acknowledged && pen.place.points.count == 3)
+        #expect(!overlay.model.showsPointer && s.executor.postedCount == 0)
     }
 
     @Test func drawLayerRendersOffscreen() throws {

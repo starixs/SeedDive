@@ -5,7 +5,7 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
 
-**StarDive 0.0.11 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
+**StarDive 0.0.12 源码版**由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作。Windows 与 Linux 提供命令行预览。
 
 在「指导」模式下，等 Agent Island 显示「正在听」，试着说 **「搜索框在哪儿？指给我看。」** StarDive 会在共享画面上标出位置。它回答时，你可以直接插话，追问「那筛选按钮呢？」
 
@@ -48,6 +48,22 @@ make open
 
 **多屏联动（macOS 源码版）**　在「设置 → 隐私与共享 → 多屏联动」选择操作屏和只读参考屏。镜像显示器共用一个画面。可以问「比较第 1 屏和第 2 屏的金额」，或者先把需要输入的屏幕选为操作屏。布局变化后请重新确认。[共享范围与测试方法](docs/linked-displays.md)
 
+## 复现 macOS 浮窗问题
+
+按 ⇧⌘4，再按空格，点 StarDive 浮窗可单独截图。无需开启「让模型看到 StarDive」。这个开关控制共享屏幕时发给模型的画面，切换会重建当前屏幕共享会话。发图前请检查其中的指令、回答和确认信息。
+
+开发时先在仓库根目录运行一次 `make venv`。之后按问题选择检查方式。
+
+| 想确认什么 | 在仓库根目录运行 |
+| --- | --- |
+| 系统能否截到浮窗 | `make ui-check` 增量构建，用模拟数据打开真实浮窗，只截这个窗口。退出码为 0 表示生成了可解码且有内容的 PNG。 |
+| 某个页面的深色外观 | `app/scripts/ui-shots.sh check privacy dark`。可选 `island`、`popover`、`settings`、`privacy`、`history` 和 `light`、`dark`。 |
+| 浮窗何时出现或消失 | 先在另一个终端运行 `make ui-log`，复现后按 Ctrl+C。只看浮窗创建和切换状态的 macOS 调试事件，不包含对话正文。 |
+| 界面布局或文案 | `app/scripts/render-stardive.sh` 从模拟数据渲染中英文界面，无需录屏权限。 |
+| 实时语音执行到了哪一步 | `make seed-trace` 在本机查看最近一次语音记录，`make test-seed-trace` 跑[离线场景](DOUBAO.zh-CN.md#复盘实时语音操作)。 |
+
+交接给同事或 AI 时，附上预期与实际差异、命令打印的 `.scratch/ui-check-*/report.json` 和同目录的模拟截图。报告里的 `rerun` 可以复跑，`dirty` 为真时还要提供对应代码改动。失败先查 `failure_stage`。如果卡在 `capture`，检查终端的录屏权限和窗口共享属性，脚本不会退回全屏截图。布局要看图确认，模拟窗口不验证真实模型或键鼠操作。
+
 ## 跨平台
 
 | 平台 | 入口 | 支持范围 |
@@ -70,7 +86,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.11。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.12。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 

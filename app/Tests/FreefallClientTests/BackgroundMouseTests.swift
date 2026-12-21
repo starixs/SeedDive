@@ -40,7 +40,7 @@ import FreefallCore
                 return ExecOutcome(ok: true, via: "ax-insert")
             }, press: nil)
         }
-        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let click = Command.click(x: 30, y: 45, button: .left, count: 1)
         for change in ["success", "focus", "release", "pid", "id"] {
             alive = true
@@ -64,7 +64,7 @@ import FreefallCore
         ex.boundTarget = { target }
         var alive = true
         ex.targetAlive = { $0 == target && alive }
-        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let click = Command.click(x: 30, y: 45, button: .left, count: 1)
         var presses = 0
         var enabled = true
@@ -112,7 +112,7 @@ import FreefallCore
         ex.boundTarget = { target }
         ex.targetAlive = { $0 == target }
         ex.pixelHit = { _, _ in Issue.record("Gesture was collapsed to a press"); return nil }
-        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         for cmd in [Command.drag(x1: 30, y1: 45, x2: 80, y2: 90),
                     .click(x: 30, y: 45, button: .left, count: 2),
                     .click(x: 30, y: 45, button: .right, count: 1)] {
@@ -139,7 +139,7 @@ import FreefallCore
         poster.executor = ex
         ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         ex.targetAlive = { _ in true }
-        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let out = ex.execute(.drag(x1: 30, y1: 45, x2: 80, y2: 90), mapping: map, directPixels: true)
         #expect(!out.ok && ex.held.isEmpty)
         let mouse = poster.posted.filter { $0.kind != .sleep }

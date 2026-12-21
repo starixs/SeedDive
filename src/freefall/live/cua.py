@@ -10,14 +10,21 @@ from .agent import ACT_LINE_LIMIT
 RUN = "cua_run_code"
 SPEC = ToolSpec(
     RUN,
-    '按顺序执行最多 12 条语句，用分号分隔。例 await cua.click("搜索"); await cua.type("关键词"); '
-    '支持 open("应用名"), click("控件名"), click(x,y), double(x,y), move(x,y), drag(x,y,x2,y2), '
-    'scroll(x,y,dx,dy), press("cmd+f"), type("文字"), wait(ms)。参数只用 JSON 字符串和整数。',
+    "先单独调用 inspect 取得 view。最多 12 条语句，用分号分隔，每句以 await cua. 开头。"
+    '支持 cua.open("应用名"), cua.click("控件名"), cua.click(x,y), cua.double(x,y), cua.move(x,y), cua.drag(x,y,x2,y2), '
+    'cua.scroll(x,y,dx,dy), cua.press("cmd+f"), cua.type("文字"), cua.wait(ms)。参数只用 JSON 字符串和整数。',
     {
         "type": "object",
         "properties": {
-            "view": {"type": "integer", "description": "当前画面底栏 VIEW"},
-            "code": {"type": "string", "maxLength": 16384},
+            "view": {
+                "type": "integer",
+                "description": "填写 inspect 刚返回的整数 latest_view，禁止猜号",
+            },
+            "code": {
+                "type": "string",
+                "maxLength": 16384,
+                "description": '例 await cua.click(425, 630); 或 await cua.click("搜索"); await cua.type("关键词"); 坐标参数用逗号分隔。',
+            },
             "description": {
                 "type": "string",
                 "maxLength": 240,

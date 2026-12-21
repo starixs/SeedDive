@@ -134,7 +134,7 @@ import UniformTypeIdentifiers
         cfg.mode = .guide
         cfg.targetApp = "FixtureApp"
         cfg.captureEnabled = false  // the synthetic frame below stands in for capture
-        let overlay = OverlayController()  // never shown: no window, the model still flies
+        let overlay = OverlayController()  // never shown: no window, the model still updates
         let s = ClientSession(config: cfg, overlay: overlay)
         let speech = FakeSpeech()
         s.speaker = speech
@@ -176,10 +176,9 @@ import UniformTypeIdentifiers
         #expect(mark.kind == "point" && mark.label == "Search here" && mark.rect == frame)
         let center = try #require(mark.point)
         #expect(abs(center.x - frame.midX) < 0.5 && abs(center.y - frame.midY) < 0.5)
-        overlay.model.advance(pointer: .zero, now: BuddyModel.now + 1.5)
         let tip = overlay.model.pose.tip
         #expect(abs(tip.x - center.x) < 1 && abs(tip.y - center.y) < 1, "landed at \(tip), field centre \(center)")
-        #expect(overlay.model.ink.contains { $0.shape == "label" && $0.text == "Search here" })
+        #expect(overlay.drawing.store.items.contains { $0.spec.shape == .label && $0.spec.text == "Search here" })
         print("guide e2e: field \(frame), overlay landed at \(tip), label \"Search here\", lines \(sent)")
 
         // FixtureApp is untouched.

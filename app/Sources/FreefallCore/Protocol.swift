@@ -621,7 +621,7 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
     public var outcome: String?
     public var reason: String?
     /// `computer.safety.started` for a line that acts at a point: where, in
-    /// pixels of frame `frame_seq`. Feedback only (the overlay flies there).
+    /// pixels of frame `frame_seq`. Feedback only (static overlay marker).
     public var target: WireCommand.Target?
     public var frame_seq: UInt32?
     /// A second `computer.safety.finished` for a line that showed a target
@@ -751,7 +751,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.11"
+    public static let version = "0.0.12"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

@@ -102,3 +102,16 @@ import FreefallCore
     #expect(settings.savedKeyStatus == true)
     #expect(checks == 1)
 }
+
+@MainActor
+@Test func islandSupportsSystemScreenshotsWithoutSharingWithTheModel() {
+    _ = NSApplication.shared
+    let state = onboardingState()
+    let panel = IslandPanel(session: IslandSession(state: state, preview: .ready))
+    defer { panel.close() }
+    #expect(panel.sharingType == .readOnly)
+    #expect(!state.letModelSeeFreefall)
+    let filter = OwnWindowFilter.choose(includeOwn: state.letModelSeeFreefall,
+                                        drawVisible: state.drawingsVisible, drawWindows: [])
+    #expect(!filter.shows(UInt32(panel.windowNumber), isOurs: true))
+}

@@ -253,10 +253,14 @@ final class AppState: ObservableObject {
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
-    @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
-    /// Drawings (Settings > General): the model may draw on screen, sees its
-    /// own drawings in the frames (on by default, so it can check them), and
-    /// the companion glides at this speed.
+    @Published var letModelSeeFreefall: Bool {
+        didSet {
+            defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
+            captureChanged(captureMode == .screen && session != nil && oldValue != letModelSeeFreefall)
+        }
+    }
+    /// Drawings (Settings > General): the model may draw on screen and
+    /// see its own drawings in the frames (on by default).
     @Published var drawingOn: Bool {
         didSet { defaults.set(drawingOn, forKey: "drawingOn"); overlay.drawing.store.setPaused(!drawingOn) }
     }
@@ -266,9 +270,6 @@ final class AppState: ObservableObject {
             overlay.drawing.setVisibleToModel(drawingsVisible)
             captureChanged(oldValue != drawingsVisible)
         }
-    }
-    @Published var cursorSpeed: Theme.Buddy.Speed {
-        didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
     @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
@@ -852,7 +853,7 @@ final class AppState: ObservableObject {
     /// Writes what the app found for `stardive-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
-    /// no input tap, no Drop flight and no voice, so its dry run asks for no
+    /// no input tap, no target preview and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
     private(set) var pendingTicket = UUID()
@@ -972,7 +973,6 @@ final class AppState: ObservableObject {
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
-        cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
@@ -1005,7 +1005,6 @@ final class AppState: ObservableObject {
             d.removeObject(forKey: "disclosureAccepted")
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
-        Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         // Follow decisions only, without refreshing every window at pointer frame rate.
         overlay.model.$confirm.removeDuplicates()
             .handleEvents(receiveOutput: { [weak self] decision in
@@ -1554,7 +1553,6 @@ final class AppState: ObservableObject {
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeFreefall
-        overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -1987,7 +1985,7 @@ final class AppState: ObservableObject {
         cfg.captureEnabled = false
         cfg.blankFrames = true
         cfg.inputTap = false
-        cfg.flyToTargets = drawOnScreen && base.flyToTargets
+        cfg.previewTargets = drawOnScreen && base.previewTargets
         cfg.speakLive = false
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
         cfg.speechKey = { nil }

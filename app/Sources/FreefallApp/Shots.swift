@@ -19,7 +19,7 @@ enum Shots {
         HistoryStore.enabled = false
     }
 
-    static func run(name: String, argv: [String]) {
+    @MainActor static func run(name: String, argv: [String]) {
         isolateSettings()
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -27,8 +27,20 @@ enum Shots {
             app.appearance = NSAppearance(named: argv[i + 1] == "dark" ? .darkAqua : .aqua)
         }
         let state = sample()
+        state.quietSessions = true
+        state.readPermissions = { .init(screenRecording: true, accessibility: false, microphone: .notAsked) }
+        state.recordReadiness = { _ in }
+        state.agentAccounts = OnboardingRender.accounts([])
         let w: NSWindow
         switch name {
+        case "island":
+            let session = IslandSession(state: state, preview: .ready)
+            w = IslandPanel(session: session)
+            w.setContentSize(session.size)
+        case "settings", "privacy":
+            if name == "privacy" { state.settingsPane = .privacy }
+            w = AppWindows.window(SettingsView(state: state).environment(\.onboardingStatic, true),
+                                  title: tr("设置", "Settings"))
         case "popover", "popover-demo":
             if name == "popover-demo" {  // the Demo model with a Codex CLI signed in
                 state.provider = "Demo"
@@ -57,18 +69,23 @@ enum Shots {
         default:
             w = AppWindows.make(name, state: state)
         }
+        w.ignoresMouseEvents = true
         w.level = .floating
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.center()
         w.orderFrontRegardless()
         keep.append(w)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        DispatchQueue.main.async {
+            w.displayIfNeeded()
+            guard w.isVisible, w.windowNumber > 0 else { exit(2) }
             let mainH = CGDisplayBounds(CGMainDisplayID()).height
             let f = w.frame
             let s = String(format: "%.0f,%.0f,%.0f,%.0f", f.minX, mainH - f.maxY, f.width, f.height)
             // Window id for `screencapture -l` (captures only this window).
             if let i = argv.firstIndex(of: "--frame-file"), i + 1 < argv.count {
-                try? String(w.windowNumber).write(toFile: argv[i + 1], atomically: true, encoding: .utf8)
+                do {
+                    try String(w.windowNumber).write(toFile: argv[i + 1], atomically: true, encoding: .utf8)
+                } catch { exit(2) }
             }
             print("window \(w.windowNumber) \(s)")
         }

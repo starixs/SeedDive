@@ -136,7 +136,7 @@ public enum DrawGeometry {
     }
 
     /// Control point of a curved arrow (quadratic), bending to the side that
-    /// points up the screen like the companion's flight; nil when straight.
+    /// points up the screen; nil when straight.
     public static func arrowControl(from a: CGPoint, to b: CGPoint, straight: Bool = false) -> CGPoint? {
         if straight { return nil }
         let dx = b.x - a.x, dy = b.y - a.y

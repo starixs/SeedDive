@@ -1,4 +1,4 @@
-# StarDive 0.0.11 · 豆包与桌面操作
+# StarDive 0.0.12 · 豆包与桌面操作
 
 本页适用于 [Starixs/StarDive 的 main 分支](https://github.com/starixs/StarDive)。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
 
@@ -61,7 +61,7 @@ make open
 
 `make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/StarDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
 
-| 数据 | 0.0.11 的位置 |
+| 数据 | 0.0.12 的位置 |
 |---|---|
 | 应用与钥匙串服务标识 | `com.starixs.StarDive` |
 | 本机模型和记忆 | `~/.stardive/` |
@@ -71,6 +71,26 @@ make open
 | 服务日志 | `~/Library/Logs/StarDive/` |
 
 从旧版 SeedDive 或更早版本升级时，同意记录、密钥和历史不会自动迁移。请先退出另一份桌面助手及占用相同端口的服务，运行新应用后重新配置。为防止不同版本同时操作键鼠，只有互斥锁继续共用 `~/.freefall/acting.lock`。如果手动指定了自定义目录或外接服务，应另外检查其存储和访问权限。
+
+## 复盘实时语音操作
+
+使用含此改动的 macOS 客户端和内置服务时，每次启动 Seed-Realtime 都会在本机数据目录的 `seed-traces/` 下写一份脱敏记录，默认位置为 `~/.stardive/seed-traces/seed-*.jsonl`。语音停止后仍可查看。要关闭落盘，在用户配置文件顶层设置 `seed_trace = false` 并重启应用。无需启用可能含正文的 `--runs-dir`。
+
+在已准备好项目虚拟环境的源码目录运行以下命令。它们只读取记录或使用合成数据，不向桌面或真实联系人投递输入。
+
+```sh
+make seed-trace
+make test-seed-trace
+```
+
+第一条显示最近一次会话。查看指定记录和逐帧编号可用 `.venv/bin/python -m freefall.live.trace_report --frames 文件路径`。记录仍在写入、缺行或被截断时，工具会提示并返回状态码 2。第二条运行离线场景。用 `.venv/bin/python -m pytest -s --runxfail tests/test_seed_scenarios.py` 可以展开合成调用并让已知缺陷直接报错。
+
+- 先看 `session_start` 的桌面会话编号和语音启动序号，再按轮次、回复、调用、动作序号对齐。重开语音会产生新文件。`memory` 和 `context` 只说明启动时有没有本机记忆或附加上下文，无法证明云端保留了前文。
+- `lookup` 区分重名、无匹配、视觉定位等结果。`stale` 给出请求画面和当前画面，`views_reset` 表示旧引用已失效。`speech_completed waiting=True` 表示接管后仍在等待有效的新语音。
+- `program` 是计划，`dispatch` 是派发，`ack` 或 `failed` 是客户端回执。`tool_delivery state=sent` 只表示工具结果已写入模型连接。`effect=observed` 表示视觉判断看到了预期效果，仍需结合具体任务核实。`send_claim_hint` 只提示复核疑似成功措辞，可能误判或漏报。
+- 排查点偏时，用同一会话的 `serial` 对齐单击或双击。若模型直接给坐标，`dispatch` 的 `grid_x/y` 为操作图千分位，`source_x/y` 是派发的原始捕获像素，`source_w/h` 为原图宽高。具名点击没有模型坐标，目标校正也可能改变派发位置。
+- macOS 实时前台点击成功派发后，`ack` 的 `screen_x/y` 是鼠标按下事件使用的全局逻辑点，副屏可为负。不能直接和截图像素相减。派发失败或没有回执时，不推断按下点。
+- 将故障的事件顺序、失败类别和预期行为加入 [离线场景](tests/test_seed_scenarios.py)。使用模拟服务端、模拟客户端和虚构联系人。日志不保存正文，不能逐字还原或自动重放真实操作。
 
 ## 常见问题
 

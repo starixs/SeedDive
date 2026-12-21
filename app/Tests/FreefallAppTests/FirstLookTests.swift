@@ -65,7 +65,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     var base = SessionConfig()
     base.captureEnabled = true
     base.inputTap = true
-    base.flyToTargets = true
+    base.previewTargets = true
     base.speakLive = true
     base.speechKey = { "not-a-key" }
     let look = AppState.withoutCapture(base, drawOnScreen: true)
@@ -75,8 +75,8 @@ private func firstRunState() -> (AppState, () -> [String]) {
     #expect(!look.speakLive)
     #expect(look.speech == nil)
     #expect(look.speechKey() == nil)
-    #expect(look.flyToTargets, "the companion may show where it would scroll")
-    #expect(!AppState.withoutCapture(base, drawOnScreen: false).flyToTargets, "the self-test draws nothing")
+    #expect(look.previewTargets, "the companion may show where it would scroll")
+    #expect(!AppState.withoutCapture(base, drawOnScreen: false).previewTargets, "the self-test draws nothing")
 }
 
 @MainActor @Test func aFinishedFirstLookSaysHowLongItTookAndLeavesNoSession() {

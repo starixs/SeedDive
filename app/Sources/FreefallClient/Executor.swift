@@ -16,7 +16,7 @@ public struct ExecOutcome: Sendable {
     public var observed: [String: String]
     /// The OS events this command maps to (always filled, also in dry-run).
     public var planned: [OSEvent]
-    /// Global point the companion should fly to, if any.
+    /// Global target point, when the command has one.
     public var cursor: CGPoint?
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".
@@ -422,7 +422,12 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            var observed: [String: String] = [:]
+            if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
+               let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
+                observed = ["screen_x": String(x), "screen_y": String(y)]
+            }
+            return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID)

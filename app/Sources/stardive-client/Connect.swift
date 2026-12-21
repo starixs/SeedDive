@@ -31,7 +31,7 @@ enum Connect {
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
-        cfg.flyToTargets = args.flags.contains("overlay")
+        cfg.previewTargets = args.flags.contains("overlay")
         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }
         if let t = args.options["pointer-tolerance"] {
             guard let tol = PointerTolerance(rawValue: t) else { fail("--pointer-tolerance takes sensitive, standard or assistive") }
@@ -90,11 +90,11 @@ enum Connect {
             if let r = m.rect { line += " rect \(f(r.minX)),\(f(r.minY)),\(f(r.width)),\(f(r.height))" }
             if let l = m.label { line += " label \"\(l)\"" }
             log(line)
-            // With the overlay: where the companion is once the flight lands.
+            // Guide callbacks precede the synchronous overlay update.
             if m.kind == "point", let o = overlay {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                DispatchQueue.main.async {
                     let tip = o.model.pose.tip
-                    let labels = o.model.ink.filter { $0.shape == "label" }.compactMap(\.text)
+                    let labels = o.drawing.store.items.filter { $0.spec.shape == .label }.compactMap(\.spec.text)
                     log("overlay landed at \(f(tip.x)),\(f(tip.y)) labels \(labels)")
                 }
             }

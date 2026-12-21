@@ -271,7 +271,10 @@
       "x-events": ["computer.command.results"], "x-direction": "client-to-brain", "x-swift": "CommandResults",
       "type": "object", "required": ["results"], "additionalProperties": false,
       "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/CommandResult"}}},
-      "examples": [{"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]}]
+      "examples": [
+        {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]},
+        {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]}
+      ]
     },
     "CommandResult": {
       "x-swift": "CommandResult", "x-direction": "client-to-brain",
@@ -281,7 +284,10 @@
         "ok": {"type": "boolean"},
         "at": {"type": "number", "description": "Client clock (the session ts clock) when the OS event was posted."},
         "error": {"type": "string"},
-        "observed": {"type": "object"}
+        "observed": {
+          "type": "object",
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown."
+        }
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
     },

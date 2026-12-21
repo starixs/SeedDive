@@ -1137,7 +1137,7 @@ class Session:
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
                 if isinstance(self.live, SeedRealtimeAgent):
-                    await self.live.takeover()
+                    await self.live.takeover("escape" if d.get("scope") == "escape" else "input")
                 else:
                     await self.stop()
                 if d.get("scope") == "escape":
@@ -2218,11 +2218,15 @@ class Session:
         if agent is None:
             return
         if isinstance(agent, SeedRealtimeAgent):
+            if disconnected:
+                agent.end_reason = "disconnected"
             self._last_seed_metrics = agent.diagnostics()
         starts = self.live_starts
         try:
             await agent.close()
         finally:
+            if isinstance(agent, SeedRealtimeAgent) and self.live_starts == starts:
+                self._last_seed_metrics = agent.diagnostics()
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.

@@ -5,8 +5,7 @@ import SwiftUI
 /// Transparent panel covering one screen at screen-saver level. Click-through
 /// everywhere except over a pill (stop, cancel, now): `OverlayController`
 /// turns mouse events on only while the pointer is over one. Never activates
-/// StarDive. `sharingType = .none` keeps it out of ScreenCaptureKit unless the
-/// user lets the model see StarDive.
+/// StarDive. ScreenCapturer filters model frames independently of macOS screenshots.
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
 
@@ -22,7 +21,6 @@ final class OverlayPanel: NSPanel {
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        sharingType = .none
         setFrame(screen.frame, display: false)
     }
     /// Drive mode lets clicks through this window only while it ignores mouse events.
@@ -104,7 +102,7 @@ struct OverlayPlacement: Layout {
     }
 }
 
-/// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
+/// Everything drawn on one screen: ink, guidance, bubble and pill.
 struct OverlayRootView: View {
     @ObservedObject var model: BuddyModel
     /// Quartz origin of this screen (global points, top-left).
@@ -135,35 +133,6 @@ struct OverlayRootView: View {
                 }
                 .allowsHitTesting(false)
             }
-            if model.showsPointer && !pose.trail.isEmpty && !Theme.Motion.reduce {
-                Canvas { ctx, _ in
-                    var previous: CGPoint?
-                    for dot in pose.trail {
-                        let at = local(dot.point)
-                        ctx.opacity = dot.alpha
-                        if let last = previous {
-                            var line = Path()
-                            line.move(to: last)
-                            line.addLine(to: at)
-                            ctx.stroke(line, with: model.islandMode ? .color(Theme.Palette.brand) : .linearGradient(Gradient(colors: [Theme.Palette.cyan, Theme.Palette.indigo]),
-                                                                  startPoint: last, endPoint: at),
-                                       style: StrokeStyle(lineWidth: max(0.5, dot.size * 0.54), lineCap: .round))
-                        }
-                        previous = at
-                    }
-                }.allowsHitTesting(false)
-            }
-            if !model.islandMode, let ripple = model.ripple, !Theme.Motion.reduce {
-                let progress = min(1, max(0, (pose.time - ripple.time) / 0.54))
-                ZStack {
-                    Circle().fill(Theme.Palette.sky.opacity(0.13))
-                    Circle().stroke(Theme.Palette.sky, lineWidth: 1.6)
-                    Circle().trim(from: 0.54, to: 0.93).stroke(Theme.Palette.cyan, lineWidth: 2.3)
-                }.frame(width: 27, height: 27)
-                    .scaleEffect(0.28 + 1.44 * progress)
-                    .opacity(0.82 * (1 - progress))
-                    .position(local(ripple.point)).allowsHitTesting(false)
-            }
             if model.showsPointer && screen.insetBy(dx: -30, dy: -30).contains(tip) {
                 Group {
                     if model.islandMode {
@@ -173,8 +142,6 @@ struct OverlayRootView: View {
                                      burst: model.burstStart.map { pose.time - $0 })
                     }
                 }
-                    .scaleEffect(pose.scale, anchor: UnitPoint(x: 3 / 28, y: 3 / 28))
-                    .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 3 / 28, y: 3 / 28))
                     .position(x: tip.x + 11 + (model.islandMode ? 0 : pose.shake), y: tip.y + 11)
                     .allowsHitTesting(false)
             }
@@ -376,16 +343,6 @@ public final class OverlayController {
         OwnWindows.setTakingClicks([])
         drawing.hide()
     }
-
-    /// Let the model see StarDive: include the overlay in screen capture.
-    public func setVisibleToCapture(_ on: Bool) {
-        visibleToCapture = on
-        panels.forEach { $0.sharingType = on ? .readOnly : .none }
-    }
-
-    /// True when the user lets the model see StarDive: then anything on the
-    /// pill can reach the model through a frame.
-    public private(set) var visibleToCapture = false
 
     /// Window numbers to exclude from capture by id (belt and braces).
     public var windowNumbers: [Int] { panels.map(\.windowNumber) }

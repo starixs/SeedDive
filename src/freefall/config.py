@@ -144,6 +144,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "data_dir",
         "runs_dir",
         "log_sessions",
+        "seed_trace",
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
@@ -316,6 +317,7 @@ class Config:
     reasoning_effort: str = ""
 
     # storage
+    seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
     data_dir: str = str(Path.home() / ".stardive")

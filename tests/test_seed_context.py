@@ -156,3 +156,26 @@ def test_invalid_geometry_and_obsolete_focus(client):
     reply["frame"] = [800, 400]
     s.ring.newest().meta["region"] = [-100, 0, 800, 400]
     assert asyncio.run(inspect_view(s, View())) == {"error": "stale_view"}
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_ax_timeout_does_not_mix_view_metadata(monkeypatch, client, switch):
+    from types import SimpleNamespace
+
+    s, _ = client
+    now = 100.0
+    monkeypatch.setattr("freefall.live.seed_context.time", SimpleNamespace(monotonic=lambda: now))
+
+    async def timeout():
+        nonlocal now
+        now += 2.05
+        if switch:
+            push(s, 8)
+        return None
+
+    s.ax_query = timeout
+    result = asyncio.run(inspect_view(s, View()))
+    if switch:
+        assert result == {"error": "stale_view"}
+    else:
+        assert result["latest_view"] == 1 and result["controls"] == [] and result["ax"] == "unavailable"

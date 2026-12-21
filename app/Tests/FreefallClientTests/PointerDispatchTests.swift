@@ -1,4 +1,3 @@
-import Combine
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -6,10 +5,8 @@ import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
-/// An approved pointer action runs as soon as its target checks out; the
-/// companion flies alongside instead of holding the action until it lands (#70).
 /// Offline: dry-run records the click and posts nothing, and the overlay is never shown.
-@Suite(.serialized) struct FlightDispatchTests {
+@Suite(.serialized) struct PointerDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
     func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {
@@ -21,7 +18,7 @@ import Testing
         var cfg = SessionConfig()
         cfg.mode = .dryRun
         cfg.captureEnabled = false
-        let overlay = OverlayController()
+        let overlay = OverlayController(model: BuddyModel(initialPointer: .zero))
         let s = ClientSession(config: cfg, overlay: overlay)
         let m = Mapping(shotW: 1512, shotH: 982, display: Self.display)
         s.frames[1] = m
@@ -29,37 +26,8 @@ import Testing
         return (s, overlay)
     }
 
-    @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
-        let (s, overlay) = session()
-        overlay.model.advance(pointer: .zero)
-        var done: [(line: String, out: ExecOutcome, flying: Bool, at: Double)] = []
-        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now)) }
-
-        let ready = BuddyModel.now
-        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
-        s.pump()
-        // With Reduce Motion on, the companion jumps there and a click used to wait 150 ms.
-        let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? ready + 0.15
-        // No frame step runs here, so a click held for the landing would never come.
-        await waitUntil { !done.isEmpty }
-        let first = try #require(done.first)
-        #expect(first.out.ok && first.out.via == "dry-run")
-        #expect(first.flying || Theme.Motion.reduce)
-        #expect(first.at < lands, "acted \(Int((first.at - ready) * 1000)) ms after ready; the flight lands at \(Int((lands - ready) * 1000)) ms")
-        #expect(first.out.planned.filter { $0.kind == .mouseDown }.count == 1)
-        #expect(s.executor.postedCount == 0)
-        print("flight dispatch: ready 0 ms, done \(Int((first.at - ready) * 1000)) ms, lands \(Int((lands - ready) * 1000)) ms")
-
-        // The landing (and its ripple) runs nothing a second time.
-        overlay.model.advance(pointer: .zero, now: lands + 0.2)
-        try await Task.sleep(nanoseconds: 50_000_000)
-        #expect(overlay.model.flight == nil)
-        #expect(done.count == 1 && s.executor.postedCount == 0)
-    }
-
-    /// `computer.safety.started` with a target flies the Drop there while the
-    /// gate decides, and posts nothing; without a target, or after Stop, it stays put.
-    @MainActor @Test func gateStartFliesToTheTargetAndPostsNothing() async throws {
+    /// A gate preview is immediate and never posts an event.
+    @MainActor @Test func gateStartShowsTheTargetAndPostsNothing() async throws {
         func started(_ data: [String: JSONValue]) -> Envelope {
             Envelope(type: EventType.safetyStarted, ts: 0, data: .object(data))
         }
@@ -71,20 +39,16 @@ import Testing
         s.handle(started(["cmd_id": "c1", "target": target, "frame_seq": 1]))
         let g = try #require(s.frames[1]).toGlobal(900, 500)  // frame pixels to global points (pixel centre)
         let want = CGPoint(x: g.x, y: g.y)
-        if Theme.Motion.reduce {
-            #expect(overlay.model.pose.tip == want)
-        } else {
-            #expect(overlay.model.flight?.end == want)
-        }
+        #expect(overlay.model.pose.tip == want)
         #expect(done == 0 && s.queue.isEmpty && s.executor.postedCount == 0)
 
         let (quiet, quietOverlay) = session()
         quietOverlay.model.advance(pointer: .zero)
         quiet.handle(started(["cmd_id": "c2"]))
-        #expect(quietOverlay.model.flight == nil)
+        #expect(!quietOverlay.model.previewing)
         quiet.userInput(.killAll)
         quiet.handle(started(["cmd_id": "c3", "target": target, "frame_seq": 1]))
-        #expect(quietOverlay.model.flight == nil && quietOverlay.model.pose.tip != want)
+        #expect(quietOverlay.model.pose.tip != want)
     }
 
     static let target: JSONValue = ["x": 900, "y": 500, "display": 1]
@@ -103,30 +67,6 @@ import Testing
         return (s, overlay, CGPoint(x: g.x, y: g.y))
     }
 
-    /// Counts click ripples (a ripple can be set and cleared in one frame step).
-    final class Ripples {
-        var points: [CGPoint] = []
-        var watch: AnyCancellable?
-        init(_ m: BuddyModel) { watch = m.$ripple.sink { [weak self] r in if let r { self?.points.append(r.point) } } }
-    }
-
-    /// Run the frame step well past any flight.
-    @MainActor func land(_ m: BuddyModel) {
-        let t = BuddyModel.now
-        m.advance(pointer: .zero, now: t + 3)
-        m.advance(pointer: .zero, now: t + 6)
-    }
-
-    @MainActor @Test func aPreviewLandsWithNoClickRipple() async throws {
-        let (s, overlay, _) = try previewing()
-        let ripples = Ripples(overlay.model)
-        land(overlay.model)
-        #expect(ripples.points.isEmpty, "nothing was clicked")
-        #expect(s.executor.postedCount == 0 && s.queue.isEmpty)
-    }
-
-    /// Every way the previewed line ends without running takes the Drop back
-    /// from the target, with no ripple, and posts nothing.
     @MainActor @Test func aPreviewThatWillNotRunGoesBack() async throws {
         let cases: [(String, (ClientSession, BuddyModel) -> Void)] = [
             ("blocked", { s, _ in
@@ -152,48 +92,46 @@ import Testing
         for (name, end) in cases {
             let (s, overlay, want) = try previewing()
             let m = overlay.model
-            let ripples = Ripples(m)
             end(s, m)
             #expect(!m.previewing, "\(name)")
-            #expect(m.flight?.end != want, "\(name): still flying to the target")
-            land(m)
-            #expect(ripples.points.isEmpty, "\(name): a ripple on a line that did not run")
             #expect(m.pose.tip != want, "\(name): parked on the target")
             #expect(s.executor.postedCount == 0, "\(name)")
         }
     }
 
-    @MainActor @Test func theLineItselfStillFliesAndRipples() async throws {
+    @MainActor @Test func dispatchClearsTheStaticPreview() async throws {
         let (s, overlay, want) = try previewing()
-        let ripples = Ripples(overlay.model)
+        overlay.islandMode = true
+        #expect(overlay.model.showsPointer && overlay.model.pose.tip == want)
+        s.handle(Self.safety(EventType.safetyFinished, ["cmd_id": "older", "withdrawn": true]))
+        #expect(overlay.model.showsPointer)
         var done = 0
         s.events.commandDone = { _, _ in done += 1 }
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         s.pump()
         #expect(!overlay.model.previewing)
         await waitUntil { done == 1 }
-        land(overlay.model)
-        if !Theme.Motion.reduce { #expect(ripples.points == [want]) }
+        #expect(done == 1 && !overlay.model.showsPointer)
         #expect(s.executor.postedCount == 0)  // dry-run
     }
 
-    @MainActor @Test func elementActionRunsWhileTheCompanionIsStillFlying() async throws {
+    @MainActor @Test func elementActionDoesNotMoveThePointer() async throws {
         let (s, overlay) = session()
         var info = AXElementInfo(role: "AXButton", title: "Send", x: 880, y: 490, w: 40, h: 20)
         info.n = 1
         // launchd's pid: with no target app, dry-run refuses it before any AX read.
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [880, 490, 40, 20], enabled: true, pid: 1)
         let table = s.tables.add([ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 1))])
-        var done: [(out: ExecOutcome, flying: Bool)] = []
-        s.events.commandDone = { _, out in done.append((out, overlay.model.flight != nil)) }
+        overlay.islandMode = true
+        var done: [ExecOutcome] = []
+        s.events.commandDone = { _, out in done.append(out) }
         s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: 1, mode: "dry-run",
                                element: .init(table: table, n: 1))]
         s.pump()
         await waitUntil { !done.isEmpty }
         let first = try #require(done.first)
-        // The executor's answer comes back while the Drop is still on its way.
-        #expect(first.out.error == "no_target_app")
-        #expect(first.flying || Theme.Motion.reduce)
+        #expect(first.error == "no_target_app")
+        #expect(!overlay.model.showsPointer)
         #expect(s.executor.postedCount == 0)
     }
 
@@ -228,7 +166,7 @@ import Testing
         s.pump()
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
         s.userStop()  // waits on the executor queue, so the queued click runs after the stop
-        overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)  // the flight lands
+        overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)
         try await Task.sleep(nanoseconds: 100_000_000)
         #expect(done == 0 && s.inFlight == nil && s.queue.isEmpty)
         #expect(recorded(s).isEmpty)
@@ -267,8 +205,8 @@ import Testing
 }
 
 @Suite(.serialized) struct IslandPointTests {
-    @MainActor @Test func hiddenBetweenTargetsWithoutStoppingDispatch() async throws {
-        let (session, overlay) = FlightDispatchTests().session()
+    @MainActor @Test func clickRecordsOneMappedPairWithoutShowingAPointer() async throws {
+        let (session, overlay) = PointerDispatchTests().session()
         let model = overlay.model
         overlay.islandMode = true
         for state in [BuddyState.idle, .listening, .thinking, .working, .done] {
@@ -282,19 +220,15 @@ import Testing
         session.events.commandDone = { _, out in result = out }
         session.queue = [WireCommand(cmdID: "point", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         session.pump()
-        let target = CGPoint(x: 900.5, y: 500.5) // center of the mapped pixel
-        var end = BuddyModel.now
-        if let flight = model.flight {
-            model.advance(pointer: .zero, now: flight.startTime + flight.duration / 2)
-            #expect(model.showsPointer && model.pose.tip != target)
-            end = flight.startTime + flight.duration
-        }
-        model.advance(pointer: .zero, now: end + 0.01)
-        #expect(model.showsPointer && model.pose.tip == target)
-        model.advance(pointer: .zero, now: end + 0.3)
-        #expect(!model.showsPointer)
-        await FlightDispatchTests().waitUntil { result != nil }
+        // The action must finish even if the overlay never advances.
+        await PointerDispatchTests().waitUntil { result != nil }
         #expect(result?.ok == true && result?.via == "dry-run")
+        for offset in [0.0, 0.15, 0.45, 1.3] {
+            model.advance(pointer: .zero, now: BuddyModel.now + offset)
+            #expect(!model.showsPointer)
+        }
+        let clicks = PointerDispatchTests().recorded(session).filter { $0.kind == .mouseDown || $0.kind == .mouseUp }
+        #expect(clicks == [OSEvent(.mouseDown, x: 900.5, y: 500.5), OSEvent(.mouseUp, x: 900.5, y: 500.5)])
         #expect(session.executor.postedCount == 0)
     }
 
@@ -342,32 +276,38 @@ import Testing
     }
 
     @MainActor @Test func renderedOverlayContainsOnlyTheTarget() throws {
-        let model = BuddyModel(initialPointer: CGPoint(x: 40, y: 40))
-        let overlay = OverlayController(model: model)
+        let (session, overlay) = PointerDispatchTests().session()
+        let model = overlay.model
         overlay.islandMode = true
         model.transcript("正在听")
         model.set(state: .listening)
 
         func paintedBounds(_ scheme: ColorScheme) throws -> CGRect {
             let view = OverlayRootView(model: model, origin: .zero, size: CGSize(width: 320, height: 200))
-            let image = try #require(ImageRenderer(content: view.environment(\.colorScheme, scheme)).cgImage)
+            let image = try #require(ImageRenderer(content: view.background(Color.black).environment(\.colorScheme, scheme)).cgImage)
             let context = try #require(CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8,
                                                  bytesPerRow: 1280, space: CGColorSpaceCreateDeviceRGB(),
                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.clear(CGRect(x: 0, y: 0, width: 320, height: 200))
             context.draw(image, in: CGRect(x: 0, y: 0, width: 320, height: 200))
             let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
             var bounds = CGRect.null
-            for i in 0..<(320 * 200) where pixels[i * 4 + 3] > 0 {
+            for i in 0..<(320 * 200) where pixels[i * 4] > 0 || pixels[i * 4 + 1] > 0 || pixels[i * 4 + 2] > 0 {
                 bounds = bounds.union(CGRect(x: i % 320, y: i / 320, width: 1, height: 1))
             }
             return bounds
         }
 
-        #expect(try paintedBounds(.light).isNull)
+        session.queue = [WireCommand(cmdID: "click", line: "click 200 100", frameSeq: 1, mode: "dry-run")]
+        session.pump()
+        let start = BuddyModel.now
+        for offset in [0.0, 0.25, 0.6, 1.3] {
+            model.advance(pointer: .zero, now: start + offset)
+            #expect(try paintedBounds(.light).isNull)
+        }
         model.requestConfirm(id: "a", summary: "Approve", countdown: 20)
         #expect(try paintedBounds(.dark).isNull)
         model.point(to: CGPoint(x: 70, y: 60))
-        model.advance(pointer: .zero, now: BuddyModel.now + 1)
         for scheme in [ColorScheme.light, .dark] {
             let bounds = try paintedBounds(scheme)
             #expect(bounds.contains(CGPoint(x: 72, y: 62)))

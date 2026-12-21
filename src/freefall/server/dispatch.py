@@ -488,7 +488,7 @@ class WireSink(Executor):
             if reply:
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
             phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
-            action.trace_command(phase, cmd, serial)
+            action.trace_command(phase, cmd, serial, reply=reply)
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):

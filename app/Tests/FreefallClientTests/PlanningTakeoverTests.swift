@@ -209,7 +209,7 @@ extension PlanningTakeoverTests {
 
     @MainActor @Test func seedQueuedClickCannotCrossASharingPause() async {
         let s = seed()
-        let map = Mapping(shotW: 100, shotH: 100, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
         s.latest = map
         s.frames[1] = map
         s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil)
@@ -225,15 +225,15 @@ extension PlanningTakeoverTests {
         s.framesHeld = (.noAccess, s.clock.now())
         s.framesHeld = nil
         gate.signal()
-        await FlightDispatchTests().waitUntil { !replies.isEmpty }
+        await PointerDispatchTests().waitUntil { !replies.isEmpty }
         #expect(replies.count == 1 && replies.first?.cmd_id == "queued")
         #expect(replies.first?.error == "stale_target" && replies.first?.ok == false)
-        #expect(FlightDispatchTests().recorded(s).isEmpty)
+        #expect(PointerDispatchTests().recorded(s).isEmpty)
     }
 
     @MainActor @Test func seedClicksRequireTheirOwnCurrentSharedFrame() async {
         let s = seed()
-        let map = Mapping(shotW: 100, shotH: 100, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
         s.latest = map
         var results = [ExecOutcome]()
         s.events.commandDone = { _, out in results.append(out) }
@@ -247,7 +247,7 @@ extension PlanningTakeoverTests {
                 "frame_seq": .number(Double(seq)), "cmds": [["cmd_id": .string(reason), "line": "click 10 10",
                 "mode": "dry-run", "target": ["x": 10, "y": 10, "display": reason == "display" ? 2 : 1]]]
             ]))
-            await FlightDispatchTests().waitUntil { results.count > i }
+            await PointerDispatchTests().waitUntil { results.count > i }
             #expect(results.count == i + 1)
             if reason == "current" {
                 #expect(results.last?.ok == true && results.last?.planned.contains { $0.kind == .mouseDown } == true)
@@ -265,7 +265,7 @@ extension PlanningTakeoverTests {
         let bound = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
         executor.boundTarget = { bound }
         executor.targetAlive = { $0 == bound }
-        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let click = Command.click(x: 30, y: 45, button: .left, count: 1)
         for command in [click, .drag(x1: 20, y1: 30, x2: 100, y2: 80)] {
             let out = executor.execute(command, mapping: map, directPixels: true)
@@ -287,7 +287,7 @@ extension PlanningTakeoverTests {
         for (change, allowed) in [([2, 2, 14, 14], false), ([77, 77, 10, 10], false),
                                   ([65, 5, 10, 10], true), ([], true)] {
             let s = seed()
-            let map = Mapping(shotW: 100, shotH: 100, display: FlightDispatchTests.display)
+            let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
             s.latest = map
             s.frames[1] = map
             s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil)
@@ -300,13 +300,13 @@ extension PlanningTakeoverTests {
             ]))
             s.history.record(seq: 2, ts: s.clock.now(), changedRect: change)
             gate.signal()
-            await FlightDispatchTests().waitUntil { result != nil }
+            await PointerDispatchTests().waitUntil { result != nil }
             #expect(result?.ok == allowed)
             if allowed {
                 #expect(result?.planned.contains { $0.kind == .mouseDown } == true)
             } else {
                 #expect(result?.error == "stale_target")
-                #expect(FlightDispatchTests().recorded(s).isEmpty)
+                #expect(PointerDispatchTests().recorded(s).isEmpty)
             }
         }
     }
@@ -338,7 +338,7 @@ extension PlanningTakeoverTests {
         }
         func frame(_ seq: UInt32) {
             s.sendFrame(CapturedFrame(jpeg: Data(), seq: seq, ts: s.clock.now(), width: 100, height: 100,
-                                      display: FlightDispatchTests.display))
+                                      display: PointerDispatchTests.display))
         }
         @MainActor func drain() async {
             let deadline = Date().addingTimeInterval(2)

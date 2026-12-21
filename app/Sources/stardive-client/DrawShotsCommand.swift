@@ -89,7 +89,7 @@ enum DrawShotsCommand {
             ("label", .init(items: [item(#"label #1 "Your search term" icon=magnifyingglass"#, element: f),
                                     item(#"text \#(Int(results.maxX + 16)) \#(Int(results.midY)) "3 results" color=purple"#)])),
             ("pointer", .init(items: [item(#"label \#(Int(s.midX)) \#(Int(s.maxY + 34)) "Search here""#, start: 0)],
-                              flight: (from: CGPoint(x: 120, y: 520), to: CGPoint(x: s.midX, y: s.midY), progress: 0.62))),
+                              companion: CGPoint(x: s.midX, y: s.midY))),
             ("card", .init(items: [item(#"card #5 "Sends to the whole team.\nCheck the recipient first." icon=exclamationmark.triangle.fill color=orange"#,
                                          element: snd)])),
             ("answer-short", .init(items: [item(#"answer "The **Search** button is right of the field. Type a name, then click it.""#)])),

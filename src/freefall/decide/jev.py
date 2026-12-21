@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..commands import GRID
 from .structured import answers, levels, validate
 
 
@@ -87,8 +88,8 @@ class JevDecider:
         reply = await self._request(systemone_questions(questions), evidence, images)
         return systemone_answers(questions, reply, self.name, start)
 
-    async def locate(self, target, frame):
-        """Jev boxes refer to the source JPEG, without the realtime VIEW footer."""
+    async def locate(self, target, frame, *, hint: tuple[int, int] | None = None):
+        """Jev boxes refer to the original shared JPEG."""
         if self.openrouter:
             raise ValueError("box requires the direct System One endpoint")
         query = {"target": {"type": "box", "instructions": target}}
@@ -103,6 +104,16 @@ class JevDecider:
         left, top, right, bottom, confidence = values
         if confidence < 0.8 or left >= right or top >= bottom:
             return None
+        if hint is not None:
+            # Allow half a grid step for the model's rounding plus half a
+            # source pixel for the conversion to a pixel center.
+            for pixel, size, low, high in (
+                (hint[0], frame.width, left, right),
+                (hint[1], frame.height, top, bottom),
+            ):
+                margin = 0.5 / GRID + 0.5 / size
+                if not low - margin <= (pixel + 0.5) / size <= high + margin:
+                    return None
         return int((left + right) * frame.width / 2), int((top + bottom) * frame.height / 2)
 
     async def _request(self, questions, evidence, images):
