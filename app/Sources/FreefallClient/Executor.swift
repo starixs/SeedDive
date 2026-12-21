@@ -55,6 +55,13 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
+    // Read only the role at the actual Quartz point. Never infer Dock from a screen edge.
+    var foregroundRole: (CGPoint) -> String? = { point in
+        guard let hit = AXNode.systemWide.element(at: point) else { return nil }
+        AXUIElementSetMessagingTimeout(hit.element, 0.1)
+        return hit.string(kAXRoleAttribute)
+    }
+
     var linkedDisplay: DisplayGeometry?
     var focusedBounds: (pid_t) -> CGRect? = { pid in
         let root = AXNode.application(pid: pid)
@@ -407,6 +414,18 @@ public final class Executor {
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            // ClientSession supplies a command ID only for Seed live. Check the
+            // whole click before even the leading mouseMove can reach the Dock.
+            var observed: [String: String] = [:]
+            if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
+               let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
+                let role = foregroundRole(CGPoint(x: x, y: y))
+                if role == kAXDockItemRole {
+                    return ExecOutcome(ok: false, error: "dock_item_blocked: use open to switch apps", via: "none",
+                                       observed: ["hit_kind": "dock_item"], planned: planned, cursor: cursor)
+                }
+                observed = ["screen_x": String(x), "screen_y": String(y), "hit_kind": role == nil ? "unknown" : "other"]
+            }
             let t = clock.now()
             do {
                 try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
@@ -422,7 +441,7 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID)

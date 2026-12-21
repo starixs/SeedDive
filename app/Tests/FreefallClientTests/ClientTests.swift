@@ -9,6 +9,44 @@ import Testing
 
 /// Everything here is offline: no screen capture, no microphone, no posted events.
 @Suite struct ClientTests {
+    @Test func seedDriveChecksDockBeforeMovingAndReportsOnlyPostedPoints() throws {
+        let map = Mapping(shotW: 500, shotH: 300,
+                          display: DisplayGeometry(id: 2, x: -1000, y: -600, widthPt: 1000, heightPt: 600, scale: 2))
+        let session = ClientSession(config: SessionConfig())
+        let wire = WireCommand(cmdID: "c1", line: "click 0 299", frameSeq: 1, mode: "drive")
+        for cmd: Command in [.click(x: 0, y: 299, button: .left, count: 1), .double(x: 0, y: 299)] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            var hits: [CGPoint] = []
+            ex.foregroundRole = { hits.append($0); return kAXDockItemRole }
+            func receipt(_ out: ExecOutcome) throws -> CommandResult {
+                let data = try JSONEncoder().encode(session.commandResult(wire, out))
+                return try JSONDecoder().decode(CommandResult.self, from: data)
+            }
+            let blocked = try receipt(ex.execute(cmd, mapping: map, directPixels: true, commandID: wire.cmd_id))
+            #expect(hits == [CGPoint(x: -999, y: -1)])
+            #expect(!blocked.ok && blocked.error?.hasPrefix("dock_item_blocked") == true)
+            #expect(blocked.observed == .object(["via": .string("none"), "hit_kind": .string("dock_item")]))
+            #expect(poster.log.isEmpty && ex.postedCount == 0)
+
+            poster.clear()
+            ex.foregroundRole = { _ in kAXButtonRole }
+            let sent = try receipt(ex.execute(cmd, mapping: map, directPixels: true, commandID: "c2"))
+            #expect(sent.ok)
+            #expect(sent.observed == .object(["via": .string("hid-events"), "hit_kind": .string("other"),
+                                            "screen_x": .string("-999.0"), "screen_y": .string("-1.0")]))
+            #expect(poster.log.allSatisfy { $0.1 == .system && $0.0.x == -999 && $0.0.y == -1 })
+            #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == (cmd.verb == "double" ? 2 : 1))
+
+            ex.foregroundRole = { _ in nil }
+            let unknown = ex.execute(cmd, mapping: map, commandID: "c3")
+            #expect(unknown.ok && unknown.observed["hit_kind"] == "unknown")
+
+            ex.foregroundRole = { _ in Issue.record("Non-Seed Drive must skip the probe"); return kAXDockItemRole }
+            #expect(ex.execute(cmd, mapping: map, directPixels: true).ok)
+        }
+    }
+
     // MARK: Self-test session switches
 
     @Test func sessionsCaptureAndTapByDefaultAndBlankFramesHoldNoPixels() throws {
