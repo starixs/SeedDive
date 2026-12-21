@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from .. import draw
+from .. import __version__, draw
 from ..audio.utterance import is_stop
 from ..audio.voice import INTENT_COMPLETE
 from ..capture.ring import shows_after
@@ -22,6 +22,7 @@ from .base import LiveEvent
 from .cua import RUN, SPEC, compile_calls
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
 from .seed_metrics import SeedMetrics
+from .seed_trace import CHANNELS, TOOLS as TRACE_TOOLS, VERBS as _TRACE_VERBS, SeedTrace, error_code, reply_hint
 from .seed_view import SeedView, ViewEncoder, source_line
 
 if TYPE_CHECKING:
@@ -32,7 +33,6 @@ MAX_AGE_S = 5.0
 # Bound the extra proof retained for native Live independently of the shared capture ring.
 MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
 _POINTER = {"move", "click", "double", "scroll", "drag"}
-_TRACE_VERBS = _POINTER | {"open", "press", "type", "wait"}
 _CORRECTION = re.compile(
     r"^(?:不对[，,。！!\s]|(?:改一下|更正一下)[，,。\s]*(?:别|不要|不是|改成|换成)|"
     r"(?:先?别|不要).{1,32}了[，,。\s]|(?:no,?\s+)?(?:scratch that|cancel that|i meant)\b)",
@@ -93,25 +93,14 @@ def _tool_outcome(result: dict) -> str:
     if act_denied(err):
         return "denied"
     reason = (_trailing_group(err) or err).removeprefix("error: ")
-    if reason in {
-        "app_not_in_front",
-        "opened_app_not_at_target",
-        "invalid_app_name",
-        "open_not_found",
-        "off_target_app",
-        "open_timeout",
-        "open_failed",
-        "stale_view",
-        "stale_target",
-        "superseded_by_user",
-        "no acknowledgement",
-        "invalid_action_or_missing_view",
-        "invalid_grid_or_outside_shared_pixels",
-        "type_target_mismatch",
-        "focus_unverified",
-        "insertion_unverified",
-    }:
+    if reason == "no acknowledgement":
         return reason
+    if (code := error_code(reason)) != "other":
+        return code
+    if result.get("clarify"):
+        return "ambiguous"
+    if reason.startswith("could not find "):
+        return "not_found"
     if reason.startswith("Check the caret"):
         return "awaiting_caret"
     if reason.startswith(("Use commands", "Choose commands", "bad arguments")):
@@ -223,9 +212,18 @@ class SeedAction:
             finally:
                 watcher.cancel()
 
-    def trace_command(self, phase: str, cmd: Command, serial: int) -> None:
+    def trace_command(self, phase: str, cmd: Command, serial: int, *, reply=None) -> None:
         verb = cmd.verb if cmd.verb in _TRACE_VERBS else "other"
-        self.agent._record(phase, verb=verb, serial=serial, view=self.sent.view.seq)
+        fields: dict[str, object] = {}
+        if isinstance(reply, dict):
+            observed = reply.get("observed")
+            via = observed.get("via") if isinstance(observed, dict) else None
+            fields["via"] = via if isinstance(via, str) and via in CHANNELS else "other"
+            if phase == "failed":
+                fields["reason"] = error_code(reply.get("error"))
+        if cmd.verb == "press":
+            fields["return_key"] = tuple(cmd.args["keys"]) in (("enter",), ("return",))
+        self.agent._record(phase, verb=verb, serial=serial, view=self.sent.view.seq, **fields)
 
     def acknowledged(
         self,
@@ -265,6 +263,7 @@ class SeedAction:
 
     async def _valid_for_dispatch(self) -> bool:
         if not await self.agent.backend.allow_pending_action():
+            self.agent._record("target_rejected", reason="pending_speech")
             return False
         # A JPEG and its geometry arrive in separate messages. A confirmation
         # can span many frames, so let the pending pair finish before testing
@@ -274,7 +273,12 @@ class SeedAction:
             pending = s.ring.newest()
             if pending is not None and not pending.meta.get("meta_received"):
                 await s.ring.wait_for(lambda f: f is pending and f.meta.get("meta_received"), timeout=0.1)
-        return self.valid()
+        if self.valid():
+            return True
+        self.agent._record(
+            "target_rejected", reason=self.agent._invalid_view(self.sent, self.verified_through) or "action_invalid"
+        )
+        return False
 
     async def check_target(self, cmd: Command) -> bool:
         if not await self._valid_for_dispatch():
@@ -297,6 +301,7 @@ class SeedAction:
                 self.sent.view.unchanged, later, points, include_scene=self.needs_confirmation
             ):
                 self.agent.timing.count("stale")
+                self.agent._record("target_rejected", reason="target_pixels")
                 return False
             if not await self._valid_for_dispatch():
                 return False
@@ -305,6 +310,7 @@ class SeedAction:
             # Only check frames that arrived during JPEG decoding.
             checked = snapshot[-1].seq
         if (self.needs_confirmation or cmd.verb in {"press", "type"}) and self.sent.focus != _focus(s):
+            self.agent._record("target_rejected", reason="focus_changed")
             return False
         return True
 
@@ -318,6 +324,7 @@ class SeedRealtimeAgent(LiveAgent):
     backend: SeedRealtimeBackend
 
     async def start(self) -> None:
+        self.end_reason = "stopped"
         self._mode = self.s.mode
         self._mic_ready = asyncio.Event()
         self._superseded = False
@@ -334,14 +341,12 @@ class SeedRealtimeAgent(LiveAgent):
         self._response_displays: dict[int, int] = {}
         self._opening: tuple[str, str | None] | None = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
-        self._flow: deque[dict] = deque(maxlen=96)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
         self._view_sent = asyncio.Event()
         self._key_view: SentView | None = None
         self._keys: deque[tuple[str, ...]] = deque(maxlen=3 * ACT_LINE_LIMIT)
         self.timing = SeedMetrics()
-        self.backend.observe = self.timing.observe
         if self._native:
             self.backend.require_user_turns()
             self.backend.playing = lambda: self.s.clock.now() < self.playing_until
@@ -393,16 +398,53 @@ class SeedRealtimeAgent(LiveAgent):
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
             )
         live_context = getattr(self.s, "live_context", None)
-        if callable(live_context) and (extra := live_context()):
+        extra = live_context() if callable(live_context) else ""
+        if extra:
             instructions += "\n\n" + extra
-        await self.backend.connect(instructions, tools)
-        if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
-            raise ValueError("Desktop session changed while starting Seed-Realtime")
+        self.probe = SeedTrace(self.s, self.s.clock.now())
+        self.backend.observe = self._observe
+        self.backend.on_delivery = self.probe.delivery
+        self.resolver.on_lookup = self._record
+        self._audio_started = False
+        self._record(
+            "session_start",
+            version=__version__,
+            desktop_session=self.s.id,
+            stream=self.s.live_starts,
+            mode=self._mode,
+            direct=self._native,
+            jev=self._jev,
+            ax=self.resolver.ax_query is not None,
+            context=bool(extra),
+            memory=bool(self.s.memory),
+            app_only=self.s.capture_mode == "app",
+        )
+        try:
+            await self.backend.connect(instructions, tools)
+            if self.s.mode != self._mode or self.s._closed or self.s.guard_tripped():
+                raise ValueError("Desktop session changed while starting Seed-Realtime")
+        except BaseException:
+            await self.probe.close("connect_failed")
+            raise
+        self._record("connected")
         self.metrics.started_t = self.s.clock.now()
         if inbox:
             inbox.clear(new_session=True)
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
+
+    def _observe(self, kind: str) -> None:
+        self.timing.observe(kind)
+        if kind == "conversation.item.input_audio_transcription.started":
+            self._record("speech_started")
+        elif kind == "conversation.item.input_audio_transcription.failed":
+            self._record("speech_failed")
+
+    async def close(self) -> None:
+        try:
+            await super().close()
+        finally:
+            await self.probe.close("closed" if self.s._closed else self.end_reason)
 
     async def _run(self, pump) -> None:
         # A broken sender must not leave the other stream running or the mic
@@ -410,6 +452,7 @@ class SeedRealtimeAgent(LiveAgent):
         try:
             await pump()
         except Exception as exc:
+            self._record("stream_error", stage=pump.__name__.removeprefix("_"))
             self.metrics.errors.append(f"{pump.__name__}: {type(exc).__name__}")
         if not self.closed and self.s.live is self:
             await self.s.live_stop(disconnected=True)
@@ -677,8 +720,8 @@ class SeedRealtimeAgent(LiveAgent):
                 self._remember_view(sent)
                 self._record("view_sent", view=sent.view.seq, age_ms=round(self._age(frame) * 1000))
 
-    async def takeover(self) -> None:
-        self._record("takeover")
+    async def takeover(self, cause="input") -> None:
+        self._record("takeover", reason=cause, send_claim_hint=reply_hint(self.agent_text))
         started = time.monotonic()
         cancel = self.backend.invalidate()
         self._forget()
@@ -705,6 +748,7 @@ class SeedRealtimeAgent(LiveAgent):
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
+        self._record("views_reset", count=len(self._views), had_click=self._click is not None)
         self._response_displays = {}
         if inbox := getattr(self.s, "display_inbox", None):
             inbox.clear()
@@ -745,23 +789,55 @@ class SeedRealtimeAgent(LiveAgent):
     async def _on_event(self, ev: LiveEvent) -> None:
         if self.closed or self.s.live is not self:
             return
+        if ev.kind == "tool_call":
+            with self.probe.tool(ev.call_id, ev.name):
+                await self._handle_event(ev)
+        else:
+            await self._handle_event(ev)
+
+    async def _handle_event(self, ev: LiveEvent) -> None:
         if ev.kind == "incomplete_request":
-            await self.takeover()
+            await self.takeover("incomplete")
             return
         if ev.kind == "unprompted":
             self._record("ignored_no_input")
             return
         if ev.kind == "playback_interrupted":
-            self._record("playback_interrupted")
+            self._record("playback_interrupted", send_claim_hint=reply_hint(self.agent_text))
             self.playing_until = NOT_PLAYING
             self.agent_text = ""
             await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
             return
         if ev.kind == "transcript_in" and ev.final:
-            self._record("speech_completed", playing=self.s.clock.now() < self.playing_until)
-        if ev.kind in ("response_started", "interrupted", "turn_complete"):
-            self._record(ev.kind)
+            self.probe.turn += 1
+            self._record(
+                "speech_completed",
+                playing=self.s.clock.now() < self.playing_until,
+                waiting=self.backend.waiting_for_input,
+                stop=is_stop(ev.text),
+            )
+        if ev.kind == "audio_out" and not self._audio_started:
+            self._audio_started = True
+            self._record("audio_started", speak=self.speak)
+        if ev.kind == "turn_complete":
+            self._record(
+                "turn_complete",
+                text_present=bool(self.agent_text.strip()),
+                send_claim_hint=reply_hint(self.agent_text),
+                audio=self._audio_started,
+            )
+        if ev.kind == "interrupted":
+            self._record("interrupted", send_claim_hint=reply_hint(self.agent_text))
+        if ev.kind == "error":
+            self._record("error")
         if ev.kind == "response_started":
+            self.probe.response += 1
+            self._audio_started = False
+            self._record(
+                "response_started",
+                continuation=bool(ev.args.get("continuation")),
+                latest=self._views[-1].view.seq if self._views else None,
+            )
             self._superseded = False
             if inbox := getattr(self.s, "display_inbox", None):
                 self._response_displays = inbox.live_snapshot()
@@ -804,7 +880,7 @@ class SeedRealtimeAgent(LiveAgent):
             if inbox := getattr(self.s, "display_inbox", None):
                 inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
-                await self.takeover()
+                await self.takeover("spoken_stop")
             elif not self._superseded and self.backend.reply_predates_speech() and _CORRECTION.match(text.strip()):
                 # Only fence the old response's desktop actions. ASR is not
                 # a playback boundary, and response.cancel has no target ID.
@@ -843,11 +919,10 @@ class SeedRealtimeAgent(LiveAgent):
             self.timing.sample("tool", time.monotonic() - started)
 
     def _record(self, kind: str, **fields) -> None:
-        ms = round((self.s.clock.now() - self.metrics.started_t) * 1000)
-        self._flow.append(dict(ms=ms, event=kind, **fields))
+        self.probe.record(kind, **fields)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
-        tool = ev.name if ev.name in {RUN, "act", "draw", "task", "inspect", "find", "say", "check"} else "other"
+        tool = ev.name if ev.name in TRACE_TOOLS else "other"
         event: dict[str, object] = {"tool": tool, "outcome": _tool_outcome(result)}
         if tool == "act":
             args = ev.args
@@ -855,7 +930,15 @@ class SeedRealtimeAgent(LiveAgent):
             verbs = [line.split(maxsplit=1)[0] for line in lines]
             event["requested"] = [v if v in _TRACE_VERBS else "other" for v in verbs]
         self._recent_tools.append(event)
-        self._record("result", **event)
+        effect = result.get("effect")
+        self._record(
+            "result",
+            **event,
+            effect=effect if effect in ("observed", "unknown") else "not_checked",
+            steps=len(result.get("done") or []) if isinstance(result.get("done"), list) else 0,
+            clarify=result.get("clarify") is True,
+            found=result.get("found") is True if tool == "find" else None,
+        )
         await super()._reply(ev, result)
 
     async def tool_act(self, *, view=None, commands=None, line=None, lines=None):
@@ -877,7 +960,13 @@ class SeedRealtimeAgent(LiveAgent):
             return {"ok": False, "done": [], "error": "invalid_cua_program"}
         if target and (not self._jev or not target.strip() or not re.fullmatch(r"click \d+ \d+", lines[0])):
             return {"ok": False, "done": [], "error": "invalid_pixel_target"}
-        self._record("program", view=view, requested=[line.split()[0] for line in lines])
+        self._record(
+            "program",
+            view=view,
+            requested=[line.split()[0] for line in lines],
+            described=bool(description.strip()),
+            targeted=bool(target),
+        )
         reply = self.backend.response_id
         result = await self._command(False, view, lines, None, None, pixel_target=target)
         if self._jev and description.strip() and result.get("ok") and self._mode in ("drive", "background"):
@@ -922,6 +1011,7 @@ class SeedRealtimeAgent(LiveAgent):
                 or not self._ready(latest)
                 or latest.jpeg != frame.jpeg
             ):
+                self._record("jev_effect", decision="changed")
                 return unknown
             changed = replan.probability >= 0.6
             effect = "observed" if not changed and done.probability >= 0.8 else "unknown"
@@ -1113,7 +1203,9 @@ class SeedRealtimeAgent(LiveAgent):
         data["duplicate_frames_skipped"] = self._duplicate_frames
         data["filtered_audio_packets"] = self.backend.filtered_audio_packets
         data["recent_tools"] = list(self._recent_tools)
-        data["flow"] = list(self._flow)
+        data["flow"] = list(self.probe.flow)
+        if self.probe.store:
+            data["trace"] = self.probe.store.status()
         data.update(frames_sent=self.metrics.frames_sent, frames_skipped=self.metrics.frames_skipped)
         if self.metrics.usage.total():
             data["usage"] = vars(self.metrics.usage).copy()

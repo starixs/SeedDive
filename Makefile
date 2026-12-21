@@ -25,6 +25,8 @@ help:
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
 	@echo "make bench-check   check archived trials and the published page offline"
+	@echo "make seed-trace  inspect the latest local Seed-Realtime timeline (read-only)"
+	@echo "make test-seed-trace  run synthetic Seed trace and interruption scenarios offline"
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
@@ -121,6 +123,13 @@ test-all: test-brain test-macos test-clients
 
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
+
+.PHONY: seed-trace test-seed-trace
+seed-trace:
+	$(PY) -m freefall.live.trace_report
+
+test-seed-trace:
+	$(PY) -m pytest -p no:cacheprovider -rx tests/test_seed_scenarios.py tests/test_seed_trace.py tests/test_trace_store.py
 
 test-protocol: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py

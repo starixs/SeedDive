@@ -72,6 +72,24 @@ make open
 
 从旧版 SeedDive 或更早版本升级时，同意记录、密钥和历史不会自动迁移。请先退出另一份桌面助手及占用相同端口的服务，运行新应用后重新配置。为防止不同版本同时操作键鼠，只有互斥锁继续共用 `~/.freefall/acting.lock`。如果手动指定了自定义目录或外接服务，应另外检查其存储和访问权限。
 
+## 复盘实时语音操作
+
+使用含此改动的 macOS 客户端和内置服务时，每次启动 Seed-Realtime 都会在本机数据目录的 `seed-traces/` 下写一份脱敏记录，默认位置为 `~/.stardive/seed-traces/seed-*.jsonl`。语音停止后仍可查看。要关闭落盘，在用户配置文件顶层设置 `seed_trace = false` 并重启应用。无需启用可能含正文的 `--runs-dir`。
+
+在已准备好项目虚拟环境的源码目录运行以下命令。它们只读取记录或使用合成数据，不向桌面或真实联系人投递输入。
+
+```sh
+make seed-trace
+make test-seed-trace
+```
+
+第一条显示最近一次会话。查看指定记录和逐帧编号可用 `.venv/bin/python -m freefall.live.trace_report --frames 文件路径`。记录仍在写入、缺行或被截断时，工具会提示并返回状态码 2。第二条运行离线场景。用 `.venv/bin/python -m pytest -s --runxfail tests/test_seed_scenarios.py` 可以展开合成调用并让已知缺陷直接报错。
+
+- 先看 `session_start` 的桌面会话编号和语音启动序号，再按轮次、回复、调用、动作序号对齐。重开语音会产生新文件。`memory` 和 `context` 只说明启动时有没有本机记忆或附加上下文，无法证明云端保留了前文。
+- `lookup` 区分重名、无匹配、视觉定位等结果。`stale` 给出请求画面和当前画面，`views_reset` 表示旧引用已失效。`speech_completed waiting=True` 表示接管后仍在等待有效的新语音。
+- `program` 是计划，`dispatch` 是派发，`ack` 或 `failed` 是客户端回执。`tool_delivery state=sent` 只表示工具结果已写入模型连接。`effect=observed` 表示视觉判断看到了预期效果，仍需结合具体任务核实。`send_claim_hint` 只提示复核疑似成功措辞，可能误判或漏报。
+- 将故障的事件顺序、失败类别和预期行为加入 [离线场景](tests/test_seed_scenarios.py)。使用模拟服务端、模拟客户端和虚构联系人。日志不保存正文，不能逐字还原或自动重放真实操作。
+
 ## 常见问题
 
 **配置方舟以后仍无法操作。** 检查当前模式是否为指导或预演，接入点是否可用，服务连接地址是否正确。自建服务有自己的配置和密钥，应用不会把新密钥交给它。

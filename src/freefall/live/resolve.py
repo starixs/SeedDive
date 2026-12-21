@@ -636,6 +636,7 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
+        self.on_lookup: Callable[..., None] | None = None
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0, "ambiguous": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
@@ -765,41 +766,63 @@ class Resolver:
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
+        contact = target.startswith("联系人:")
+        attempts = 0
+
+        def report(decision: str):
+            if self.on_lookup:
+                self.on_lookup(
+                    "lookup",
+                    contact=contact,
+                    decision=decision,
+                    attempts=attempts,
+                    candidates=len(cands) if cands is not None else None,
+                    rows=sum(c.get("role") in ("AXRow", "AXCell") for c in cands or []),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                )
+
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
             seq = self.ring.seq if self.ring is not None else 0  # a frame during the query wakes the retry
+            attempts += 1
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
             m = _direct_ax(target, cands)
             if isinstance(m, Ambiguous):
                 self.stats["ambiguous"] += 1
+                report("ambiguous")
                 return m
             if m:
                 c, s = m
                 if c.get("enabled") is False:
                     self.stats["miss"] += 1
+                    report("disabled")
                     return None  # A known disabled target is not a model fallback.
                 self.stats["ax"] += 1
+                report("ax")
                 return self._found(c, "ax", t0, s)
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
-        contact = target.startswith("联系人:")
         if contact and (
             not target.removeprefix("联系人:").strip() or any(c.get("role") in {"AXRow", "AXCell"} for c in cands or [])
         ):
             self.stats["miss"] += 1
+            report("contact_miss")
             return None
         if not contact and cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
+                report("ax_choice")
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
+        miss = "no_grounder" if self.grounder is None else "no_frame"
         if self.grounder is not None and frame is not None:
+            miss = "visual_miss"
             try:
                 async with asyncio.timeout(15):
                     query = target
@@ -807,6 +830,7 @@ class Resolver:
                         query += "。仅定位唯一匹配的联系人结果行，可省略姓氏。排除输入框、群聊、消息和标题；没有唯一匹配时不返回框。"
                     pt = await self.grounder.locate(query, frame)
             except Exception:
+                miss = "visual_error"
                 pt = None
             if (
                 pt
@@ -819,11 +843,14 @@ class Resolver:
                     for c in cands or []
                 )
             ):
+                miss = "text_field"
                 pt = None
             if pt:
+                report("visual")
                 self.stats["grounder"] += 1
                 return Found(
                     pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.7
                 )
         self.stats["miss"] += 1
+        report(miss)
         return None

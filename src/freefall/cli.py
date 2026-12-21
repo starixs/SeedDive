@@ -125,6 +125,8 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         return
     seed = vendor in ("ark", "raixis")
     if app:
+        if seed and "seed_trace" not in cfg.named:
+            cfg.seed_trace = True
         cfg.provider = spec
         cfg.provider_note = ""
         cfg.pointer = ""

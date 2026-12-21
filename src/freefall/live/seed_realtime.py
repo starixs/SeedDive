@@ -334,6 +334,11 @@ class SeedRealtimeBackend:
         self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
+        self.on_delivery: Callable[[str, str], None] | None = None
+
+    @property
+    def waiting_for_input(self) -> bool:
+        return self._replies.phase is _Phase.WAITING_FOR_INPUT
 
     @property
     def response_id(self) -> str:
@@ -512,6 +517,8 @@ class SeedRealtimeBackend:
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         batch = self._replies.batches.get(call_id)
         if batch is None or batch[call_id] is not None:
+            if self.on_delivery:
+                self.on_delivery(call_id, "skipped")
             return  # canceled or already answered
         batch[call_id] = {
             "type": "message",
@@ -522,7 +529,14 @@ class SeedRealtimeBackend:
         if None not in batch.values():
             for cid in batch:
                 del self._replies.batches[cid]
-            await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+            state = "send_unknown"
+            try:
+                await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+                state = "sent"
+            finally:
+                if self.on_delivery:
+                    for cid in batch:
+                        self.on_delivery(cid, state)
             if self.response_id and not self._replies.trigger:
                 self._replies.trigger = "tool"
 
