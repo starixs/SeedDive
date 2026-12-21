@@ -80,29 +80,31 @@ _VALUES = {
 
 def click_coordinates(fields: dict) -> dict:
     """Local journal only. Do not put coordinates in the status exposed to MCP."""
-    safe = {}
+    safe: dict[str, int | float] = {}
     gx, gy = fields.get("grid_x"), fields.get("grid_y")
     if type(gx) is int and type(gy) is int and 0 <= gx <= GRID and 0 <= gy <= GRID:
         safe.update(grid_x=gx, grid_y=gy)
-    sx, sy, w, h = (fields.get(k) for k in ("source_x", "source_y", "source_w", "source_h"))
+    sx, sy, w, h = (fields.get(k, -1) for k in ("source_x", "source_y", "source_w", "source_h"))
     if all(type(n) is int for n in (sx, sy, w, h)) and 0 <= sx < w and 0 <= sy < h and w * h <= 16_000_000:
         safe.update(source_x=sx, source_y=sy, source_w=w, source_h=h)
+
     # The native client sends Quartz points as decimal strings. Other displays
     # can have negative origins. Reject text, NaN, and partial coordinate pairs.
-    x, y = fields.get("screen_x"), fields.get("screen_y")
+    def screen_point(v: object) -> float | None:
+        if type(v) is float and abs(v) < 10_000_000:
+            return v
+        if isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,7}(?:[.][0-9]{1,6})?", v):
+            return float(v)
+        return None
 
-    def valid(v):
-        if type(v) is float:
-            return abs(v) < 10_000_000
-        return isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,7}(?:[.][0-9]{1,6})?", v)
-
-    if valid(x) and valid(y):
-        safe.update(screen_x=float(x), screen_y=float(y))
+    x, y = screen_point(fields.get("screen_x")), screen_point(fields.get("screen_y"))
+    if x is not None and y is not None:
+        safe.update(screen_x=x, screen_y=y)
     return safe
 
 
 def safe_fields(fields: dict) -> dict:
-    safe = {}
+    safe: dict[str, object] = {}
     for key, value in fields.items():
         if key in _NUMBERS and (type(value) is int or value is None):
             safe[key] = value
