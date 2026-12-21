@@ -9,7 +9,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from .seed_trace import EVENTS, TRACE_DIRECTORY, safe_fields
+from .seed_trace import EVENTS, TRACE_DIRECTORY, click_coordinates, safe_fields
 
 
 def timeline(path: Path, *, frames: bool = False) -> int:
@@ -54,6 +54,8 @@ def timeline(path: Path, *, frames: bool = False) -> int:
             if event == "view_sent" and not frames:
                 continue
             info = safe_fields(row)
+            if info.get("verb") in ("click", "double"):
+                info.update(click_coordinates(row))
             call = row.get("call", 0)
             detail = " ".join(f"{k}={v}" for k, v in info.items())
             print(

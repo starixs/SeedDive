@@ -23,7 +23,7 @@ ERRORS = frozenset(
     target_changed target_not_front no_target_app off_target_window no_frame_mapping mode_unavailable
     selection_unverified replacement_unverified press_unverified element_disabled ax_focus_failed
     post_permission_denied event_creation_failed bad_command off_target_element invalid_arguments invalid_cua_program invalid_pixel_target
-    target_unverified read_only_display display_answer_changed
+    target_unverified read_only_display display_answer_changed dock_item_blocked
 """.split()
 )
 CHANNELS = frozenset(
@@ -53,6 +53,7 @@ _VALUES = {
     "tool": TOOLS,
     "verb": VERBS,
     "via": CHANNELS,
+    "hit_kind": {"dock_item", "other", "unknown"},
     "mode": {"guide", "drive", "background", "dry-run"},
     "effect": {"observed", "unknown", "not_checked"},
     "stage": {"frames", "events", "audio"},
@@ -74,6 +75,29 @@ _VALUES = {
     """.split()
     ),
 }
+
+
+def click_coordinates(fields: dict) -> dict:
+    """Local journal only. Do not put coordinates in the status exposed to MCP."""
+    safe = {}
+    for prefix, limit in (("grid", 1000), ("source", 16_000_000)):
+        for suffix in "xy" if prefix == "grid" else "xywh":
+            key = f"{prefix}_{suffix}"
+            n = fields.get(key)
+            if type(n) is int and 0 <= n <= limit:
+                safe[key] = n
+    # The native client sends Quartz points as decimal strings. Other displays
+    # can have negative origins. Reject text, NaN, and partial coordinate pairs.
+    x, y = fields.get("screen_x"), fields.get("screen_y")
+
+    def valid(v):
+        if type(v) is float:
+            return abs(v) < 10_000_000
+        return isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,7}(?:[.][0-9]{1,6})?", v)
+
+    if valid(x) and valid(y):
+        safe.update(screen_x=float(x), screen_y=float(y))
+    return safe
 
 
 def safe_fields(fields: dict) -> dict:
@@ -141,7 +165,9 @@ class SeedTrace:
             row["call"] = call
         row.update(safe_fields(fields))
         if self.store:
-            self.store.record(row)
+            self.store.record(
+                {**row, **click_coordinates(fields)} if fields.get("verb") in ("click", "double") else row
+            )
         # Keep an idle display from evicting the last action in the live status snapshot.
         if event == "view_sent" and self.flow and self.flow[-1]["event"] == event:
             self.flow.pop()

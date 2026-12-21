@@ -15,7 +15,7 @@ from .. import __version__, draw
 from ..audio.utterance import is_stop
 from ..audio.voice import INTENT_COMPLETE
 from ..capture.ring import shows_after
-from ..commands import Command, parse_line, quote
+from ..commands import GRID, Command, parse_line, quote
 from ..decide import base as dq
 from ..types import Frame, ToolSpec
 from .agent import ACT_LINE_LIMIT, NOT_PLAYING, REF, TOOLS, LiveAgent, _trailing_group, act_denied
@@ -168,6 +168,8 @@ class SeedAction:
     batch: object = field(default_factory=object)
     after_click: str | None = None
     pixel_target: str = ""
+    step: int = 0
+    grid_points: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def valid(self) -> bool:
         inbox = getattr(self.agent.s, "display_inbox", None)
@@ -217,8 +219,19 @@ class SeedAction:
     def trace_command(self, phase: str, cmd: Command, serial: int, *, reply=None) -> None:
         verb = cmd.verb if cmd.verb in _TRACE_VERBS else "other"
         fields: dict[str, object] = {}
+        click = verb in {"click", "double"}
+        if click and phase == "dispatch":
+            frame = self.sent.frame
+            fields.update(source_x=cmd.args["x"], source_y=cmd.args["y"], source_w=frame.width, source_h=frame.height)
+            if self.step in self.grid_points:
+                fields["grid_x"], fields["grid_y"] = self.grid_points[self.step]
         if isinstance(reply, dict):
             observed = reply.get("observed")
+            if click and isinstance(observed, dict):
+                if "hit_kind" in observed:
+                    fields["hit_kind"] = observed["hit_kind"]
+                if phase == "ack" and observed.get("via") == "hid-events":
+                    fields.update(screen_x=observed.get("screen_x"), screen_y=observed.get("screen_y"))
             via = observed.get("via") if isinstance(observed, dict) else None
             fields["via"] = via if isinstance(via, str) and via in CHANNELS else "other"
             if phase == "failed":
@@ -1113,6 +1126,12 @@ class SeedRealtimeAgent(LiveAgent):
             if None in batch:
                 return {"ok": False, "done": [], "error": "invalid_grid_or_outside_shared_pixels"}
         action = SeedAction(self, sent, reply, view is not None, pixel_target=pixel_target)
+        # Keep only original numeric clicks. Different grid points can round to the same pixel.
+        if commands is not None and not drawing and self.probe.store:
+            for step, raw in enumerate(commands, 1):
+                point = parse_line(raw, width=GRID + 1, height=GRID + 1)
+                if isinstance(point, Command) and point.verb in {"click", "double"}:
+                    action.grid_points[step] = point.args["x"], point.args["y"]
         token = current_action.set(action)
         denials = self.denials
         try:
@@ -1164,6 +1183,7 @@ class SeedRealtimeAgent(LiveAgent):
         action = current_action.get()
         if not action or not action.valid():
             return None, "stale_view"
+        action.step += 1
         action.base_frame = None
         view = action.sent.view
         cmd = parse_line(line, width=view.width, height=view.height)
