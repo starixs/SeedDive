@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import FreefallClient
 import FreefallCore
+import OSLog
 import SwiftUI
 
 extension InputMode {
@@ -43,6 +44,7 @@ struct StopControl: View {
 /// One nonactivating surface for every provider, on the display where the
 /// person invoked it. Only editing should take focus from the target app.
 final class IslandPanel: NSPanel {
+    private static let log = Logger(subsystem: "com.starixs.StarDive", category: "Island")
     let session: IslandSession
     private var transitionID = 0
     private var screenObserver: NSObjectProtocol?
@@ -64,7 +66,7 @@ final class IslandPanel: NSPanel {
         hasShadow = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
-        sharingType = .none
+        Self.log.debug("created phase=\(session.phase.rawValue, privacy: .public) readOnly=\(self.sharingType == .readOnly, privacy: .public)")
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         animationBehavior = .none
         session.overIsland = { [weak self] location in
@@ -110,6 +112,7 @@ final class IslandPanel: NSPanel {
     }
 
     private func transition(to next: IslandPhase) {
+        Self.log.debug("transition phase=\(next.rawValue, privacy: .public)")
         transitionID += 1
         let request = transitionID
         let reduce = Theme.Motion.reduce

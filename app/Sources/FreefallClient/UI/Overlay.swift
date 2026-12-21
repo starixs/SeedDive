@@ -5,8 +5,7 @@ import SwiftUI
 /// Transparent panel covering one screen at screen-saver level. Click-through
 /// everywhere except over a pill (stop, cancel, now): `OverlayController`
 /// turns mouse events on only while the pointer is over one. Never activates
-/// StarDive. `sharingType = .none` keeps it out of ScreenCaptureKit unless the
-/// user lets the model see StarDive.
+/// StarDive. ScreenCapturer filters model frames independently of macOS screenshots.
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
 
@@ -22,7 +21,6 @@ final class OverlayPanel: NSPanel {
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        sharingType = .none
         setFrame(screen.frame, display: false)
     }
     /// Drive mode lets clicks through this window only while it ignores mouse events.
@@ -346,16 +344,6 @@ public final class OverlayController {
         drawing.hide()
     }
 
-    /// Let the model see StarDive: include the overlay in screen capture.
-    public func setVisibleToCapture(_ on: Bool) {
-        visibleToCapture = on
-        panels.forEach { $0.sharingType = on ? .readOnly : .none }
-    }
-
-    /// True when the user lets the model see StarDive: then anything on the
-    /// pill can reach the model through a frame.
-    public private(set) var visibleToCapture = false
-
     /// Window numbers to exclude from capture by id (belt and braces).
     public var windowNumbers: [Int] { panels.map(\.windowNumber) }
 
@@ -376,7 +364,6 @@ public final class OverlayController {
             let visible = screen.visibleFrame
             let safe = CGRect(x: visible.minX - screen.frame.minX, y: screen.frame.maxY - visible.maxY,
                               width: visible.width, height: visible.height)
-            p.sharingType = visibleToCapture ? .readOnly : .none
             let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size, safeRect: safe, displays: frames))
             p.contentView = host
             p.orderFrontRegardless()

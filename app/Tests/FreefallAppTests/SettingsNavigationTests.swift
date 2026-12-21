@@ -62,3 +62,36 @@ import Testing
     state.arkCaptureIssue = "screen recording denied"
     #expect(state.problemSettingsPane == .privacy)
 }
+
+@MainActor
+@Test func disablingModelVisibilityRetiresTheOldDisplaySession() {
+    let state = onboardingState()
+    state.quietSessions = true
+    state.letModelSeeFreefall = true
+    state.consent = Disclosure.Consent()
+    var config = SessionConfig()
+    config.capture.includeOwnWindows = true
+    let old = ClientSession(config: config)
+    state.session = old
+    state.letModelSeeFreefall = true
+    #expect(state.session === old)
+    state.letModelSeeFreefall = false
+    #expect(state.session == nil)
+    #expect(state.needsDisclosure)
+}
+
+@MainActor
+@Test func modelVisibilityKeepsTheSingleAppSession() {
+    let state = onboardingState()
+    state.quietSessions = true
+    state.captureMode = .app
+    state.privateApp = "FixtureApp"
+    var config = SessionConfig()
+    config.captureMode = .app
+    config.targetApp = state.privateApp
+    let original = ClientSession(config: config)
+    state.session = original
+    state.letModelSeeFreefall = true
+    #expect(state.session === original)
+    #expect(!original.config.capture.includeOwnWindows)
+}

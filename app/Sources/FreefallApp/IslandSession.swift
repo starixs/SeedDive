@@ -52,7 +52,7 @@ struct IslandRevision<Document> {
     }
 }
 
-enum IslandPhase: Equatable {
+enum IslandPhase: String {
     case hidden, invitation, ready, typing, listening, processing, working, approval, reply, finished, problem
 
     var size: CGSize {

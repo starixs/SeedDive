@@ -1971,7 +1971,7 @@ public final class ClientSession {
         // it then shows the error without the name.
         if let note = out.localNote {
             events.log("cmd \(cmd.cmd_id): \(note)")
-            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+            overlay?.model.showError(config.capture.includeOwnWindows ? "Blocked by another app" : note)
         }
         events.commandDone(cmd, out)
         if !queue.isEmpty {

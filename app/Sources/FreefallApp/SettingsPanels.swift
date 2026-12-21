@@ -99,7 +99,8 @@ extension SettingsView {
             PreferenceHint(captureNote)
             if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty { PreferenceHint(appNotesDisclosure) }
             PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
-                             tr("关闭后会隐藏指针、提示和指令面板。", "Hide the pointer, notices and command panel from captures when off."), $state.letModelSeeFreefall)
+                             tr("关闭后，模型看不到指针、提示和指令面板。系统截图仍会显示它们。",
+                                "When off, the model cannot see the pointer, notices or command panel. They still appear in macOS screenshots."), $state.letModelSeeFreefall)
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         permissionsSection
         memorySection
@@ -189,7 +190,8 @@ extension SettingsView {
             if let note = permissionActionNote {
                 PreferenceHint(note, color: permissionActionIsError ? P.danger : P.ink2)
             }
-            permissionRow(tr("麦克风", "Microphone"), mic.status == .authorized, request: mic.status == .notDetermined) {
+            permissionRow(tr("麦克风", "Microphone"), preview ? granted.microphone == .allowed : mic.status == .authorized,
+                          request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
                 Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
             }
             .disabled(mic.requesting)
