@@ -1379,3 +1379,124 @@ def test_manual_request_after_takeover_is_acknowledged_before_dispatch(monkeypat
             assert not d.commands and d.s.live is not None
 
     asyncio.run(run())
+
+
+def test_frames_remember_sent_view_when_newer_frame_meta_arrives_after_send(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            d.s.displays = {0: {}}
+            sent = d.peer.send
+            sending = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay(raw):
+                if json.loads(raw).get("frame_id") == "frame_2":
+                    sending.set()
+                    await release.wait()
+                await sent(raw)
+
+            d.peer.send = delay
+            d.s.media(frame(2, "blue"))
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            await asyncio.wait_for(sending.wait(), 2)
+            # Frame 3 JPEG arrives while frame 2 is in flight, before frame 3 metadata.
+            d.s.media(frame(3, "blue"))
+            release.set()
+
+            async def deliver_meta():
+                await asyncio.sleep(0.015)
+                await d.s.receive(control("media.frame.meta", seq=3, display=0, scale=1.0))
+
+            meta_task = asyncio.create_task(deliver_meta())
+            await until(lambda: any(v.view.seq == 2 for v in d.s.live._views))
+            await meta_task
+            d.call("click2", "cua_run_code", view=2, code="cua.click(100, 200);")
+            assert (await d.result("click2"))["ok"]
+            assert [c["frame_seq"] for c in d.commands] == [3]
+
+    asyncio.run(run())
+
+
+def test_named_click_tolerates_prior_hover_pixel_change_but_numeric_still_checks(monkeypatch):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "ax.query"}) as d:
+            # Simulate hover highlight over the "保存" button at (30, 15) after VIEW 1.
+            img = Image.new("RGB", (128, 96), "red")
+            ImageDraw.Draw(img).rectangle((22, 8, 38, 22), fill="white")
+            buf = BytesIO()
+            img.save(buf, "JPEG")
+            d.s.media(HEADER.pack(1, 0.5, 2) + buf.getvalue())
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            # Named click resolves fresh via AX on frame 2 and succeeds; numeric click on the
+            # changed region in the same batch must still reject stale VIEW 1 pixels.
+            d.call("batch", "cua_run_code", view=1, code='await cua.click("保存"); await cua.click(60, 100);')
+            result = await d.result("batch")
+            assert not result["ok"]
+            assert len(d.commands) == 1
+            assert d.commands[0]["line"] == "click 30 15"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["blink", "scene_change"])
+def test_jev_verify_effect_keeps_verdict_through_minor_blink_but_drops_scene_change(monkeypatch, kind):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    async def run():
+        monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
+        reply = {
+            "answers": {
+                "step_done": {"type": "noul", "noul": 0.95},
+                "needs_replan": {"type": "noul", "noul": 0.05},
+            }
+        }
+        in_flight = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def slow_request(self, questions, evidence, images):
+            in_flight.set()
+            await proceed.wait()
+            return reply
+
+        monkeypatch.setattr("freefall.decide.jev.JevDecider._request", slow_request)
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct", "seed.jev"}) as d:
+            d.call("a", "cua_run_code", view=1, code='cua.press("tab");', description="focus moved")
+            await until(lambda: len(d.commands) == 1 and d.s.live.last_act_t is not None)
+            await asyncio.sleep(0.12)
+            d.s.media(frame(2, "blue"))
+            await d.s.receive(control("media.frame.meta", seq=2, display=0, scale=1.0))
+            await asyncio.wait_for(in_flight.wait(), 2)
+            if kind == "blink":
+                img = Image.new("RGB", (128, 96), "blue")
+                ImageDraw.Draw(img).rectangle((2, 2, 5, 5), fill="white")
+                buf = BytesIO()
+                img.save(buf, "JPEG")
+                d.s.media(HEADER.pack(1, 0.7, 3) + buf.getvalue())
+            else:
+                d.s.media(frame(3, "green"))
+            await d.s.receive(control("media.frame.meta", seq=3, display=0, scale=1.0))
+            proceed.set()
+            result = await d.result("a")
+            assert result["ok"]
+            assert result["effect"] == ("observed" if kind == "blink" else "unknown")
+
+    asyncio.run(run())
+
+
+def test_duplicate_skipped_frames_preserve_evidence_across_ring_eviction(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch, "background", capabilities={"seed.direct"}) as d:
+            for seq in range(2, 12):
+                d.s.media(frame(seq, "red"))
+                await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
+                await asyncio.sleep(0.005)
+            d.call("still_valid", "cua_run_code", view=1, code="cua.click(60, 250);")
+            result = await d.result("still_valid")
+            assert result["ok"], result
+            assert [c["frame_seq"] for c in d.commands] == [11]
+
+    asyncio.run(run())

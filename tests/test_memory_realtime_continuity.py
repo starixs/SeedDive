@@ -231,7 +231,14 @@ def test_chinese_browser_only_and_repeat_guards():
     assert match("再滑一下", last_scroll=None, now=15.0) is None
 
     # Multi-step, document/file, or generic phrases must go to the planner, never hijacked locally.
-    for task in ("打开报价单", "打开微信发消息", "打开飞书然后搜索周报", "打开设置", "打开新窗口", "帮我打开文件并导出"):
+    for task in (
+        "打开报价单",
+        "打开微信发消息",
+        "打开飞书然后搜索周报",
+        "打开设置",
+        "打开新窗口",
+        "帮我打开文件并导出",
+    ):
         assert match(task, platform="macos", app="Safari") is None
 
 

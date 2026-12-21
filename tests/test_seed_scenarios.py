@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import socket
+import sys
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -12,13 +13,21 @@ from test_seed_control import SEED_REALTIME, Peer, control, desktop, seed, until
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
-    connect = Mock(side_effect=AssertionError("Unexpected network connection"))
+    original_connect = socket.socket.connect
+    blocked = Mock(side_effect=AssertionError("Unexpected network connection"))
+
+    def connect(sock, address):
+        # Windows asyncio connects the two ends of its wakeup socket over loopback.
+        if sys.platform == "win32" and isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+            return original_connect(sock, address)
+        return blocked(address)
+
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
     request = AsyncMock(side_effect=AssertionError("Unexpected Jev request"))
     monkeypatch.setattr("freefall.decide.jev.JevDecider._request", request)
     yield
-    connect.assert_not_called()
+    blocked.assert_not_called()
     request.assert_not_awaited()
 
 

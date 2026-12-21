@@ -5,7 +5,7 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island listening, with a Stop button"></p>
 
-**StarDive 0.0.10** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. Release packages and recordings from the 0.5.x series show the previous interface.
+**StarDive 0.0.11** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). This source revision includes a bilingual macOS app and Windows and Linux command-line previews. Release packages and recordings from the 0.5.x series show the previous interface.
 
 In Guide mode, wait for Agent Island to show **Listening**, then ask “Where’s the search box? Point it out.” StarDive marks it on the shared screen. You can interrupt the reply with a follow-up like “What about the filter button?”
 
