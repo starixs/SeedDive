@@ -185,9 +185,19 @@ final class UpdateController: NSObject {
 
     func askToDownload(_ o: UpdateCheck.Offer) {
         state.updateNote = nil
+        let sizeText = ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)
+        let sourceText: String
+        switch o.source {
+        case "starixs-oss", "starixs":
+            sourceText = tr("将从国内官方镜像下载 \(sizeText)。", "\(sizeText) from Starixs mirror. ")
+        case "github":
+            sourceText = tr("将从 GitHub 下载 \(sizeText)。", "\(sizeText) from GitHub. ")
+        default:
+            sourceText = tr("将下载 \(sizeText)。", "\(sizeText) download. ")
+        }
         presentAlert(tr("下载 StarDive \(o.version)？当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)). Download?"),
-                     tr("将从 GitHub 下载 \(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file))。", "\(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)) from GitHub. ")
-                     + tr("安装前会验证更新签名。", "StarDive checks its signature before anything is installed."),
+                     sourceText
+                     + tr("支持断点续传，安装前会验证更新签名。", "Supports resuming; StarDive checks its signature before anything is installed."),
                      buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
             switch a {
             case .alertFirstButtonReturn: self?.download(o)

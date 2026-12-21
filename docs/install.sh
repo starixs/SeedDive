@@ -3,10 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
 #
-# macOS 14+: downloads StarDive-macOS.dmg from the latest release of
-# https://github.com/starixs/StarDive, checks it against SHA256SUMS from the same release, copies
-# StarDive.app to /Applications (or ~/Applications when /Applications is not
-# writable), and opens it with the normal macOS launch checks.
+# macOS 14+: downloads StarDive-macOS.dmg (prefers the official China OSS mirror
+# and falls back to www.starixs.com and GitHub Releases), checks it against
+# SHA256SUMS from the same source, copies StarDive.app to /Applications (or
+# ~/Applications when /Applications is not writable), and opens it with the
+# normal macOS launch checks.
 # Linux: puts the AppImage in ~/.local/bin/stardive after the same check.
 # Windows: prints the MSI link.
 #
@@ -17,10 +18,13 @@
 #   FREEFALL_INSTALL_DIR   where StarDive.app (macOS) or stardive (Linux) goes
 #   FREEFALL_NO_OPEN=1     do not open the app when done
 #   FREEFALL_RELEASE_URL   fetch release files from here instead (mirrors, tests)
+#   FREEFALL_MIRROR        auto (default: China OSS -> starixs.com -> GitHub), cn, or github
 #   FREEFALL_OS, FREEFALL_ARCH   override uname (tests)
 set -eu
 
 REPO='starixs/StarDive'
+OSS_BASE='https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive'
+SITE_BASE='https://www.starixs.com/downloads/stardive'
 DMG_NAME=StarDive-macOS.dmg
 APPIMAGE_NAME=StarDive-linux-x86_64.AppImage
 MSI_NAME=StarDive-windows-x64.msi
@@ -29,6 +33,9 @@ SUMS_NAME=SHA256SUMS
 TMP=""
 MNT=""
 STAGE=""
+EXPLICIT_BASE=0
+BASES=""
+BASE=""
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -52,17 +59,52 @@ cleanup() {
 release_base() {
   if [ -n "${FREEFALL_RELEASE_URL:-}" ]; then
     BASE=${FREEFALL_RELEASE_URL%/}
+    BASES="$BASE"
+    EXPLICIT_BASE=1
     return
   fi
   case "$REPO" in
     *'{{'*) fail "this is the unrendered template of the installer; use the one-liner from the README" ;;
   esac
-  BASE="https://github.com/$REPO/releases/latest/download"
+  GITHUB_BASE="https://github.com/$REPO/releases/latest/download"
+  EXPLICIT_BASE=0
+  case "${FREEFALL_MIRROR:-auto}" in
+    auto)
+      BASES="$OSS_BASE $SITE_BASE $GITHUB_BASE"
+      BASE="$OSS_BASE"
+      ;;
+    cn)
+      BASES="$OSS_BASE $SITE_BASE"
+      BASE="$OSS_BASE"
+      ;;
+    github)
+      BASES="$GITHUB_BASE"
+      BASE="$GITHUB_BASE"
+      ;;
+    *)
+      fail "FREEFALL_MIRROR must be auto, cn, or github (got ${FREEFALL_MIRROR})"
+      ;;
+  esac
 }
 
-# fetch <url> <file>: HTTPS only (file:// for a local mirror), redirects HTTPS only.
+# fetch_try <url> <file> [resume]: HTTPS only (file:// for a local mirror), redirects HTTPS only.
+fetch_try() {
+  case "$1" in
+    https://*)
+      if [ "${3:-0}" = 1 ]; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 3 -C - -o "$2" "$1"
+      else
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 -o "$2" "$1"
+      fi
+      ;;
+    *)
+      curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 15 --retry 2 -o "$2" "$1"
+      ;;
+  esac
+}
+
 fetch() {
-  curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$2" "$1" \
+  fetch_try "$1" "$2" "${3:-0}" \
     || fail "could not download $1 (is there a release with this file yet?)"
 }
 
@@ -76,9 +118,13 @@ sha256_of() {
   fi
 }
 
+lookup_expected_sha() {
+  awk -v n="$1" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME"
+}
+
 # verify <file> <name>: the file's SHA-256 must equal the line for <name> in SHA256SUMS.
 verify() {
-  expected=$(awk -v n="$2" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME")
+  expected=$(lookup_expected_sha "$2")
   [ -n "$expected" ] || fail "$2 is not listed in $SUMS_NAME; nothing was installed"
   case "$expected" in
     *[!0-9a-f]*) fail "$SUMS_NAME has a malformed line for $2; nothing was installed" ;;
@@ -92,10 +138,34 @@ verify() {
 
 download_checked() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/stardive-install.XXXXXX")
-  say "Downloading $1"
-  fetch "$BASE/$SUMS_NAME" "$TMP/$SUMS_NAME"
-  fetch "$BASE/$1" "$TMP/$1"
-  verify "$TMP/$1" "$1"
+  if [ "$EXPLICIT_BASE" = 1 ]; then
+    say "Downloading $1"
+    fetch "$BASE/$SUMS_NAME" "$TMP/$SUMS_NAME" 0
+    fetch "$BASE/$1" "$TMP/$1" 1
+    verify "$TMP/$1" "$1"
+    return
+  fi
+  for cand in $BASES; do
+    rm -f "$TMP/$SUMS_NAME" "$TMP/$1"
+    say "Downloading $1 from $cand"
+    if ! fetch_try "$cand/$SUMS_NAME" "$TMP/$SUMS_NAME" 0; then
+      say "Mirror unavailable ($cand), trying next source..."
+      continue
+    fi
+    if [ -z "$(lookup_expected_sha "$1")" ]; then
+      say "$1 not listed at $cand, trying next source..."
+      continue
+    fi
+    if ! fetch_try "$cand/$1" "$TMP/$1" 1; then
+      say "Download interrupted from $cand, trying next source..."
+      continue
+    fi
+    # Checksum mismatch or malformed SHA256SUMS always fails closed.
+    verify "$TMP/$1" "$1"
+    BASE="$cand"
+    return
+  done
+  fail "could not download $1 from any mirror (tried: $BASES)"
 }
 
 install_macos() {

@@ -74,10 +74,24 @@ TARGET="$ROOT"
 if "$VENV/bin/python" -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
   TARGET="$ROOT[local-stt]"
 fi
+INDEX_URL="${FREEFALL_PYPI_INDEX:-}"
+if [ -z "$INDEX_URL" ]; then
+  case "${FREEFALL_CN_MIRROR:-}" in
+    1|true|TRUE|yes|YES|on|ON|cn|CN) INDEX_URL="https://mirrors.aliyun.com/pypi/simple/" ;;
+  esac
+fi
 if [ -n "$UV" ]; then
-  "$UV" pip install --quiet --python "$VENV/bin/python" -e "$TARGET"
+  if [ -n "$INDEX_URL" ]; then
+    "$UV" pip install --quiet --index-url "$INDEX_URL" --python "$VENV/bin/python" -e "$TARGET"
+  else
+    "$UV" pip install --quiet --python "$VENV/bin/python" -e "$TARGET"
+  fi
 else
-  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -e "$TARGET"
+  if [ -n "$INDEX_URL" ]; then
+    "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --index-url "$INDEX_URL" -e "$TARGET"
+  else
+    "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -e "$TARGET"
+  fi
 fi
 "$VENV/bin/python" -m freefall.cli --version >/dev/null || fail "the brain did not import; see the pip output above"
 echo "    brain installed (pinned dependencies)"

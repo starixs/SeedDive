@@ -12,8 +12,8 @@ extension SettingsView {
             }))
             if let launchNote { PreferenceHint(launchNote) }
             PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
-                             tr("只询问 GitHub 是否有新版本。下载需要你的确认，也可以在菜单栏手动检查。",
-                                "Ask GitHub for new releases. Downloads need your approval. You can also check from the menu bar."), $state.updateDaily)
+                             tr("只检查官方镜像与 GitHub 是否有新版本。下载需要你的确认，也可以在菜单栏手动检查。",
+                                "Check Starixs mirror and GitHub for new releases. Downloads need your approval. You can also check from the menu bar."), $state.updateDaily)
         }
         .onAppear {
             guard !preview else { return }

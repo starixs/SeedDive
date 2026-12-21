@@ -112,8 +112,21 @@ def test_starixs_mirror_host_allowlist_and_default_feeds():
         Feed.starixs_mirror("https://evil.example.com/downloads")
 
     feeds = update.default_feeds({})
-    assert len(feeds) == 2 and feeds[0].is_direct and not feeds[1].is_direct
+    assert len(feeds) == 3
+    assert (
+        feeds[0].is_direct
+        and feeds[0].direct_base == update.OFFICIAL_OSS_BASE
+        and feeds[0].source_id == "starixs-oss"
+    )
+    assert (
+        feeds[1].is_direct
+        and feeds[1].direct_base == update.OFFICIAL_MIRROR_BASE
+        and feeds[1].source_id == "starixs"
+    )
+    assert not feeds[2].is_direct and feeds[2].source_id == "github"
     assert update.default_feeds({update.MIRROR_ENV: "off"}) == [Feed()]
+    custom = update.default_feeds({update.MIRROR_ENV: update.OFFICIAL_MIRROR_BASE})
+    assert len(custom) == 2 and custom[0].direct_base == update.OFFICIAL_MIRROR_BASE and not custom[1].is_direct
 
 
 def test_windows_desktop_channel(tmp_path, monkeypatch):
@@ -268,3 +281,201 @@ def test_signer_resolves_new_key_path_and_falls_back_to_legacy_seeddive_key(tmp_
     assert signer.resolve_default_key_path(
         {"SEEDDIVE_RELEASE_KEY": "/tmp/old.pem", "STARDIVE_RELEASE_KEY": "/tmp/new.pem"}, home=home
     ) == Path("/tmp/new.pem")
+
+
+class _FlakyRangeServer:
+    """Loopback static mirror supporting HTTP Range 206 and scripted mid-stream drops."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.requests: list[tuple[str, str | None]] = []
+        # Scripted sequence of ("drop", n_bytes) | ("status", code) | ("ignore_range", 0)
+        self.plan: list[tuple[str, int]] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                outer.requests.append((self.path, rng))
+                rel = self.path.lstrip("/")
+                target = outer.directory / rel
+                if not target.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = target.read_bytes()
+                if rel.endswith(".dmg") and outer.plan:
+                    action, arg = outer.plan.pop(0)
+                    if action == "status":
+                        self.send_response(arg)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if action == "ignore_range":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    if action == "drop":
+                        start = 0
+                        if rng and rng.startswith("bytes="):
+                            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                        tail = data[start:]
+                        send_len = min(arg, len(tail))
+                        if start > 0:
+                            self.send_response(206)
+                            self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                            self.send_header("Content-Length", str(len(tail)))
+                        else:
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(tail[:send_len])
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                    if start >= len(data):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(data)}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = data[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        self._httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def _prepare_direct_site(tmp_path: Path, version: str = "0.8.0", payload: bytes | None = None):
+    signer = _load_signer()
+    priv_path, keys_file = _make_keypair(tmp_path)
+    site_dir = tmp_path / "site"
+    ver_dir = site_dir / f"v{version}"
+    ver_dir.mkdir(parents=True)
+    data = payload if payload is not None else (bytes(range(256)) * 200)  # 51,200 bytes
+    dmg = ver_dir / "StarDive-macOS.dmg"
+    dmg.write_bytes(data)
+    manifest = signer.build_manifest(version=version, macos_dmg=dmg, team_id="2AR7MGAGB6")
+    signer.sign_manifest(manifest, priv_path, site_dir, keys_file=keys_file)
+    return site_dir, keys_file, data
+
+
+def test_resumable_download_recovers_after_mid_stream_drops(tmp_path):
+    site_dir, keys_file, data = _prepare_direct_site(tmp_path)
+    with _FlakyRangeServer(site_dir) as srv:
+        # Drop after 10,000 bytes, then drop after another 15,000 bytes, then send the rest.
+        srv.plan = [("drop", 10_000), ("drop", 15_000)]
+        direct_feed = Feed.loopback_direct(srv.base, keys_file=keys_file)
+        dl_dir = tmp_path / "dl"
+        seen: list[int] = []
+        res = update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed, progress=lambda g, _t: seen.append(g))
+        assert res["status"] == "downloaded"
+        assert Path(res["path"]).read_bytes() == data
+        assert seen[-1] == len(data)
+        dmg_reqs = [(p, r) for p, r in srv.requests if p.endswith(".dmg")]
+        assert dmg_reqs == [
+            ("/v0.8.0/StarDive-macOS.dmg", None),
+            ("/v0.8.0/StarDive-macOS.dmg", "bytes=10000-"),
+            ("/v0.8.0/StarDive-macOS.dmg", "bytes=25000-"),
+        ]
+        # Partial file is atomically replaced by final installer.
+        assert sorted(p.name for p in dl_dir.iterdir()) == ["StarDive-macOS.dmg"]
+
+
+def test_resumable_download_keeps_part_across_failed_call_and_resumes_later(tmp_path):
+    site_dir, keys_file, data = _prepare_direct_site(tmp_path)
+    with _FlakyRangeServer(site_dir) as srv:
+        # Attempt 1 drops after 12,345 bytes, then returns 503 until retries exhaust.
+        srv.plan = [("drop", 12_345)] + [("status", 503)] * (update.MAX_DOWNLOAD_RETRIES * 2)
+        direct_feed = Feed.loopback_direct(srv.base, keys_file=keys_file)
+        dl_dir = tmp_path / "dl"
+        with pytest.raises(UpdateError, match="503"):
+            update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed)
+
+        parts = list(dl_dir.glob(".*.part"))
+        assert len(parts) == 1
+        assert parts[0].stat().st_size == 12_345
+
+        # Next user retry resumes from byte 12,345 without re-downloading prefix.
+        srv.requests.clear()
+        srv.plan = []
+        res = update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed)
+        assert res["status"] == "downloaded"
+        assert Path(res["path"]).read_bytes() == data
+        dmg_reqs = [(p, r) for p, r in srv.requests if p.endswith(".dmg")]
+        assert dmg_reqs == [("/v0.8.0/StarDive-macOS.dmg", "bytes=12345-")]
+
+
+def test_resume_handles_server_ignoring_range_416_and_corrupted_part(tmp_path):
+    site_dir, keys_file, data = _prepare_direct_site(tmp_path)
+    sha = hashlib.sha256(data).hexdigest()
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    part = dl_dir / f".StarDive-macOS.dmg.{sha[:16]}.part"
+
+    with _FlakyRangeServer(site_dir) as srv:
+        direct_feed = Feed.loopback_direct(srv.base, keys_file=keys_file)
+
+        # 1. Server ignores Range and replies 200 OK with full payload -> clean overwrite.
+        part.write_bytes(data[:5000])
+        srv.plan = [("ignore_range", 0)]
+        res = update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed)
+        assert Path(res["path"]).read_bytes() == data
+        Path(res["path"]).unlink()
+
+        # 2. Server returns 416 -> part discarded and retried cleanly from 0.
+        part.write_bytes(data[:5000])
+        srv.plan = [("status", 416)]
+        res = update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed)
+        assert Path(res["path"]).read_bytes() == data
+        Path(res["path"]).unlink()
+
+        # 3. Corrupted local part -> full SHA-256 verification fails closed and deletes part.
+        part.write_bytes(b"\xff" * 5000)
+        srv.plan = []
+        with pytest.raises(UpdateError, match="SHA-256"):
+            update.download("0.7.0", dl_dir, "macos-arm64", feed=direct_feed)
+        assert not part.exists()
+
+
+def test_multi_feed_error_reports_every_source_clearly(tmp_path, monkeypatch):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _, keys_file = _make_keypair(tmp_path)
+    with _StaticServer(empty) as s1, _StaticServer(empty) as s2:
+        f1 = Feed.loopback_direct(f"{s1.base}/oss", keys_file=keys_file)
+        f2 = Feed.loopback_direct(f"{s2.base}/site", keys_file=keys_file)
+        monkeypatch.setattr(update, "default_feeds", lambda environ=None: [f1, f2])
+        with pytest.raises(UpdateError, match="HTTP 404"):
+            update.check("0.7.0", "macos-arm64")

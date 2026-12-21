@@ -55,8 +55,20 @@ public enum UpdateCheck {
         public var tag: String
         public var notesURL: URL?
         public var releasesURL: URL?
+        public var source: String?
         public var asset: Asset
         public var path: String?
+        public init(current: String, version: String, tag: String, notesURL: URL?, releasesURL: URL?,
+                    asset: Asset, path: String?, source: String? = nil) {
+            self.current = current
+            self.version = version
+            self.tag = tag
+            self.notesURL = notesURL
+            self.releasesURL = releasesURL
+            self.source = source
+            self.asset = asset
+            self.path = path
+        }
     }
 
     public enum Outcome: Equatable, Sendable {
@@ -76,6 +88,7 @@ public enum UpdateCheck {
         var tag: String?
         var notes_url: String?
         var releases_url: String?
+        var source: String?
         var asset: Asset?
         var path: String?
         var message: String?
@@ -105,7 +118,7 @@ public enum UpdateCheck {
                 return .failed("The update would not be newer than \(current), so it was refused.", releases: releases)
             }
             let offer = Offer(current: current, version: v, tag: tag, notesURL: raw.notes_url.flatMap(URL.init(string:)),
-                              releasesURL: releases, asset: asset, path: raw.path)
+                              releasesURL: releases, asset: asset, path: raw.path, source: raw.source)
             if raw.status == "available" { return .available(offer) }
             guard let p = raw.path, p.hasPrefix("/") else { return .failed(unreadable, releases: releases) }
             return .downloaded(offer)

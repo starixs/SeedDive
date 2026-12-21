@@ -30,6 +30,13 @@ StarDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
   ```bash
   make dmg-signed
   ```
+- **国内网络环境打包（全程走国内镜像拉取 CPython / PyPI / 语音模型，仍严格执行 SHA-256 哈希锁校验）**：
+  ```bash
+  make dmg-cn          # 本地测试包（无公证）
+  make dmg-signed-cn   # 正式签名 + 公证包
+  make release-cn      # 签名公证 + 上传阿里云 OSS 国内源 + 公开可达性验活
+  ```
+  也可单独通过环境变量指定镜像：`FREEFALL_CN_MIRROR=1`、`FREEFALL_PYPI_INDEX`、`FREEFALL_RUNTIME_URL`、`FREEFALL_HF_ENDPOINT`。
 - **仅验签不公证（本地快速自测，不提交苹果服务器）**：
   ```bash
   scripts/build_signed_dmg.sh --no-notarize
@@ -47,7 +54,7 @@ StarDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
 
 1. `macos-latest` 编译、Developer ID 签名、苹果公证装订与 Gatekeeper 验收（产出 `StarDive-macOS.dmg`）；
 2. `windows-latest` 编译与安装/卸载验收（产出 `StarDive-windows-x64.msi`）；
-3. `publish-oss` 合并双端产物、用 Ed25519 私钥签发并自校验 `stardive-update.json` + `.sig` + `SHA256SUMS`，按先安装包后清单的顺序上传至 `oss://starixs-downloads/stardive/`。
+3. `publish-oss` 合并双端产物、用 Ed25519 私钥签发并自校验 `stardive-update.json` + `.sig` + `SHA256SUMS`，按先安装包后清单的顺序以 `public-read` ACL 上传至 `oss://starixs-downloads/stardive/`，并在上传后自动校验公开匿名下载与 HTTP `Range` 断点续传可用性。
 
 > 未配齐全部 5 项 Apple 签名公证 Secret 时，`publish-oss` 会强制拒绝上传未公证 DMG 到官网自动更新源。
 
@@ -65,18 +72,22 @@ StarDive macOS 分发包复用北京智码星图科技有限公司（`beijing st
 | 阿里云 OSS AccessKey ID | `OSS_ACCESS_KEY_ID` | — | 仅需具备 `oss://starixs-downloads/stardive/*` 写权限的 RAM 子账号 |
 | 阿里云 OSS AccessKey Secret | `OSS_ACCESS_KEY_SECRET` | — | 对应 AccessKey Secret |
 
-## 4. 应用内自动更新密钥与官网直链发布
+## 4. 应用内自动更新密钥与国内直连源发布
 
-StarDive 内置更新器优先访问智码星图官网静态源 `https://www.starixs.com/downloads/stardive/`（国内直连，免代理），不可达或尚未上传时自动回退至 `starixs/StarDive` GitHub Releases。
+StarDive 内置更新器按以下顺序自动择优（支持 HTTP `Range` 断点续传、自动退避重试与 SHA-256 严格校验）：
+
+1. **阿里云 OSS 国内直连源（首选，免代理）**：`https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/`
+2. **智码星图官网镜像（兜底，免代理）**：`https://www.starixs.com/downloads/stardive/`
+3. **GitHub Releases（海外兜底）**：`https://github.com/starixs/StarDive/releases`
 
 - **离线 Ed25519 更新密钥**（做法与 `raixis-desktop` 一致）：
   - **私钥仅保存在本机** `~/.stardive-release-keys/release-ed25519.pk8.pem`（目录 `0700`、文件 `0600`；若本机仍放在旧路径 `~/.seeddive-release-keys/release-ed25519.pk8.pem`，发版脚本会自动兼容回退），**绝不提交进仓库**，务必在密码管理器与离线介质至少两处备份（若私钥丢失，旧客户端将无法验证后续自动更新）。
   - **公钥**写入仓库 `src/freefall/update_keys.json` 并随安装包下发。
-- **自动生成签名清单**：本机存在私钥时，运行 `make dmg-signed` 会在公证验收通过后自动产出：
+- **自动生成签名清单**：本机存在私钥时，运行 `make dmg-signed` 或 `make dmg-signed-cn` 会在公证验收通过后自动产出：
   - `dist/StarDive-macOS.dmg`（Developer ID 签名 + 苹果公证装订）
   - `dist/stardive-update.json` 与 `dist/stardive-update.json.sig`（Ed25519 签名并已自校验）
   - `dist/SHA256SUMS`
-- **一键上传到官网 OSS 下载源**：运行 `scripts/publish_oss.sh`（使用本机 `aliyun` CLI），会自动先验签再按「归档版本包 → 最新包 → 签名与清单」顺序发布到 `oss://starixs-downloads/stardive/`，官网 `https://www.starixs.com/downloads/stardive/` 即可立即提供下载与自动更新。
+- **一键上传到国内 OSS 下载源并验活**：运行 `make publish-oss`（或 `scripts/publish_oss.sh`，使用本机 `aliyun` CLI），会自动先验签再按「归档版本包 → 最新包 → 签名与清单」顺序以 `public-read` ACL 发布到 `oss://starixs-downloads/stardive/`，随后自动向公网 OSS 地址发 `Range: bytes=0-0` 与签名回查校验，确保国内直链立即可用。
 - **手动单独签发 / 校验清单**：
   ```bash
   .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/StarDive-macOS.dmg --out-dir dist

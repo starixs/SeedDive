@@ -148,3 +148,32 @@ def test_release_workflow_supports_raixis_secret_aliases_and_pem_or_base64():
         "scripts/check_dmg.sh --require-signed",
     ):
         assert token in wf, token
+
+
+def test_dmg_brain_cn_mirrors_and_make_targets():
+    dmg_brain = _load_dmg_brain()
+    assert dmg_brain.runtime_urls({}) == [dmg_brain.RUNTIME_URL]
+    assert dmg_brain.runtime_urls({"FREEFALL_CN_MIRROR": "1"}) == [dmg_brain.CN_RUNTIME_URL, dmg_brain.RUNTIME_URL]
+    assert dmg_brain.runtime_urls({"FREEFALL_RUNTIME_URL": "https://mirror.example.com/py.tar.gz"}) == [
+        "https://mirror.example.com/py.tar.gz",
+        dmg_brain.RUNTIME_URL,
+    ]
+    assert dmg_brain.pypi_index_urls({}) == [dmg_brain.INDEX_URL]
+    assert dmg_brain.pypi_index_urls({"FREEFALL_CN_MIRROR": "1"}) == [dmg_brain.CN_INDEX_URL, dmg_brain.INDEX_URL]
+    assert dmg_brain.pypi_index_urls({"FREEFALL_PYPI_INDEX": "https://pypi.tuna.tsinghua.edu.cn/simple"}) == [
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        dmg_brain.INDEX_URL,
+    ]
+    assert dmg_brain.speech_model_hosts({}) is None
+    assert dmg_brain.speech_model_hosts({"FREEFALL_CN_MIRROR": "1"}) == dmg_brain.CN_HF_HOSTS
+
+    if not shutil.which("make"):
+        pytest.skip("needs make")
+    for target, expected in (
+        ("dmg-cn", "FREEFALL_CN_MIRROR=1 scripts/build_dmg.sh"),
+        ("dmg-signed-cn", "FREEFALL_CN_MIRROR=1 scripts/build_signed_dmg.sh"),
+        ("publish-oss", "scripts/publish_oss.sh"),
+        ("app-cn", "FREEFALL_CN_MIRROR=1 FREEFALL_SIGNING=stable scripts/install.sh"),
+    ):
+        out = subprocess.run(["make", "-n", target], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        assert expected in out, (target, out)

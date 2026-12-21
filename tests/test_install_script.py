@@ -240,3 +240,38 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "FREEFALL_OS": "Linux"}
     r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "unrendered template" in r.stderr
+
+
+def test_china_mirror_mode_selection_without_network(tmp_path):
+    # Invalid FREEFALL_MIRROR fails before touching the network.
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "FREEFALL_OS": "MINGW64_NT-10.0",
+        "FREEFALL_MIRROR": "bogus",
+    }
+    bad = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+    assert bad.returncode != 0 and "FREEFALL_MIRROR must be" in bad.stderr
+
+    # Default auto / cn mode points Windows users to the China OSS direct mirror.
+    for mode in ("auto", "cn"):
+        ok = subprocess.run(
+            ["sh", str(SCRIPT)],
+            env={**env, "FREEFALL_MIRROR": mode},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert ok.returncode == 0
+        assert "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-windows-x64.msi" in ok.stdout
+
+    # Explicit github mode points to GitHub Releases.
+    gh = subprocess.run(
+        ["sh", str(SCRIPT)],
+        env={**env, "FREEFALL_MIRROR": "github"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert gh.returncode == 0
+    assert "https://github.com/starixs/StarDive/releases/latest/download/StarDive-windows-x64.msi" in gh.stdout

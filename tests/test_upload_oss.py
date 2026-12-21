@@ -53,6 +53,7 @@ def _make_keypair(tmp_path: Path) -> tuple[Path, Path]:
 class _MockOSS:
     def __init__(self):
         self.received: list[dict] = []
+        self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
 
         outer = self
 
@@ -60,16 +61,38 @@ class _MockOSS:
             def do_PUT(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
-                outer.received.append(
-                    {
-                        "path": self.path,
-                        "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": body,
-                    }
-                )
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                outer.received.append({"path": self.path, "headers": hdrs, "body": body})
+                outer.objects[self.path] = (body, hdrs)
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+
+            def do_GET(self):
+                item = outer.objects.get(self.path)
+                if item is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body, hdrs = item
+                if hdrs.get("x-oss-object-acl") != "public-read":
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                if rng == "bytes=0-0" and body:
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes 0-0/{len(body)}")
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(body[:1])
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, *_args):
                 pass
@@ -236,10 +259,62 @@ def test_publish_dir_refuses_tampered_binary(tmp_path):
         )
 
 
+def test_public_read_upload_and_post_publish_verification(tmp_path):
+    signer = _load_module("sign_for_public_verify", "scripts/sign_update_manifest.py")
+    upload_oss = _load_module("upload_oss_public_verify", "scripts/upload_oss.py")
+    priv_path, keys_file = _make_keypair(tmp_path)
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    dmg = dist / "StarDive-macOS.dmg"
+    dmg.write_bytes(b"public-dmg-payload" * 64)
+    (dist / "SHA256SUMS").write_text(
+        f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  StarDive-macOS.dmg\n",
+        encoding="utf-8",
+    )
+    manifest = signer.build_manifest(version="0.0.13", macos_dmg=dmg, team_id="2AR7MGAGB6")
+    signer.sign_manifest(manifest, priv_path, dist, keys_file=keys_file)
+
+    with _MockOSS() as srv:
+        # Uploading without public_read fails public verification (HTTP 403).
+        with pytest.raises(SystemExit, match="HTTP 403"):
+            upload_oss.publish_dir(
+                dist,
+                bucket="starixs-downloads",
+                prefix="stardive",
+                access_key_id="AK_TEST",
+                access_key_secret="SK_TEST",
+                keys_file=keys_file,
+                host_override="127.0.0.1",
+                scheme="http",
+                port=srv.port,
+                public_read=False,
+                verify_public=True,
+            )
+
+        # Uploading with public_read passes signature + Range 206 verification.
+        res = upload_oss.publish_dir(
+            dist,
+            bucket="starixs-downloads",
+            prefix="stardive",
+            access_key_id="AK_TEST",
+            access_key_secret="SK_TEST",
+            keys_file=keys_file,
+            host_override="127.0.0.1",
+            scheme="http",
+            port=srv.port,
+            public_read=True,
+            verify_public=True,
+        )
+        assert res["ok"] is True
+        assert any(u.endswith("/stardive/v0.0.13/StarDive-macOS.dmg") for u in res["verified_urls"])
+        assert any(u.endswith("/stardive/stardive-update.json") for u in res["verified_urls"])
+
+
 def test_release_workflow_has_guarded_publish_oss_job():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in wf
     assert "publish-oss:" in wf
     assert "needs: [version, dmg, msi]" in wf
-    assert "scripts/upload_oss.py --dir dist" in wf
+    assert "scripts/upload_oss.py --dir dist --public-read --verify-public" in wf
     assert "refusing to publish an unnotarized macOS DMG" in wf

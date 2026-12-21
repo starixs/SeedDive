@@ -72,8 +72,12 @@ import Testing
         guard case .available(let o) = UpdateCheck.parse(Self.json("available"), current: "0.2.0") else {
             Issue.record("expected available"); return
         }
-        #expect(o.version == "0.3.0" && o.tag == "v0.3.0" && o.asset.size == 123 && o.asset.teamID == nil)
+        #expect(o.version == "0.3.0" && o.tag == "v0.3.0" && o.asset.size == 123 && o.asset.teamID == nil && o.source == nil)
         #expect(o.releasesURL?.absoluteString == "https://github.com/o/freefall/releases")
+        guard case .available(let oss) = UpdateCheck.parse(Self.json("available", extra: #","source":"starixs-oss""#), current: "0.2.0") else {
+            Issue.record("expected available with source"); return
+        }
+        #expect(oss.source == "starixs-oss")
         let d = UpdateCheck.parse(Self.json("downloaded", path: "/p/Updates/StarDive-macOS.dmg"), current: "0.2.0")
         guard case .downloaded(let o2) = d else { Issue.record("expected downloaded"); return }
         #expect(o2.path == "/p/Updates/StarDive-macOS.dmg")

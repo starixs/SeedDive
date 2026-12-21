@@ -51,6 +51,10 @@ RUNTIME_URL = (
     "https://github.com/astral-sh/python-build-standalone/releases/download/"
     f"{RUNTIME['release']}/{RUNTIME['asset'].replace('+', '%2B')}"
 )
+CN_RUNTIME_URL = (
+    "https://registry.npmmirror.com/-/binary/python-build-standalone/"
+    f"{RUNTIME['release']}/{RUNTIME['asset'].replace('+', '%2B')}"
+)
 
 LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by SHA-256
 # The Windows MSI's brain (clients/windows/packaging/build-msi.ps1): base
@@ -58,9 +62,54 @@ LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by
 WINDOWS_LOCK = ROOT / "scripts" / "brain-lock-windows.txt"
 WINDOWS_PY_MINOR = "3.13"
 INDEX_URL = "https://pypi.org/simple"
+CN_INDEX_URL = "https://mirrors.aliyun.com/pypi/simple/"
+CN_HF_HOSTS = ("https://hf-mirror.com", "https://huggingface.co")
 BRAIN_DIR = "Contents/Resources/brain"  # inside StarDive.app
 PY_REL = "python/bin/python3"  # inside BRAIN_DIR; BrainLaunch.swift uses the same path
 PY_MINOR = ".".join(RUNTIME["python"].split(".")[:2])
+
+
+def use_cn_mirror(environ: dict[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    val = (env.get("FREEFALL_CN_MIRROR") or "").strip().lower()
+    return val in ("1", "true", "yes", "on", "cn")
+
+
+def runtime_urls(environ: dict[str, str] | None = None) -> list[str]:
+    """Ordered URLs to fetch the pinned CPython runtime tarball (always SHA-256 verified)."""
+    env = os.environ if environ is None else environ
+    urls: list[str] = []
+    override = (env.get("FREEFALL_RUNTIME_URL") or "").strip()
+    if override:
+        urls.append(override)
+    if use_cn_mirror(env):
+        urls.append(CN_RUNTIME_URL)
+    urls.append(RUNTIME_URL)
+    return list(dict.fromkeys(urls))
+
+
+def pypi_index_urls(environ: dict[str, str] | None = None) -> list[str]:
+    """Ordered PyPI simple index URLs (always installed with --require-hashes --no-deps)."""
+    env = os.environ if environ is None else environ
+    urls: list[str] = []
+    override = (env.get("FREEFALL_PYPI_INDEX") or "").strip()
+    if override:
+        urls.append(override)
+    elif use_cn_mirror(env):
+        urls.append(CN_INDEX_URL)
+    urls.append(INDEX_URL)
+    return list(dict.fromkeys(urls))
+
+
+def speech_model_hosts(environ: dict[str, str] | None = None) -> tuple[str, ...] | None:
+    """Preferred HuggingFace hosts when bundling offline speech models (always SHA-256 verified)."""
+    env = os.environ if environ is None else environ
+    override = (env.get("FREEFALL_HF_ENDPOINT") or env.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if override:
+        return (override, "https://hf-mirror.com", "https://huggingface.co")
+    if use_cn_mirror(env):
+        return CN_HF_HOSTS
+    return None
 
 # Parts of the runtime the brain never uses: GUI toolkits, test suites,
 # headers, the static library, installers, and their command-line tools.
@@ -99,26 +148,41 @@ def fetch(cache: Path) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     dest = cache / RUNTIME["asset"]
     if not dest.exists():
-        log(f"downloading {RUNTIME['asset']}")
         tmp = dest.with_suffix(".part")
-        # macOS curl uses the system trust store (a python.org or pyenv Python
-        # may have no CA bundle); https only, redirects to GitHub's CDN allowed.
-        subprocess.run(
-            [
+        urls = runtime_urls()
+        last_err: Exception | None = None
+        for idx, url in enumerate(urls):
+            log(f"downloading {RUNTIME['asset']} from {url}")
+            # macOS curl uses the system trust store (a python.org or pyenv Python
+            # may have no CA bundle); https only (or file:// via explicit override).
+            proto = "=https,file" if url.startswith("file://") else "=https"
+            cmd = [
                 "curl",
                 "-fsSL",
                 "--proto",
-                "=https",
+                proto,
                 "--proto-redir",
                 "=https",
+                "--connect-timeout",
+                "15",
                 "--retry",
-                "2",
+                "3",
+                *(["-C", "-"] if url.startswith("https://") else []),
                 "-o",
                 str(tmp),
-                RUNTIME_URL,
-            ],
-            check=True,
-        )
+                url,
+            ]
+            try:
+                subprocess.run(cmd, check=True)
+                last_err = None
+                break
+            except subprocess.CalledProcessError as exc:
+                last_err = exc
+                tmp.unlink(missing_ok=True)
+                if idx < len(urls) - 1:
+                    log(f"mirror failed ({url}), falling back to next source")
+        if last_err is not None:
+            raise last_err
         tmp.rename(dest)
     got = sha256(dest)
     if got != RUNTIME["sha256"]:
@@ -441,21 +505,39 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         if out.returncode != 0:
             raise SystemExit(f"error: pip could not {what}:\n{out.stdout[-2000:]}{out.stderr[-4000:]}")
 
-    pip(
-        common
-        + [
-            "--require-hashes",
-            "--only-binary",
-            ":all:",
-            "--index-url",
-            INDEX_URL,
-            "--report",
-            str(report_path),
-            "-r",
-            str(LOCK),
-        ],
-        "install the locked wheels",
-    )
+    index_urls = pypi_index_urls()
+    install_ok = False
+    last_pip_err = ""
+    for idx, index_url in enumerate(index_urls):
+        if index_url != INDEX_URL:
+            log(f"installing hash-locked wheels from {index_url}")
+        out = subprocess.run(
+            [
+                py,
+                *common,
+                "--require-hashes",
+                "--only-binary",
+                ":all:",
+                "--index-url",
+                index_url,
+                "--report",
+                str(report_path),
+                "-r",
+                str(LOCK),
+            ],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+        )
+        if out.returncode == 0:
+            install_ok = True
+            break
+        last_pip_err = f"{out.stdout[-2000:]}{out.stderr[-4000:]}"
+        if idx < len(index_urls) - 1:
+            log(f"PyPI mirror failed ({index_url}), falling back to {index_urls[idx + 1]}")
+    if not install_ok:
+        raise SystemExit(f"error: pip could not install the locked wheels:\n{last_pip_err}")
     rows = [
         r for r in check_report(json.loads(report_path.read_text(encoding="utf-8")), pins) if r["name"] in runtime_pins
     ]
@@ -548,12 +630,13 @@ def stage_bundled_models(brain: Path, cache: Path, root: Path = ROOT) -> list[di
     bundled_specs = [spec for spec, model in local_speech.MODELS.items() if model.bundled]
     cache_models = cache / "models"
     copies = [cache_models, local_speech.models_root(), *local_speech.other_copies()]
+    hosts = speech_model_hosts()
     rows = []
     for spec in bundled_specs:
         model = local_speech.MODELS[spec]
         cached_dir = cache_models / model.folder
         # Download once into build/dmg/cache/models (or copy from an already-verified local copy).
-        local_speech.install(spec, copies=copies, dest=cached_dir)
+        local_speech.install(spec, copies=copies, dest=cached_dir, hosts=hosts)
         dest_dir = brain / "models" / model.folder
         if dest_dir.exists():
             shutil.rmtree(dest_dir)

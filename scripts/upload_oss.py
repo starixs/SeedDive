@@ -22,6 +22,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -34,11 +35,14 @@ DEFAULT_ENDPOINT = "oss-cn-hangzhou.aliyuncs.com"
 DEFAULT_PREFIX = "stardive"
 CHUNK_BYTES = 1 << 20
 TIMEOUT_S = 120.0
+VERIFY_TIMEOUT_S = 30.0
 MAX_RETRIES = 3
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 CONTENT_TYPES = {
     ".dmg": "application/x-apple-diskimage",
     ".msi": "application/x-msi",
+    ".exe": "application/vnd.microsoft.portable-executable",
     ".appimage": "application/octet-stream",
     ".json": "application/json; charset=utf-8",
     ".sig": "text/plain; charset=utf-8",
@@ -194,6 +198,105 @@ def put_object(
     raise SystemExit(f"error: failed to upload {key} after {MAX_RETRIES} attempts: {last_err}")
 
 
+def _http_get(
+    *,
+    host: str,
+    path: str,
+    scheme: str = "https",
+    port: int | None = None,
+    timeout: float = VERIFY_TIMEOUT_S,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn: http.client.HTTPConnection
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.putrequest("GET", "/" + path.lstrip("/"), skip_accept_encoding=True)
+        conn.putheader("Host", host if port is None else f"{host}:{port}")
+        conn.putheader("User-Agent", "StarDive-release-verify")
+        for k, v in (headers or {}).items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        resp = conn.getresponse()
+        body = resp.read(1 << 20)
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, body
+    finally:
+        conn.close()
+
+
+def verify_public_mirror(
+    dist_dir: Path,
+    *,
+    bucket: str = DEFAULT_BUCKET,
+    endpoint: str = DEFAULT_ENDPOINT,
+    prefix: str = DEFAULT_PREFIX,
+    keys_file: Path | None = None,
+    host_override: str | None = None,
+    scheme: str = "https",
+    port: int | None = None,
+    timeout: float = VERIFY_TIMEOUT_S,
+) -> dict:
+    """Verify anonymous public downloads, Ed25519 signature, and HTTP Range support."""
+    signer = _load_signer()
+    verified = signer.verify_dir(dist_dir, keys_file=keys_file)
+    host = host_override or f"{bucket}.{endpoint}"
+    clean_prefix = prefix.strip("/")
+
+    local_manifest = json.loads((dist_dir / "stardive-update.json").read_text(encoding="utf-8"))
+    tag = local_manifest["tag"]
+    checked_urls: list[str] = []
+
+    for base_key in (f"{clean_prefix}/{tag}", clean_prefix):
+        m_key = f"{base_key}/stardive-update.json"
+        s_key = f"{base_key}/stardive-update.json.sig"
+        m_status, _, m_raw = _http_get(host=host, path=m_key, scheme=scheme, port=port, timeout=timeout)
+        if m_status != 200:
+            raise SystemExit(f"error: public verification failed for /{m_key}: HTTP {m_status}")
+        s_status, _, s_raw = _http_get(host=host, path=s_key, scheme=scheme, port=port, timeout=timeout)
+        if s_status != 200:
+            raise SystemExit(f"error: public verification failed for /{s_key}: HTTP {s_status}")
+        signer.update.verify_signature(m_raw, s_raw, signer.update.load_keys(keys_file))
+        remote_manifest = signer.update.parse_manifest(m_raw)
+        if remote_manifest.version != verified["version"] or remote_manifest.tag != tag:
+            raise SystemExit(
+                f"error: public manifest at /{m_key} reports {remote_manifest.tag}, expected {tag}"
+            )
+        checked_urls.append(f"{scheme}://{host}/{m_key}")
+
+    for asset in local_manifest["assets"].values():
+        name = asset["name"]
+        size = int(asset["size"])
+        for key in (f"{clean_prefix}/{tag}/{name}", f"{clean_prefix}/{name}"):
+            status, headers, body = _http_get(
+                host=host,
+                path=key,
+                scheme=scheme,
+                port=port,
+                timeout=timeout,
+                headers={"Range": "bytes=0-0"},
+            )
+            if status == 206:
+                cr = headers.get("content-range", "")
+                m = CONTENT_RANGE_RE.fullmatch(cr.strip())
+                if not m or int(m.group(1)) != 0 or int(m.group(2)) != 0 or int(m.group(3)) != size or len(body) != 1:
+                    raise SystemExit(
+                        f"error: public Range check failed for /{key}: "
+                        f"Content-Range={cr!r}, got {len(body)} B, expected total {size}"
+                    )
+            elif status == 200:
+                cl = headers.get("content-length")
+                if cl is not None and int(cl) != size:
+                    raise SystemExit(f"error: public size mismatch for /{key}: Content-Length={cl}, expected {size}")
+            else:
+                raise SystemExit(f"error: public verification failed for /{key}: HTTP {status}")
+            checked_urls.append(f"{scheme}://{host}/{key}")
+
+    return {"ok": True, "version": verified["version"], "tag": tag, "verified_urls": checked_urls}
+
+
 def publish_dir(
     dist_dir: Path,
     *,
@@ -208,6 +311,8 @@ def publish_dir(
     port: int | None = None,
     dry_run: bool = False,
     public_windows: bool = False,
+    public_read: bool = False,
+    verify_public: bool = False,
 ) -> dict:
     signer = _load_signer()
     verified = signer.verify_dir(dist_dir, keys_file=keys_file)
@@ -222,10 +327,12 @@ def publish_dir(
         if (dist_dir / "SHA256SUMS").read_text(encoding="ascii").split() != [expected, verified["assets"][0]]:
             raise SystemExit("public Windows checksum file does not match the EXE")
 
+    grant_public_read = public_windows or public_read
     uploaded: list[str] = []
     for local_path, key, ct, cc in plan:
         if dry_run:
-            print(f"[dry-run] PUT {scheme}://{host}/{key} ({local_path.stat().st_size} B, {ct}, {cc})")
+            acl_note = ", public-read" if grant_public_read else ""
+            print(f"[dry-run] PUT {scheme}://{host}/{key} ({local_path.stat().st_size} B, {ct}, {cc}{acl_note})")
         else:
             print(f"==> Uploading {key} ({local_path.stat().st_size} B)")
             put_object(
@@ -239,10 +346,25 @@ def publish_dir(
                 access_key_secret=access_key_secret,
                 scheme=scheme,
                 port=port,
-                public_read=public_windows,
+                public_read=grant_public_read,
             )
         uploaded.append(key)
-    return {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
+
+    result: dict = {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
+    if verify_public and not dry_run:
+        print(f"==> Verifying public download mirror ({scheme}://{host}/{prefix.strip('/')}/)")
+        checked = verify_public_mirror(
+            dist_dir,
+            bucket=bucket,
+            endpoint=endpoint,
+            prefix=prefix,
+            keys_file=keys_file,
+            host_override=host_override,
+            scheme=scheme,
+            port=port,
+        )
+        result["verified_urls"] = checked["verified_urls"]
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -265,7 +387,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--public-windows", action="store_true", help="Set public-read only on this Windows release's files"
     )
+    ap.add_argument(
+        "--public-read", action="store_true", help="Set x-oss-object-acl: public-read on uploaded release files"
+    )
+    ap.add_argument(
+        "--verify-public", action="store_true", help="Verify public anonymous download & Range 206 after upload"
+    )
+    ap.add_argument(
+        "--verify-only", action="store_true", help="Skip uploading; only verify the live public OSS mirror matches dist"
+    )
     args = ap.parse_args(argv)
+
+    if args.verify_only:
+        res = verify_public_mirror(
+            args.dir,
+            bucket=args.bucket,
+            endpoint=args.endpoint,
+            prefix=args.prefix,
+            keys_file=args.keys_file,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
 
     ak_id = os.environ.get("OSS_ACCESS_KEY_ID", "").strip()
     ak_secret = os.environ.get("OSS_ACCESS_KEY_SECRET", "").strip()
@@ -282,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         keys_file=args.keys_file,
         dry_run=args.dry_run,
         public_windows=args.public_windows,
+        public_read=args.public_read,
+        verify_public=args.verify_public,
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0

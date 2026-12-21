@@ -363,7 +363,24 @@ jobs:
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
-        run: python scripts/upload_oss.py --dir dist
+        run: |
+          python scripts/upload_oss.py --dir dist --public-read --verify-public
+          {
+            echo "### China OSS Direct Downloads (${GITHUB_REF_NAME})"
+            echo "- macOS DMG: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${GITHUB_REF_NAME}/StarDive-macOS.dmg"
+            echo "- macOS Latest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg"
+            echo "- Windows MSI: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${GITHUB_REF_NAME}/StarDive-windows-x64.msi"
+            echo "- Manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-update.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.ready.outputs.publish == 'true'
+        with:
+          name: release-update-manifest
+          path: |
+            dist/stardive-update.json
+            dist/stardive-update.json.sig
+          if-no-files-found: error
+          retention-days: 7
       - name: Remove temporary update signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/release-ed25519.pk8.pem"
