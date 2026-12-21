@@ -15,6 +15,15 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
 
+// Python exits after each submitted task. Keep recent outcomes in the native
+// process only. Never expose them to the webviews or include them in progress.
+#[derive(Default)]
+struct Context(Mutex<Option<(Value, Value)>>);
+
+fn context_scope(req: &Value) -> Value {
+    json!([req["provider"], req["scope"], req["target"]])
+}
+
 static MOTION: AtomicU64 = AtomicU64::new(0);
 
 // Samples stay in this process and are clipped to the current projection.
@@ -157,12 +166,18 @@ fn launch(root: &std::path::Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
-    let op = req["op"].as_str().ok_or("缺少操作")?;
+fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
+    if let Some(fields) = req.as_object_mut() {
+        fields.remove("_previous");
+    }
+    let operation = req["op"].clone();
+    let op = operation.as_str().ok_or("缺少操作")?;
     if !matches!(
         op,
         "screens"
             | "apps"
+            | "memory"
+            | "notes"
             | "login"
             | "logout"
             | "whoami"
@@ -184,10 +199,13 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
         return Err("未知操作".into());
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
-    let job = !matches!(
-        op,
-        "screens" | "apps" | "whoami" | "seed_status" | "ark_status" | "deepseek_status"
-    );
+    let memory_op = matches!(op, "memory" | "notes");
+    let read_memory = memory_op && req["action"] == "read";
+    let job = !read_memory
+        && !matches!(
+            op,
+            "screens" | "apps" | "whoami" | "seed_status" | "ark_status" | "deepseek_status"
+        );
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?)?;
@@ -197,6 +215,21 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
     if job && lock.is_some() {
         return Err("请先停止当前任务".into());
+    }
+    let context = app.state::<Context>();
+    let task = matches!(op, "task" | "live");
+    let scope = context_scope(&req);
+    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout" | "ark_save" | "ark_remove") {
+        let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
+        if task && let Some((previous_scope, state)) = cache.as_ref() {
+            if previous_scope == &scope {
+                req["_previous"] = state.clone();
+            } else {
+                *cache = None;
+            }
+        } else {
+            *cache = None;
+        }
     }
     let mut child = cmd.spawn().map_err(|_| "找不到内置 Python 服务")?;
     let mut pipe = child.stdin.take().unwrap();
@@ -215,6 +248,11 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
             continue;
         };
         match msg["event"].as_str() {
+            Some("private_context") if task => {
+                if let Ok(mut cache) = context.0.lock() {
+                    *cache = Some((scope.clone(), msg["value"].clone()));
+                }
+            }
             Some("live") if op == "live" => {
                 let _ = app.emit_to("island", "live", &msg);
             }
@@ -282,6 +320,9 @@ fn execute(app: AppHandle, req: Value) -> Result<Value, String> {
     if job {
         runtime.0.lock().map_err(|_| "任务状态异常")?.take();
     }
+    if task {
+        let _ = app.emit_to("main", "memory-changed", ());
+    }
     result
 }
 
@@ -326,7 +367,9 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         || (matches!(
             req["op"].as_str(),
             Some(
-                "ark_save"
+                "memory"
+                    | "notes"
+                    | "ark_save"
                     | "seed_save"
                     | "seed_status"
                     | "seed_remove"
@@ -350,6 +393,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 fn main() {
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(Context::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()

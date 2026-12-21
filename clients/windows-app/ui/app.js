@@ -45,7 +45,9 @@ function settings(){
     });
     document.querySelectorAll("section").forEach((s,j)=>s.hidden=j!==i);
     document.querySelector("article").scrollTop=0;
-    if(i===4) refresh();
+    resetMemory();
+    resetNotes();
+    if(i===4){refresh();memoryAction("read");notesAction("read");}
     if(i===2&&p.provider==="ark")keyAction("status");
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
@@ -201,6 +203,134 @@ function settings(){
     p.target=$("target").value;p.label=p.target?$("target").selectedOptions[0].text:"";save(p);render();
   };
   $("refresh").onclick=refresh;
+  let noteVersion=0;
+  function noteButton(){
+    $("noteAdd").disabled=!$("noteApp").value||!$("noteText").value.trim()||$("noteApp").disabled;
+  }
+  function resetNotes(){
+    ++noteVersion;
+    $("noteText").value=$("noteStatus").textContent="";
+    $("noteList").replaceChildren();
+    $("noteApp").replaceChildren();
+    $("noteApp").disabled=$("noteText").disabled=true;
+    noteButton();
+  }
+  async function notesAction(action,app,text){
+    const n=++noteVersion,chosen=$("noteApp").value;
+    $("noteApp").disabled=$("noteText").disabled=true;
+    noteButton();
+    for(const b of $("noteList").querySelectorAll("button"))b.disabled=true;
+    try{
+      const {choices,notes}=await request("notes",{action,app,text});
+      if(n!==noteVersion)return;
+      $("noteStatus").textContent="";
+      $("noteApp").replaceChildren(new Option("选择正在运行的应用",""));
+      for(const name of choices)$("noteApp").add(new Option(name,name));
+      if(choices.includes(chosen))$("noteApp").value=chosen;
+      if(action==="add")$("noteText").value="";
+      $("noteList").replaceChildren();
+      for(const [name,lines] of Object.entries(notes)){
+        const row=document.createElement("div"),label=document.createElement("strong"),
+          body=document.createElement("span"),remove=document.createElement("button");
+        label.textContent=name;
+        body.textContent=lines.join("\n");
+        remove.textContent="移除";
+        remove.onclick=()=>{
+          if(remove.textContent==="确认移除全部")notesAction("remove",name);
+          else remove.textContent="确认移除全部";
+        };
+        remove.onblur=()=>{remove.textContent="移除";};
+        row.append(label,body,remove);
+        $("noteList").append(row);
+      }
+    }catch(e){
+      if(n===noteVersion)$("noteStatus").textContent=String(e);
+    }finally{
+      if(n===noteVersion){
+        $("noteApp").disabled=$("noteText").disabled=false;
+        for(const b of $("noteList").querySelectorAll("button"))b.disabled=false;
+        noteButton();
+      }
+    }
+  }
+  $("noteApp").onchange=$("noteText").oninput=noteButton;
+  $("noteForm").onsubmit=e=>{
+    e.preventDefault();
+    if(!$("noteAdd").disabled)notesAction("add",$("noteApp").value,$("noteText").value.trim());
+  };
+  let memoryVersion=0, stored=null;
+  function cancelClear(){
+    $("memoryClear").textContent="清空记忆";
+    $("memoryCancel").hidden=true;
+  }
+  function resetMemory(){
+    ++memoryVersion;
+    stored=null;
+    cancelClear();
+    $("memoryText").value="";
+    $("memoryList").replaceChildren();
+    $("memoryNote").textContent="";
+    $("memoryOn").checked=false;
+    for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
+  }
+  function showMemory(value){
+    stored=value;
+    $("memoryOn").checked=value.enabled;
+    const list=$("memoryList");
+    list.replaceChildren();
+    for(const [kind,label] of [["preferences","偏好"],["tasks","任务"]]){
+      for(const text of value[kind]){
+        const row=document.createElement("div"),tag=document.createElement("strong"),
+          content=document.createElement("span"),remove=document.createElement("button");
+        tag.textContent=label;
+        content.textContent=text;
+        remove.textContent="删除";
+        remove.setAttribute("aria-label","删除这条"+label);
+        remove.onclick=()=>memoryAction("remove",{kind,text});
+        row.append(tag,content,remove);
+        list.append(row);
+      }
+    }
+    if(!list.children.length)list.textContent="还没有保存的记忆。";
+    $("memoryOn").disabled=$("memoryText").disabled=false;
+    $("memoryAdd").disabled=!$("memoryText").value.trim();
+    $("memoryClear").disabled=!list.children.length&&!value.enabled;
+  }
+  async function memoryAction(action,fields={}){
+    const n=++memoryVersion, provider=p.provider;
+    cancelClear();
+    $("memoryRoute").textContent=provider?"当前服务 · "+(provider==="ark"?"火山方舟直连":"锐识网关"):"请先选择模型服务。";
+    if(!provider)return;
+    $("memoryNote").textContent="正在读取…";
+    for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
+    for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
+    try{
+      const value=await request("memory",{provider,action,...fields});
+      if(n!==memoryVersion)return;
+      if(action==="add"||action==="clear")$("memoryText").value="";
+      showMemory(value);
+      $("memoryNote").textContent=action==="clear"?"记忆已清空。":"";
+    }catch(e){
+      if(n!==memoryVersion)return;
+      if(stored)showMemory(stored);
+      $("memoryNote").textContent=String(e);
+    }
+  }
+  $("memoryOn").onchange=()=>memoryAction("toggle",{enabled:$("memoryOn").checked});
+  $("memoryText").oninput=()=>{$("memoryAdd").disabled=!$("memoryText").value.trim();};
+  $("memoryForm").onsubmit=e=>{
+    e.preventDefault();
+    if(!$("memoryAdd").disabled)memoryAction("add",{text:$("memoryText").value});
+  };
+  $("memoryClear").onclick=()=>{
+    if(!$("memoryCancel").hidden){memoryAction("clear");return;}
+    $("memoryClear").textContent="确认清空当前服务的记忆";
+    $("memoryCancel").hidden=false;
+  };
+  $("memoryCancel").onclick=cancelClear;
+  listen("memory-changed",()=>{
+    if(!$("memoryOn").closest("section").hidden)memoryAction("read");
+  });
   const buttons=["login","whoami","logout"].map($);
   let accountBusy=false;
   async function accountAction(op){

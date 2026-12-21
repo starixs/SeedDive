@@ -19,11 +19,16 @@ _enabled = False
 _loop = None
 _session = None
 _pending = {}
+_previous = None
 
 
 def start():
-    global _enabled
+    global _enabled, _previous
     _enabled = True
+    # One launcher-owned pipe per job. Consume the optional private preamble
+    # before starting the regular reader; history cannot be an approval/PCM message.
+    if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
+        _previous = json.loads(sys.stdin.buffer.readline(131072))
 
     def reader():
         try:
@@ -48,11 +53,59 @@ def attach(session):
         return False
     _loop = asyncio.get_running_loop()
     _session = session
+    provider = os.environ.get("STARDIVE_MEMORY_PROVIDER")
+    if provider in ("ark", "raixis") and session.cfg.provider.startswith(provider + ":"):
+        from .windows_memory import Memory
+
+        try:
+            store = Memory(provider)
+            if store.enabled:
+                session.desktop_memory = store
+                session.set_memory(store.context())
+                restore_context(session, _previous)
+        except (OSError, ValueError):
+            send("status", label="本机记忆不可用")
     # Only this launcher's authenticated session may use its safety preference.
     # The gate still denies forbidden actions and asks for close/quit.
     if os.environ.get("STARDIVE_CONFIRM_RISKY") == "0":
         session.confirmations = False
     return True
+
+
+def restore_context(session, previous):
+    """Rebase monotonic stamps between Windows' one-job Python processes."""
+    from .session import GUIDE_HISTORY, HISTORY_TTL_S, TASK_HISTORY
+
+    if not isinstance(previous, dict) or session.desktop_memory is None:
+        return
+    now = session.clock.now()
+    for stamp, mode, question, answer, user in previous.get("tasks", [])[-TASK_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._history.append((t, mode, question, answer, user))
+    for stamp, question, answer in previous.get("guide", [])[-GUIDE_HISTORY:]:
+        t = session.clock.from_mono(stamp)
+        if 0 <= now - t <= HISTORY_TTL_S:
+            session._guide_history_times.append(t)
+            session.guide_history.append((question, answer))
+
+
+def save_context(session):
+    from .windows_memory import clean
+
+    # Only the native process receives this bounded state. No task logs or webviews.
+    t0 = session.clock.t0_mono
+    tasks = [
+        [t0 + t, mode, question, answer, user]
+        for t, mode, q, a, user in session._history
+        if (question := clean(q, 300)) and (answer := clean(a, 400))
+    ]
+    guide = [
+        [t0 + t, question, answer]
+        for t, (q, a) in zip(session._guide_history_times, session.guide_history, strict=True)
+        if (question := clean(q, 300)) and (answer := clean(a, 600))
+    ]
+    send("private_context", value=dict(tasks=tasks, guide=guide))
 
 
 def _receive(msg):

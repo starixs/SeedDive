@@ -12,6 +12,7 @@
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
 <button class="row" data-jump="4">共享范围<span id="summary"></span></button>
+<p>本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
 <button class="row" data-jump="5">系统权限<span>查看授权　〉</span></button>
 <button class="row" data-jump="1">打开指令框<span>Ctrl Shift Space　〉</span></button>
 <h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
@@ -72,6 +73,22 @@
 <label><span id="which"></span><select id="target"></select></label><button class="regular" id="refresh">刷新列表</button>
 <p id="scopeNote"></p><h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
+<h3>本机记忆</h3>
+<label>记住最近的任务和偏好<input id="memoryOn" type="checkbox" disabled></label>
+<p id="memoryRoute"></p>
+<p>本机记忆默认开启。开启时，记忆摘要和近期上下文会随请求发送给所选模型。任务与偏好各保留 12 条，按服务分开加密保存在当前 Windows 用户下。关闭后停止记录和使用，已保存的条目仍可删除。</p>
+<div id="memoryList"></div>
+<form id="memoryForm"><input id="memoryText" type="text" autocomplete="off" maxlength="200" placeholder="添加一条偏好，例如默认用中文回复" aria-label="添加一条偏好" disabled>
+<button class="regular" id="memoryAdd" disabled>添加</button></form>
+<div class="actions"><button id="memoryClear" disabled>清空记忆</button><button id="memoryCancel" hidden>取消</button></div>
+<p id="memoryNote" role="status"></p>
+<h3>应用备注</h3>
+<p>备注单独保存在本机，独立于记忆开关。匹配当前前台或指定应用时，会随请求发给当前模型，切换服务后仍然适用。请勿填写敏感信息。</p>
+<div id="noteList"></div>
+<label>应用<select id="noteApp" disabled></select></label>
+<form id="noteForm"><input id="noteText" maxlength="200" autocomplete="off" placeholder="单行备注，最多 200 字" aria-label="应用备注" disabled>
+<button id="noteAdd" class="regular" disabled>添加</button></form>
+<p id="noteStatus" role="status"></p>
 </section>
 <section hidden>
 <h3>操作安全</h3><label>启用前台控制<input id="drive" type="checkbox"></label>

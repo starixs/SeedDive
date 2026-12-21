@@ -54,6 +54,11 @@ def fake_http(port, provider):
             payload = json.loads(request.content)
             assert payload["model"] == "coze-2-2-turbo-261215"
             assert "input_image" in str(payload["input"]) and "describe the test image" in str(payload["input"])
+            if os.environ.get("FIXTURE_MEMORY"):
+                prompt = str(payload)
+                assert "sample-pref" in prompt
+                assert ("sample-vision-ok" in prompt) == (os.environ["FIXTURE_MEMORY"] == "followup")
+                print("fixture-memory-ok", flush=True)
             print("fixture-request", flush=True)
             if os.environ.get("FIXTURE_SUCCESS") == "1":
                 answer = 'say "sample-vision-ok"\ndone "sample-vision-ok"\n'
@@ -362,7 +367,7 @@ def test_terminal():
     print("PASS typed terminal, recovery, denial, monitor, EOF, timeout and private log")
 
 
-def test_transport(provider, success=False):
+def test_transport(provider, success=False, *, memory=False, previous=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
@@ -376,6 +381,8 @@ def test_transport(provider, success=False):
         RAIXIS_ACCESS_TOKEN="synthetic-only",
     )
     # The child clears inherited variables before loading the test transport.
+    if memory:
+        env["FIXTURE_MEMORY"] = "followup" if previous else "first"
     env["FIXTURE_PORT"] = port
     env["FIXTURE_OWNER"] = env["FREEFALL_OWNER_TOKEN"]
     env["FIXTURE_PROVIDER"] = provider
@@ -388,6 +395,9 @@ def test_transport(provider, success=False):
         stderr=sp.DEVNULL,
     ) as child:
         try:
+            if previous:
+                child.stdin.write((json.dumps(previous) + "\n").encode())
+                child.stdin.flush()
             for _ in range(100):
                 assert child.poll() is None
                 try:
@@ -439,6 +449,9 @@ def test_transport(provider, success=False):
             assert result.returncode == 0 and not errors
             assert any(e["event"] == "say" and e["text"] == "sample-vision-ok" for e in events)
             print("PASS mocked", provider, "SSE response reached desktop")
+            if memory:
+                assert "fixture-memory-ok" in lines
+                return next(e["value"] for e in events if e["event"] == "private_context")
             return
         if provider == "deepseek":
             assert any("DeepSeek" in err and "401" in err for err in errors)
@@ -463,6 +476,10 @@ if __name__ == "__main__":
         os.environ.update(
             STARDIVE_DESKTOP_UI="1", FREEFALL_EXIT_WITH_APP="1", FREEFALL_OWNER_TOKEN=os.environ.pop("FIXTURE_OWNER")
         )
+        if os.environ.get("FIXTURE_MEMORY"):
+            os.environ["STARDIVE_MEMORY_PROVIDER"] = provider
+            if os.environ["FIXTURE_MEMORY"] == "followup":
+                os.environ["STARDIVE_CONTEXT_PIPE"] = "1"
         if provider == "ark":
             os.environ["ARK_API_KEY"] = FAKE_KEY
         elif provider == "deepseek":
@@ -482,3 +499,12 @@ if __name__ == "__main__":
         test_transport("deepseek")
         test_transport("deepseek", success=True)
         test_ark()
+        memory = dict(op="memory", provider="ark")
+        bridge.run(dict(memory, action="toggle", enabled=True))
+        bridge.run(dict(memory, action="add", text="sample-pref"))
+        carried = test_transport("ark", success=True, memory=True)
+        assert "sample-vision-ok" in str(carried)
+        test_transport("ark", success=True, memory=True, previous=carried)
+        assert bridge.run(dict(memory, action="read"))["tasks"] == ["describe the test image"]
+        assert not bridge.run(dict(memory, action="clear"))["tasks"]
+        print("PASS packaged memory and follow-up across two fresh services, synthetic screen only")

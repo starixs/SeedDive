@@ -647,7 +647,9 @@ class Task:
             msg = json.loads(line[5:])
             event, ident = msg.get("event"), msg.get("id")
             text = str(msg.get("text", ""))
-            if event == "live" and self.live_id:
+            if event == "private_context":
+                emit("private_context", value=msg["value"])
+            elif event == "live" and self.live_id:
                 kind = msg.get("kind")
                 if kind == "view" and msg.get("status") in ("stale", "ready"):
                     self.record("live_view_" + msg["status"])
@@ -983,6 +985,12 @@ class Task:
         )
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
+        previous = None
+        if island and self.provider in ("ark", "raixis"):
+            env["STARDIVE_MEMORY_PROVIDER"] = self.provider
+            previous = req.get("_previous")
+            if previous:
+                env["STARDIVE_CONTEXT_PIPE"] = "1"
         self.service = sp.Popen(
             [
                 *CLI,
@@ -1002,6 +1010,10 @@ class Task:
             env={**env, **service_keys},
             **options,
         )
+        if previous:
+            with self.pipe:
+                self.service.stdin.write((json.dumps(previous, ensure_ascii=False) + "\n").encode())
+                self.service.stdin.flush()
         reader = threading.Thread(target=self.events, daemon=True)
         reader.start()
         try:
@@ -1098,6 +1110,29 @@ def run(req):
         "deepseek_verify",
     ):
         return key_settings(req)
+    if op == "notes":
+        from freefall.app_notes import AppNotes
+        from freefall.server.windows_memory import clean
+
+        notes = AppNotes.in_data_dir(Path.home() / ".stardive")
+        action, name, text = req.get("action"), req.get("app"), req.get("text")
+        try:
+            if action == "add" and name in {a["label"] for a in apps()} and clean(text) == text.strip():
+                notes.add(name, text)
+            elif action == "remove":
+                notes.remove(name)
+            elif action != "read":
+                raise ValueError
+            return dict(notes=notes.all(), choices=[a["label"] for a in apps()])
+        except (OSError, ValueError):
+            raise Failure("请检查应用是否仍在运行，备注需为单行且不含敏感信息，每个应用最多 5 条。") from None
+    if op == "memory":
+        from freefall.server.windows_memory import Memory
+
+        try:
+            return Memory(req.get("provider")).update(req)
+        except (OSError, ValueError):
+            raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
     if op == "screens":
         return screens()
     if op == "apps":

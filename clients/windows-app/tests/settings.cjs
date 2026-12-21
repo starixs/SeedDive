@@ -20,6 +20,20 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
+      if(req.op==="memory"){
+        const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
+        if(req.action==="toggle")m.enabled=req.enabled;
+        if(req.action==="add")m.preferences.unshift(req.text);
+        if(req.action==="remove")m[req.kind]=m[req.kind].filter(t=>t!==req.text);
+        if(req.action==="clear"){m.tasks=[];m.preferences=[];}
+        return structuredClone(m);
+      }
+      if(req.op==="notes"){
+        const notes=window.notes??={};
+        if(req.action==="add")notes[req.app]=[req.text];
+        if(req.action==="remove")delete notes[req.app];
+        return {choices:["Sample"],notes};
+      }
       if(req.op==="whoami"){
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
@@ -107,7 +121,43 @@ const assets=path.resolve(__dirname,"../ui");
       assert.equal(await page.evaluate(()=>document.querySelector("article").scrollWidth<=document.querySelector("article").clientWidth),true);
     }
   }
+  await page.click('[data-page="2"]');
+  await page.waitForSelector("#memoryOn:enabled");
+  assert.equal(await page.isChecked("#memoryOn"),true);
+  await page.uncheck("#memoryOn");
+  await page.click('[data-page="0"]');
+  await page.click('[data-page="2"]');
+  await page.waitForSelector("#memoryOn:enabled");
+  assert.equal(await page.isChecked("#memoryOn"),false);
+  await page.check("#memoryOn");
+  await page.fill("#memoryText","默认用中文回复 <b>示例</b>");
+  await page.press("#memoryText","Enter");
+  assert.match(await page.innerText("#memoryList"),/<b>示例<\/b>/);
+  assert.equal(await page.locator("#memoryList b").count(),0);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/测试任务|默认用中文回复/);
+  await page.selectOption("#noteApp","Sample");
+  await page.fill("#noteText","只在这个应用里生效");
+  await page.click("#noteAdd");
+  await page.locator("#memoryOn").scrollIntoViewIfNeeded();
+  await snap("memory");
+  await page.click("#memoryList button");
+  assert.doesNotMatch(await page.innerText("#memoryList"),/默认用中文回复/);
+  await page.click("#memoryClear");
+  await page.click("#memoryCancel");
+  assert.match(await page.innerText("#memoryList"),/测试任务/);
+  await page.click("#memoryClear");
+  await page.click("#memoryClear");
+  assert.match(await page.innerText("#memoryList"),/还没有/);
+  assert.match(await page.innerText("#noteList"),/只在这个应用/);
+  await page.click("#noteList button");
+  await page.click("#noteList button");
+  assert.equal(await page.innerText("#noteList"),"");
+  await page.uncheck("#memoryOn");
+  await page.fill("#memoryText","尚未添加");
+  await page.click('[data-page="0"]');
+  assert.equal(await page.inputValue("#memoryText"),"");
   assert.deepEqual(errors,[]);
+  console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS account startup, login/logout, refresh, expiry, offline, service choice, settings navigation, independent speech, draft clearing, stale selection, minimum layout");
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
