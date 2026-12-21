@@ -88,7 +88,7 @@ class JevDecider:
         return systemone_answers(questions, reply, self.name, start)
 
     async def locate(self, target, frame):
-        """Jev boxes refer to the source JPEG, without the realtime VIEW footer."""
+        """Jev boxes refer to the original shared JPEG."""
         if self.openrouter:
             raise ValueError("box requires the direct System One endpoint")
         query = {"target": {"type": "box", "instructions": target}}

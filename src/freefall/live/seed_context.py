@@ -158,7 +158,9 @@ async def inspect_view(s, view, *, query: str = "", limit: int = 16) -> dict:
             async with asyncio.timeout(2.1):
                 elements = await s.ax_query()
         except (TimeoutError, TypeError, ValueError, AttributeError):
-            return {"error": "ax_unavailable"}
+            # A failed controls query does not invalidate the image ID.
+            # Recheck freshness and scope below before exposing it.
+            elements = None
         history = s.ring.latest(s.cfg.ring_size)
         start = next((i for i, f in enumerate(history) if f is frame), None)
         if (

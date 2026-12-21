@@ -148,7 +148,11 @@ def test_exact_view_inspect_and_no_repeat_before_feedback(monkeypatch):
             tools = d.peer.sent[0]["session"]["tools"]
             assert {"inspect", "cua_run_code", "draw"} <= {t["name"] for t in tools}
             instructions = d.peer.sent[0]["session"]["instructions"]
-            assert "frame_id" in instructions and "latest_view" in instructions and "底栏" not in instructions
+            assert "单独调用 inspect()" in instructions and "latest_view" in instructions and "底栏" not in instructions
+            run_tool = next(t for t in tools if t["name"] == "cua_run_code")
+            params = run_tool["parameters"]["properties"]
+            assert "latest_view" in params["view"]["description"]
+            assert "await cua.click(425, 630);" in params["code"]["description"]
             d.s.capabilities.add("ax.query")
             d.call("read", "inspect", query="保存")
             info = await d.result("read")
@@ -1550,5 +1554,35 @@ def test_scaled_grid_goes_straight_to_capture_but_legacy_pixels_still_use_view(m
                 "drag 362 907 2443 1948",
                 "click 1 1 left",
             ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "size,code,expected",
+    [
+        ((1280, 831), "await cua.click(500, 905);", "click 640 752 left"),
+        ((800, 1100), "await cua.click(216, 111);", "click 172 122 left"),
+    ],
+)
+def test_inspect_keeps_view_for_visual_click_when_ax_fails(monkeypatch, size, code, expected):
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", size, "black").save(buf, "JPEG")
+    monkeypatch.setitem(globals(), "frame", lambda seq, color: HEADER.pack(1, 0.5, seq) + buf.getvalue())
+
+    async def run():
+        async with desktop(monkeypatch, "drive", capabilities={"seed.direct", "ax.query"}) as d:
+            monkeypatch.setattr(d.s, "ax_query", AsyncMock(side_effect=TimeoutError))
+            d.call("read", "inspect")
+            info = await d.result("read")
+            assert info["ok"] and info["latest_view"] == 1
+            assert info["ax"] == "unavailable" and info["controls"] == []
+            d.call("click", "cua_run_code", view=info["latest_view"], code=code)
+            assert (await d.result("click"))["ok"]
+            assert [cmd["line"] for cmd in d.commands] == [expected]
 
     asyncio.run(run())
