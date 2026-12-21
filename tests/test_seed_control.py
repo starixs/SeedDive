@@ -1589,15 +1589,21 @@ def test_inspect_keeps_view_for_visual_click_when_ax_fails(monkeypatch, size, co
 
 
 @pytest.mark.parametrize(
-    "center,expected",
+    "grid_x,center,half_width,expected",
     [
-        ((640, 755), ["click 640 755 left"]),  # inside
-        ((640, 774), ["click 640 774 left"]),  # just beyond the edge
-        ((665, 809), []),  # next row
-        ((680, 752), []),  # adjacent column
+        (500, (640, 755), 17, ["click 640 755 left"]),  # inside
+        (500, (640, 770), 17, ["click 640 770 left"]),  # subpixel gap at edge
+        (500, (640, 774), 17, []),  # well outside rounding error
+        (500, (665, 809), 17, []),  # next row
+        (500, (680, 752), 17, []),  # adjacent column
+        (500, (674, 752), 17, []),  # touching buttons
+        (508, (674, 752), 17, []),  # original point near the edge
+        (500, (697, 752), 40, []),  # wider neighbor
+        (500, (640, 718), 17, []),  # above
+        (500, (606, 752), 17, []),  # left
     ],
 )
-def test_refinement_tracks_control_size_instead_of_screen_size(monkeypatch, center, expected):
+def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, half_width, expected):
     from io import BytesIO
 
     from PIL import Image
@@ -1607,7 +1613,7 @@ def test_refinement_tracks_control_size_instead_of_screen_size(monkeypatch, cent
     Image.new("RGB", (w, h), "black").save(buf, "JPEG")
     monkeypatch.setitem(globals(), "frame", lambda seq, color: HEADER.pack(1, 0.5, seq) + buf.getvalue())
     x, y = center
-    box = dict(left=(x - 17) / w, top=(y - 17) / h, right=(x + 17) / w, bottom=(y + 17) / h)
+    box = dict(left=(x - half_width) / w, top=(y - 17) / h, right=(x + half_width) / w, bottom=(y + 17) / h)
     answer = dict(type="box", confidence=0.99, box=box)
     request = AsyncMock(return_value={"answers": {"target": answer}})
     monkeypatch.setenv("TYPESAFE_API_KEY", "offline")
@@ -1615,7 +1621,7 @@ def test_refinement_tracks_control_size_instead_of_screen_size(monkeypatch, cent
 
     async def run():
         async with desktop(monkeypatch, "drive", capabilities={"seed.direct", "seed.jev"}) as d:
-            d.call("a", "cua_run_code", view=1, code="await cua.click(500, 905);", target="play")
+            d.call("a", "cua_run_code", view=1, code=f"await cua.click({grid_x}, 905);", target="play")
             result = await d.result("a")
             request.assert_awaited_once()
             assert [cmd["line"] for cmd in d.commands] == expected

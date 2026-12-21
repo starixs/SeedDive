@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..commands import GRID
 from .structured import answers, levels, validate
 
 
@@ -103,16 +104,17 @@ class JevDecider:
         left, top, right, bottom, confidence = values
         if confidence < 0.8 or left >= right or top >= bottom:
             return None
-        cx, cy = (left + right) * frame.width / 2, (top + bottom) * frame.height / 2
         if hint is not None:
-            # Two equal boxes centered at the hint and the proposed control
-            # must overlap. Allow small misses without jumping a whole button.
-            if (
-                abs(cx - (hint[0] + 0.5)) >= (right - left) * frame.width
-                or abs(cy - (hint[1] + 0.5)) >= (bottom - top) * frame.height
+            # Allow half a grid step for the model's rounding plus half a
+            # source pixel for the conversion to a pixel center.
+            for pixel, size, low, high in (
+                (hint[0], frame.width, left, right),
+                (hint[1], frame.height, top, bottom),
             ):
-                return None
-        return int(cx), int(cy)
+                margin = 0.5 / GRID + 0.5 / size
+                if not low - margin <= (pixel + 0.5) / size <= high + margin:
+                    return None
+        return int((left + right) * frame.width / 2), int((top + bottom) * frame.height / 2)
 
     async def _request(self, questions, evidence, images):
         body = {"model": self.model, "state": evidence, "questions": questions}
