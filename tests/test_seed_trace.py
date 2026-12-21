@@ -228,7 +228,6 @@ def test_click_coordinates_stay_in_local_trace(monkeypatch, journal, capsys):
                         "via": "hid-events",
                         "screen_x": "-21.5",
                         "screen_y": "82.0",
-                        "hit_kind": "other",
                         "text": PRIVATE,
                     },
                 },
@@ -238,8 +237,8 @@ def test_click_coordinates_stay_in_local_trace(monkeypatch, journal, capsys):
                 d.commands[1]["cmd_id"],
                 {
                     "ok": False,
-                    "error": "dock_item_blocked: " + PRIVATE,
-                    "observed": {"via": "none", "hit_kind": "dock_item", "screen_x": "88", "screen_y": "22"},
+                    "error": "off_target_window: " + PRIVATE,
+                    "observed": {"via": "none", "screen_x": "88", "screen_y": "22"},
                 },
             )
             assert not (await d.result("points"))["ok"]
@@ -256,13 +255,13 @@ def test_click_coordinates_stay_in_local_trace(monkeypatch, journal, capsys):
     ack = next(r for r in rows if r["event"] == "ack")
     assert ack["serial"] == points[0]["serial"] and (ack["screen_x"], ack["screen_y"]) == (-21.5, 82)
     refused = next(r for r in rows if r["event"] == "failed")
-    assert refused["serial"] == points[1]["serial"] and refused["reason"] == "dock_item_blocked"
-    assert refused["hit_kind"] == "dock_item" and "screen_x" not in refused
+    assert refused["serial"] == points[1]["serial"] and refused["reason"] == "off_target_window"
+    assert "screen_x" not in refused and "screen_y" not in refused
     assert PRIVATE not in json.dumps(rows, ensure_ascii=False)
     assert not any(k in json.dumps(status) for k in ("grid_x", "source_x", "screen_x"))
     assert main([str(path)]) == 0
     report = capsys.readouterr().out
-    assert "screen_x=-21.5" in report and "dock_item_blocked" in report and PRIVATE not in report
+    assert "screen_x=-21.5" in report and "off_target_window" in report and PRIVATE not in report
 
 
 @posix

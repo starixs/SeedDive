@@ -9,8 +9,7 @@
 - 只有新的有效语音转写或一批工具结果能触发下一次回复。画面刷新不能触发回复。工具结果引出的续答保留防重状态。
 - 执行或播音期间，实时音频按 20 毫秒分包，用 100 毫秒预缓冲检测连续语音，保留开头。收到 `response.canceled` 立即停播。若已有待完成动作，`interrupted=true, cancel_actions=false` 只清空播放队列。转写未决时暂停后续派发，噪声、空转写或单纯语气词不取消已接收的批次。有效新指令、纠正、停止和物理接管仍能中断动作。不要重放已派发步骤。
 - 本机实时动作引用的 VIEW 最长有效 5 秒。向模型每秒最多发送两帧，保留 11 个 VIEW，并为逐帧校验保留最多 24 帧、32 MiB 的原始 JPEG 引用。相同画面的心跳可合并，但点击后需要焦点证明时仍发送新画面。完整序列中的目标发生变化、缺帧、过期或共享范围变化均不得使用旧坐标。
-- 操作图只包含共享像素。画面编号沿用 frame_id，模型看不到时可通过 inspect 查询 latest_view 并核对目标。只读参考图保留标记，不能用于派发。macOS 整屏共享时排除本机指针动画层。
-- macOS 的实时前台单击和双击在发送事件前检查按下点的辅助功能角色。识别到 Dock 项就拒绝整次点击，切换应用使用 open。角色未知时保留原有派发行为。
+- 操作图只包含共享像素。画面编号沿用 frame_id，模型看不到时可通过 inspect 查询 latest_view 并核对目标。只读参考图保留标记，不能用于派发。
 - 具名点击先查可访问性控件。启用 `seed.jev` 后，TypeSafe Jev 可选择候选或在原始共享图上定位。模型所见整图的千分位坐标和 Jev 原图上的比例坐标只各转换一次。多个联系人符合简称时停止并询问。
 - Jev 只在执行、续答或播音期间判断插话对象和意图完整性。明确的停止与纠正走本地路径。插话转写可发给 Jev，麦克风音频只发给 Seed。判断失败时按常规插话处理，不把不确定的语音当成背景声。
 - 数字单击可随批次首句提供 `target`。只采用同一张原图中靠近提示点且置信度合格的位置，无法核实就停下。纯画布点按仍按坐标执行。携带预期画面 `description` 的成功批次在新帧上一次询问是否生效、是否需要重新规划。只把观察结果交回实时模型，不能因为结果未知而自动重放动作。
@@ -31,6 +30,6 @@
 
 ## 验收
 
-- [实时会话测试](../../tests/test_seed_control.py)检查模型入口、静音、续答、防重、直接执行和接管。[坐标测试](../../tests/test_seed_view.py)验证纯桌面图像到原始捕获像素的映射。[客户端测试](../../app/Tests/FreefallClientTests/ClientTests.swift)用模拟命中和事件记录器检查 Dock 拦截。[音频测试](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift)覆盖合成回声和插话。
+- [实时会话测试](../../tests/test_seed_control.py)检查模型入口、静音、续答、防重、直接执行和接管。[坐标测试](../../tests/test_seed_view.py)验证纯桌面图像到原始捕获像素的映射。[客户端测试](../../app/Tests/FreefallClientTests/ClientTests.swift)核对单击、双击的派发坐标和次数。[音频测试](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift)覆盖合成回声和插话。
 - [输入测试](../../app/Tests/FreefallClientTests/ClientTests.swift)检查文字回退和重复写入，[鼠标测试](../../app/Tests/FreefallClientTests/BackgroundMouseTests.swift)检查按压次数、窗口绑定和中断释放，[接管测试](../../app/Tests/FreefallClientTests/PlanningTakeoverTests.swift)检查共享范围变化后的排队动作。
 - 离线测试无法证明第三方应用实际接受了输入。派发回执只说明请求已送出，实际效果另看控件回读或后续画面。

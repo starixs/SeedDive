@@ -27,8 +27,8 @@
   "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
-  "x-client-errors": ["stale_target", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "dock_item_blocked", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
-  "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "none", "dry-run", "noop", "overlay"],
+  "x-client-errors": ["stale_target", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
     "lines": [
@@ -273,10 +273,7 @@
       "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/CommandResult"}}},
       "examples": [
         {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]},
-        {"results": [
-          {"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0", "hit_kind": "other"}},
-          {"cmd_id": "0004", "ok": false, "at": 3.75, "error": "dock_item_blocked: use open to switch apps", "observed": {"via": "none", "hit_kind": "dock_item"}}
-        ]}
+        {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]}
       ]
     },
     "CommandResult": {
@@ -289,7 +286,7 @@
         "error": {"type": "string"},
         "observed": {
           "type": "object",
-          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. hit_kind is the preflight AX hit (other, unknown or dock_item). A blocked Dock click has no posted position."
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown."
         }
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]

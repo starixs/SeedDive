@@ -24,7 +24,7 @@ ERRORS = frozenset(
     target_changed target_not_front no_target_app off_target_window no_frame_mapping mode_unavailable
     selection_unverified replacement_unverified press_unverified element_disabled ax_focus_failed
     post_permission_denied event_creation_failed bad_command off_target_element invalid_arguments invalid_cua_program invalid_pixel_target
-    target_unverified read_only_display display_answer_changed dock_item_blocked
+    target_unverified read_only_display display_answer_changed
 """.split()
 )
 CHANNELS = frozenset(
@@ -54,7 +54,6 @@ _VALUES = {
     "tool": TOOLS,
     "verb": VERBS,
     "via": CHANNELS,
-    "hit_kind": {"dock_item", "other", "unknown"},
     "mode": {"guide", "drive", "background", "dry-run"},
     "effect": {"observed", "unknown", "not_checked"},
     "stage": {"frames", "events", "audio"},

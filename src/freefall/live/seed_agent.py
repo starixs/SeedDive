@@ -230,12 +230,9 @@ class SeedAction:
                 fields["grid_x"], fields["grid_y"] = self.grid_points[self.step]
         if isinstance(reply, dict):
             observed = reply.get("observed")
-            if click and isinstance(observed, dict):
-                if "hit_kind" in observed:
-                    fields["hit_kind"] = observed["hit_kind"]
-                if phase == "ack" and observed.get("via") == "hid-events":
-                    fields.update(screen_x=observed.get("screen_x"), screen_y=observed.get("screen_y"))
             via = observed.get("via") if isinstance(observed, dict) else None
+            if click and phase == "ack" and via == "hid-events":
+                fields.update(screen_x=observed.get("screen_x"), screen_y=observed.get("screen_y"))
             fields["via"] = via if isinstance(via, str) and via in CHANNELS else "other"
             if phase == "failed":
                 fields["reason"] = error_code(reply.get("error"))
