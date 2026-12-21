@@ -3,11 +3,24 @@
 # StarDive-owned window (the demo stage or an app window), never the desktop.
 #
 #   scripts/ui-shots.sh [overlay|windows|all]
+#   app/scripts/ui-shots.sh check [island|popover|settings|privacy|history] [light|dark]
+#   From the repo root, check defaults to island light and prints the report path.
 #
 # Uses `stardive-client overlay-demo` (own backdrop, no input injected) and
 # `FreefallApp --shot NAME` (renders one window offscreen-safe and exits).
 set -eu
 cd "$(dirname "$0")/.."
+if [ "${1:-}" = check ]; then
+  shift
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  for py in ../.venv/bin/python "${common%/*}/.venv/bin/python"; do
+    if [ -x "$py" ] && "$py" -c 'import PIL.Image' 2>/dev/null; then
+      exec "$py" scripts/check_window.py "$@"
+    fi
+  done
+  exec python3 scripts/check_window.py "$@"
+fi
+
 OUT="../.scratch/ui"
 mkdir -p "$OUT"
 FREEFALL_CLIENT=".build/debug/stardive-client"

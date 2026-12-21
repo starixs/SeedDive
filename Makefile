@@ -25,6 +25,8 @@ help:
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
 	@echo "make bench-check   check archived trials and the published page offline"
+	@echo "make ui-check    capture one StarDive sample window and write a JSON report (macOS)"
+	@echo "make ui-log      stream StarDive panel events locally until Ctrl-C (macOS)"
 	@echo "make seed-trace  inspect the latest local Seed-Realtime timeline (read-only)"
 	@echo "make test-seed-trace  run synthetic Seed trace and interruption scenarios offline"
 	@echo "make test        Python tests and Swift tests"
@@ -123,6 +125,13 @@ test-all: test-brain test-macos test-clients
 
 test-brain: venv
 	$(PY) -m pytest -p no:cacheprovider
+
+.PHONY: ui-check ui-log
+ui-check:
+	@app/scripts/ui-shots.sh check
+
+ui-log:
+	@/usr/bin/log stream --style compact --level debug --predicate 'subsystem == "com.starixs.StarDive" AND category == "Island"'
 
 .PHONY: seed-trace test-seed-trace
 seed-trace:
