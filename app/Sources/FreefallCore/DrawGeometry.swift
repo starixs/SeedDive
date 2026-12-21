@@ -136,7 +136,7 @@ public enum DrawGeometry {
     }
 
     /// Control point of a curved arrow (quadratic), bending to the side that
-    /// points up the screen like the companion's flight; nil when straight.
+    /// points up the screen; nil when straight.
     public static func arrowControl(from a: CGPoint, to b: CGPoint, straight: Bool = false) -> CGPoint? {
         if straight { return nil }
         let dx = b.x - a.x, dy = b.y - a.y
@@ -472,13 +472,12 @@ public enum OwnWindowFilter: Equatable, Sendable {
 
     /// `includeOwn`: the user lets the model see StarDive (popover, companion).
     /// `drawVisible`: the model sees its own drawings (default on).
-    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32],
-                              pointerWindows: [UInt32] = []) -> OwnWindowFilter {
+    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32]) -> OwnWindowFilter {
         switch (includeOwn, drawVisible) {
         case (false, true): return .excludeApp(except: drawWindows)
         case (false, false): return .excludeApp(except: [])
-        case (true, true): return .excludeWindows(pointerWindows)
-        case (true, false): return .excludeWindows(drawWindows + pointerWindows)
+        case (true, true): return .excludeWindows([])
+        case (true, false): return .excludeWindows(drawWindows)
         }
     }
 

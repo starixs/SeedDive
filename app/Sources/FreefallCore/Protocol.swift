@@ -621,7 +621,7 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
     public var outcome: String?
     public var reason: String?
     /// `computer.safety.started` for a line that acts at a point: where, in
-    /// pixels of frame `frame_seq`. Feedback only (the overlay flies there).
+    /// pixels of frame `frame_seq`. Feedback only (static overlay marker).
     public var target: WireCommand.Target?
     public var frame_seq: UInt32?
     /// A second `computer.safety.finished` for a line that showed a target

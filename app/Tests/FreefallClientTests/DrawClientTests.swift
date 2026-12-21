@@ -244,18 +244,16 @@ import Testing
         #expect(OwnWindows.drawLayer().visible)
     }
 
-    @Test func theCompanionFollowsThePen() {
-        let b = BuddyModel()
-        let pts = [CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 100)]
-        let delay = b.trace(pts, duration: 1)
-        guard !Theme.Motion.reduce else { #expect(delay == 0); return }
-        #expect(delay > 0.5)
-        let t0 = BuddyModel.now + delay
-        b.advance(pointer: .zero, now: t0 + 0.5)
-        #expect(abs(b.pose.tip.x - 200) < 2 && abs(b.pose.tip.y - 100) < 2)
-        b.advance(pointer: .zero, now: t0 + 1.2)
-        b.advance(pointer: .zero, now: t0 + 1.3)  // done: it stays where the pen stopped
-        #expect(abs(b.pose.tip.x - 300) < 2)
+    @Test func penStartsByAcknowledgementWithoutMovingThePointer() async throws {
+        let (s, done, _) = session()
+        let overlay = try #require(s.overlay)
+        overlay.islandMode = true
+        var acknowledged = 0.0
+        s.events.guide = { _ in acknowledged = BuddyModel.now }
+        try await run(s, done, ["pen 100 400 100 0 0 -50"])
+        let pen = try #require(overlay.drawing.store.items.first)
+        #expect(pen.start <= acknowledged && pen.place.points.count == 3)
+        #expect(!overlay.model.showsPointer && s.executor.postedCount == 0)
     }
 
     @Test func drawLayerRendersOffscreen() throws {

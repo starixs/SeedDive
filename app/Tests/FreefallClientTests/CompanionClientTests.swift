@@ -55,7 +55,7 @@ final class FakeInputs: AudioInputListing {
         config.mode = .drive
         config.driveConsent = false
         config.targetApp = "NoSuchApp-FreefallTests"
-        config.flyToTargets = false
+        config.previewTargets = false
         let s = ClientSession(config: config)
         s.connection.sentTap = { _ in }
         var frontmost = false
@@ -102,7 +102,7 @@ final class FakeInputs: AudioInputListing {
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
         var config = SessionConfig()
         config.mode = .dryRun
-        config.flyToTargets = false
+        config.previewTargets = false
         let s = ClientSession(config: config)
         var sent: [Envelope] = []
         s.connection.sentTap = { sent.append($0) }

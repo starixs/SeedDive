@@ -10,19 +10,9 @@ import SwiftUI
 public final class BuddyModel: ObservableObject {
     public struct Pose: Equatable {
         public var tip: CGPoint = .zero
-        public var tilt: Double = 0
-        public var scale: Double = 1
         public var breath: Double = 0  // 0...1
-        public var trail: [TrailDot] = []
         public var shake: CGFloat = 0
         public var time: Double = 0
-    }
-
-    public struct TrailDot: Equatable, Identifiable {
-        public var id: Int
-        public var point: CGPoint
-        public var size: CGFloat
-        public var alpha: Double
     }
 
     public struct Bubble: Equatable {
@@ -139,20 +129,8 @@ public final class BuddyModel: ObservableObject {
     @Published public var questionPoints: [CGPoint] = []
     @Published var islandMode = false
 
-    // A working label alone has no coordinates. Only show a real target,
-    // keeping it still for a short beat after landing, even with Reduce Motion.
-    private var landedUntil: Double?
-    private var presentingTarget: Bool {
-        if let holdUntil { return pose.time < holdUntil }
-        if previewing { return flight != nil || state == .waiting }
-        return flightRipples && (flight != nil || (landedUntil.map { pose.time < $0 } ?? false))
-    }
-
-    var showsPointer: Bool { visible && (!islandMode || presentingTarget) }
+    var showsPointer: Bool { visible && (!islandMode || previewing || holdUntil != nil) }
     @Published public private(set) var burstStart: Double?
-    @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
-        didSet {}
-    }
 
     public var followPointer = true
     /// Global frame of the visible pill (for click routing), set by the view.
@@ -164,8 +142,8 @@ public final class BuddyModel: ObservableObject {
 
     /// True when no animation, countdown, bubble, ink or pointer motion requires 60 Hz redraws.
     public var isIdleStatic: Bool {
-        if flight != nil || tracePath != nil || !landing.isEmpty { return false }
-        if confirm != nil || bubble != nil || !ink.isEmpty || ripple != nil || burstStart != nil { return false }
+        if holdUntil != nil { return false }
+        if confirm != nil || bubble != nil || !ink.isEmpty || burstStart != nil { return false }
         if errorStart != nil || stateReset != nil || rawLevel > 0.002 || micLevel > 0.002 { return false }
         if state != .idle { return false }
         if visible && !Theme.Motion.reduce {
@@ -175,8 +153,6 @@ public final class BuddyModel: ObservableObject {
         return true
     }
 
-    var flight: Flight?
-    var landing: [(Double, () -> Void)] = []
     var velocity = CGPoint.zero
     var lastAdvance: Double = 0
     var lastStateChange: Double = 0
@@ -306,100 +282,37 @@ public final class BuddyModel: ObservableObject {
     public func clearInk() {
         if !ink.isEmpty { ink.removeAll() }
         holdUntil = nil
-        tracePath = nil
     }
 
-    /// While set and in the future, the companion stays where it landed
-    /// instead of following the pointer (a Guide point).
-    public private(set) var holdUntil: Double?
+    @Published public private(set) var holdUntil: Double?
+    @Published private var previewID: String?
+    public var previewing: Bool { previewID != nil }
 
-    /// Guide: fly to a target and stay there for `hold` seconds. The user's
-    /// real pointer never moves: only the overlay does.
+    /// Guide and safety markers stay fixed without moving the system pointer.
     public func point(to target: CGPoint, hold: Double = BuddyModel.guideInkSeconds) {
-        fly(to: target)
-        holdUntil = Self.now + hold + (flight?.duration ?? 0)
+        previewID = nil
+        holdUntil = Self.now + hold
+        placeMarker(at: target)
     }
 
-    /// The current flight (or where it parked) is a gate preview: nothing was
-    /// clicked, so it lands with no ripple and `cancelPreview` takes it back.
-    public private(set) var previewing = false
-    /// Whether the current flight ends with a click ripple.
-    var flightRipples = true
-
-    /// The gate is deciding a line that acts at `target`: fly there now, as
-    /// feedback only. No ripple on landing; the line itself, if it comes,
-    /// flies again with the normal `fly(to:)`.
-    public func preview(to target: CGPoint) {
-        fly(to: target)
-        flightRipples = false
-        previewing = true
-    }
-
-    /// The previewed line will not run (blocked, declined, timed out, stopped,
-    /// or dropped by the brain): end the flight and go back to the pointer,
-    /// instead of staying parked on a target nothing acts on. No ripple.
-    public func cancelPreview(pointer: CGPoint = Displays.pointer) {
-        guard previewing else { return }
-        previewing = false
+    func preview(to target: CGPoint, commandID: String) {
         holdUntil = nil
-        let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
-        var p = pose
-        p.trail = []
-        p.tilt = 0
-        p.scale = 1
-        if Theme.Motion.reduce {
-            p.tip = home
-            flight = nil
-        } else {
-            flight = Flight.plan(from: p.tip, to: home, at: Self.now)
-        }
-        pose = p
-        flightRipples = false
+        previewID = commandID
+        placeMarker(at: target)
     }
 
-    /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
-    public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
+    private func placeMarker(at target: CGPoint) {
+        velocity = .zero
+        pose.tip = target
         onNeedsDisplay?()
-        let t = Self.now
-        holdUntil = nil
-        previewing = false
-        flightRipples = true
-        landedUntil = nil
-        if Theme.Motion.reduce {
-            landedUntil = t + 0.24
-            pose.tip = target
-            flight = nil
-            if let then { landing.append((t + 0.15, then)) }
-            return
-        }
-        flight = Flight.plan(from: pose.tip, to: target, at: t)
-        if let then, let f = flight { landing.append((f.startTime + f.duration + 0.05, then)) }
     }
 
-    /// Ink: fly to the start of `points`, then move along them for `duration`
-    /// seconds, like a hand holding the pen. Returns when the ink starts
-    /// (seconds from now). Reduce Motion: no flight, no trace, 0.
-    @discardableResult
-    public func trace(_ points: [CGPoint], duration: Double) -> Double {
-        guard let first = points.first, !Theme.Motion.reduce else { return 0 }
-        fly(to: first)
-        let t = Self.now
-        let begin = (flight.map { $0.startTime + $0.duration } ?? t) + 0.05
-        tracePath = (points, begin, duration)
-        holdUntil = begin + duration + 1.5
-        return begin - t
+    func cancelPreview(commandID: String? = nil) {
+        guard let previewID, commandID == nil || commandID == previewID else { return }
+        let pointer = Displays.pointer
+        self.previewID = nil
+        placeMarker(at: CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height))
     }
-
-    var tracePath: (points: [CGPoint], start: Double, duration: Double)?
-
-    /// Async variant for the executor: returns once the pointer has landed.
-    public func flyAndLand(to target: CGPoint) async {
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { self.fly(to: target) { c.resume() } }
-        }
-    }
-
-    public func clickRipple(at p: CGPoint) { ripple = (p, Self.now) }
 
     // MARK: - Frame step
 
@@ -413,31 +326,10 @@ public final class BuddyModel: ObservableObject {
         let lv = micLevel + (rawLevel - micLevel) * (1 - exp(-dt / tau))
         if abs(lv - micLevel) > 0.002 { micLevel = lv }
 
-        if let tr = tracePath, t >= tr.start, flight.map({ $0.finished(at: t) }) ?? true {
-            flight = nil  // landed on the pen's start
-            let done = t >= tr.start + tr.duration
-            p.tip = (done ? tr.points.last : Polyline.point(tr.points, at: (t - tr.start) / max(tr.duration, 0.01))) ?? p.tip
-            p.trail = []
-            p.tilt = 0
-            p.scale = 1
-            if done { tracePath = nil }
-        } else if let f = flight {
-            let pz = f.pose(at: t)
-            p.tip = pz.point
-            p.tilt = pz.tilt
-            p.scale = pz.scale
-            p.trail = f.trail(at: t).enumerated().map { TrailDot(id: $0.offset, point: $0.element.0, size: $0.element.1, alpha: $0.element.2) }
-            if f.finished(at: t) {
-                flight = nil
-                p.trail = []
-                p.tilt = 0
-                p.scale = 1
-                if flightRipples {
-                    landedUntil = t + 0.24
-                    ripple = (f.end, t)
-                }
-            }
-        } else if followPointer && !(islandMode && presentingTarget) && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
+        if let h = holdUntil, t >= h {
+            holdUntil = nil
+            if followPointer { p.tip = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height) }
+        } else if followPointer && !previewing && holdUntil == nil && state != .working && state != .waiting {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -445,16 +337,9 @@ public final class BuddyModel: ObservableObject {
             let ay = k * (target.y - p.tip.y) - damp * velocity.y
             velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
             p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
-            p.trail = []
-        }
-        // landing callbacks
-        if !landing.isEmpty {
-            let due = landing.filter { $0.0 <= t }
-            landing.removeAll { $0.0 <= t }
-            due.forEach { $0.1() }
         }
         // idle breathing 2 s after the last state change
-        if !Theme.Motion.reduce, flight == nil, t - lastStateChange > 2 {
+        if !Theme.Motion.reduce, t - lastStateChange > 2 {
             p.breath = (1 - cos(2 * .pi * (t - lastStateChange - 2) / Theme.Buddy.breathPeriod)) / 2
         } else {
             p.breath = 0
@@ -467,22 +352,20 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
-        if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
-        if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
-        let timeDriven = flight != nil || tracePath != nil || confirm != nil || bubble != nil
-            || !ink.isEmpty || ripple != nil || burstStart != nil || errorStart != nil
+        let timeDriven = confirm != nil || bubble != nil
+            || !ink.isEmpty || burstStart != nil || errorStart != nil
             || stateReset != nil || micLevel > 0.002 || rawLevel > 0.002
             || (visible && state != .idle)
         let moved = abs(p.tip.x - pose.tip.x) > 0.05 || abs(p.tip.y - pose.tip.y) > 0.05
-            || abs(p.tilt - pose.tilt) > 0.05 || abs(p.scale - pose.scale) > 0.002
-            || abs(p.shake - pose.shake) > 0.05 || p.trail != pose.trail
+            || abs(p.shake - pose.shake) > 0.05
         let breathChanged = visible && abs(p.breath - pose.breath) > 0.01
         if timeDriven || moved || breathChanged || pose.time == 0 {
             pose = p
         }
+        // A timeout can dismiss a preview and update the pose.
+        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }
     }
 }
 

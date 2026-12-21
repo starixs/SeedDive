@@ -83,20 +83,18 @@ public enum DrawShots {
 
     /// One screenshot: a desktop, the FixtureApp window (its own offscreen
     /// render) at `windowOrigin`, the drawings at `time`, and optionally the
-    /// companion gliding (`flight`: from, to, progress) or resting at a point.
+    /// companion resting at a point.
     public struct Scene {
         public var items: [DrawItem]
         public var time: Double
         public var hover: String?
-        public var flight: (from: CGPoint, to: CGPoint, progress: Double)?
         public var companion: CGPoint?
         public var dark = false
-        public init(items: [DrawItem], time: Double = 3, hover: String? = nil, flight: (from: CGPoint, to: CGPoint, progress: Double)? = nil,
+        public init(items: [DrawItem], time: Double = 3, hover: String? = nil,
                     companion: CGPoint? = nil, dark: Bool = false) {
             self.items = items
             self.time = time
             self.hover = hover
-            self.flight = flight
             self.companion = companion
             self.dark = dark
         }
@@ -105,16 +103,6 @@ public enum DrawShots {
     @MainActor
     public static func scene(_ s: Scene, fixture: CGImage?, size: CGSize, windowOrigin: CGPoint, scale: CGFloat = 2) -> CGImage? {
         let bounds = CGRect(origin: .zero, size: size)
-        var tip: CGPoint?
-        var trail: [(CGPoint, CGFloat, Double)] = []
-        if let f = s.flight {
-            let fl = Flight.plan(from: f.from, to: f.to, at: 0)
-            let t = f.progress * fl.duration
-            tip = fl.pose(at: t).point
-            trail = fl.trail(at: t)
-        } else if let c = s.companion {
-            tip = c
-        }
         let view = ZStack(alignment: .topLeading) {
             LinearGradient(colors: s.dark ? [Theme.Palette.midnight, Theme.Palette.tint] : [Theme.Palette.tint, Theme.Palette.surfaceSunken],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -124,13 +112,7 @@ public enum DrawShots {
                 .offset(x: windowOrigin.x, y: windowOrigin.y)
             DrawLayerContent(items: s.items, time: s.time, bounds: bounds, hover: s.hover,
                              pointer: CGPoint(x: size.width - 40, y: 40), reduceMotion: false)
-            if let tip {
-                Canvas { ctx, _ in
-                    for (p, d, a) in trail {
-                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - d / 2, y: p.y - d / 2, width: d, height: d)),
-                                 with: .color(Theme.Palette.brand.opacity(a)))
-                    }
-                }
+            if let tip = s.companion {
                 GuidePointer(state: .working, time: s.time)
                     .position(x: tip.x - 3 + 14, y: tip.y - 3 + 14)
             }

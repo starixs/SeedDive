@@ -139,12 +139,12 @@ final class FakeSink: PCMSink {
         #expect(ClientSession.mark(for: .click(x: 1, y: 1, button: .left, count: 1), mapping: m) == nil)
     }
 
-    @Test func companionLandsHoldsAndInkFades() {
+    @Test func staticPointHoldsAndInkFades() {
         let b = BuddyModel()
         let target = CGPoint(x: 640, y: 300)
         b.point(to: target, hold: 3)
         let t0 = BuddyModel.now
-        b.advance(pointer: .zero, now: t0 + 1.3)  // the flight is over
+        #expect(b.pose.tip == target)
         #expect(abs(b.pose.tip.x - 640) < 0.5 && abs(b.pose.tip.y - 300) < 0.5)
         b.advance(pointer: .zero, now: t0 + 2.5)  // held: does not follow the pointer to 0,0
         #expect(abs(b.pose.tip.x - 640) < 0.5)

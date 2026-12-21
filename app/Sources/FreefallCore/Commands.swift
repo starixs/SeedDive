@@ -54,7 +54,7 @@ public enum Command: Equatable, Sendable {
     /// brain cuts it from the frame and sends it with the command; the client
     /// only writes the clipboard. No OS events, but it acts: refused in Guide.
     case copyRegion(x: Int, y: Int, w: Int, h: Int)
-    /// Guide: fly the pointer overlay to a place and show a label. Never acts.
+    /// Guide: show a fixed pointer and label. Never acts.
     case pointAt(x: Int, y: Int, label: String)
     case pointElement(n: Int, label: String)
     /// A drawing, ink or the answer card on the overlay (Draw.swift). Never acts.
