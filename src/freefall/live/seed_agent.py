@@ -59,7 +59,10 @@ def _command_tool(name: str, description: str) -> ToolSpec:
         {
             "type": "object",
             "properties": {
-                "view": {"type": "integer", "description": "操作画面 frame_id 的数字部分，缺失时先用 inspect 获取 latest_view，禁止猜号"},
+                "view": {
+                    "type": "integer",
+                    "description": "操作画面 frame_id 的数字部分，缺失时先用 inspect 获取 latest_view，禁止猜号",
+                },
                 "commands": {**batch, "description": "看图动作，坐标为整图的0到1000相对位置，每项一条"},
                 "lines": {**batch, "description": "已有明确像素时使用，与 commands 二选一"},
             },

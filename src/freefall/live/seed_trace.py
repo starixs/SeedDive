@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from ..commands import GRID
 from .trace_store import TraceStore
 
 TRACE_DIRECTORY = "seed-traces"
@@ -80,12 +81,12 @@ _VALUES = {
 def click_coordinates(fields: dict) -> dict:
     """Local journal only. Do not put coordinates in the status exposed to MCP."""
     safe = {}
-    for prefix, limit in (("grid", 1000), ("source", 16_000_000)):
-        for suffix in "xy" if prefix == "grid" else "xywh":
-            key = f"{prefix}_{suffix}"
-            n = fields.get(key)
-            if type(n) is int and 0 <= n <= limit:
-                safe[key] = n
+    gx, gy = fields.get("grid_x"), fields.get("grid_y")
+    if type(gx) is int and type(gy) is int and 0 <= gx <= GRID and 0 <= gy <= GRID:
+        safe.update(grid_x=gx, grid_y=gy)
+    sx, sy, w, h = (fields.get(k) for k in ("source_x", "source_y", "source_w", "source_h"))
+    if all(type(n) is int for n in (sx, sy, w, h)) and 0 <= sx < w and 0 <= sy < h and w * h <= 16_000_000:
+        safe.update(source_x=sx, source_y=sy, source_w=w, source_h=h)
     # The native client sends Quartz points as decimal strings. Other displays
     # can have negative origins. Reject text, NaN, and partial coordinate pairs.
     x, y = fields.get("screen_x"), fields.get("screen_y")

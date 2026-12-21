@@ -88,6 +88,8 @@ make test-seed-trace
 - 先看 `session_start` 的桌面会话编号和语音启动序号，再按轮次、回复、调用、动作序号对齐。重开语音会产生新文件。`memory` 和 `context` 只说明启动时有没有本机记忆或附加上下文，无法证明云端保留了前文。
 - `lookup` 区分重名、无匹配、视觉定位等结果。`stale` 给出请求画面和当前画面，`views_reset` 表示旧引用已失效。`speech_completed waiting=True` 表示接管后仍在等待有效的新语音。
 - `program` 是计划，`dispatch` 是派发，`ack` 或 `failed` 是客户端回执。`tool_delivery state=sent` 只表示工具结果已写入模型连接。`effect=observed` 表示视觉判断看到了预期效果，仍需结合具体任务核实。`send_claim_hint` 只提示复核疑似成功措辞，可能误判或漏报。
+- 排查点偏时，用同一会话的 `serial` 对齐单击或双击。若模型直接给坐标，`dispatch` 的 `grid_x/y` 为操作图千分位，`source_x/y` 是派发的原始捕获像素，`source_w/h` 为原图宽高。具名点击没有模型坐标，目标校正也可能改变派发位置。
+- macOS 实时前台点击成功派发后，`ack` 的 `screen_x/y` 是鼠标按下事件使用的全局逻辑点，副屏可为负。不能直接和截图像素相减。`hit_kind` 表示按下前的辅助功能命中类别，`unknown` 表示无法确认。若 `failed` 报 `dock_item_blocked`，整次点击已拦截，没有按下事件。
 - 将故障的事件顺序、失败类别和预期行为加入 [离线场景](tests/test_seed_scenarios.py)。使用模拟服务端、模拟客户端和虚构联系人。日志不保存正文，不能逐字还原或自动重放真实操作。
 
 ## 常见问题

@@ -9,7 +9,7 @@ import pytest
 
 from freefall import config
 from freefall.cli import _desktop_profile
-from freefall.live.seed_trace import error_code, safe_fields
+from freefall.live.seed_trace import click_coordinates, error_code, safe_fields
 from freefall.live.trace_report import main
 from test_seed_control import ARK_SEED, Desktop, desktop, until
 
@@ -277,3 +277,13 @@ def test_named_click_has_no_invented_grid_or_screen_point(monkeypatch, journal):
     point = next(r for r in rows if r["event"] == "dispatch")
     assert (point["source_x"], point["source_y"]) == (30, 15)
     assert "grid_x" not in point and all("screen_x" not in row for row in rows)
+
+
+@pytest.mark.parametrize("bad", [False, float("nan"), float("inf"), None, "NaN", "42px", PRIVATE])
+def test_click_trace_drops_invalid_coordinate_pairs(bad):
+    assert click_coordinates({"grid_x": 500, "grid_y": bad, "screen_x": "-42.0", "screen_y": bad}) == {}
+
+
+def test_click_trace_rejects_out_of_bounds_pixels():
+    assert click_coordinates(dict(source_x=128, source_y=95, source_w=128, source_h=96)) == {}
+    assert click_coordinates(dict(grid_x=1001, grid_y=1000)) == {}

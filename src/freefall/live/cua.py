@@ -16,7 +16,10 @@ SPEC = ToolSpec(
     {
         "type": "object",
         "properties": {
-            "view": {"type": "integer", "description": "操作画面 frame_id 的数字部分，缺失时先用 inspect 获取 latest_view，禁止猜号"},
+            "view": {
+                "type": "integer",
+                "description": "操作画面 frame_id 的数字部分，缺失时先用 inspect 获取 latest_view，禁止猜号",
+            },
             "code": {"type": "string", "maxLength": 16384},
             "description": {
                 "type": "string",
