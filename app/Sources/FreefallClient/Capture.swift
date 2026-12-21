@@ -454,11 +454,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return display
     }
 
-    /// The whole display, with StarDive's own windows left out except the
-    /// drawing layer while the model may see its drawings (OwnWindowFilter).
+    /// Full displays always omit pointer motion, independently of drawing and app visibility.
     static func displayFilter(_ d: SCDisplay, content: SCShareableContent, includeOwn: Bool, me: pid_t) -> SCContentFilter {
-        let layer = OwnWindows.drawLayer()
-        let choice = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids)
+        let layer = OwnWindows.captureLayers()
+        let choice = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids,
+                                            pointerWindows: layer.pointerIDs)
         switch choice {
         case .excludeApp(let except):
             let own = content.applications.filter { $0.processID == me }

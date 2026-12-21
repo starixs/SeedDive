@@ -39,6 +39,11 @@ public enum OwnWindows {
     /// capture filter.
     private static var drawWindows: [UInt32] = []
     private static var drawVisible = true
+    private static var pointerWindows: [UInt32] = []
+
+    static func setPointerWindows(_ ids: [UInt32]) {
+        lock.withLock { pointerWindows = ids }
+    }
 
     public static func setDrawWindows(_ ids: [UInt32], visible: Bool) {
         lock.lock()
@@ -48,8 +53,12 @@ public enum OwnWindows {
     }
 
     public static func drawLayer() -> (ids: [UInt32], visible: Bool) {
+        lock.withLock { (drawWindows, drawVisible) }
+    }
+
+    static func captureLayers() -> (ids: [UInt32], visible: Bool, pointerIDs: [UInt32]) {
         lock.lock()
         defer { lock.unlock() }
-        return (drawWindows, drawVisible)
+        return (drawWindows, drawVisible, pointerWindows)
     }
 }

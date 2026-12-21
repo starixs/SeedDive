@@ -277,6 +277,19 @@ import Testing
 @Suite struct CaptureOwnWindowTests {
     let draw: [UInt32] = [41, 42], other: UInt32 = 7, popover: UInt32 = 50
 
+    @Test func landingAnimationNeverEntersFramesOnEitherDisplay() {
+        for own in [false, true] {
+            for visible in [false, true] {
+                let filter = OwnWindowFilter.choose(includeOwn: own, drawVisible: visible, drawWindows: draw,
+                                                    pointerWindows: [61, 62])
+                for id: UInt32 in [61, 62] { #expect(!filter.shows(id, isOurs: true)) }
+                for id in draw { #expect(filter.shows(id, isOurs: true) == visible) }
+                #expect(filter.shows(popover, isOurs: true) == own)
+                #expect(filter.shows(other, isOurs: false))
+            }
+        }
+    }
+
     @Test func drawingsAreInTheFramesByDefault() {
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw)
         #expect(f == .excludeApp(except: draw))

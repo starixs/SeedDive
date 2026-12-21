@@ -348,16 +348,18 @@ import Testing
         model.transcript("正在听")
         model.set(state: .listening)
 
-        func paintedBounds(_ scheme: ColorScheme) throws -> CGRect {
-            let view = OverlayRootView(model: model, origin: .zero, size: CGSize(width: 320, height: 200))
-            let image = try #require(ImageRenderer(content: view.environment(\.colorScheme, scheme)).cgImage)
+        func paintedBounds(_ scheme: ColorScheme, includesPointer: Bool = true) throws -> CGRect {
+            let view = OverlayRootView(model: model, origin: .zero, size: CGSize(width: 320, height: 200),
+                                       includesPointer: includesPointer)
+            let image = try #require(ImageRenderer(content: view.background(Color.black).environment(\.colorScheme, scheme)).cgImage)
             let context = try #require(CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8,
                                                  bytesPerRow: 1280, space: CGColorSpaceCreateDeviceRGB(),
                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.clear(CGRect(x: 0, y: 0, width: 320, height: 200))
             context.draw(image, in: CGRect(x: 0, y: 0, width: 320, height: 200))
             let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
             var bounds = CGRect.null
-            for i in 0..<(320 * 200) where pixels[i * 4 + 3] > 0 {
+            for i in 0..<(320 * 200) where pixels[i * 4] > 0 || pixels[i * 4 + 1] > 0 || pixels[i * 4 + 2] > 0 {
                 bounds = bounds.union(CGRect(x: i % 320, y: i / 320, width: 1, height: 1))
             }
             return bounds
@@ -367,8 +369,16 @@ import Testing
         model.requestConfirm(id: "a", summary: "Approve", countdown: 20)
         #expect(try paintedBounds(.dark).isNull)
         model.point(to: CGPoint(x: 70, y: 60))
+        if let flight = model.flight {
+            model.advance(pointer: .zero, now: flight.startTime + flight.duration / 2)
+            #expect(!model.pose.trail.isEmpty)
+            let shared = try paintedBounds(.light, includesPointer: false)
+            #expect(shared.isNull)
+        }
         model.advance(pointer: .zero, now: BuddyModel.now + 1)
         for scheme in [ColorScheme.light, .dark] {
+            let shared = try paintedBounds(scheme, includesPointer: false)
+            #expect(shared.isNull)
             let bounds = try paintedBounds(scheme)
             #expect(bounds.contains(CGPoint(x: 72, y: 62)))
             #expect(CGRect(x: 68, y: 58, width: 21, height: 21).contains(bounds))

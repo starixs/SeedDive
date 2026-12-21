@@ -472,12 +472,13 @@ public enum OwnWindowFilter: Equatable, Sendable {
 
     /// `includeOwn`: the user lets the model see StarDive (popover, companion).
     /// `drawVisible`: the model sees its own drawings (default on).
-    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32]) -> OwnWindowFilter {
+    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32],
+                              pointerWindows: [UInt32] = []) -> OwnWindowFilter {
         switch (includeOwn, drawVisible) {
         case (false, true): return .excludeApp(except: drawWindows)
         case (false, false): return .excludeApp(except: [])
-        case (true, true): return .excludeWindows([])
-        case (true, false): return .excludeWindows(drawWindows)
+        case (true, true): return .excludeWindows(pointerWindows)
+        case (true, false): return .excludeWindows(drawWindows + pointerWindows)
         }
     }
 

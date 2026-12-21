@@ -104,37 +104,20 @@ struct OverlayPlacement: Layout {
     }
 }
 
-/// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
-struct OverlayRootView: View {
+/// Separate click-through window so capture can omit motion without hiding ink or controls.
+private struct PointerLayer: View {
     @ObservedObject var model: BuddyModel
-    /// Quartz origin of this screen (global points, top-left).
     let origin: CGPoint
     let size: CGSize
-    var safeRect: CGRect? = nil
-    var displays: [CGRect] = []
 
     func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - origin.x, y: p.y - origin.y) }
 
     var body: some View {
         let pose = model.pose
         let tip = local(pose.tip)
-        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
         let screen = CGRect(origin: .zero, size: size)
-        let safe = safeRect ?? screen
-        let global = CGRect(origin: origin, size: size)
-        let onThisScreen = displays.isEmpty ? screen.contains(tip) : OverlayPlacement.owner(of: pose.tip, among: displays) == global
         ZStack(alignment: .topLeading) {
             Color.clear
-            if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
-            if model.islandMode && !model.questionPoints.isEmpty {
-                ForEach(Array(model.questionPoints.enumerated()), id: \.offset) { index, location in
-                    let point = local(location)
-                    if screen.contains(point) {
-                        QuestionMarkView(index: index, point: point, bounds: screen)
-                    }
-                }
-                .allowsHitTesting(false)
-            }
             if model.showsPointer && !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     var previous: CGPoint?
@@ -178,6 +161,44 @@ struct OverlayRootView: View {
                     .position(x: tip.x + 11 + (model.islandMode ? 0 : pose.shake), y: tip.y + 11)
                     .allowsHitTesting(false)
             }
+        }
+        .frame(width: size.width, height: size.height)
+        .accessibilityHidden(true)
+    }
+}
+
+struct OverlayRootView: View {
+    @ObservedObject var model: BuddyModel
+    /// Quartz origin of this screen (global points, top-left).
+    let origin: CGPoint
+    let size: CGSize
+    var safeRect: CGRect? = nil
+    var displays: [CGRect] = []
+    var includesPointer = true  // standalone previews
+
+    func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - origin.x, y: p.y - origin.y) }
+
+    var body: some View {
+        let pose = model.pose
+        let tip = local(pose.tip)
+        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
+        let screen = CGRect(origin: .zero, size: size)
+        let safe = safeRect ?? screen
+        let global = CGRect(origin: origin, size: size)
+        let onThisScreen = displays.isEmpty ? screen.contains(tip) : OverlayPlacement.owner(of: pose.tip, among: displays) == global
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
+            if model.islandMode && !model.questionPoints.isEmpty {
+                ForEach(Array(model.questionPoints.enumerated()), id: \.offset) { index, location in
+                    let point = local(location)
+                    if screen.contains(point) {
+                        QuestionMarkView(index: index, point: point, bounds: screen)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            if includesPointer { PointerLayer(model: model, origin: origin, size: size) }
             if onThisScreen && !model.islandMode {
                 if model.visible, let bubble = model.bubble, model.confirm == nil {
                     let area = OverlayPlacement.caption(CGSize(width: 234, height: 130), center: center, visible: safe)
@@ -329,6 +350,7 @@ public final class OverlayController {
         }
     }
     var panels: [OverlayPanel] = []
+    private var pointers: [OverlayPanel] = []
     var timer: Timer?
     var observer: NSObjectProtocol?
     private var timerInterval: TimeInterval = 0
@@ -341,8 +363,8 @@ public final class OverlayController {
     }
 
     public func show() {
-        drawing.show()
         rebuild()
+        drawing.show()  // publishes both sets of window IDs
         model.onNeedsDisplay = { [weak self] in self?.schedule(interval: 1.0 / 60) }
         lastPointer = Displays.pointer
         lastPointerMovedAt = BuddyModel.now
@@ -351,8 +373,8 @@ public final class OverlayController {
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                self?.drawing.rebuild()
                 self?.rebuild()
+                self?.drawing.rebuild()
             }
         }
     }
@@ -372,7 +394,7 @@ public final class OverlayController {
         timer = nil
         timerInterval = 0
         lastPublishedPill = nil
-        panels.forEach { $0.orderOut(nil) }
+        (panels + pointers).forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
         drawing.hide()
     }
@@ -400,6 +422,28 @@ public final class OverlayController {
         let frames = screens.map { screen in
             CGDisplayBounds((screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID())
         }
+        // Keep the excluded window number stable when a display moves or resizes.
+        var previous = pointers
+        pointers = screens.enumerated().map { index, screen in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+            let p: OverlayPanel
+            if let i = previous.firstIndex(where: { $0.displayID == id }) {
+                p = previous.remove(at: i)
+                p.setFrame(screen.frame, display: false)
+            } else {
+                p = OverlayPanel(screen: screen, displayID: id)
+            }
+            let b = frames[index]
+            p.contentView = NSHostingView(rootView: PointerLayer(model: model, origin: b.origin, size: b.size))
+            p.orderFrontRegardless()
+            OwnWindows.set(p.windowNumber, ignoresMouseEvents: true)
+            return p
+        }
+        for p in previous {
+            p.orderOut(nil)
+            OwnWindows.set(p.windowNumber, ignoresMouseEvents: false)
+        }
+        OwnWindows.setPointerWindows(pointers.map { UInt32($0.windowNumber) })
         panels = screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
             let p = OverlayPanel(screen: screen, displayID: id)
@@ -407,7 +451,8 @@ public final class OverlayController {
             let visible = screen.visibleFrame
             let safe = CGRect(x: visible.minX - screen.frame.minX, y: screen.frame.maxY - visible.maxY,
                               width: visible.width, height: visible.height)
-            let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size, safeRect: safe, displays: frames))
+            p.sharingType = visibleToCapture ? .readOnly : .none
+            let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size, safeRect: safe, displays: frames, includesPointer: false))
             p.contentView = host
             p.orderFrontRegardless()
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
