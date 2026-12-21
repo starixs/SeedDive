@@ -111,6 +111,7 @@ def speech_model_hosts(environ: dict[str, str] | None = None) -> tuple[str, ...]
         return CN_HF_HOSTS
     return None
 
+
 # Parts of the runtime the brain never uses: GUI toolkits, test suites,
 # headers, the static library, installers, and their command-line tools.
 PRUNE_STDLIB = [

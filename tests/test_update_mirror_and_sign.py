@@ -114,14 +114,10 @@ def test_starixs_mirror_host_allowlist_and_default_feeds():
     feeds = update.default_feeds({})
     assert len(feeds) == 3
     assert (
-        feeds[0].is_direct
-        and feeds[0].direct_base == update.OFFICIAL_OSS_BASE
-        and feeds[0].source_id == "starixs-oss"
+        feeds[0].is_direct and feeds[0].direct_base == update.OFFICIAL_OSS_BASE and feeds[0].source_id == "starixs-oss"
     )
     assert (
-        feeds[1].is_direct
-        and feeds[1].direct_base == update.OFFICIAL_MIRROR_BASE
-        and feeds[1].source_id == "starixs"
+        feeds[1].is_direct and feeds[1].direct_base == update.OFFICIAL_MIRROR_BASE and feeds[1].source_id == "starixs"
     )
     assert not feeds[2].is_direct and feeds[2].source_id == "github"
     assert update.default_feeds({update.MIRROR_ENV: "off"}) == [Feed()]

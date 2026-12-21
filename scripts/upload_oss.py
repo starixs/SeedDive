@@ -261,9 +261,7 @@ def verify_public_mirror(
         signer.update.verify_signature(m_raw, s_raw, signer.update.load_keys(keys_file))
         remote_manifest = signer.update.parse_manifest(m_raw)
         if remote_manifest.version != verified["version"] or remote_manifest.tag != tag:
-            raise SystemExit(
-                f"error: public manifest at /{m_key} reports {remote_manifest.tag}, expected {tag}"
-            )
+            raise SystemExit(f"error: public manifest at /{m_key} reports {remote_manifest.tag}, expected {tag}")
         checked_urls.append(f"{scheme}://{host}/{m_key}")
 
     for asset in local_manifest["assets"].values():
