@@ -18,7 +18,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*", "!vwindows-*"]  # Dedicated Windows GUI channel, separate from the MSI and DMG.
+    tags: ["v*", "!vwindows-*", "!v0.0.12-manifest.1"]  # Dedicated Windows GUI channel, separate from the MSI and DMG.
   workflow_dispatch:
 
 permissions:

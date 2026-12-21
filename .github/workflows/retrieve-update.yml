@@ -1,0 +1,80 @@
+name: Retrieve StarDive 0.0.12 signed update files
+on:
+  push:
+    tags: ['v0.0.12-manifest.1']
+permissions:
+  contents: read
+
+jobs:
+  retrieve:
+    if: github.repository == 'starixs/StarDive' && github.ref == 'refs/tags/v0.0.12-manifest.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cde48f752c684f83108c1f51541bb771a8281554
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Read the two versioned objects without redirects
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          python - <<'PY'
+          from email.utils import formatdate
+          from http.client import HTTPSConnection
+          from pathlib import Path
+          import os
+          from scripts.upload_oss import DEFAULT_BUCKET, DEFAULT_ENDPOINT, sign_v1
+
+          out = Path("dist")
+          out.mkdir(exist_ok=True)
+          for name, expected in [("stardive-update.json", 580), ("stardive-update.json.sig", 89)]:
+              key = "stardive/v0.0.12/" + name
+              date = formatdate(usegmt=True)
+              auth = sign_v1(method="GET", content_md5="", content_type="", date_gmt=date,
+                             bucket=DEFAULT_BUCKET, key=key,
+                             access_key_id=os.environ["OSS_ACCESS_KEY_ID"],
+                             access_key_secret=os.environ["OSS_ACCESS_KEY_SECRET"])
+              conn = HTTPSConnection(f"{DEFAULT_BUCKET}.{DEFAULT_ENDPOINT}", timeout=45)
+              try:
+                  conn.request("GET", "/" + key, headers={"Date": date, "Authorization": auth})
+                  resp = conn.getresponse()
+                  if resp.status != 200:
+                      raise SystemExit(f"GET {name}: HTTP {resp.status}")
+                  data = resp.read(expected + 1)
+                  if len(data) != expected:
+                      raise SystemExit(f"Unexpected length for {name}")
+                  (out / name).write_bytes(data)
+              finally:
+                  conn.close()
+          PY
+      - name: Verify the published installers
+        run: |
+          cd dist
+          for file in StarDive-macOS.dmg StarDive-windows-x64.msi; do
+            curl --proto '=https' -fsSL --retry 2 -O "https://github.com/starixs/StarDive/releases/download/v0.0.12/$file"
+          done
+          sha256sum -c - <<'SUM'
+          5d59d5464fb075b399339084f04c9a7587072272d70d998c81c820ead19a1546  StarDive-macOS.dmg
+          7dbe5bf68550ca9aeb906c546e2c95b4f5d066c7131361f4db10a4a36514e6fd  StarDive-windows-x64.msi
+          SUM
+      - name: Verify the original signature and asset hashes
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==51.0.1
+          python scripts/sign_update_manifest.py verify --dir dist
+          jq -e '.version == "0.0.12" and .tag == "v0.0.12" and (.assets | keys == ["macos-arm64","windows-x64"]) and .assets["macos-arm64"].team_id == "2AR7MGAGB6"' dist/stardive-update.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-update-0.0.12
+          path: |
+            dist/stardive-update.json
+            dist/stardive-update.json.sig
+          if-no-files-found: error
+          retention-days: 1
