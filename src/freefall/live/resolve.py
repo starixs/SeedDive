@@ -407,6 +407,29 @@ def _match_ax(
     target: str, candidates: list[dict], threshold: float = 0.5, *, allow_rows: bool = False
 ) -> tuple[dict, float] | Ambiguous | None:
     """Keep a tie distinct from a miss so later tiers cannot guess a point."""
+    # A spoken Chinese given name can omit a surname. Count distinct
+    # positions before choosing so two people sharing a name remain a tie.
+    contact = target.startswith("联系人:")
+    name = target.removeprefix("联系人:").strip()
+    if contact or re.fullmatch(r"[\u3400-\u9fff]{2,}", name):
+        given_name = contact and re.fullmatch(r"[\u3400-\u9fff]{2,3}", name)
+        exact, suffix = [], []
+        for c in candidates:
+            if contact and c.get("role") in TEXT_ROLES:
+                continue
+            names = _visible_names(c)
+            if name.casefold() in names:
+                exact.append(c)
+            elif given_name and any(re.fullmatch(r"[\u3400-\u9fff]{1,2}" + name, n) for n in names):
+                suffix.append(c)
+        if exact or suffix:
+            if contact and any(not _has_box(c) or c["w"] <= 0 or c["h"] <= 0 for c in exact + suffix):
+                return Ambiguous(target)
+            if contact and len({_center(c) for c in exact + suffix}) > 1:
+                return Ambiguous(target)
+            return _one_point(target, exact or suffix, 1.0 if exact else 0.9)
+        if contact:
+            return None  # Never fuzzy-match a person's name against a field value or an unrelated label.
     toks, ordinal, roles, content = _parse_query(target)
     scored = [(score_candidate(content, roles, c), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
@@ -764,7 +787,13 @@ class Resolver:
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
-        if cands and self.chooser is not None:
+        contact = target.startswith("联系人:")
+        if contact and (
+            not target.removeprefix("联系人:").strip() or any(c.get("role") in {"AXRow", "AXCell"} for c in cands or [])
+        ):
+            self.stats["miss"] += 1
+            return None
+        if not contact and cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
@@ -773,8 +802,23 @@ class Resolver:
         if self.grounder is not None and frame is not None:
             try:
                 async with asyncio.timeout(15):
-                    pt = await self.grounder.locate(target, frame)
+                    query = target
+                    if contact:
+                        query += "。仅定位唯一匹配的联系人结果行，可省略姓氏。排除输入框、群聊、消息和标题；没有唯一匹配时不返回框。"
+                    pt = await self.grounder.locate(query, frame)
             except Exception:
+                pt = None
+            if (
+                pt
+                and contact
+                and any(
+                    c.get("role") in TEXT_ROLES
+                    and _has_box(c)
+                    and c["x"] <= pt[0] < c["x"] + c["w"]
+                    and c["y"] <= pt[1] < c["y"] + c["h"]
+                    for c in cands or []
+                )
+            ):
                 pt = None
             if pt:
                 self.stats["grounder"] += 1

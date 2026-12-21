@@ -6,17 +6,21 @@ import asyncio
 import base64
 import io
 import json
+import re
 import ssl
 import time
+from collections import deque
 from contextlib import suppress
 from enum import Enum, auto
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
 import certifi
 from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidStatus
 
+from ..audio.utterance import clean_transcript
+from ..audio.vad import EnergyVAD
 from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
@@ -26,6 +30,35 @@ _URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 _MODEL = SEED_REALTIME.partition(":")[2]
 _ASR = "conversation.item.input_audio_transcription."
 _PACKET = 960  # 20 ms of mono PCM16 at the client's 24 kHz
+
+
+class _SpeechOnset:
+    """Delay five 20 ms packets so a short tap never reaches the remote VAD."""
+
+    def __init__(self):
+        self.vad = EnergyVAD(rate=24000, start_ms=100, hangover_ms=180)
+        self.pending: deque[bytes] = deque()
+        self.speaking = False
+        self.suppressed = 0
+
+    def feed(self, packet: bytes, protect: bool) -> bytes:
+        if not protect and not self.pending:
+            return packet
+        if not protect and not self.speaking and not any(packet) and not any(map(any, self.pending)):
+            self.pending.clear()
+            self.vad.clear_utterance()
+            return packet
+        for event in self.vad.feed(packet, emit_speech=False):
+            self.speaking = event.kind == "start"
+        self.pending.append(packet)
+        if len(self.pending) <= 5:
+            return bytes(_PACKET)
+        out = self.pending.popleft()
+        if self.speaking or not protect:
+            return out
+        if any(out):
+            self.suppressed += 1
+        return bytes(_PACKET)
 
 
 class _Connect(connect):
@@ -56,6 +89,7 @@ class _Phase(Enum):
     READY = auto()
     ACTIVE = auto()
     GENERATION_DONE = auto()
+    PLAYBACK_CANCELED = auto()
     WAITING_FOR_INPUT = auto()
 
 
@@ -75,6 +109,12 @@ class _Replies:
         self.asr_predates_stop = False
         self.before_speech = ""
         self.cancel_pending = False
+        self.require_input = False
+        self.trigger = ""
+        self.speech_resolved = asyncio.Event()
+        self.classifying = False
+        self.canceled_at = 0.0
+        self.early: list[dict] = []
         self.rid = self.qid = self.identity = ""
         self.seen: set[tuple[str, str]] = set()
         self.batches: dict[str, dict[str, dict | None]] = {}
@@ -92,6 +132,10 @@ class _Replies:
 
     def stop(self, phase: _Phase) -> bool:
         active = self.phase is _Phase.ACTIVE
+        self.speech_resolved.set()
+        self.early.clear()
+        if phase is _Phase.WAITING_FOR_INPUT or self.trigger == "tool":
+            self.trigger = ""
         if self.phase is not phase:
             self.cancel_pending = active and phase is _Phase.WAITING_FOR_INPUT
         self.asr_predates_stop = self.asr_open and phase is _Phase.WAITING_FOR_INPUT
@@ -109,13 +153,24 @@ class _Replies:
         self.asr_predates_stop = False
         self.asr_open = event["type"] == _ASR + "started"
         if self.asr_open:
+            self.speech_resolved.clear()
+            self.early.clear()
             self.before_speech = self.identity
         if not self.asr_open:
+            self.speech_resolved.set()
             text = event.get("transcript") or event.get("text")
             if not isinstance(text, str) or not text.strip():
+                self.early.clear()
                 return False
             if not self.remember("item", _id(event, "item_id")):
                 return False
+            if self.require_input:
+                words = clean_transcript(text)
+                if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+                    self.early.clear()
+                    return False
+            if not finishing_old:
+                self.trigger = "speech"
         if self.phase is _Phase.WAITING_FOR_INPUT and (self.asr_open or not finishing_old):
             self.phase = _Phase.READY
             self.cancel_pending = False
@@ -154,16 +209,21 @@ class _Replies:
         if kind == "response.created":
             if not self.remember("reply", rid):
                 return []
+            if self.require_input and not self.trigger:
+                return [LiveEvent("unprompted")]
             if qid and qid != self.qid and not self.remember("question", qid):
                 return []
             if not rid and self.phase is _Phase.ACTIVE and (not qid or qid == self.qid):
                 return []
             self.batches.clear()
+            self.speech_resolved.set()
+            followup = self.require_input and self.trigger == "tool"
+            self.trigger = ""
             self.serial += 1
             self.rid, self.qid = rid, qid
             self.identity = rid if rid and not rid.startswith("local:") else f"local:{self.serial}"
             self.phase = _Phase.ACTIVE
-            return [LiveEvent("response_started")]
+            return [LiveEvent("response_started", args={"continuation": True} if followup else {})]
         if self.phase is _Phase.READY or (self.rid and rid and rid != self.rid):
             self.remember("reply", rid)
             self.remember("question", qid)
@@ -178,6 +238,15 @@ class _Replies:
             self.remember("question", qid)
             self.qid = qid
         if kind == "response.canceled":
+            if self.phase is _Phase.PLAYBACK_CANCELED:
+                return []
+            if self.require_input and (self.batches or self.trigger == "tool") and self.trigger != "speech":
+                # Reject all further output from this response. Only the
+                # already accepted batch can finish, after the ASR boundary.
+                self.phase = _Phase.PLAYBACK_CANCELED
+                self.canceled_at = time.monotonic()
+                self.speech_resolved.clear()
+                return [LiveEvent("playback_interrupted")]
             self.stop(_Phase.READY)
             return [LiveEvent("interrupted")]
         if self.phase is not _Phase.ACTIVE:
@@ -260,6 +329,9 @@ class SeedRealtimeBackend:
         self._pcm = bytearray()
         self._next = 0.0
         self._replies = _Replies()
+        self._onset = _SpeechOnset()
+        self.playing: Callable[[], bool] | None = None
+        self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
 
@@ -267,11 +339,40 @@ class SeedRealtimeBackend:
     def response_id(self) -> str:
         return self._replies.identity
 
+    @property
+    def filtered_audio_packets(self) -> int:
+        return self._onset.suppressed
+
     def invalidate(self) -> bool:
+        self._onset = _SpeechOnset()
+        self._pcm.clear()
         return self._replies.stop(_Phase.WAITING_FOR_INPUT)
+
+    async def allow_pending_action(self) -> bool:
+        r = self._replies
+        if r.classifying:
+            await r.speech_resolved.wait()
+            if r.trigger == "speech":
+                return False
+        if r.phase is not _Phase.PLAYBACK_CANCELED:
+            return True
+        # Cancellation may precede ASR start. Never dispatch through an
+        # unresolved utterance, even if the transcription service stalls.
+        if not r.asr_open and not r.speech_resolved.is_set():
+            with suppress(TimeoutError):
+                async with asyncio.timeout(r.canceled_at + 0.35 - time.monotonic()):
+                    await r.speech_resolved.wait()
+        if r.asr_open:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(2):
+                    await r.speech_resolved.wait()
+        return not r.asr_open and r.trigger != "speech"
 
     def reply_predates_speech(self) -> bool:
         return bool(self.response_id and self.response_id == self._replies.before_speech)
+
+    def require_user_turns(self) -> None:
+        self._replies.require_input = True
 
     async def cancel_response(self) -> None:
         if self._replies.cancel_pending:
@@ -376,8 +477,20 @@ class SeedRealtimeBackend:
             # Absorb scheduler jitter but never catch up after a stall.
             now = time.monotonic()
             self._next = (now if now - self._next > 0.005 else self._next) + 0.020
-            packet = resample_pcm16(bytes(self._pcm[:_PACKET]), rate, self.audio_rate)
+            if len(self._pcm) < _PACKET:
+                return  # takeover cleared the buffer during pacing
+            pcm_packet = bytes(self._pcm[:_PACKET])
             del self._pcm[:_PACKET]
+            r = self._replies
+            if r.require_input:
+                protect = (
+                    r.phase is _Phase.ACTIVE
+                    or bool(r.batches)
+                    or r.trigger == "tool"
+                    or bool(self.playing and self.playing())
+                )
+                pcm_packet = self._onset.feed(pcm_packet, protect)
+            packet = resample_pcm16(pcm_packet, rate, self.audio_rate)
             await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(packet).decode()})
 
     async def send_image(self, image: str, frame_id: str) -> None:
@@ -410,6 +523,8 @@ class SeedRealtimeBackend:
             for cid in batch:
                 del self._replies.batches[cid]
             await self._send({"type": "conversation.item.create", "items": list(batch.values())})
+            if self.response_id and not self._replies.trigger:
+                self._replies.trigger = "tool"
 
     def _events(self, event: dict) -> list[LiveEvent]:
         kind = event["type"]
@@ -421,6 +536,7 @@ class SeedRealtimeBackend:
             self._new_caption = True
         elif kind == _ASR + "delta":
             if not self._replies.asr_open:
+                self._replies.speech_resolved.clear()
                 self._replies.before_speech = self.response_id
             self._replies.asr_open = True
             delta = event.get("delta")
@@ -431,17 +547,72 @@ class SeedRealtimeBackend:
             self._new_caption = True
             text = event.get("transcript") or event.get("text")
             if isinstance(text, str) and text:
-                return [LiveEvent("transcript_in", text=text, final=True)]
+                final = LiveEvent("transcript_in", text=text, final=True)
+                if self._replies.phase is _Phase.PLAYBACK_CANCELED:
+                    early, self._replies.early = self._replies.early, []
+                    self._replies.stop(_Phase.READY)
+                    self._replies.early = early
+                    return [LiveEvent("interrupted"), final]
+                return [final]
         elif kind == _ASR + "failed":
+            if self._replies.phase is _Phase.PLAYBACK_CANCELED:
+                self._replies.stop(_Phase.READY)
+                self._replies.asr_open = False
+                return [LiveEvent("interrupted"), LiveEvent("error", text="Seed-Realtime transcription failed")]
+            self._replies.early.clear()
             self._replies.asr_open = False
             self._replies.asr_predates_stop = False
             return [LiveEvent("error", text="Seed-Realtime transcription failed")]
         elif kind.startswith("response."):
+            replies = self._replies
+            if (
+                replies.require_input
+                and replies.asr_open
+                and replies.trigger != "speech"
+                and (kind == "response.created" or replies.early)
+                and not (kind == "response.canceled" and event.get("response_id") == replies.rid)
+            ):
+                # Some streams start generation before the final transcript.
+                # Never play or dispatch this reply until that utterance is accepted.
+                if len(replies.early) >= _MAX_PENDING:
+                    raise ValueError("too many responses before transcription")
+                replies.early.append(event)
+                return []
             accepted = self._replies.response(event)
-            if accepted:
+            if accepted and accepted[0].kind != "unprompted":
                 self._observe(kind)
             return accepted
         return []
+
+    async def _interruption(self, event: dict) -> str:
+        r = self._replies
+        if not self.classify_interruption or not r.identity or r.asr_predates_stop:
+            return "accept"
+        if not (
+            r.phase in (_Phase.ACTIVE, _Phase.PLAYBACK_CANCELED)
+            or r.batches
+            or r.trigger == "tool"
+            or (self.playing and self.playing())
+        ):
+            return "accept"
+        text = event.get("transcript") or event.get("text")
+        if (
+            not isinstance(text, str)
+            or not (words := clean_transcript(text))
+            or re.fullmatch(r"[嗯呃唔，。！、\s]+", words)
+        ):
+            return "accept"
+        if ("item", event.get("item_id")) in r.seen or ("asr", event.get("event_id")) in r.seen:
+            return "accept"
+        identity = r.identity
+        r.classifying = True
+        r.speech_resolved.clear()
+        try:
+            verdict = await self.classify_interruption(words)
+            return verdict if identity == r.identity else "discard"
+        finally:
+            r.classifying = False
+            r.speech_resolved.set()
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         ws = self._ws
@@ -458,10 +629,27 @@ class SeedRealtimeBackend:
                     break
                 if event["type"] == "error":
                     raise ProviderError("Seed-Realtime server error")
+                if event["type"] == _ASR + "completed":
+                    verdict = await self._interruption(event)
+                    if verdict == "discard":
+                        continue
+                    if verdict in ("background", "incomplete"):
+                        # Resolve any pending audio-only pause without granting a new turn.
+                        self._events(dict(event, text="", transcript=""))
+                        if verdict == "incomplete":
+                            yield LiveEvent("incomplete_request")
+                        continue
                 for item in self._events(event):
                     if item.kind == "tool_call" and item.call_id not in self._replies.batches:
                         continue
                     yield item
+                if event["type"] == _ASR + "completed" and self._replies.early:
+                    early, self._replies.early = self._replies.early, []
+                    for deferred in early:
+                        if self._replies.phase is _Phase.WAITING_FOR_INPUT:
+                            break
+                        for item in self._events(deferred):
+                            yield item
         except Exception:
             if ws is self._ws:
                 self.invalidate()
@@ -472,6 +660,11 @@ class SeedRealtimeBackend:
 
     async def _shutdown(self, graceful: bool) -> None:
         ws, self._ws = self._ws, None
+        self.playing = None
+        self.classify_interruption = None
+        self._onset.pending.clear()
+        self._onset.vad.clear_utterance()
+        self._onset.speaking = False
         self._pcm.clear()
         self._next = 0.0
         self._replies = _Replies()

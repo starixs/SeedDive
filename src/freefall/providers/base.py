@@ -41,7 +41,35 @@ __all__ = [
     "StreamTiming",
     "ProviderError",
     "Delta",
+    "coordinate_frame",
+    "label_views",
 ]
+
+
+def coordinate_frame(images: Sequence[Frame]) -> Frame:
+    """The newest input screen supplies dimensions, even with read-only images after it."""
+    return next((f for f in reversed(images) if f.meta.get("ordinal") == 1), images[-1])
+
+
+def label_views(images: Sequence[Frame], parts: list[dict], **text_fields) -> list[dict]:
+    """Put the approved screen number next to its image, never in its pixels.
+
+    Attachment order alone cannot identify a sparse subset of a large desktop.
+    Only numeric positions from the negotiated display list can reach captions.
+    """
+    if len(images) < 2 or not any("ordinal" in f.meta for f in images):
+        return parts
+    target = coordinate_frame(images)
+    result = []
+    for frame, part in zip(images, parts, strict=True):
+        n = frame.meta.get("ordinal")
+        if type(n) is int and 1 <= n <= 64:
+            role = "input" if frame is target and n == 1 else "history" if n == 1 else "read-only"
+            result.append(dict(text=f"Screen {n} ({role})", **text_fields))
+        elif "overview" in frame.meta:
+            result.append(dict(text="Numbered overview (read-only)", **text_fields))
+        result.append(part)
+    return result
 
 
 class Delta(str):

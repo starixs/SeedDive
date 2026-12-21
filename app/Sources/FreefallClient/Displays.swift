@@ -5,12 +5,7 @@ import FreefallCore
 public enum Displays {
     /// Active displays in Quartz global points, main display first.
     public static func all() -> [DisplayGeometry] {
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
-        let main = CGMainDisplayID()
-        return ids.sorted { a, _ in a == main }.map(geometry(for:))
+        inventory()?.geometries ?? []
     }
 
     public static func geometry(for id: CGDirectDisplayID) -> DisplayGeometry {

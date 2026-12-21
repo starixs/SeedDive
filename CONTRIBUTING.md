@@ -87,7 +87,7 @@ for speech endpoint controls and comparisons of saved reports.
 ## Rules
 
 1. **Tests stay offline.** No network, no real screen injection. Use `providers/fake.py`, `decide/fake.py`, `httpx.MockTransport` and synthetic frames.
-2. **Dry-run stays the default.** Anything that injects input must go through `act/executor.py`, the safety gate and the kill switch.
+2. **Dry-run stays the default.** Keep approval and the kill switch on every input path. Route commands through the platform executor, including `act/executor.py` for the Python runner. The client chooses the [native input path](docs/adr/0001-native-input.md). Keep individual desktop actions and fallbacks out of the model’s tool list.
 3. **No vendor SDKs.** Provider adapters use httpx directly and follow `providers/base.py` (`create(model, config)`, set `self.timing`, never put keys in errors).
 4. **No remote telemetry or analytics,** ever. Local JSONL only.
 5. **Pin exact versions** for any new dependency and explain why it is needed.

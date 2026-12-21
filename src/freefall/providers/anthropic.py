@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 API_VERSION = "2023-06-01"
 
@@ -24,7 +24,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
             {"type": "image", "source": {"type": "base64", "media_type": f.mime, "data": f.b64()}} for f in images
         ]
         # Images before the text of the last user turn, as Anthropic recommends.
-        convo[-1]["content"] = blocks + convo[-1]["content"]
+        convo[-1]["content"] = label_views(images, blocks, type="text") + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
         payload["system"] = system

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Testing
 @testable import FreefallClient
 import FreefallCore
@@ -8,6 +9,166 @@ import FreefallCore
         (42, CGRect(x: -700, y: 100, width: 600, height: 400)),
         (43, CGRect(x: -100, y: 100, width: 600, height: 400))
     ]
+
+    @Test func liveBackgroundOpenDoesNotSendInputToAReplacementProcess() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        let path = "/Applications/Example.app"
+        ex.resolveOpen = { _ in .app(path: path) }
+        ex.performOpen = { _, _ in nil }
+        ex.runningPID = { _ in 2147483647 }
+        #expect(ex.execute(.open(target: "Example"), mapping: nil, commandID: "a").ok)
+        ex.runningPID = { _ in 2147483646 }
+        let result = ex.execute(.type(text: "test"), mapping: nil, commandID: "b")
+        #expect(result.error == "opened_app_not_at_target" && poster.log.isEmpty)
+    }
+
+    @Test func liveTextContinuationIsOneShotAndNeverFallsBackToKeyboard() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
+        ex.boundTarget = { target }
+        var alive = true
+        ex.targetAlive = { $0 == target && alive }
+        var focused = true
+        var writes = 0
+        ex.pixelHit = { pid, point in
+            Executor.PixelHit(pid: pid, frame: CGRect(x: 20, y: 40, width: 30, height: 20),
+                              enabled: true, insert: { _, text in
+                guard focused, text == "test" else { return nil }
+                writes += 1
+                return ExecOutcome(ok: true, via: "ax-insert")
+            }, press: nil)
+        }
+        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let click = Command.click(x: 30, y: 45, button: .left, count: 1)
+        for change in ["success", "focus", "release", "pid", "id"] {
+            alive = true
+            let ack = ex.execute(click, mapping: map, directPixels: true, commandID: "c_1")
+            #expect(ack.ok && ack.observed["text_target"] == "bound")
+            let count = poster.log.count
+            focused = change != "focus"
+            alive = change != "pid"
+            if change == "release" { ex.releaseAll() }
+            let out = ex.execute(.type(text: "test"), mapping: nil, afterClick: change == "id" ? "c_0" : "c_1")
+            #expect(out.ok == (change == "success"))
+            #expect(!ex.execute(.type(text: "test"), mapping: nil, afterClick: "c_1").ok)
+            #expect(poster.log.count == count && writes == 1)
+        }
+    }
+
+    @Test func liveSingleClickUsesOnlyTheExactButtonAndNeverReplaysAnUncertainPress() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
+        ex.boundTarget = { target }
+        var alive = true
+        ex.targetAlive = { $0 == target && alive }
+        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let click = Command.click(x: 30, y: 45, button: .left, count: 1)
+        var presses = 0
+        var enabled = true
+        var result = AXError.success
+        var pid = target.pid
+        var frame = CGRect(x: 20, y: 40, width: 30, height: 20)
+        ex.pixelHit = { requested, point in
+            #expect(requested == target.pid)
+            #expect(frame.contains(point) || frame == .zero)
+            return Executor.PixelHit(pid: pid, frame: frame, enabled: enabled) {
+                presses += 1
+                return result
+            }
+        }
+        let out = ex.execute(click, mapping: map, directPixels: true)
+        #expect(out.ok && out.via == "ax-press" && presses == 1 && poster.log.isEmpty)
+        result = .cannotComplete
+        let uncertain = ex.execute(click, mapping: map, directPixels: true)
+        #expect(!uncertain.ok && presses == 2 && poster.log.isEmpty)
+        pid -= 1
+        #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
+        pid = target.pid
+        frame = .zero
+        #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
+        #expect(presses == 2 && poster.log.isEmpty)
+        frame = CGRect(x: 20, y: 40, width: 30, height: 20)
+        enabled = false
+        #expect(ex.execute(click, mapping: map, directPixels: true).error == "element_disabled")
+        #expect(presses == 2 && poster.log.isEmpty)
+        enabled = true
+        result = .actionUnsupported
+        #expect(ex.execute(click, mapping: map, directPixels: true).via == "pid-events")
+        #expect(presses == 3 && poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
+        #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
+        poster.clear()
+        ex.pixelHit = { _, _ in alive = false; return nil }
+        #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func gesturesKeepTheirWindowEventsEvenOverAButton() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
+        ex.boundTarget = { target }
+        ex.targetAlive = { $0 == target }
+        ex.pixelHit = { _, _ in Issue.record("Gesture was collapsed to a press"); return nil }
+        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        for cmd in [Command.drag(x1: 30, y1: 45, x2: 80, y2: 90),
+                    .click(x: 30, y: 45, button: .left, count: 2),
+                    .click(x: 30, y: 45, button: .right, count: 1)] {
+            let out = ex.execute(cmd, mapping: map, directPixels: true)
+            #expect(out.ok && out.via == "pid-events")
+            #expect(poster.log.map { $0.0 } == out.planned)
+            #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
+            poster.clear()
+        }
+    }
+
+    @Test func cancellingADragReleasesOnceAtTheStartAndDropsTheRest() {
+        final class InterruptingPoster: EventPoster {
+            weak var executor: Executor?
+            var posted: [OSEvent] = []
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                #expect(target == .process(42))
+                posted.append(e)
+                if e.kind == .mouseDrag { executor?.cancel() }
+            }
+        }
+        let poster = InterruptingPoster()
+        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        poster.executor = ex
+        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        ex.targetAlive = { _ in true }
+        let map = Mapping(shotW: 1512, shotH: 982, display: FlightDispatchTests.display)
+        let out = ex.execute(.drag(x1: 30, y1: 45, x2: 80, y2: 90), mapping: map, directPixels: true)
+        #expect(!out.ok && ex.held.isEmpty)
+        let mouse = poster.posted.filter { $0.kind != .sleep }
+        // The only remaining drag event returns to the press point before release.
+        #expect(mouse.map(\.kind) == [.mouseMove, .mouseDown, .mouseDrag, .mouseDrag, .mouseUp])
+        #expect(mouse.suffix(2).allSatisfy { $0.x == mouse.first?.x && $0.y == mouse.first?.y })
+        #expect(ex.releaseAll().isEmpty)
+    }
+
+    @Test func retinaCropMarkerHitsWindowLocalPoint() throws {
+        // Source click from test_retina_crop_marker_maps_from_full_canvas_to_capture.
+        let crop = DisplayGeometry(id: 7, x: -750, y: 50, widthPt: 800, heightPt: 500, scale: 2)
+        let frame = CapturedFrame(jpeg: Data(), seq: 17, ts: 1, width: 1280, height: 800,
+                                  display: crop, cropped: true, windows: 1)
+        var held = HeldState()
+        let events = try EventPlanner.plan(.click(x: 320, y: 434, button: .left, count: 1),
+                                           mapping: frame.mapping, held: &held, backgroundPixels: true)
+        let poster = CGEventPoster()
+        let clicks = events.filter { $0.kind == .mouseDown || $0.kind == .mouseUp }
+        #expect(clicks.map(\.kind) == [.mouseDown, .mouseUp])
+        for click in clicks {
+            let point = try CGPoint(x: #require(click.x), y: #require(click.y))
+            let event = try poster.processMouse(click, pid: 888, point: point, windows: windows)
+            let ns = try #require(NSEvent(cgEvent: event))
+            #expect(ns.windowNumber == 42)
+            #expect(abs(event.location.x - 150.3) < 0.01)
+            #expect(abs(event.location.y - 221.6) < 0.01)
+        }
+    }
 
     @Test func dragStaysInPressedWindowAcrossBoundary() throws {
         let poster = CGEventPoster()

@@ -128,7 +128,9 @@ def test_local_adapter_forwards_language_and_warms_once(monkeypatch, tmp_path):
     monkeypatch.setattr(bench.local_speech, "problem", lambda _: None)
     monkeypatch.setattr(bench.local_speech, "LocalTranscription", Local)
     record = wav_record(tmp_path, 24000)
-    predictions = asyncio.run(bench.recognize("sensevoice:small", tmp_path, {"x": record, "y": dict(record, language="ru")}))
+    predictions = asyncio.run(
+        bench.recognize("sensevoice:small", tmp_path, {"x": record, "y": dict(record, language="ru")})
+    )
     assert events == ["warm", ("en", 24000), ("ru", 24000)]
     assert predictions["x"]["elapsed_ms"] == 123
 

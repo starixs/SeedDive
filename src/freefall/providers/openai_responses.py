@@ -8,7 +8,7 @@ from dataclasses import asdict
 import httpx
 
 from ._http import _safe_error_text, _sse_lines
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
+from .base import Frame, Message, ProviderError, StreamTiming, label_views, parse_retry_after
 
 
 def image_part(frame: Frame):
@@ -23,7 +23,7 @@ def inputs(messages, images):
             items.append({"role": "user", "content": ""})
         text = items[-1]["content"]
         parts = [{"type": "input_text", "text": text}] if text else []
-        items[-1]["content"] = parts + [image_part(f) for f in images]
+        items[-1]["content"] = parts + label_views(images, [image_part(f) for f in images], type="input_text")
     return items
 
 

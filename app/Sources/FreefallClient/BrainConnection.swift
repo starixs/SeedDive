@@ -97,8 +97,8 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    public func send(media: MediaFrame) {
-        let isVideo = media.kind == .jpeg
+    public func send(media: MediaFrame, completion: ((Bool) -> Void)? = nil) {
+        let isVideo = media.kind == .jpeg || media.kind == .displaySegment
         let t: URLSessionWebSocketTask? = lock.withLock {
             if isVideo {
                 guard _inFlightVideo < maxInFlightVideo else {
@@ -117,7 +117,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
             }
             return task
         }
-        guard let t else { return }
+        guard let t else { completion?(false); return }
         t.send(.data(media.encoded())) { [weak self] err in
             if let self {
                 self.lock.withLock {
@@ -128,6 +128,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
                 }
                 if let err { self.closed("send failed: \(err.localizedDescription)", for: t) }
             }
+            completion?(err == nil)
         }
     }
 

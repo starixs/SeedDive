@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardive"
-version = "0.0.7"
+version = "0.0.9"
 description = "StarDive by Starixs brings Doubao Seed desktop control to macOS, with Windows and Linux preview clients"
 maintainers = [{ name = "Starixs" }]
 keywords = [
@@ -102,8 +102,8 @@ local-stt = [
   "numpy==2.5.5; python_version >= '3.12' and python_version < '3.14'",
   "packaging==26.4; python_version >= '3.12' and python_version < '3.14'",
   "mlx-qwen3-asr==0.4.4; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
-  "mlx==0.29.3; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
-  "mlx-metal==0.29.3; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
+  "mlx==0.30.6; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
+  "mlx-metal==0.30.6; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
   "regex==2026.12.19; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
   "huggingface-hub==2.8.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",
   "filelock==4.7.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12' and python_version < '3.14'",

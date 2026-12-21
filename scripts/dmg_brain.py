@@ -283,6 +283,10 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     req = work / f"in-{target}.txt"
     req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())), encoding="utf-8")
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
+    if target == "macos":
+        # Match the app's deployment target. uv defaults to 13.0 for Darwin,
+        # which excludes the MLX wheels required by the local speech extra.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
     subprocess.run(
         [
             "uv",
@@ -494,7 +498,27 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         if script.is_file() and not script.is_symlink() and script.name not in ("python3", f"python{PY_MINOR}"):
             script.unlink()  # console scripts carry this build machine's absolute path
 
-    bundled_models = stage_bundled_models(brain, cache, root)
+    # Model staging imports freefall.audio. Only the bundled interpreter has
+    # the hash-locked runtime dependencies on a clean macOS runner.
+    model_report = work / "models.json"
+    subprocess.run(
+        [
+            py,
+            "-I",
+            "-B",
+            str(Path(__file__).resolve()),
+            "stage-models",
+            "--brain",
+            str(brain),
+            "--cache",
+            str(cache),
+            "--report",
+            str(model_report),
+        ],
+        check=True,
+        env=env,
+    )
+    bundled_models = json.loads(model_report.read_text(encoding="utf-8"))
     manifest = {
         "runtime": dict(RUNTIME, url=RUNTIME_URL),
         "python": PY_REL,
@@ -908,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
     sm = sub.add_parser("stage-models")
     sm.add_argument("--brain", type=Path, required=True)
     sm.add_argument("--cache", type=Path, required=True)
+    sm.add_argument("--report", type=Path)
     g = sub.add_parser("sign")
     g.add_argument("--app", type=Path, required=True)
     g.add_argument("--identity", default="")
@@ -935,7 +960,9 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "stage":
         stage(a.app, a.cache)
     elif a.cmd == "stage-models":
-        stage_bundled_models(a.brain, a.cache)
+        models = stage_bundled_models(a.brain, a.cache)
+        if a.report is not None:
+            a.report.write_text(json.dumps(models), encoding="utf-8")
     elif a.cmd == "sign":
         sign(a.app, a.identity or None, a.work)
     elif a.cmd == "lock":

@@ -205,33 +205,47 @@ _ZH_OPEN = re.compile(r"^(?:打开|切换到|切到)\s*(.+)$")
 _ZH_OPEN_TASKY = re.compile(
     r"[，,。；;！？!?]|然后|并且|接着|再去|去查|去搜|去看|发消息|发送|输入|点击|新建|创建|删除|下载|导出|并|里|中的"
 )
-_ZH_OPEN_GENERIC = frozenset(
+_ZH_KNOWN_APPS = frozenset(
     {
-        "它",
-        "这个",
-        "那个",
-        "设置",
-        "偏好设置",
-        "通知",
-        "消息",
-        "页面",
-        "网页",
-        "文件",
-        "文件夹",
-        "图片",
-        "视频",
-        "文档",
-        "表格",
-        "链接",
-        "按钮",
-        "菜单",
-        "窗口",
-        "新窗口",
-        "标签",
-        "标签页",
-        "新标签页",
+        "飞书",
+        "微信",
+        "企业微信",
+        "钉钉",
+        "备忘录",
+        "日历",
+        "邮件",
+        "访达",
+        "终端",
+        "音乐",
+        "照片",
+        "提醒事项",
+        "信息",
+        "地图",
+        "天气",
+        "计算器",
+        "系统设置",
+        "文本编辑",
+        "预览",
+        "活动监视器",
+        "快捷指令",
+        "播客",
+        "图书",
+        "语音备忘录",
+        "时钟",
+        "无边记",
+        "腾讯会议",
+        "网易云音乐",
+        "金山文档",
+        "剪映",
+        "百度网盘",
+        "阿里云盘",
+        "小红书",
+        "抖音",
+        "哔哩哔哩",
     }
 )
+_ZH_EXPLICIT_APP_SUFFIX = re.compile(r"(?:应用|软件|客户端|程序|app)$", re.I)
+_ASCII_APP_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9 .'&+-]{0,40}$")
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
@@ -408,12 +422,18 @@ def match(
             link = instant_link(raw_target)
             if link:
                 return Intent("open", text=link)
-        name = re.sub(r"(?:应用|软件|客户端|程序)$", "", raw_target).strip()
+        explicit_app = bool(_ZH_EXPLICIT_APP_SUFFIX.search(raw_target))
+        name = _ZH_EXPLICIT_APP_SUFFIX.sub("", raw_target).strip()
+        is_known_or_explicit = (
+            name in _ZH_KNOWN_APPS
+            or bool(_ASCII_APP_NAME.match(name))
+            or (explicit_app and name not in {"这个", "那个", "它"})
+        )
         if (
             name
+            and is_known_or_explicit
             and len(name) <= MAX_OPEN_CHARS
             and len(name.split()) <= 3
-            and name not in _ZH_OPEN_GENERIC
             and not _ZH_OPEN_TASKY.search(name)
             and not _ARTICLE.match(name)
             and not _TASKY.search(name)

@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 
 def default_thinking(model: str) -> dict | None:
@@ -65,7 +65,7 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
         parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
-        contents[-1]["parts"] = parts + contents[-1]["parts"]
+        contents[-1]["parts"] = label_views(images, parts) + contents[-1]["parts"]
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
