@@ -559,6 +559,17 @@ class LiveAgent:
         with Image.open(BytesIO(f.jpeg)) as im:
             original = im.size
             size = _thumb_size(original)
+            if crops and baseline is not None:
+                # A crop may need the full preview pixels, so decode once at
+                # full size instead of twice (thumbnail plus crop).
+                img = im if im.mode == "RGB" else im.convert("RGB")
+                thumb = _thumbnail(img, size)
+                frac, box = _diff_thumbs(baseline, thumb, original)
+                if box is None:
+                    return thumb, False, None
+                if frac < self.crop_below:
+                    return thumb, True, self._crop(f, img, box)
+                return thumb, True, None
             draft(im, size)
             img = im if im.mode == "RGB" else im.convert("RGB")
             thumb = _thumbnail(img, size)
@@ -566,11 +577,6 @@ class LiveAgent:
             frac, box = _diff_thumbs(baseline, thumb, original)
             if box is None:
                 return thumb, False, None
-            if crops and frac < self.crop_below:
-                # A crop needs the full preview pixels, not the reduced thumbnail decode.
-                with Image.open(BytesIO(f.jpeg)) as full:
-                    img = full if full.mode == "RGB" else full.convert("RGB")
-                    return thumb, True, self._crop(f, img, box)
         return thumb, True, None
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
