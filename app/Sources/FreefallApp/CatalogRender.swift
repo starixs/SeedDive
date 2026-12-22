@@ -74,6 +74,7 @@ enum CatalogRender {
                 try save("sharing", DisclosureView(state: state))
                 state.keyIsSaved = { $0 == Doubao.key }
                 try save("brand", PointingPoster())
+                try save("dropdown", SeedSelectShowcase())
                 #if DEBUG
                 let tuner = IslandTuner()
                 tuner.preview = .thinking
