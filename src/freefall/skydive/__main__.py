@@ -55,11 +55,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     g2048 = sub.add_parser("play-2048", help="Run real StarDive Session + Chrome 2048 benchmark ('帮我玩到2048')")
     g2048.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
-    g2048.add_argument("--provider", default="qwen_realtime", choices=["qwen_realtime", "deepseek_flash"])
+    g2048.add_argument(
+        "--provider",
+        default="qwen_realtime",
+        choices=["qwen_realtime", "qwen_realtime_cot", "deepseek_flash", "doubao_seed_21_lite", "qwen_omni_http"],
+    )
     g2048.add_argument("--max-seconds", type=float, default=120.0)
     g2048.add_argument("--max-keys", type=int, default=1200)
     g2048.add_argument("--out", default="", help="Optional JSON result path")
     g2048.add_argument("--screenshot", default="", help="Optional end-game PNG path")
+
+    osw = sub.add_parser("osworld-bench", help="Run OSWorld 2.1-aligned 5-domain Chrome CDP benchmark + flywheel")
+    osw.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    osw.add_argument("--models", default="A_qwen_realtime,C_deepseek_flash_asr")
+    osw.add_argument("--out", default="", help="Optional JSON result path")
+    osw.add_argument("--flywheel-dir", default="", help="Optional FlywheelRecorder output directory")
     return p
 
 
@@ -89,6 +99,10 @@ def main(argv: list[str] | None = None) -> int:
         from .eval.game_2048 import run_2048_cli
 
         return asyncio.run(run_2048_cli(args))
+    if args.cmd == "osworld-bench":
+        from .eval.osworld_bench import run_osworld_cli
+
+        return asyncio.run(run_osworld_cli(args))
     return 1
 
 

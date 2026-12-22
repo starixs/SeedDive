@@ -15,6 +15,7 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent, dsl_to_stardive_line
 from freefall.server.session import HEADER, Session
 from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.skydive.dsl import ActionCommand
+from freefall.types import Frame
 
 
 def _jpeg(w: int = 1280, h: int = 800, color=(240, 240, 240)) -> bytes:
@@ -227,3 +228,116 @@ def test_scale_frame_zero_copy_and_qwen_ws_pruning():
         assert ad._ws_pruned_items == len(deletes)
 
     asyncio.run(_run_prune())
+
+
+def test_p0_p1_p2_encrypted_memory_spectral_vad_roi_load_history_streaming_ink_sei_flywheel(tmp_path):
+    import json
+    import pytest
+    from freefall.skydive.audio import SpectralSileroVAD
+    from freefall.skydive.context import ColdMemoryStore, open_local_bytes, seal_local_bytes
+    from freefall.skydive.dsl import parse_dsl_line
+
+    # 1. Authenticated local encryption-at-rest + tamper detection
+    key = b"k" * 32
+    db_file = tmp_path / "mem.db"
+    store = ColdMemoryStore(db_file, encrypt=True, encryption_key=key)
+    store.write_file("vfs/secret.md", "机密采购预算 4280")
+    store.put_blob("b1", "frame", "image/jpeg", b"\xff\xd8RAW_JPEG_DATA\xff\xd9")
+    # Raw SQLite row MUST NOT contain plaintext
+    raw_row = store.db.execute("SELECT content FROM files WHERE path='vfs/secret.md'").fetchone()[0]
+    assert raw_row.startswith("ENC:") and "4280" not in raw_row
+    assert store.read_file("vfs/secret.md") == "机密采购预算 4280"
+    assert store.get_blob("b1")["data"] == b"\xff\xd8RAW_JPEG_DATA\xff\xd9"
+    # Tampered ciphertext must fail MAC verification
+    sealed = bytearray(seal_local_bytes(b"hello", key))
+    sealed[-1] ^= 0xFF
+    with pytest.raises(ValueError):
+        open_local_bytes(bytes(sealed), key)
+    store.close()
+
+    # 2. SpectralSileroVAD rejects single 20ms broadband click impulse, accepts real sustained speech tone
+    vad = SpectralSileroVAD(silence_ms=100)
+    click_impulse = struct.pack("<320h", *[18000 if i % 2 == 0 else -18000 for i in range(320)])
+    assert vad.feed(click_impulse) is None
+    assert not vad.is_speaking
+    speech_chunk = struct.pack("<320h", *[int(5000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(320)])
+    silent_chunk = bytes(640)
+    utt = None
+    for _ in range(10):
+        vad.feed(speech_chunk)
+    assert vad.is_speaking
+    for _ in range(8):
+        res = vad.feed(silent_chunk)
+        if res is not None:
+            utt = res
+    assert utt is not None and len(utt.pcm) > 0
+
+    # 3. Full drawing primitives (circle, arrow, line, ink)
+    assert parse_dsl_line("draw_circle 500 400 80 重点").verb == "draw_circle"
+    assert parse_dsl_line("draw_arrow 100 100 400 400 这里").verb == "draw_arrow"
+    assert parse_dsl_line("draw_line 10 20 300 400").verb == "draw_line"
+    ink_cmd = parse_dsl_line("draw_ink 100 100 200 150 300 200")
+    assert ink_cmd is not None and len(ink_cmd.args["points"]) == 3
+
+    # 4. Full P0+P1+P2 integration inside real StarDive Session
+    async def _run_full():
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", live_silence_ms=650)
+        s = Session(cfg, ws)
+        holder[0] = s
+        s.mode = "drive"
+
+        fw_dir = tmp_path / "flywheel"
+        adapter = _StubAdapter(
+            [
+                "draw_circle 500 500 60 提示\ndraw_arrow 100 100 300 300 点这\ndraw_ink 100 100 200 200 300 250\nload_history 1\ndone 完成\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=adapter,
+            max_steps=2,
+            db_path=tmp_path / "session_mem.db",
+            encrypt_memory=True,
+            flywheel_dir=fw_dir,
+            stream_dsl_deltas=True,
+        )
+        s.live = agent
+        await agent.start()
+        agent.update_pointer(320.0, 240.0, vx=12.0, vy=-4.0, display_origin=(0, 0), display_size=(1280, 800))
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(20, 20, 20)))
+
+        pcm = _pcm24k_tone(400) + bytes(24000 * 2)
+        step = 960
+        for i in range(0, len(pcm), step):
+            s.media(HEADER.pack(2, 0.2 + i / 48000.0, i // step + 1) + pcm[i : i + step])
+
+        for _ in range(60):
+            if agent.stats["steps"] >= 1 and agent.stats["async_writes_completed"] >= 1:
+                break
+            await asyncio.sleep(0.02)
+
+        draw_shapes = {(m.get("data") or {}).get("shape") for m in ws.messages if m.get("type") == "ink.draw"}
+        assert {"circle", "arrow", "line"} <= draw_shapes
+        assert agent.stats["history_recalls"] == 1
+        assert agent.stats["async_writes_completed"] >= 1
+        assert "sei_cursor_pt=(320,240)" in agent.context.latest_turn_text()
+
+        # Verify ROI mutation guard blocks stale click when bright popup appears on newer frame!
+        s.media(HEADER.pack(1, 0.5, 2) + _jpeg(1280, 800, color=(240, 240, 240)))
+        old_frame = Frame(t=0.1, jpeg=_jpeg(1280, 800, color=(20, 20, 20)), width=1280, height=800, seq=1)
+        rcpt, _ = await agent._dispatch_dsl(ActionCommand("click", {"x": 500, "y": 500}), old_frame, 0.4)
+        assert rcpt.startswith("skipped_roi_mutated")
+        assert agent.stats["roi_blocks"] == 1
+
+        await agent.close()
+        # Verify FlywheelRecorder wrote synchronized manifest + trajectory + audio.wav + frames
+        ep_dirs = list(fw_dir.iterdir())
+        assert len(ep_dirs) == 1
+        manifest = json.loads((ep_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["schema"] == "stardive-flywheel-v1"
+        assert manifest["frames"] >= 1 and manifest["has_audio_wav"] and manifest["events"] >= 1
+
+    asyncio.run(_run_full())

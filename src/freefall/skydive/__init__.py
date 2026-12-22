@@ -6,8 +6,16 @@ Simulated Video Stream VLM + Streaming ASR) with zero server-side safety
 interception for raw accuracy and latency benchmarking.
 """
 
-from .audio import EnergyVAD, QwenRealtimeASR, SpeechOnsetGate, is_filler_transcript, pcm16_to_wav, synthesize_mandarin_pcm
-from .context import CompactionPolicy, ContextManager, ColdMemoryStore
+from .audio import (
+    EnergyVAD,
+    QwenRealtimeASR,
+    SpectralSileroVAD,
+    SpeechOnsetGate,
+    is_filler_transcript,
+    pcm16_to_wav,
+    synthesize_mandarin_pcm,
+)
+from .context import ColdMemoryStore, CompactionPolicy, ContextManager, open_local_bytes, seal_local_bytes
 from .dsl import (
     ActionCommand,
     DSLStreamParser,
@@ -15,6 +23,7 @@ from .dsl import (
     parse_dsl_line,
     parse_dsl_text,
 )
+from .flywheel import FlywheelRecorder
 from .runtime import RuntimeEvent, SkydiveEventLoop, SkydiveRuntime
 from .vision import (
     CRUISE_TOKEN_BUDGET,
@@ -37,12 +46,14 @@ __all__ = [
     "ContextManager",
     "DSLStreamParser",
     "EnergyVAD",
+    "FlywheelRecorder",
     "INSPECT_TOKEN_BUDGET",
     "QwenRealtimeASR",
     "RuntimeEvent",
     "ScaledFrame",
     "SkydiveEventLoop",
     "SkydiveRuntime",
+    "SpectralSileroVAD",
     "SpeechOnsetGate",
     "StreamActionEvent",
     "TileDiffDetector",
@@ -50,9 +61,11 @@ __all__ = [
     "is_filler_transcript",
     "logical_to_norm",
     "norm_to_logical",
+    "open_local_bytes",
     "parse_dsl_line",
     "parse_dsl_text",
     "pcm16_to_wav",
     "scale_frame",
+    "seal_local_bytes",
     "synthesize_mandarin_pcm",
 ]

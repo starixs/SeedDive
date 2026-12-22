@@ -29,7 +29,7 @@ from ...config import Config
 from ...live.base import resample_pcm16
 from ...live.qwen_direct import QwenDirectLiveAgent
 from ...server.session import HEADER, Session
-from ..adapters import DeepSeekVLMAdapter, QwenRealtimeAdapter
+from ..adapters import ArkSeedAdapter, DeepSeekVLMAdapter, QwenOmniHttpAdapter, QwenRealtimeAdapter
 from ..audio import QwenRealtimeASR, synthesize_mandarin_pcm
 from ..vision import TileDiffDetector
 from .chrome_cdp_env import ChromeCDPEnv
@@ -274,6 +274,23 @@ Strict Corner-Snake Strategy to reach 2048 fast:
 """
 
 
+PROMPT_2048_VISUAL_COT = """\
+You are StarDive playing 2048 on the user's screen purely from screenshots.
+On each turn, output TWO short plain-text lines ONLY (no markdown, no prose):
+Line 1: `note R1=[c1,c2,c3,c4] R2=[c1,c2,c3,c4] best=<dir>` (read top two rows from the image, check which move preserves the largest tile in TOP-RIGHT corner and creates the biggest merge)
+Line 2: ONE command: `key right`, `key up`, `key left`, `key down`, or `done 2048`.
+
+Strict Pure-Vision Corner-Snake Policy:
+1. Keep the largest tile PERMANENTLY in top-right (R1 col4) and monotonic decreasing across R1 (col4 >= col3 >= col2 >= col1).
+2. Prefer `key right` or `key up` that merges tiles or increases top-row monotonicity.
+3. NEVER pick `key left` if R1 has any empty cell or any horizontal merge; pressing left with an open R1 breaks the top-right corner!
+4. NEVER pick `key down` unless right, up, and left are ALL blocked.
+5. Check visually BEFORE choosing whether your direction actually shifts or merges at least one tile.
+6. If `prev_receipt` says `rejected:board_unchanged`, immediately pick a DIFFERENT valid direction.
+7. Emit `done 2048` ONLY when you visually see a `2048` tile, `You win!`, or `Game over!`.
+"""
+
+
 def _find_browser_bin() -> str:
     candidates = (
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -360,7 +377,14 @@ async def run_2048_benchmark(
     screenshot_path: str | Path = "",
 ) -> dict[str, Any]:
     html_file = Path(tempfile.mkdtemp(prefix="stardive_2048_")) / "2048.html"
-    model_badge = "deepseek-flash" if provider == "deepseek_flash" else "qwen3.8-omni-flash-realtime"
+    model_badges = {
+        "qwen_realtime": "qwen3.8-omni-flash-realtime",
+        "qwen_realtime_cot": "qwen3.8-omni-flash-realtime (CoT)",
+        "deepseek_flash": "deepseek-flash",
+        "doubao_seed_21_lite": "doubao-seed-2-1-lite",
+        "qwen_omni_http": "qwen3.8-omni-flash",
+    }
+    model_badge = model_badges.get(provider, provider)
     html_file.write_text(
         GAME_2048_HTML.replace("StarDive · Qwen-Direct", f"StarDive · {model_badge}"),
         encoding="utf-8",
@@ -373,9 +397,15 @@ async def run_2048_benchmark(
 
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
+    ark_key = os.environ.get("ARK_API_KEY_1") or os.environ.get("ARK_API_KEY") or ""
 
+    prompt = PROMPT_2048_VISUAL_COT if provider in ("qwen_realtime_cot", "doubao_seed_21_lite", "qwen_omni_http") else PROMPT_2048
     if provider == "deepseek_flash":
         adapter = DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=QwenRealtimeASR(qwen_key) if qwen_key else None)
+    elif provider == "doubao_seed_21_lite":
+        adapter = ArkSeedAdapter(ark_key, model="doubao-seed-2-1-lite-260915", max_tokens=128)
+    elif provider == "qwen_omni_http":
+        adapter = QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash", max_tokens=128)
     else:
         adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime", max_hot_ws_turns=2)
 
@@ -392,9 +422,10 @@ async def run_2048_benchmark(
         bypass_gate=True,
         max_steps=max_keys + 5,
         cruise_budget=168,
-        system_prompt=PROMPT_2048,
+        system_prompt=prompt,
+        enable_roi_guard=False,  # 2048 only uses keyboard arrows, never clicks
     )
-    agent.context.policy.max_turns_before_compact = 40
+    agent.context.policy.max_turns_before_compact = 40 if adapter.arch == "realtime_ws" else 6
     session.live = agent
     await agent.start()
 

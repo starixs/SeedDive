@@ -73,6 +73,8 @@ public final class Executor {
     }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
+    /// Optional client-side AX pre-click guard (`ClickPacing` countdown) for zero-server-gate modes.
+    public var localAXGuard: LocalAXGuard?
     public let poster: EventPoster
     public let clock: SessionClock
     private let stateLock = NSLock()
@@ -358,6 +360,16 @@ public final class Executor {
         }
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
+        }
+        if let guardCheck = localAXGuard, (mode == .drive || mode == .background), cmd.isMutating, let pt = cursor {
+            switch guardCheck.review(point: pt, verb: cmd.verb) {
+            case .proceed:
+                break
+            case .cancelled(let reason):
+                return ExecOutcome(ok: false, error: "local_ax_guard_cancelled:\(reason)", via: "none", planned: planned, cursor: cursor)
+            case .timedOut:
+                return ExecOutcome(ok: false, error: "local_ax_guard_timeout", via: "none", planned: planned, cursor: cursor)
+            }
         }
         switch mode {
         case .guide:

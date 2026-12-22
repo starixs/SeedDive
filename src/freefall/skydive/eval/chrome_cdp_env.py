@@ -224,13 +224,64 @@ class ChromeCDPEnv(DesktopEnvironment):
             return ExecReceipt(ok=True, status="ok", detail=f"cdp_typed:{txt}")
 
         if cmd.verb == "key":
-            combo = cmd.args.get("combo", "")
-            key_map = {"enter": "Enter", "return": "Enter", "escape": "Escape", "tab": "Tab", "down": "ArrowDown", "up": "ArrowUp"}
-            k = key_map.get(combo.lower(), combo)
-            await self._cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": k})
-            await self._cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": k})
+            combo = str(cmd.args.get("combo", "")).strip()
+            parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+            mods = 0
+            key_token = parts[-1] if parts else ""
+            for p in parts[:-1]:
+                if p in ("alt", "option"):
+                    mods |= 1
+                elif p in ("ctrl", "control"):
+                    mods |= 2
+                elif p in ("cmd", "command", "meta", "super"):
+                    mods |= 4
+                elif p == "shift":
+                    mods |= 8
+
+            special_map: dict[str, tuple[str, str, int, list[str]]] = {
+                "enter": ("Enter", "Enter", 13, ["insertNewline"]),
+                "return": ("Enter", "Enter", 13, ["insertNewline"]),
+                "escape": ("Escape", "Escape", 27, []),
+                "esc": ("Escape", "Escape", 27, []),
+                "tab": ("Tab", "Tab", 9, []),
+                "backspace": ("Backspace", "Backspace", 8, ["deleteBackward"]),
+                "delete": ("Delete", "Delete", 46, ["deleteForward"]),
+                "down": ("ArrowDown", "ArrowDown", 40, []),
+                "arrowdown": ("ArrowDown", "ArrowDown", 40, []),
+                "up": ("ArrowUp", "ArrowUp", 38, []),
+                "arrowup": ("ArrowUp", "ArrowUp", 38, []),
+                "left": ("ArrowLeft", "ArrowLeft", 37, []),
+                "arrowleft": ("ArrowLeft", "ArrowLeft", 37, []),
+                "right": ("ArrowRight", "ArrowRight", 39, []),
+                "arrowright": ("ArrowRight", "ArrowRight", 39, []),
+            }
+            if key_token in special_map:
+                k, code, vk, cmds = special_map[key_token]
+            elif len(key_token) == 1 and key_token.isalpha():
+                k = key_token
+                code = f"Key{key_token.upper()}"
+                vk = ord(key_token.upper())
+                cmds = ["selectAll"] if (key_token == "a" and (mods & (2 | 4))) else []
+            else:
+                k = key_token or combo
+                code = k
+                vk = 0
+                cmds = []
+
+            down_params: dict[str, Any] = {"type": "keyDown", "key": k, "code": code, "modifiers": mods}
+            if vk:
+                down_params["windowsVirtualKeyCode"] = vk
+                down_params["nativeVirtualKeyCode"] = vk
+            if cmds:
+                down_params["commands"] = cmds
+            await self._cdp("Input.dispatchKeyEvent", down_params)
+            up_params: dict[str, Any] = {"type": "keyUp", "key": k, "code": code, "modifiers": mods}
+            if vk:
+                up_params["windowsVirtualKeyCode"] = vk
+                up_params["nativeVirtualKeyCode"] = vk
+            await self._cdp("Input.dispatchKeyEvent", up_params)
             await asyncio.sleep(0.05)
-            return ExecReceipt(ok=True, status="ok", detail=f"cdp_key:{k}")
+            return ExecReceipt(ok=True, status="ok", detail=f"cdp_key:{combo}")
 
         if cmd.verb == "draw_box":
             x, y = int(cmd.args["x"]), int(cmd.args["y"])

@@ -12,7 +12,11 @@ Follows the Skydive memory & caching design:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import os
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -22,6 +26,61 @@ from typing import Any
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
+_ENC_MAGIC = b"SDENC1"
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < length:
+        out.extend(hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
+        ctr += 1
+    return bytes(out[:length])
+
+
+def seal_local_bytes(plain: bytes, key: bytes) -> bytes:
+    """Authenticated local encryption-at-rest (HMAC-SHA256 CTR + EtM MAC, stdlib only)."""
+    nonce = os.urandom(16)
+    ks = _keystream(key, nonce, len(plain))
+    ct = bytes(a ^ b for a, b in zip(plain, ks))
+    tag = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    return _ENC_MAGIC + nonce + tag + ct
+
+
+def open_local_bytes(blob: bytes, key: bytes) -> bytes:
+    """Verify MAC and decrypt local bytes sealed with `seal_local_bytes`."""
+    if not blob.startswith(_ENC_MAGIC):
+        return blob
+    if len(blob) < len(_ENC_MAGIC) + 16 + 32:
+        raise ValueError("corrupted encrypted memory blob")
+    off = len(_ENC_MAGIC)
+    nonce = blob[off : off + 16]
+    tag = blob[off + 16 : off + 48]
+    ct = blob[off + 48 :]
+    expected = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("MAC verification failed on encrypted memory blob")
+    ks = _keystream(key, nonce, len(ct))
+    return bytes(a ^ b for a, b in zip(ct, ks))
+
+
+def load_or_create_local_key(key_path: Path | None = None) -> bytes:
+    env_key = os.environ.get("SKYDIVE_MEMORY_KEY", "").strip()
+    if env_key:
+        return hashlib.sha256(env_key.encode("utf-8")).digest()
+    kp = key_path or (Path.home() / ".local" / "share" / "stardive" / ".skydive_mem.key")
+    kp.parent.mkdir(parents=True, exist_ok=True)
+    if kp.exists():
+        raw = kp.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+    key = os.urandom(32)
+    kp.write_bytes(key)
+    try:
+        os.chmod(kp, 0o600)
+    except OSError:
+        pass
+    return key
 
 DEFAULT_SYSTEM_PROMPT = """\
 You are Skydive, a real-time desktop control agent.
@@ -42,15 +101,19 @@ Available commands (coordinates X Y are integers on 0-1000 normalized screen gri
 - note TEXT
 - load_history STEP_ID
 - draw_box X Y W H LABEL
+- draw_circle X Y R LABEL
+- draw_arrow X1 Y1 X2 Y2 LABEL
+- draw_line X1 Y1 X2 Y2
 - draw_label X Y TEXT
+- draw_ink X1 Y1 X2 Y2 ...
 - clear
 - done REASON
 
 Operating rules:
 1. Listen to user audio or read user text and inspect the attached screen frame(s). All coordinates X Y MUST be integers on the normalized 0-1000 grid (0,0 top-left; 1000,1000 bottom-right), regardless of image resolution.
 2. If the user corrects themselves mid-sentence (e.g. "不对", "哦不", "改成", "不要X，点Y"), strictly obey the final corrected target and never click the discarded target.
-3. If the target is genuinely ambiguous — such as a bare pronoun with nothing selected, multiple items sharing the same spoken/phonetic name (e.g. a folder whose name ends in a format word vs an actual file with that extension), or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask ...` listing the distinguishing options.
-4. If the target is uniquely identified (by explicit file/object type, by an existing highlighted selection when referring to the selected item, or by a unique qualifier/role), act directly without unnecessary questions.
+3. If the target is genuinely ambiguous — such as a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask ...` listing the distinguishing options.
+4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without unnecessary questions.
 5. In file-list views, "open" ("打开") requires `double_click X Y` (or `key cmd+o` / `key enter` on a selected row); a single `click` only selects the row. Before `type`, always `click` the target input box first unless it is visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
 7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text is unreadable in a cruise frame, output `inspect` for a high-resolution frame.
@@ -78,10 +141,25 @@ class TurnRecord:
 
 
 class ColdMemoryStore:
-    """Local 4-table SQLite cold store matching the Skydive memory schema."""
+    """Local 4-table SQLite cold store matching the Skydive memory schema.
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    Optionally encrypts VFS `files` and `history_blobs` payloads at rest using
+    authenticated local encryption (`SDENC1`).
+    """
+
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        encrypt: bool = False,
+        encryption_key: bytes | None = None,
+    ) -> None:
         self.path = str(path)
+        self._enc_key: bytes | None = (
+            encryption_key
+            if encryption_key is not None
+            else (load_or_create_local_key() if encrypt else None)
+        )
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
@@ -165,8 +243,20 @@ class ColdMemoryStore:
             for r in rows
         ]
 
+    def _seal_text(self, text: str) -> str:
+        if self._enc_key is None:
+            return text
+        return "ENC:" + base64.b64encode(seal_local_bytes(text.encode("utf-8"), self._enc_key)).decode("ascii")
+
+    def _open_text(self, stored: str) -> str:
+        if self._enc_key is None or not stored.startswith("ENC:"):
+            return stored
+        raw = base64.b64decode(stored[4:])
+        return open_local_bytes(raw, self._enc_key).decode("utf-8")
+
     def write_file(self, path: str, content: str) -> None:
         now = time.time()
+        stored = self._seal_text(content)
         self.db.execute(
             """
             INSERT INTO files (path, content, revision, updated_at)
@@ -176,7 +266,7 @@ class ColdMemoryStore:
                 revision=files.revision + 1,
                 updated_at=excluded.updated_at
             """,
-            (path, content, now),
+            (path, stored, now),
         )
         self.db.commit()
 
@@ -187,11 +277,11 @@ class ColdMemoryStore:
 
     def read_file(self, path: str) -> str | None:
         row = self.db.execute("SELECT content FROM files WHERE path = ?", (path,)).fetchone()
-        return row[0] if row else None
+        return self._open_text(row[0]) if row else None
 
     def list_files(self) -> dict[str, str]:
         rows = self.db.execute("SELECT path, content FROM files ORDER BY path ASC").fetchall()
-        return {r[0]: r[1] for r in rows}
+        return {r[0]: self._open_text(r[1]) for r in rows}
 
     def put_blob(
         self,
@@ -207,13 +297,14 @@ class ColdMemoryStore:
     ) -> str:
         if len(data) > MAX_BLOB_BYTES:
             raise ValueError(f"blob {blob_id} exceeds {MAX_BLOB_BYTES} bytes")
+        stored = seal_local_bytes(data, self._enc_key) if self._enc_key is not None else data
         self.db.execute(
             """
             INSERT OR REPLACE INTO history_blobs
                 (blob_id, kind, mime, width, height, src_width, src_height, data, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (blob_id, kind, mime, width, height, src_width, src_height, data, time.time()),
+            (blob_id, kind, mime, width, height, src_width, src_height, stored, time.time()),
         )
         self.db.commit()
         return blob_id
@@ -225,6 +316,7 @@ class ColdMemoryStore:
         ).fetchone()
         if not row:
             return None
+        raw_data = open_local_bytes(row[6], self._enc_key) if self._enc_key is not None else row[6]
         return {
             "kind": row[0],
             "mime": row[1],
@@ -232,7 +324,7 @@ class ColdMemoryStore:
             "height": row[3],
             "src_width": row[4],
             "src_height": row[5],
-            "data": row[6],
+            "data": raw_data,
         }
 
     def archive_turn(self, turn: TurnRecord) -> None:
@@ -322,6 +414,7 @@ class ContextManager:
         frame: ScaledFrame | None,
         audio_wav: bytes | None = None,
         cursor_norm: tuple[int, int] | None = None,
+        sei_note: str = "",
         receipt: str = "",
         recalled_frame: ScaledFrame | None = None,
     ) -> TurnRecord:
@@ -334,6 +427,8 @@ class ContextManager:
             tail_parts.append(f"[step={self._step_counter} grid=0..1000]")
         if cursor_norm is not None:
             tail_parts.append(f"cursor=({cursor_norm[0]},{cursor_norm[1]})")
+        if sei_note:
+            tail_parts.append(sei_note)
         if receipt:
             tail_parts.append(f"prev_receipt: {receipt}")
         if user_text:

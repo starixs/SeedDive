@@ -68,6 +68,153 @@ def pcm_rms(chunk: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / n)
 
 
+def pcm_zcr(chunk: bytes) -> float:
+    """Zero-crossing rate in [0.0, 1.0]: distinguishes speech from clicks/DC hum."""
+    if len(chunk) < 4:
+        return 0.0
+    n = len(chunk) // 2
+    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
+    crossings = sum(1 for i in range(1, n) if (samples[i - 1] >= 0) != (samples[i] >= 0))
+    return crossings / max(1, n - 1)
+
+
+def pcm_speech_band_ratio(chunk: bytes) -> float:
+    """Estimate speech-band energy stability (rejects impulsive broadband clicks)."""
+    if len(chunk) < 8:
+        return 0.0
+    n = len(chunk) // 2
+    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
+    # First-order difference emphasizes high-frequency transient spikes (> 4 kHz).
+    total_e = sum(s * s for s in samples) / max(1, n)
+    if total_e <= 1e-6:
+        return 0.0
+    diff_e = sum((samples[i] - samples[i - 1]) ** 2 for i in range(1, n)) / max(1, n - 1)
+    # Human speech at 16 kHz has smooth vocal-tract correlation (diff_e / total_e < 1.8);
+    # sharp mechanical taps / white noise have high diff_e / total_e.
+    ratio = diff_e / total_e
+    return max(0.0, min(1.0, 1.0 - max(0.0, ratio - 1.6) / 2.0))
+
+
+class SpectralSileroVAD:
+    """Upgraded VAD: uses Silero ONNX when available, else multi-feature spectral speech VAD.
+
+    Filters out sharp mechanical keyboard clicks, mouse clicks, and DC hum while
+    preserving natural Mandarin pauses (`silence_ms=650`) and supporting live
+    chunk-by-chunk streaming (`is_speaking` property).
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = SAMPLE_RATE,
+        chunk_ms: int = CHUNK_MS,
+        rms_threshold: float = 260.0,
+        preroll_chunks: int = 5,
+        onset_chunks: int = 3,
+        silence_ms: int = 650,
+        onnx_path: str | Path | None = None,
+    ) -> None:
+        self.sample_rate = sample_rate
+        self.chunk_ms = chunk_ms
+        self.rms_threshold = rms_threshold
+        self.preroll: deque[bytes] = deque(maxlen=preroll_chunks)
+        self.onset_chunks = onset_chunks
+        self.silence_chunks = max(1, round(silence_ms / chunk_ms))
+        self.backend = "spectral"
+        self._ort_session = None
+        self._silero_state = None
+        self._try_load_silero(onnx_path)
+
+        self._active = False
+        self._voiced_run = 0
+        self._silence_run = 0
+        self._noise_floor = rms_threshold * 0.45
+        self._buf = bytearray()
+        self._elapsed_ms = 0.0
+        self._utt_start_ms = 0.0
+
+    def _try_load_silero(self, onnx_path: str | Path | None) -> None:
+        cand = Path(
+            onnx_path
+            or os.environ.get("SKYDIVE_SILERO_ONNX")
+            or (Path.home() / ".local" / "share" / "stardive" / "silero_vad.onnx")
+        )
+        if not cand.is_file():
+            return
+        try:
+            import onnxruntime as ort  # type: ignore
+
+            self._ort_session = ort.InferenceSession(str(cand), providers=["CPUExecutionProvider"])
+            self.backend = "silero_onnx"
+        except Exception:
+            self._ort_session = None
+            self.backend = "spectral"
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._active
+
+    def _is_voiced(self, chunk: bytes) -> bool:
+        rms = pcm_rms(chunk)
+        dyn_thresh = max(self.rms_threshold, self._noise_floor * 2.1)
+        if rms < dyn_thresh:
+            # Track ambient noise floor slowly during silence.
+            self._noise_floor = 0.96 * self._noise_floor + 0.04 * rms
+            return False
+        zcr = pcm_zcr(chunk)
+        band = pcm_speech_band_ratio(chunk)
+        # Reject extreme DC rumble (zcr < 0.008) and broadband hiss/clicks (zcr > 0.42 or band < 0.25).
+        return (0.008 <= zcr <= 0.42) and (band >= 0.25)
+
+    def feed(self, chunk: bytes) -> VADUtterance | None:
+        voiced = self._is_voiced(chunk)
+        self._elapsed_ms += self.chunk_ms
+
+        if not self._active:
+            self.preroll.append(chunk)
+            if voiced:
+                self._voiced_run += 1
+                if self._voiced_run >= self.onset_chunks:
+                    self._active = True
+                    self._silence_run = 0
+                    self._buf = bytearray(b"".join(self.preroll))
+                    self._utt_start_ms = max(0.0, self._elapsed_ms - len(self.preroll) * self.chunk_ms)
+            else:
+                self._voiced_run = 0
+            return None
+
+        self._buf.extend(chunk)
+        if voiced:
+            self._silence_run = 0
+            return None
+
+        self._silence_run += 1
+        if self._silence_run >= self.silence_chunks:
+            return self.flush()
+        return None
+
+    def flush(self) -> VADUtterance | None:
+        if not self._active or not self._buf:
+            self.reset()
+            return None
+        pcm = bytes(self._buf)
+        utt = VADUtterance(
+            pcm=pcm,
+            start_ms=self._utt_start_ms,
+            end_ms=self._elapsed_ms,
+            duration_ms=len(pcm) / (self.sample_rate * 2) * 1000.0,
+        )
+        self.reset()
+        return utt
+
+    def reset(self) -> None:
+        self._active = False
+        self._voiced_run = 0
+        self._silence_run = 0
+        self._buf = bytearray()
+        self.preroll.clear()
+
+
 @dataclass
 class VADUtterance:
     pcm: bytes

@@ -48,6 +48,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_turn_items: list[tuple[bool, list[str]]] = []
         self._pinned_goal: str = ""
         self._ws_pruned_items: int = 0
+        self._prestreamed_bytes: int = 0
 
     async def open(self, system_prompt: str) -> None:
         if self._ws is not None:
@@ -56,6 +57,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._sent_any_audio = False
         self._ws_turn_items.clear()
         self._pinned_goal = ""
+        self._prestreamed_bytes = 0
         url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
         ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._ws = await ws_connect(
@@ -98,6 +100,30 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._sent_any_audio = False
             self._ws_turn_items.clear()
             self._pinned_goal = ""
+            self._prestreamed_bytes = 0
+
+    async def push_live_audio(self, pcm_chunk: bytes) -> bool:
+        """Stream a 20 ms 16 kHz mono PCM16 chunk live into DashScope while speaking.
+
+        Eliminates upload tail latency when VAD commits the utterance, enabling
+        half-sentence pre-streaming over the warm WebSocket.
+        """
+        if self._ws is None or not pcm_chunk:
+            return False
+        await self._ws.send(
+            json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_chunk).decode("ascii")})
+        )
+        self._sent_any_audio = True
+        self._prestreamed_bytes += len(pcm_chunk)
+        return True
+
+    async def clear_live_audio(self) -> None:
+        self._prestreamed_bytes = 0
+        if self._ws is not None:
+            try:
+                await self._ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
+            except Exception:
+                pass
 
     async def stream_turn(
         self,
@@ -108,16 +134,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         audio_pcm: bytes | None = None,
         audio_wav: bytes | None = None,
         cancel_event: asyncio.Event | None = None,
+        prestreamed_audio: bool = False,
+        recalled_frame: ScaledFrame | None = None,
     ) -> AsyncIterator[str]:
         if self._ws is None:
             await self.open(context.system_prompt)
         assert self._ws is not None
 
-        has_audio = bool(audio_pcm)
+        has_prestreamed = prestreamed_audio and self._prestreamed_bytes > 0
+        has_audio = bool(audio_pcm) or has_prestreamed
         tel = TurnTelemetry(
             model=self.model,
             arch=self.arch,
-            audio_mode="pcm_stream" if has_audio else "text",
+            audio_mode="pcm_live_prestream" if has_prestreamed else ("pcm_stream" if has_audio else "text"),
         )
         self.last_telemetry = tel
 
@@ -145,12 +174,36 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     )
 
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
-        if has_audio and audio_pcm:
+        if has_prestreamed:
+            self._prestreamed_bytes = 0
+            if recalled_frame is not None:
+                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
+            if frame is not None:
+                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
+            if user_text:
+                await self._ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": user_text}],
+                            },
+                        }
+                    )
+                )
+            t0 = time.monotonic()
+            await self._ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            await self._ws.send(json.dumps({"type": "response.create"}))
+        elif has_audio and audio_pcm:
             first_slice = audio_pcm[:CHUNK_BYTES]
             await self._ws.send(
                 json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(first_slice).decode("ascii")})
             )
             self._sent_any_audio = True
+            if recalled_frame is not None:
+                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
             if frame is not None:
                 await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
             # Stream remaining audio in 200ms frames (6400B) to avoid frame flood while staying real streaming.
@@ -187,6 +240,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(silence).decode("ascii")})
             )
             self._sent_any_audio = True
+            if recalled_frame is not None:
+                await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": recalled_frame.b64()}))
             if frame is not None:
                 await self._ws.send(json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}))
             turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."

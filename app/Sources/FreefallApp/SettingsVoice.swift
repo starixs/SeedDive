@@ -103,6 +103,25 @@ extension SettingsView {
                             PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
                                               "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
                         }
+                    } else if !clips {
+                        PreferenceRow(tr("实时直控引擎", "Live engine")) {
+                            SetupSegments(
+                                label: tr("实时直控引擎", "Live engine"),
+                                options: [
+                                    (LiveProviders.appDefault, "Gemini Live"),
+                                    (LiveProviders.qwenDirect, tr("Qwen-Direct 直控", "Qwen-Direct")),
+                                ],
+                                selection: Binding(
+                                    get: { state.liveProvider == LiveProviders.qwenDirect ? LiveProviders.qwenDirect : LiveProviders.appDefault },
+                                    set: { next in
+                                        state.liveProvider = next
+                                        if state.realtimeOnWake != nil { state.realtimeOnWake = next }
+                                        state.brainSettingsChanged()
+                                    }
+                                )
+                            ).frame(width: 278)
+                        }
+                        .disabled(state.live || state.wantsLive || state.listening || state.current != nil || state.status == .connecting)
                     }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
                                      ark && state.seedRealtime ? state.seedRealtimeNote

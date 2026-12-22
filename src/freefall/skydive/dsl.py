@@ -32,14 +32,18 @@ VERBS = frozenset(
         "note",
         "load_history",
         "draw_box",
+        "draw_circle",
+        "draw_arrow",
+        "draw_line",
         "draw_label",
+        "draw_ink",
         "clear",
         "done",
     }
 )
 
 # Verbs that can stream live text/ink deltas before the newline arrives.
-STREAMABLE_TEXT_VERBS = frozenset({"type", "draw_label", "ask", "note", "done"})
+STREAMABLE_TEXT_VERBS = frozenset({"type", "draw_label", "draw_ink", "ask", "note", "done"})
 
 _VERB_ALIASES = {
     "dblclick": "double_click",
@@ -52,7 +56,11 @@ _VERB_ALIASES = {
     "hotkey": "key",
     "sleep": "wait",
     "box": "draw_box",
+    "circle": "draw_circle",
+    "arrow": "draw_arrow",
+    "line": "draw_line",
     "label": "draw_label",
+    "ink": "draw_ink",
     "say": "ask",
     # Bilingual verb fallbacks observed in Chinese VLMs (e.g. doubao-seed-2-1-lite)
     "点击": "click",
@@ -67,7 +75,11 @@ _VERB_ALIASES = {
     "询问": "ask",
     "完成": "done",
     "画框": "draw_box",
+    "画圈": "draw_circle",
+    "画箭头": "draw_arrow",
+    "画线": "draw_line",
     "标注": "draw_label",
+    "手绘": "draw_ink",
     "清除": "clear",
     "记录": "note",
 }
@@ -254,6 +266,44 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             },
             raw=raw,
         )
+
+    if verb == "draw_circle":
+        nums = _extract_nums(rest, 3)
+        if nums is None:
+            return None
+        label = re.sub(r"^(?:\s*-?\d+(?:\.\d+)?[\s,]*){3}", "", rest).strip()
+        return ActionCommand(
+            "draw_circle",
+            {
+                "x": _clamp_norm(nums[0]),
+                "y": _clamp_norm(nums[1]),
+                "r": max(4, min(500, round(nums[2]))),
+                "label": _strip_quotes(label) if label else "",
+            },
+            raw=raw,
+        )
+
+    if verb in ("draw_arrow", "draw_line"):
+        nums = _extract_nums(rest, 4)
+        if nums is None:
+            return None
+        label = re.sub(r"^(?:\s*-?\d+(?:\.\d+)?[\s,]*){4}", "", rest).strip()
+        args_d: dict[str, Any] = {
+            "x1": _clamp_norm(nums[0]),
+            "y1": _clamp_norm(nums[1]),
+            "x2": _clamp_norm(nums[2]),
+            "y2": _clamp_norm(nums[3]),
+        }
+        if verb == "draw_arrow" and label:
+            args_d["label"] = _strip_quotes(label)
+        return ActionCommand(verb, args_d, raw=raw)
+
+    if verb == "draw_ink":
+        found = [float(x) for x in _NUM_RE.findall(rest)]
+        if len(found) < 4:
+            return None
+        pairs = [(_clamp_norm(found[i]), _clamp_norm(found[i + 1])) for i in range(0, len(found) - 1, 2)]
+        return ActionCommand("draw_ink", {"points": pairs}, raw=raw)
 
     if verb == "draw_label":
         nums = _extract_nums(rest, 2)

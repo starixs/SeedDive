@@ -141,7 +141,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let qwenDirect = "qwen-direct:qwen3.8-omni-flash-realtime"
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
     public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
