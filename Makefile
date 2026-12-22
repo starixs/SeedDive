@@ -284,9 +284,7 @@ ci-schema: venv
 
 ci-python: venv
 	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
-	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
-	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
-	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)
+	$(PY) scripts/ci/run_python_tests.py --coverage --fail-under $(COV_FAIL_UNDER)
 
 # Clippy with warnings as errors (also for the Windows backends from macOS and
 # Linux), then every client test, end to end against the real brain.

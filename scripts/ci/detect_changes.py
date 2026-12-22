@@ -32,6 +32,7 @@ GLOBAL_CI_FILES = {
     "Makefile",
     "pyproject.toml",
     "scripts/ci/detect_changes.py",
+    "scripts/ci/run_python_tests.py",
 }
 
 AUDIT_FILES = {
@@ -76,6 +77,7 @@ def classify(paths: list[str] | None) -> dict[str, object]:
             "has_python": True,
             "rust_matrix": ALL_RUST_MATRIX,
             "has_rust": True,
+            "skip_rust_backtracking": False,
             "linux_e2e": True,
             "swift": True,
             "install": True,
@@ -92,6 +94,7 @@ def classify(paths: list[str] | None) -> dict[str, object]:
             "has_python": False,
             "rust_matrix": [],
             "has_rust": False,
+            "skip_rust_backtracking": True,
             "linux_e2e": False,
             "swift": False,
             "install": False,
@@ -107,12 +110,18 @@ def classify(paths: list[str] | None) -> dict[str, object]:
     app_hit = any(_matches_prefix(p, ("app/",)) for p in norm)
     app_sources_hit = any(_matches_prefix(p, ("app/Sources/",)) for p in norm)
     clients_hit = any(_matches_prefix(p, ("clients/",)) for p in norm)
-    clients_windows_hit = any(_matches_prefix(p, ("clients/windows/",)) for p in norm)
+    clients_windows_hit = any(
+        _matches_prefix(p, ("clients/windows/", "clients/windows-app/", "windows-ui/")) for p in norm
+    )
     clients_linux_hit = any(_matches_prefix(p, ("clients/linux/",)) for p in norm)
     clients_shared_hit = any(
-        _matches_prefix(p, ("clients/",)) and not _matches_prefix(p, ("clients/windows/", "clients/linux/"))
+        _matches_prefix(p, ("clients/",))
+        and not _matches_prefix(p, ("clients/windows/", "clients/windows-app/", "clients/linux/"))
         for p in norm
     )
+    windows_python_hit = any("windows" in p.lower() for p in norm if _matches_prefix(p, ("src/", "tests/")))
+    rust_gate_hit = any(_matches_prefix(p, ("clients/brain/gate/",)) for p in norm)
+    install_hit = any(p in {"scripts/install.sh", "app/scripts/bundle.sh"} for p in norm)
 
     schema = (
         global_hit
@@ -121,11 +130,14 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         or "app/Sources/FreefallCore/Protocol.swift" in norm
     )
 
-    # Python static tests inspect app/Sources/*.swift and clients/* fixtures/scripts,
-    # so python-ubuntu covers those cross-directory assertions without consuming a macOS slot.
-    python_macos = global_hit or src_hit or tests_hit or scripts_hit
-    python_ubuntu = python_macos or app_sources_hit or clients_hit
-    python_windows = python_macos or clients_windows_hit
+    # Fast PR policy (full 3-OS merge gate runs on push to main and manual runs):
+    # - Keep scarce macOS runner slots for Swift/app PRs and install script changes.
+    # - Run Python tests in parallel on ubuntu for every Python/app/client PR, and on
+    #   Windows when Windows-specific code changes.
+    # - Run Rust/E2E/MSI on PR only when their own directories or global/protocol files change.
+    python_macos = False
+    python_ubuntu = global_hit or src_hit or tests_hit or scripts_hit or app_sources_hit or clients_hit
+    python_windows = global_hit or clients_windows_hit or windows_python_hit
 
     python_matrix = [
         entry
@@ -137,10 +149,10 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         if enabled
     ]
 
-    # Rust client tests launch the Python brain (src/) for end-to-end tests.
-    rust_ubuntu = global_hit or src_hit or clients_hit
-    rust_macos = global_hit or src_hit or clients_shared_hit
-    rust_windows = global_hit or src_hit or clients_shared_hit or clients_windows_hit
+    rust_ubuntu = global_hit or clients_hit
+    rust_macos = False
+    rust_windows = global_hit or clients_shared_hit or clients_windows_hit
+    skip_rust_backtracking = not (global_hit or rust_gate_hit)
 
     rust_matrix = [
         entry
@@ -152,12 +164,11 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         if enabled
     ]
 
-    linux_e2e = global_hit or src_hit or clients_shared_hit or clients_linux_hit
+    linux_e2e = global_hit or clients_shared_hit or clients_linux_hit
     swift = global_hit or app_hit
-    install = global_hit or app_hit or src_hit or "scripts/install.sh" in norm
+    install = global_hit or install_hit
     msi = (
         global_hit
-        or src_hit
         or any(p in MSI_EXACT_FILES for p in norm)
         or any(
             _matches_prefix(
@@ -181,6 +192,7 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         "has_python": bool(python_matrix),
         "rust_matrix": rust_matrix,
         "has_rust": bool(rust_matrix),
+        "skip_rust_backtracking": skip_rust_backtracking,
         "linux_e2e": linux_e2e,
         "swift": swift,
         "install": install,
