@@ -13,6 +13,7 @@ extension Executor {
         let readyForKeys: () -> Bool
         var listFocused: () -> Bool = { false }
         var isDirectoryTarget = false
+        var windowMain: () -> Bool? = { nil }
     }
 
     static func isFolderGesture(_ command: Command) -> Bool {
@@ -101,7 +102,8 @@ extension Executor {
             return selectedAlone()
         }, readyForKeys: {
             listFocused() && selectedAlone()
-        }, listFocused: listFocused, isDirectoryTarget: action != nil)
+        }, listFocused: listFocused, isDirectoryTarget: action != nil,
+           windowMain: { window.attr(kAXMainAttribute) as? Bool })
     }
 
     // The caller has explicitly requested a result, not a physical gesture.
@@ -122,12 +124,30 @@ extension Executor {
         guard hit.readyForKeys(), boundTarget() == target, targetAlive(target), !cancelled else {
             return refuse("selection_unverified", "selection_changed", via: "ax-value")
         }
+        // This proves the selection at lookup, not delivery of the open command.
+        var diagnostics = ["front": frontmostPID() == target.pid ? "1" : "0", "row_verified": "1"]
+        if let main = hit.windowMain() { diagnostics["window_main"] = main ? "1" : "0" }
+        func menuFailure(_ reason: String, state: String, code: AXError? = nil) -> ExecOutcome {
+            diagnostics["ax_result"] = reason
+            diagnostics["menu_state"] = state
+            if let code { diagnostics["ax_code"] = String(code.rawValue) }
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value",
+                               observed: diagnostics, cursor: point)
+        }
         let perform: () -> AXError
         switch menu() {
+        case .readFailed(let code):
+            // AX can return success without a usable Boolean. Do not log a success code for a failed read.
+            return menuFailure("menu_read_failed", state: "unknown", code: code == .success ? nil : code)
         case .unavailable(let reason):
-            return refuse("selection_unverified", reason, via: "ax-value")
+            let state = switch reason {
+            case "menu_disabled": "disabled"
+            case "menu_no_press": "enabled"
+            default: "unknown"
+            }
+            return menuFailure(reason, state: state)
         case .available(let recheck, let press):
-            guard recheck() else { return refuse("selection_unverified", "menu_changed", via: "ax-value") }
+            guard recheck() else { return menuFailure("menu_changed", state: "unknown") }
             perform = press
         }
         // Never press a menu item for a selection that changed during discovery.
@@ -158,11 +178,14 @@ extension Executor {
         case .notEnoughPrecision: label = "not_enough_precision"
         @unknown default: label = "other"
         }
-        let observation = ["front": front ? "1" : "0", "ax_result": label,
-                           "ax_code": String(result.rawValue), "ax_action": "AXPressMenu"]
+        diagnostics["front"] = front ? "1" : "0"
+        diagnostics["menu_state"] = "enabled"
+        diagnostics["ax_result"] = label
+        diagnostics["ax_code"] = String(result.rawValue)
+        diagnostics["ax_action"] = "AXPressMenu"
         // Even an AX success needs fresh evidence in the original window.
         return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                           via: "ax-press", postedAt: time, observed: observation,
+                           via: "ax-press", postedAt: time, observed: diagnostics,
                            cursor: point)
     }
 

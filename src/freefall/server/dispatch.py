@@ -45,10 +45,12 @@ def input_diagnostics(observed: object) -> dict:
     if not isinstance(observed, dict):
         return {}
     result = {}
-    for key, maximum in (("front", 1), ("posted", 4096)):
+    for key, maximum in (("front", 1), ("posted", 4096), ("row_verified", 1), ("window_main", 1)):
         raw = observed.get(key)
         if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
             result[key] = int(raw)
+    if observed.get("menu_state") in ("enabled", "disabled", "unknown"):
+        result["menu_state"] = observed["menu_state"]
     action = observed.get("ax_action")
     if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
         result["ax_action"] = action
@@ -73,6 +75,7 @@ def input_diagnostics(observed: object) -> dict:
         "menu_command_mismatch",
         "menu_modifiers_unknown",
         "menu_disabled",
+        "menu_read_failed",
         "menu_no_press",
         "menu_changed",
         "row_changed",

@@ -624,3 +624,12 @@ def test_drive_file_open_requires_matching_selected_row(monkeypatch, case):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_folder_menu_diagnostics_distinguish_failed_read_and_disabled():
+    from freefall.server.dispatch import input_diagnostics
+
+    for state, reason in (("disabled", "menu_disabled"), ("unknown", "menu_read_failed"), ("enabled", "success")):
+        fields = dict(menu_state=state, ax_result=reason, row_verified="1", front="0", window_main="0")
+        assert input_diagnostics(fields) == dict(fields, row_verified=1, front=0, window_main=0)
+    assert input_diagnostics({"row_verified": "2", "window_main": "app", "menu_state": "private"}) == {}

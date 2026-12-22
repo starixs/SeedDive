@@ -4,13 +4,14 @@ import Foundation
 /// Inspect the bound menu without showing it or sending a global shortcut.
 enum FolderMenu {
     case unavailable(String)
+    case readFailed(AXError)
     case available(recheck: () -> Bool, press: () -> AXError)
 
     struct Item {
         let title: String
         let key: String
         let modifiers: Int?
-        let enabled: Bool
+        let enabled: Bool?
         let pressable: Bool
 
         var isO: Bool { key == "O" || key == "o" }
@@ -26,7 +27,8 @@ enum FolderMenu {
         guard matches.count == 1 else { return "menu_ambiguous" }
         // Users can remap shortcuts. Never infer the command from its key alone.
         guard isOpenTitle(match.title) else { return "menu_command_mismatch" }
-        guard match.enabled else { return "menu_disabled" }
+        guard let enabled = match.enabled else { return "menu_read_failed" }
+        guard enabled else { return "menu_disabled" }
         return match.pressable ? nil : "menu_no_press"
     }
 
@@ -51,7 +53,7 @@ enum FolderMenu {
         guard let bar = app.node(kAXMenuBarAttribute), bar.pid == pid else { return .unavailable("menu_no_bar") }
         let top = bar.children.filter { $0.role == kAXMenuBarItemRole && $0.pid == pid }
         guard !top.isEmpty, top.count <= 32 else { return .unavailable("menu_no_bar") }
-        var candidates: [(AXNode, Item)] = []
+        var candidates: [(AXNode, Item, AXError)] = []
         for root in top {
             guard let menu = root.children.first(where: { $0.role == kAXMenuRole && $0.pid == pid }) else { continue }
             let children = menu.children
@@ -60,13 +62,20 @@ enum FolderMenu {
                 guard let key = node.string(kAXMenuItemCmdCharAttribute), key == "o" || key == "O" else { continue }
                 guard node.pid == pid, node.role == kAXMenuItemRole else { return .unavailable("menu_changed") }
                 let flags = (node.attr(kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue
-                let enabled = node.attr(kAXEnabledAttribute) as? Bool == true
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(node.element, kAXEnabledAttribute as CFString, &value)
+                let enabled = status == .success ? value as? Bool : nil
                 let pressable = node.actions.contains(kAXPressAction)
                 candidates.append((node, Item(title: node.title, key: key, modifiers: flags,
-                                              enabled: enabled, pressable: pressable)))
+                                              enabled: enabled, pressable: pressable), status))
             }
         }
-        if let reason = refusal(candidates.map(\.1)) { return .unavailable(reason) }
+        if let reason = refusal(candidates.map(\.1)) {
+            if reason == "menu_read_failed", let match = candidates.first(where: { $0.1.isCommandO }) {
+                return .readFailed(match.2)
+            }
+            return .unavailable(reason)
+        }
         guard let item = candidates.first(where: { $0.1.isCommandO })?.0 else { return .unavailable("menu_missing") }
         return .available(recheck: {
             let visible = app.windows.filter { $0.subrole == kAXStandardWindowSubrole }
