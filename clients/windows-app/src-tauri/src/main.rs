@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod island;
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -374,6 +376,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 fn main() {
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(island::HitArea::default())
         .manage(Context::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
@@ -388,6 +391,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             request,
             panel,
+            island::island_shape,
             painted,
             confirmation_default,
             live_pcm,
@@ -425,6 +429,7 @@ fn main() {
                     .unwrap()
                     .set_title("StarDive · 指令快捷键已占用");
             }
+            island::start(island.clone())?;
             island.show()?;
             show(&handle, "main");
             Ok(())

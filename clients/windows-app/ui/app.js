@@ -450,9 +450,63 @@ function settings(){
   accountAction("whoami");
 }
 
+// Paint only the surface at monitor resolution. Text, icons and input stay
+// in the DOM, outside the soft edge filter. No native mask tracks the animation.
+function observeIsland(pill){
+  const canvas=$("islandSurface"), ctx=canvas.getContext("2d");
+  listen("island-hover",({payload:over})=>{pill.dataset.over=String(over);});
+  let pending=null, sending=false;
+  async function sync(){
+    if(!innerWidth||!innerHeight)return;
+    const {left,top,right,bottom,width,height}=pill.getBoundingClientRect();
+    const radius=parseFloat(getComputedStyle(pill).borderTopLeftRadius);
+    const w=Math.round(innerWidth*devicePixelRatio), h=Math.round(innerHeight*devicePixelRatio);
+    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+    ctx.clearRect(0,0,w,h);
+    ctx.save();
+    ctx.scale(w/innerWidth,h/innerHeight);
+    const shade=ctx.createLinearGradient(0,top,0,bottom);
+    shade.addColorStop(0,"#242529");shade.addColorStop(1,"#131417");
+    ctx.fillStyle=shade;
+    ctx.filter="blur("+Math.max(.65,.48*devicePixelRatio)+"px)";
+    ctx.beginPath();ctx.roundRect(left,top,width,height,radius);ctx.fill();
+    ctx.restore();
+
+    // Never queue a second animation behind a slow IPC round trip.
+    pending={bounds:[left/innerWidth,top/innerHeight,right/innerWidth,bottom/innerHeight],radius:radius/innerHeight};
+    if(sending)return;
+    sending=true;
+    try{
+      while(pending){
+        const geometry=pending;pending=null;
+        await invoke("island_shape",geometry).catch(()=>console.warn("Island hit area update failed"));
+      }
+    }finally{sending=false;}
+  }
+  new ResizeObserver(sync).observe(pill,{box:"border-box"});
+  addEventListener("resize",sync);
+}
+
 function island(){
+  if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, recording=false, generation=0, recorder, timer;
   const caption=$("caption"), input=$("prompt");
+  // Loading ends on the live service acknowledgement or MediaRecorder.start().
+  function voiceSignal(phase){
+    const icon=$("voiceSignal");
+    icon.dataset.phase=phase;
+    icon.setAttribute("aria-label",phase==="loading"?"正在加载语音":phase==="listening"?"麦克风正在收音":"麦克风未收音");
+  }
+  function watchCapture(stream,active){
+    const track=stream.getAudioTracks()[0];
+    const update=()=>voiceSignal(active()&&track.readyState==="live"&&!track.muted&&track.enabled?"listening":"idle");
+    const events=["mute","unmute","ended"];
+    events.forEach(name=>track.addEventListener(name,update));
+    return {update,close(){
+      events.forEach(name=>track.removeEventListener(name,update));
+      voiceSignal("idle");
+    }};
+  }
   // Only the local WebView hover light uses these values.
   addEventListener("pointermove",e=>{
     const style=document.body.style;
@@ -460,7 +514,13 @@ function island(){
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
   const say=(title,note)=>{
-    caption.firstElementChild.textContent=title;
+    const split=title.indexOf(" · ");
+    caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
+    if(split>=0){
+      const detail=document.createElement("span");
+      detail.textContent=title.slice(split);
+      caption.firstElementChild.append(detail);
+    }
     caption.lastElementChild.textContent=note;
     caption.title=title+"　"+note;
   };
@@ -488,11 +548,12 @@ function island(){
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     const current=()=>gen===generation;
-    let ctx, mic, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function close(){
       connected=false;unlisten?.();unlisten=null;flush();
       if(processor){processor.onaudioprocess=null;processor.disconnect();}
+      signal?.close();signal=null;voiceSignal("idle");
       mic?.getTracks().forEach(t=>t.stop());
       if(ctx&&ctx.state!=="closed")ctx.close();
     }
@@ -501,6 +562,7 @@ function island(){
       if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;
+        signal?.update();
         if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
         else flush();
       }else if(m.kind==="speaker"&&gateway){
@@ -556,12 +618,13 @@ function island(){
       }
     }
     live={close,gateway};state(true);panel("clear");speechSynthesis.cancel();
-    say(gateway?"准备连续语音":"准备实时音视频",gateway?destination(p):"豆包语音 · "+destination(p));
+    voiceSignal("loading");say("正在加载语音",destination(p));
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
       if(!current())return;
       mic=await navigator.mediaDevices.getUserMedia(micOptions);
       if(!current())return;
+      signal=watchCapture(mic,()=>connected);
       mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
       processor=ctx.createScriptProcessor(1024,1,1);
       processor.onaudioprocess=e=>{
@@ -647,7 +710,7 @@ function island(){
   listen("cancel",()=>{
     generation++;speechSynthesis.cancel();
     live?.close();
-    if(recording&&recorder?.state==="recording")recorder.stop();
+    if(recording){voiceSignal("idle");if(recorder?.state==="recording")recorder.stop();}
     panel("clear");edit(false);
     say("已停止","已执行的操作不会自动撤销");
   });
@@ -666,15 +729,15 @@ function island(){
     if(recording){if(recorder?.state==="recording")recorder.stop();return;}
     if(busy)return;
     if(prefs().speech==="raixis-live")return liveCall(prefs());
-    edit(false);const gen=++generation;let stream;
+    edit(false);const gen=++generation;let stream,signal;
     try{
-      recording=true;
+      recording=true;voiceSignal("loading");say("正在加载语音","正在连接麦克风");
       stream=await navigator.mediaDevices.getUserMedia(micOptions);
-      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;return;}
+      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;voiceSignal("idle");return;}
       const parts=[];recorder=new MediaRecorder(stream);
       recorder.ondataavailable=e=>parts.push(e.data);
       recorder.onstop=async()=>{
-        clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
+        signal?.close();clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
         $("mic").classList.remove("recording");
         if(gen!==generation)return;
         const speech=prefs().speech;
@@ -692,9 +755,10 @@ function island(){
         }catch(e){if(gen===generation)say("转写失败",String(e));}
         finally{state(false);}
       };
-      recorder.start();timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
+      recorder.start();signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
+      timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
       $("mic").classList.add("recording");say("正在听","再次点麦克风结束录音");
-    }catch{stream?.getTracks().forEach(t=>t.stop());recording=false;say("无法录音","请检查麦克风权限");}
+    }catch{signal?.close();voiceSignal("idle");stream?.getTracks().forEach(t=>t.stop());recording=false;say("无法录音","请检查麦克风权限");}
   };
   ready();edit(false);
 }
