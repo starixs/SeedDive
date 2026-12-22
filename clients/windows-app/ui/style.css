@@ -1,5 +1,13 @@
 #seedKey{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
 #seedNote{color:var(--accent)}
+.replyRow{display:flex;align-items:center;gap:10px;min-height:46px;font-size:13px;color:#546169}
+.replyRow label{width:auto;margin-right:auto;color:#1b242a}
+#voiceName{width:clamp(148px,45%,280px);min-width:0}
+#previewVoice{border:1px solid var(--line);padding:6px 12px;white-space:nowrap}
+#voiceRate{width:clamp(90px,34%,200px);margin:0}
+#rateValue{min-width:42px;text-align:right;font-variant-numeric:tabular-nums}
+.replyRow:has(:disabled){opacity:.6}
+#voiceStatus:empty{display:none}
 #chooseProvider{padding:12px 14px;background:#fff3dc;color:#704617;border-radius:9px}
 #settings .row{border-bottom:1px solid var(--line);border-radius:0;min-height:44px;font-weight:500}
 #settings .row:hover{background:#edf3f4}

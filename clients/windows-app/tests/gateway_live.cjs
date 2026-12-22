@@ -17,6 +17,13 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.addInitScript(({provider,speech})=>{
     localStorage.prefs=JSON.stringify({provider,speech,mode:"dry-run"});
     window.captures=0;window.handlers={};window.panels=[];
+    window.lines=[];window.stops=0;
+    window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
+    Object.defineProperty(window,"speechSynthesis",{value:{
+     getVoices:()=>[{voiceURI:"cloud",default:true,localService:false},
+       {voiceURI:"local",lang:"zh-CN",localService:true}],
+     speak:line=>lines.push([line.text,line.voice.voiceURI,line.rate]),cancel:()=>stops++
+    }});
     navigator.mediaDevices.getUserMedia=async()=>{
      window.captures++;
      const stream=new AudioContext().createMediaStreamDestination().stream;
@@ -97,6 +104,37 @@ const path=require("node:path"),assert=require("node:assert/strict");
        handlers.live({payload:{stream:req.stream,...m}});
      });
      assert.match(await page.innerText("#caption"),/蓝色/);
+     assert.deepEqual(await page.evaluate(()=>lines),[]);
+     await page.evaluate(()=>{
+      window.output=options=>{
+       const oldValue=localStorage.prefs;
+       localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),...options});
+       dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+      };
+      window.report=(kind,data)=>handlers.live({payload:{stream:req.stream,kind,...data}});
+      output({read:true,voiceName:"local",voiceRate:1.3});
+      report("transcript",{role:"agent",final:false,text:"未确认"});
+      report("turn",{state:"done"});
+      report("transcript",{role:"agent",final:true,text:"已完成"});
+     });
+     assert.deepEqual(await page.evaluate(()=>lines),[]);
+     await page.evaluate(()=>{report("turn",{state:"done"});report("turn",{state:"done"});});
+     assert.deepEqual(await page.evaluate(()=>lines),[["已完成","local",1.3]]);
+     await page.evaluate(()=>{
+      report("interrupted");
+      report("transcript",{role:"agent",final:true,text:"过期回复"});
+      report("turn_error",{text:"超时"});
+      report("turn",{state:"done"});
+      output({voiceRate:0.8});
+      report("transcript",{role:"agent",final:true,text:"请补充"});
+      report("turn",{state:"asked"});
+      output({read:false});
+      report("transcript",{role:"agent",final:true,text:"只显示文字"});
+      report("turn",{state:"done"});
+     });
+     assert.match(await page.innerText("#caption"),/只显示文字/);
+     assert.deepEqual(await page.evaluate(()=>[lines,stops,panels.includes("stop")]),
+       [[["已完成","local",1.3],["请补充","local",.8]],2,false]);
      await page.evaluate(()=>{
       for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
        handlers.live({payload:{stream:req.stream,...m}});
