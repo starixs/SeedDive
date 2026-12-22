@@ -536,12 +536,16 @@ def test_packaging_parity_and_windows_desktop_hardening():
     assert "+crt-static" in win_build
     assert "check_msi.py') imports" in win_build
     assert "brain/boot.py" in win_build
+    assert "@{ HostPython = $HostPython; Version = $Version; SkipMsi = $true }" in win_build
+    assert "@('-HostPython'" not in win_build
 
     wf = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "build.ps1 -Output clients/windows-app/out -Profile release" in wf
     assert "sign_update_manifest.py pack-brain" in wf
     assert "sign_update_manifest.py sign-hotfix" in wf
     assert "sign_update_manifest.py verify-hotfix" in wf
+    assert "cryptography==47.0.1" not in wf
+    assert "CRYPTO_PIN=" in wf
 
     pkg_ps1 = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
     assert "SILERO-LICENSE" in pkg_ps1

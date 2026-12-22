@@ -23,12 +23,16 @@ if (-not $Version) {
     if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Could not read version from pyproject.toml" }
 }
 
+if ($CacheDir -and -not $PSBoundParameters.ContainsKey('SpeakerModels')) {
+    $SpeakerModels = Join-Path $CacheDir 'speaker-models'
+}
+
 if (-not $Brain) {
     $defaultBrain = Join-Path $repo 'clients\windows\packaging\out\stage\brain'
     if (-not (Test-Path -LiteralPath (Join-Path $defaultBrain 'python\python.exe'))) {
         Write-Host "Building fresh pinned Windows brain ($Version) via build-msi.ps1 -SkipMsi"
-        $msiArgs = @('-HostPython', $HostPython, '-Version', $Version, '-SkipMsi')
-        if ($CacheDir) { $msiArgs += @('-CacheDir', $CacheDir) }
+        $msiArgs = @{ HostPython = $HostPython; Version = $Version; SkipMsi = $true }
+        if ($CacheDir) { $msiArgs['CacheDir'] = $CacheDir }
         & (Join-Path $repo 'clients\windows\packaging\build-msi.ps1') @msiArgs
         if ($LASTEXITCODE -ne 0) { throw "Failed to stage pinned Windows brain" }
     }
