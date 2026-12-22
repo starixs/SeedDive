@@ -284,22 +284,19 @@ extension OnboardingView {
             HStack {
                 Text(title).font(T.headline).foregroundStyle(P.ink)
                 Spacer()
-                Group {
-                    if isStatic {
-                        SetupField(text: value, menu: true)
-                    } else {
-                        Menu {
-                            ForEach(providers, id: \.value) { item in
-                                Button(item.title) {
-                                    pick(item.value)
-                                    manualOpen = true
-                                }
-                            }
-                        } label: {
-                            Text(value)
+                SeedSelect(
+                    title,
+                    selection: Binding<String?>(
+                        get: { selected?.value },
+                        set: { next in
+                            guard let next else { return }
+                            pick(next)
+                            manualOpen = true
                         }
-                    }
-                }
+                    ),
+                    options: providers.map { SeedSelectOption(Optional($0.value), title: $0.title) },
+                    placeholder: tr("选择服务商", "Choose provider")
+                )
                 .frame(width: 210)
                 .obControl(title, hint: tr("使用 API 密钥或本地模型", "Use an API key or an on-device model."), value: value)
             }

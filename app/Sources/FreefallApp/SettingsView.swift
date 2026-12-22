@@ -441,13 +441,15 @@ struct SettingsView: View {
                                 .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
                         }
                         Spacer()
-                        Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
-                            ForEach(RaixisAccount.openSourceProviders(edition: state.edition), id: \.name) { item in
-                                Text(providerPickerLabel(item)).tag(item.name)
-                            }
-                        }.seedPicker(tr("选择服务商", "Provider"),
-                                     value: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel)
-                            .frame(width: 196)
+                        SeedSelect(
+                            tr("选择服务商", "Provider"),
+                            selection: Binding(get: { state.provider }, set: selectProvider),
+                            options: RaixisAccount.openSourceProviders(edition: state.edition).map {
+                                SeedSelectOption($0.name, title: providerPickerLabel($0))
+                            },
+                            fallbackTitle: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel
+                        )
+                        .frame(width: 196)
                     }
                     if let issue = state.seedPlannerIssue {
                         PreferenceHint(issue.full, color: P.hold)
@@ -482,10 +484,15 @@ struct SettingsView: View {
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
                     PreferenceRow(tr("密钥归属", "Key for")) {
-                        Picker(tr("密钥", "Key"), selection: $keyAccount) {
-                            ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text(keyAccountLabel($0)).font(T.mono).tag($0) }
-                        }
-                        .seedPicker(tr("密钥", "Key"), value: keyAccountLabel(keyAccount), monospaced: keyAccount != Doubao.realtimeKey).frame(width: 242)
+                        SeedSelect(
+                            tr("密钥", "Key"),
+                            selection: $keyAccount,
+                            options: BrainLaunch.keyAccounts(for: state.edition).map {
+                                SeedSelectOption($0, title: keyAccountLabel($0), monospaced: $0 != Doubao.realtimeKey)
+                            },
+                            fallbackTitle: keyAccountLabel(keyAccount)
+                        )
+                        .frame(width: 242)
                         .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
                     }
                     let saved = savedKeyStatus

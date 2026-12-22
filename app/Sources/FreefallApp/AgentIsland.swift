@@ -488,53 +488,7 @@ struct AgentIsland: View {
     }
 
     private var more: some View {
-        Menu {
-            ForEach(InputMode.allCases, id: \.self) { item in
-                let locked = item == .drive && !state.driveConsent
-                Button {
-                    if locked { state.showSettings(.safety) }
-                    else if state.mode != item { state.mode = item }
-                } label: {
-                    let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
-                    Label(item.title + "  " + (locked ? InputMode.lockedDriveAction : note),
-                          systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
-                }
-            }
-            Divider()
-            Button {
-                state.showSettings(.privacy)
-            } label: {
-                let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
-                Label(tr("共享范围：\(target)", "Scope: \(target)"), systemImage: state.captureMode == .app ? "macwindow" : "display")
-            }
-            Divider()
-            if state.live {
-                Button(tr("停止监听", "Stop Listening")) {
-                    if state.live { session.toggleLive() }
-                }
-            }
-            if phase == .reply && !state.answerIsProblem {
-                Button(tr("放入草稿", "Edit as a draft")) { state.useReplyAsDraft(); session.send(.edit) }.disabled(!state.draft.isEmpty)
-                Button(tr("插入到先前的输入框", "Insert into previous field")) {
-                    session.finishEditing()
-                    state.insertAnswer()
-                }.disabled(state.canStop)
-            }
-            if phase == .problem && state.answerIsProblem {
-                Button(tr("复制诊断报告", "Copy diagnostic report")) { state.copyReport() }
-            }
-            // Building a SwiftUI Menu runs on every redraw, even when closed.
-            // Keep this path independent of a pending macOS Keychain dialog.
-            Button(tr("模型与语音…", "Model & voice…")) { state.showSettings(.models) }
-            if state.updateNote != nil {
-                Button(tr("查看更新", "View update")) { state.openUpdate() }
-            }
-            Divider()
-            Button(tr("任务记录", "History"), action: state.showHistory)
-            Button(tr("设置…", "Settings…")) { state.showSettings(.general) }
-            Divider()
-            Button(tr("退出 StarDive", "Quit StarDive"), action: state.quitApp)
-        } label: {
+        SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312, sections: { moreMenuSections }) {
             if phase == .ready || phase == .typing {
                 HStack(spacing: 3) {
                     Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
@@ -546,9 +500,80 @@ struct AgentIsland: View {
                     .foregroundStyle(P.ink2).frame(width: 26, height: 22)
             }
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(P.ink2).fixedSize()
+        .fixedSize()
         .accessibilityLabel(tr("\(state.effectiveMode.title) · 更多操作", "\(state.effectiveMode.title) · More actions"))
         .help(state.effectiveMode.note)
+    }
+
+    private var moreMenuSections: [SeedMenuSection] {
+        let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
+            let locked = item == .drive && !state.driveConsent
+            let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
+            return SeedMenuItem(
+                id: "mode-\(item.rawValue)",
+                title: item.title,
+                detail: locked ? InputMode.lockedDriveAction : note,
+                symbol: locked ? "lock" : item.icon,
+                isSelected: !locked && item == state.effectiveMode
+            ) {
+                if locked { state.showSettings(.safety) }
+                else if state.mode != item { state.mode = item }
+            }
+        }
+        let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
+        let scopeSection = SeedMenuSection([
+            SeedMenuItem(
+                id: "scope",
+                title: tr("共享范围：\(target)", "Scope: \(target)"),
+                symbol: state.captureMode == .app ? "macwindow" : "display"
+            ) {
+                state.showSettings(.privacy)
+            }
+        ])
+
+        var actionItems: [SeedMenuItem] = []
+        if state.live {
+            actionItems.append(SeedMenuItem(id: "stop-live", title: tr("停止监听", "Stop Listening"), symbol: "mic.slash") {
+                if state.live { session.toggleLive() }
+            })
+        }
+        if phase == .reply && !state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "draft", title: tr("放入草稿", "Edit as a draft"), symbol: "square.and.pencil",
+                                            isDisabled: !state.draft.isEmpty) {
+                state.useReplyAsDraft()
+                session.send(.edit)
+            })
+            actionItems.append(SeedMenuItem(id: "insert", title: tr("插入到先前的输入框", "Insert into previous field"),
+                                            symbol: "text.insert", isDisabled: state.canStop) {
+                session.finishEditing()
+                state.insertAnswer()
+            })
+        }
+        if phase == .problem && state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "report", title: tr("复制诊断报告", "Copy diagnostic report"), symbol: "doc.on.doc") {
+                state.copyReport()
+            })
+        }
+        actionItems.append(SeedMenuItem(id: "models", title: tr("模型与语音…", "Model & voice…"), symbol: "waveform") {
+            state.showSettings(.models)
+        })
+        if state.updateNote != nil {
+            actionItems.append(SeedMenuItem(id: "update", title: tr("查看更新", "View update"), symbol: "arrow.down.circle") {
+                state.openUpdate()
+            })
+        }
+
+        let navSection = SeedMenuSection([
+            SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
+            SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
+                state.showSettings(.general)
+            },
+        ])
+        let quitSection = SeedMenuSection([
+            SeedMenuItem(id: "quit", title: tr("退出 StarDive", "Quit StarDive"), symbol: "power",
+                         isDestructive: true, action: state.quitApp),
+        ])
+        return [SeedMenuSection(modeItems), scopeSection, SeedMenuSection(actionItems), navSection, quitSection]
     }
 
     private var typeButton: some View {

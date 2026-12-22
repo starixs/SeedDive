@@ -3,17 +3,6 @@ import FreefallCore
 import SwiftUI
 
 extension SettingsView {
-    private var microphoneName: String {
-        guard let uid = state.companion.microphoneUID else { return tr("系统默认", "System default") }
-        return microphoneList.first { $0.uid == uid }?.name ?? tr("已断开，使用系统默认", "Disconnected (system default)")
-    }
-
-    private var spokenLanguage: String {
-        if state.voiceLanguage.isEmpty { return tr("自动检测", "Detect automatically") }
-        let name = BrainLaunch.Voice.languages.first { $0.code == state.voiceLanguage }?.name ?? state.voiceLanguage
-        return tr(Locale(identifier: "zh-Hans").localizedString(forLanguageCode: state.voiceLanguage) ?? name, name)
-    }
-
     @ViewBuilder private var jevGateway: some View {
         PreferenceRow(RaixisAccount.testGateway ? tr("JEV · 锐识测试网关", "JEV · Raixis test gateway")
                       : tr("JEV 判断与定位", "JEV decisions and targeting")) {
@@ -36,14 +25,27 @@ extension SettingsView {
     @ViewBuilder var voice: some View {
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
-                Picker(tr("麦克风", "Microphone"), selection: Binding(get: { state.companion.microphoneUID ?? "" },
-                                                                set: { state.companion.microphoneUID = $0.isEmpty ? nil : $0 })) {
-                    Text(tr("系统默认", "System default")).tag("")
-                    ForEach(microphoneList) { Text($0.name).tag($0.uid) }
+                let micOptions: [SeedSelectOption<String>] = {
+                    var list = [SeedSelectOption("", title: tr("系统默认", "System default"))]
+                    list += microphoneList.map { SeedSelectOption($0.uid, title: $0.name) }
                     if let uid = state.companion.microphoneUID, MicrophoneChoice.resolve(uid: uid, in: microphoneList) == nil {
-                        Text(tr("已断开，使用系统默认", "Disconnected (system default)")).tag(uid)
+                        list.append(SeedSelectOption(uid, title: tr("已断开，使用系统默认", "Disconnected (system default)")))
                     }
-                }.seedPicker(tr("麦克风", "Microphone"), value: microphoneName).frame(width: 244)
+                    return list
+                }()
+                SeedSelect(
+                    tr("麦克风", "Microphone"),
+                    selection: Binding(get: { state.companion.microphoneUID ?? "" },
+                                       set: { state.companion.microphoneUID = $0.isEmpty ? nil : $0 }),
+                    options: micOptions,
+                    onOpen: {
+                        if !preview {
+                            microphoneList = state.microphones.inputDevices()
+                            microphonesLoaded = true
+                        }
+                    }
+                )
+                .frame(width: 244)
             }
             if !preview && microphonesLoaded && microphoneList.isEmpty {
                 PreferenceHint(tr("未检测到可用麦克风，仍可直接打字使用 StarDive。",
@@ -57,15 +59,21 @@ extension SettingsView {
         }
         PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
-                Picker(tr("口语语言", "Spoken language"), selection: Binding(get: { state.voiceLanguage }, set: { code in
-                    state.voiceLanguage = code
-                    state.brainSettingsChanged()
-                })) {
-                    ForEach(BrainLaunch.Voice.languages, id: \.code) { option in
-                        let name = option.code == "" ? "自动检测" : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
-                        Text(tr(name, option.name)).tag(option.code)
-                    }
-                }.seedPicker(tr("口语语言", "Spoken language"), value: spokenLanguage).frame(width: 244)
+                let languageOptions = BrainLaunch.Voice.languages.map { option in
+                    let zhName = option.code == "" ? "自动检测"
+                        : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
+                    return SeedSelectOption(option.code, title: tr(zhName, option.name))
+                }
+                SeedSelect(
+                    tr("口语语言", "Spoken language"),
+                    selection: Binding(get: { state.voiceLanguage }, set: { code in
+                        state.voiceLanguage = code
+                        state.brainSettingsChanged()
+                    }),
+                    options: languageOptions,
+                    fallbackTitle: state.voiceLanguage
+                )
+                .frame(width: 244)
             }
             PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
                              tr("连接 \(BrainLaunch.Voice.localURL)，音频仅留本机并关闭连续语音",
@@ -176,15 +184,13 @@ extension SettingsView {
                     if local { return voices.contains { $0.id == state.voiceName } ? state.voiceName : "" }
                     return SpeechSettings.cloudVoices.contains(state.voiceName) ? state.voiceName : ""
                 }, set: { state.voiceName = $0 })
-                Picker(tr("声音", "Voice"), selection: voice) {
-                    Text(tr("默认", "Default")).tag("")
-                    if local {
-                        ForEach(voices, id: \.id) { v in Text(v.name).tag(v.id) }
-                    } else {
-                        ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
-                    }
-                }.seedPicker(tr("声音", "Voice"), value: voice.wrappedValue.isEmpty ? tr("默认", "Default")
-                                  : voices.first { $0.id == state.voiceName }?.name ?? voice.wrappedValue.capitalized).frame(width: 212)
+                let voiceOptions: [SeedSelectOption<String>] = [
+                    SeedSelectOption("", title: tr("默认", "Default"))
+                ] + (local
+                     ? voices.map { SeedSelectOption($0.id, title: $0.name) }
+                     : SpeechSettings.cloudVoices.map { SeedSelectOption($0, title: $0.capitalized) })
+                SeedSelect(tr("声音", "Voice"), selection: voice, options: voiceOptions)
+                    .frame(width: 212)
                 Button(tr("试听", "Play sample")) { state.playTestReply() }
                     .accessibilityHint(tr("用所选声音朗读示例，无需麦克风。", "Speak a sample in the chosen voice, without the mic."))
             }.disabled(!state.voiceOn)

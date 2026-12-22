@@ -263,18 +263,16 @@ struct OnboardingView: View {
     var privateAppRow: some View {
         HStack(spacing: 8) {
             Text(tr("共享应用", "App to share")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-            Group {
-                if isStatic {
-                    SetupField(text: state.privateApp.isEmpty ? tr("选择应用", "Pick an app") : state.privateApp, placeholder: state.privateApp.isEmpty,
-                                menu: true).frame(width: 220)
-                } else {
-                    Picker(tr("共享应用", "App to share"), selection: $state.privateApp) {
-                        Text(tr("选择应用", "Pick an app")).tag("")
-                        ForEach(apps, id: \.self) { Text($0).tag($0) }
-                    }
-                    .seedPicker(tr("共享应用", "Shared app"), value: state.privateApp.isEmpty ? tr("选择应用", "Pick an app") : state.privateApp).frame(width: 220)
-                }
-            }
+            SeedSelect(
+                tr("共享应用", "Shared app"),
+                selection: $state.privateApp,
+                options: apps.map { SeedSelectOption($0, title: $0) },
+                placeholder: tr("选择应用", "Pick an app"),
+                fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
+                emptyText: tr("未检测到正在运行的应用", "No running apps found"),
+                onOpen: { if !isStatic { apps = SettingsView.appChoices(state.privateApp) } }
+            )
+            .frame(width: 220)
             .obControl(tr("选择仅共享的应用", "App to share in Private mode"), hint: tr("仅发送这个应用的窗口，其他内容遮黑。", "Only this app's windows are sent. The rest is blacked out."))
             if !isStatic {
                 Button {
