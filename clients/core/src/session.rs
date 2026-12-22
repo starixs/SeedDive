@@ -551,8 +551,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        #[cfg(windows)]
+        let trace = crate::timing::begin(&c.cmd_id);
         let outcome = self.run(c);
         let at = self.now();
+        #[cfg(windows)]
+        if let Some(start) = trace {
+            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),

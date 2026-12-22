@@ -106,7 +106,7 @@ def test_island_bridge():
         service, client = Mock(), Mock()
         service.poll.return_value = None
         client.poll.return_value = client.wait.return_value = 0 if result == "done" else 2
-        client.stdout.read.return_value = b"SD verified\nSD terminal done\n"
+        client.stdout = [b"SD verified\n", b"SD terminal done\n"]
         provider = bridge.ARK_RECIPIENT if result == "wrong_provider" else bridge.DEEPSEEK_RECIPIENT
         probe = NS(
             returncode=0,

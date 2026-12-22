@@ -248,7 +248,25 @@ fn send(records: &[Record]) -> usize {
         return records.len();
     }
     // SAFETY: a slice of fully initialized INPUT records.
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    for r in records
+        .iter()
+        .filter(|r| !matches!(r, Record::Sleep { .. }))
+        .take(accepted)
+    {
+        if let Record::Mouse { flags, .. } = r {
+            if flags & (0x02 | 0x08 | 0x20) != 0 {
+                freefall_client_core::timing::mark("button_down_posted");
+            }
+            if flags & (0x04 | 0x10 | 0x40) != 0 {
+                freefall_client_core::timing::mark("button_up_posted");
+            }
+        }
+    }
+    if accepted < inputs.len() {
+        freefall_client_core::timing::mark("sendinput_partial");
+    }
+    accepted
 }
 
 /// The virtual screen and the foreground thread's keyboard layout.
@@ -467,6 +485,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
         keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
     };
     if allowed(from) {
+        freefall_client_core::timing::mark("glide_start");
         let begin = std::time::Instant::now();
         let mut n = 0;
         play_glide(&path, allowed, |(x, y)| {
@@ -483,6 +502,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
             std::thread::sleep(Duration::from_millis(n * 16).saturating_sub(begin.elapsed()));
             Ok(())
         })?;
+        freefall_client_core::timing::mark("glide_end");
     }
     guard()?;
     if !target.map_or_else(|| scoped(hit, Some(dest)), |t| owned_by(hit, t)) {

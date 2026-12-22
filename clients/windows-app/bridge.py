@@ -16,6 +16,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, screens, u
+from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
 from freefall.raixis_auth import _windows_session_bytes
 from freefall.windows_pipe import lines
@@ -473,6 +474,9 @@ class Task:
         self.pending_prompt = None
         self.needs_input = False
         self.trace_lock = threading.Lock()
+        self.timeline = None
+        self.first_pcm = True
+        self.partial_received = False
         self.live_id = None
         self.live_ready = False
         self.live_error = None
@@ -488,6 +492,9 @@ class Task:
         # Only fixed internal codes. Replace the previous run, never persist text or pixels.
         with self.trace_lock:
             self.trace.append([round((time.monotonic() - self.start) * 1000), phase])
+            if self.timeline is not None:
+                self.timeline.add(phase, legacy=self.trace[-120:])
+                return
             try:
                 dest = Path.home() / ".stardive" / "desktop-last.json"
                 dest.parent.mkdir(exist_ok=True)
@@ -567,6 +574,9 @@ class Task:
                                 try:
                                     self.service.stdin.write((json.dumps({"pcm": pcm}) + "\n").encode())
                                     self.service.stdin.flush()
+                                    if self.first_pcm:
+                                        self.first_pcm = False
+                                        self.record("first_pcm")
                                 except (OSError, ValueError):
                                     # A final audio chunk can race service shutdown. Keep reading
                                     # stop requests and let run_once return the native result.
@@ -682,6 +692,10 @@ class Task:
             msg = json.loads(line[5:])
             event, ident = msg.get("event"), msg.get("id")
             text = str(msg.get("text", ""))
+            if event == "timing":
+                if self.timeline is not None:
+                    self.timeline.service(msg)
+                continue
             if event in ("mic_loading", "mic_ready", "mic_failed") and self.live_id:
                 self.record(event)
                 if event == "mic_failed":
@@ -735,7 +749,13 @@ class Task:
                     emit("live", stream=self.live_id, kind=kind, pcm=msg["pcm"])
                 elif kind == "transcript" and msg.get("role") in ("agent", "user"):
                     final = msg.get("final") is True
+                    if not final and not self.partial_received:
+                        self.partial_received = True
+                        self.record("partial_" + msg["role"])
                     if final:
+                        self.partial_received = False
+                        if msg["role"] == "user":
+                            self.live_audio = False
                         self.record("live_" + msg["role"])
                         if msg["role"] == "user":
                             if self.provider == "raixis":
@@ -875,6 +895,8 @@ class Task:
                 verb = msg.get("verb")
                 known = ("click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
                 self.record(verb if verb in known else "step")
+                if self.timeline and msg.get("point") and msg.get("surface") and self.pointer:
+                    self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
                 emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
                 if msg.get("shape") == "answer":
@@ -940,6 +962,18 @@ class Task:
                 emit("answer", text=text)
 
     def run(self, req):
+        self.pointer = req.get("pointer") is True
+        self.timeline = Timeline("live" if req.get("op") == "live" else "task")
+        try:
+            return self._run(req)
+        except Exception:
+            self.timeline.add("failed")
+            raise
+        finally:
+            self.timeline.add("ended")
+            self.timeline.close()
+
+    def _run(self, req):
         self.record("start")
         threading.Thread(target=self.commands, daemon=True).start()
         island = os.environ.pop("STARDIVE_ISLAND_INPUT", "") == "1" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
@@ -1050,6 +1084,7 @@ class Task:
             FREEFALL_OWNER_BRAIN=url,
             STARDIVE_LIVE="1" if self.live_id else "0",
             STARDIVE_SPEAKER="off",
+            STARDIVE_TIMELINE="1",
             STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
@@ -1160,7 +1195,14 @@ class Task:
                 startup.start()
             timer.start()
             try:
-                output = self.client.stdout.read().decode("utf8", "replace")
+                lines_out = []
+                for raw in self.client.stdout:
+                    if raw.startswith(b"SD timing "):
+                        if self.timeline:
+                            self.timeline.native(raw)
+                    else:
+                        lines_out.append(raw)
+                output = b"".join(lines_out).decode("utf8", "replace")
                 code = self.client.wait()
             finally:
                 if startup:
@@ -1258,32 +1300,48 @@ def run(req, extra=b""):
     if op in ("task", "live"):
         return Task(extra).run(req)
     if op == "voice":
-        import asyncio
-        from freefall.audio.utterance import clean_transcript
-        from freefall.server.windows_ui import transcribe
-
-        pcm = base64.b64decode(req["pcm"], validate=True)
-        if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
-            raise Failure("录音太短或声音太轻，请重试。")
-        from freefall.audio.windows_frontend import Microphone
-
+        timeline = Timeline("voice")
         try:
-            pcm = Microphone().process(pcm)
+            timeline.add("recording_received")
+            return transcribe_voice(req, timeline)
         except Exception:
-            raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
-        if not pcm:
-            raise Failure("没有识别到语音或声纹不匹配，请重试。")
-        model = "sensevoice:small"
-        if req.get("speech") == "raixis":
-            if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):
-                raise Failure("已取消转写")
-            allowed_account()
-            model = RAIXIS_SEED
-        text = clean_transcript(asyncio.run(transcribe(model, pcm)))
-        if not text:
-            raise Failure("没有识别到语音，请重试。")
-        return dict(text=text)
+            timeline.add("failed")
+            raise
+        finally:
+            timeline.close()
     return account(op)
+
+
+def transcribe_voice(req, timeline):
+    import asyncio
+    from freefall.audio.utterance import clean_transcript
+    from freefall.server.windows_ui import transcribe
+
+    pcm = base64.b64decode(req["pcm"], validate=True)
+    if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
+        raise Failure("录音太短或声音太轻，请重试。")
+    from freefall.audio.windows_frontend import Microphone
+
+    try:
+        timeline.add("filter_start")
+        pcm = Microphone().process(pcm)
+        timeline.add("filter_end")
+    except Exception:
+        raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
+    if not pcm:
+        raise Failure("没有识别到语音或声纹不匹配，请重试。")
+    model = "sensevoice:small"
+    if req.get("speech") == "raixis":
+        if not confirm("语音转写", "仅将本次录音发送给锐识 · 豆包 Seed 转为文字？可能消耗积分。"):
+            raise Failure("已取消转写")
+        allowed_account()
+        model = RAIXIS_SEED
+    timeline.add("local_asr_request" if model == "sensevoice:small" else "asr_request")
+    text = clean_transcript(asyncio.run(transcribe(model, pcm)))
+    if not text:
+        raise Failure("没有识别到语音，请重试。")
+    timeline.add("transcript_ready")
+    return dict(text=text)
 
 
 if __name__ == "__main__":

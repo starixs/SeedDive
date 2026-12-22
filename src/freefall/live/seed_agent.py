@@ -32,6 +32,7 @@ from .agent import (
 from .base import LiveEvent
 from .cua import RUN, SPEC, compile_calls
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
+from ..windows_timing import mark as timeline_mark
 from .seed_metrics import SeedMetrics
 from .seed_trace import CHANNELS, TOOLS as TRACE_TOOLS, VERBS as _TRACE_VERBS, SeedTrace, error_code, reply_hint
 from .seed_view import SeedView, ViewEncoder, same_scene, source_line, visible_change
@@ -496,8 +497,10 @@ class SeedRealtimeAgent(LiveAgent):
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
         if kind == "conversation.item.input_audio_transcription.started":
+            timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
+            timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
     async def close(self) -> None:
@@ -793,6 +796,7 @@ class SeedRealtimeAgent(LiveAgent):
                 continue
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
+                timeline_mark("seed_view_sent")
             next_send = time.monotonic() + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
@@ -877,7 +881,14 @@ class SeedRealtimeAgent(LiveAgent):
     async def _on_event(self, ev: LiveEvent) -> None:
         if self.closed or self.s.live is not self:
             return
+        if ev.kind == "transcript_in" and ev.final:
+            timeline_mark("seed_speech_end")
+        elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
+            timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
+            timeline_mark(
+                "seed_tool_" + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say") else "other")
+            )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
         else:
@@ -1074,6 +1085,7 @@ class SeedRealtimeAgent(LiveAgent):
         self.probe.record(kind, **fields)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
+        timeline_mark("seed_tool_result")
         tool = ev.name if ev.name in TRACE_TOOLS else "other"
         event: dict[str, object] = {"tool": tool, "outcome": _tool_outcome(result)}
         if tool == "act":

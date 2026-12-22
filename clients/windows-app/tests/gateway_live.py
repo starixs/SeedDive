@@ -30,7 +30,7 @@ probe = NS(
 service, client = Mock(), Mock()
 service.poll.return_value = None
 client.poll.return_value = client.wait.return_value = 0
-client.stdout.read.return_value = b"SD verified\nSD terminal done\n"
+client.stdout = [b"SD verified\n", b"SD terminal done\n"]
 task = bridge.Task()
 task.record = Mock()
 with (

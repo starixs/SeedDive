@@ -13,6 +13,7 @@ from io import BytesIO
 
 from PIL import Image
 from .. import draw
+from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
@@ -592,7 +593,9 @@ class WireSink(Executor):
                 shown = await s.desktop.show(s, cmd, frame)
                 return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
             # Never send typed content, field values or raw command strings to the history.
-            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
+            s.desktop.send(
+                "step", cmd_id=s.cmd_id, verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame)
+            )
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -707,7 +710,13 @@ class WireSink(Executor):
             sent_at = s.clock.now()
             serial = s.serial
             action.trace_command("dispatch", cmd, serial)
+        timeline_mark("dispatch", cmd_id=s.cmd_id, verb=cmd.verb)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        timeline_mark(
+            "no_ack" if not reply else "command_ack" if reply.get("ok") is True else "command_rejected",
+            cmd_id=item["cmd_id"],
+            verb=cmd.verb,
+        )
         if action:
             if reply:
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
@@ -784,6 +793,8 @@ class WireSink(Executor):
                 if isinstance(via, str)
                 else None
             )
+            if channel:
+                timeline_mark("via_" + channel, cmd_id=item["cmd_id"], verb=cmd.verb)
             s.desktop.send("ack", verb=cmd.verb, **({"channel": channel} if channel else {}))
             if cmd.verb in MUTATING:
                 self.last_input_seq = s.ring.seq
@@ -1143,6 +1154,7 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
+        timeline_mark("command_ready", cmd_id=cmd_id, verb=cmd.verb)
         if self.gate.direct:
             preview = None
         elif preview:

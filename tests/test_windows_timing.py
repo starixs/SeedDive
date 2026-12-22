@@ -1,0 +1,92 @@
+"""No actual microphone, screen, native input or external network."""
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+from freefall.windows_timing import Timeline, mark
+
+
+def test_session_orders_delayed_native_markers_and_drops_content(tmp_path):
+    with patch.object(Path, "home", return_value=tmp_path):
+        t = Timeline("live")
+        t.start -= 1_000_000_000
+        t.service(dict(stage="speech_start", at_ns=t.start + 1_000_000, text="private"))
+        t.service(dict(stage="model_request", request=3, at_ns=t.start + 5_000_000))
+        t.service(dict(stage="command_ack", at_ns=t.start + 80_000_000, cmd_id="c_12", verb="click"))
+        for ms, phase in [(10, "native_begin c_12"), (28, "move_seen"), (78, "button_down_seen"), (79, "native_ok")]:
+            t.native(f"SD timing {t.wall // 1000 + ms * 1000} {phase}\n".encode())
+        t.service(dict(stage="private", request="private"))
+        t.native(b"SD timing 123 unknown private")
+        t.service(dict(stage="seed_tool_act", cmd_id="private", request="private", verb="private"))
+        t.close()
+        data = t.path.read_text()
+        assert "private" not in data
+        rows = json.loads(data)["events"]
+        assert [r["delta_ms"] for r in rows[:7]] == [1, 4, 5, 18, 50, 1, 1]
+        assert rows[1]["request"] == 3
+        assert all(r["cmd_id"] == "c_12" for r in rows[2:7])
+        assert rows[6]["verb"] == "click"
+
+
+def test_bounded_history_preserves_previous_launch_and_unrelated_files(tmp_path):
+    with patch.object(Path, "home", return_value=tmp_path):
+        folder = tmp_path / ".stardive" / "timelines"
+        folder.mkdir(parents=True)
+        keep = folder / "other.json"
+        keep.write_text("unrelated")
+        for _ in range(14):
+            t = Timeline("live")
+            t.add("speech_start", legacy=[[0, "start"]])
+            t.close()
+        assert len(list(folder.glob("*.json"))) == 13
+        assert keep.read_text() == "unrelated"
+        assert (folder.parent / "desktop-last.json").exists()
+
+
+def test_timing_opt_in_and_no_untrusted_strings(monkeypatch, capsys):
+    monkeypatch.delenv("STARDIVE_TIMELINE", raising=False)
+    mark("dispatch", cmd_id="c_1")
+    assert not capsys.readouterr().out
+    monkeypatch.setenv("STARDIVE_TIMELINE", "1")
+    mark("dispatch", cmd_id="c_1", verb="secret")
+    mark("secret")
+    line = capsys.readouterr().out
+    assert line.startswith("SDUI ") and "secret" not in line
+
+
+def test_responses_classifies_audio_and_records_only_once_per_stage(monkeypatch, capsys):
+    from freefall.providers.ark import ArkProvider
+    from freefall.providers.base import StreamTiming, ProviderError
+
+    monkeypatch.setenv("STARDIVE_TIMELINE", "1")
+
+    async def sse(*args, **kwargs):
+        for text in ("private", "private"):
+            yield {"type": "response.output_text.delta", "delta": text}
+
+    async def run():
+        p = object.__new__(ArkProvider)
+        p.base_url = "https://example.invalid"
+        try:
+            async for _ in p._stream_responses_once(
+                headers={},
+                payload={"input": [{"content": [{"type": "input_audio"}]}]},
+                buffered=[],
+                timing=StreamTiming(),
+                error_prefix="stub",
+                sse=sse,
+            ):
+                pass
+        except ProviderError:
+            pass
+
+    asyncio.run(run())
+    data = capsys.readouterr().out
+    assert "private" not in data
+    events = [json.loads(line[5:]) for line in data.splitlines()]
+    assert [e["stage"] for e in events] == ["asr_request", "asr_first_event", "asr_first_text", "asr_aborted"]
+    assert len({e["request"] for e in events}) == 1
+    assert events[-1]["at_ns"] <= time.monotonic_ns()
