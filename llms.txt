@@ -1,7 +1,7 @@
 # StarDive by Starixs
 
-> StarDive 是基于 Freefall 的中文语音助手，支持 macOS 和 Windows。用普通话让豆包 Seed 指出共享应用里的按钮、预演步骤，或在授权后点击和输入。
-> StarDive brings Mandarin voice control to macOS and Windows. Doubao Seed can point out controls, preview steps and click or type with your permission.
+> StarDive 针对 Mac 和 Windows 上的中文语音操作做了优化。字节跳动的豆包 Seed 负责理解共享画面和规划操作。语音识别可选阿里通义千问 Qwen3-ASR，在本机完成转写。
+> Control your Mac or Windows PC in Mandarin. StarDive uses ByteDance’s Seed to interpret shared screens and offers Alibaba’s Qwen3-ASR for on-device speech recognition.
 
 ## Identity and scope
 
