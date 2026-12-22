@@ -214,6 +214,7 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
 
 def _preview(jpeg: bytes) -> Image.Image:
     with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
+        draft(image, (64, 64))
         return image.convert("RGB").resize((64, 64), Image.Resampling.BOX)
 
 
