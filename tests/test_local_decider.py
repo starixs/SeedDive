@@ -72,6 +72,35 @@ def test_addressed_to_agent_follows_imperative_words():
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Open the browser",
+        "Can you open the browser",
+        "Could you please close this tab",
+        "Hey StarDive, scroll down",
+        "help me with this page",
+    ],
+)
+def test_addressed_to_agent_accepts_a_request_that_opens_with_the_verb(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text)[0].probability == 0.85
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We were discussing Search yesterday.",
+        "They will open a new store next month.",
+        "I hope they close the shop early.",
+        "She likes to write poems.",
+    ],
+)
+def test_addressed_to_agent_ignores_background_talk_that_mentions_a_verb(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text)[0].probability == 0.3
+
+
 def test_other_predicates_have_fixed_answers():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
@@ -91,6 +120,23 @@ def test_choice_with_no_overlap_picks_the_first_option():
     (a,) = decide(q, text="nothing in common")
     assert a.choice == "alpha"
     assert a.probabilities["alpha"] == pytest.approx(0.5)
+
+
+def test_choice_matches_cjk_labels_inside_a_longer_phrase():
+    q = Question("target", "choice", "Which?", options=["保存", "取消"])
+    (a,) = decide(q, text="请保存这个文件")
+    assert a.choice == "保存"
+    assert a.probabilities["保存"] > a.probabilities["取消"]
+
+
+def test_choice_asks_when_two_options_fit_equally():
+    q = Question("target", "choice", "Which?", options=["Left Search", "Right Search", "Ask for clarification"])
+    (a,) = decide(q, text="Two panels both show Search. Select Search.")
+    assert a.choice == "Ask for clarification"
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Left Search"]
+    assert sum(a.probabilities.values()) == pytest.approx(1.0)
+    (b,) = decide(q, text="Two panels both show Search. Select left Search.")
+    assert b.choice == "Left Search"
 
 
 def test_choice_without_options_has_no_answer():
