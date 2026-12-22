@@ -39,6 +39,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     const errors=[];
     for(const p of [settings,island]){
       p.setDefaultTimeout(5000);p.on("pageerror",e=>errors.push(e.message));
+      if(p===island)await p.locator(".pill").hover();
       await p.waitForSelector("#stop");
     }
     await settings.waitForSelector("#modes button");

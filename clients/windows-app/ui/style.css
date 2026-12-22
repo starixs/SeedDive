@@ -25,8 +25,92 @@
 [hidden]{display:none!important}#settings{display:flex;height:100vh;background:#fcfbf9;overflow:hidden}aside{width:212px;background:#f2f1ed;border-right:1px solid var(--line);display:flex;flex-direction:column;padding:30px 12px 18px}h2{display:flex;align-items:center;gap:9px;font-size:19px;padding:5px 12px 18px}img{width:23px;border-radius:6px}nav{display:grid;gap:4px}nav button,footer{text-align:left;color:#49585e}nav button{display:flex;align-items:center;gap:10px;height:39px;font-size:13px}svg{width:17px;height:17px;stroke:currentColor;stroke-width:1.6;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .active,button.active:hover{color:var(--accent);background:var(--wash)}footer{margin-top:auto;font-size:12px;padding:0 12px}footer p{color:#006f56;margin:9px 0}footer p:before{content:"●";margin-right:7px}footer button,.regular,.actions button{border-color:#d6d7d4;background:#fff;font-size:13px}
 main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:14px 26px 0}h1{font-size:20px}kbd{border:1px solid #d6d5d1;border-radius:5px;padding:4px 7px;color:#48565a;font:12px Consolas}#stop{color:#ae1733;font-size:12px;padding:5px}#tabs,.segments,.actions{display:flex;gap:6px}#tabs{padding:14px 26px 0}#tabs:empty{display:none}#tabs button,.segments button{flex:1;border-color:var(--line);font-size:13px}#tabs .active,.segments .active{border-color:#89c6d4}#tabs .active:before{content:"✓  "}article{flex:1;overflow:auto;padding:18px 36px 30px 26px}label,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:46px;width:100%;padding:5px 0;font-size:13px}label span,.row span{color:#505e65;font-weight:400}.row span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}h3{font-size:14px;margin:39px 0 12px;padding-bottom:12px;border-bottom:1px solid var(--line)}h3:first-child{margin-top:10px}p{font-size:13px;line-height:1.75;color:#546169;margin-top:10px}input{accent-color:var(--accent);vertical-align:middle}input[type=checkbox]{width:19px;height:19px}select{max-width:72%;border:1px solid #ced6d8;padding:6px;border-radius:6px;background:white}.actions button:first-child,footer button{background:var(--accent);color:white}
-#island{background:transparent;overflow:hidden;padding:5px}.pill{display:flex;align-items:center;gap:5px;height:70px;padding:0 16px 0 21px;border-radius:37px;background:#10182b;color:#f3f6ff;border:1px solid #465168}.orbit{cursor:move;width:21px;height:28px;border:2px solid #8e9bb4;border-top-color:#fff;border-right-style:dotted;transform:rotate(17deg);border-radius:50%;margin-right:10px;flex:none}
-.pill button{color:#c4d1eb;padding:8px;line-height:1.25}.pill button:hover{background:#24324e}.pill svg{width:22px;height:22px;display:block}.pill #caption{text-align:left;flex:1;min-width:0;color:white;padding:4px}.pill strong,.pill small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pill strong{font-size:16px}.pill small{margin-top:4px;font-size:12px;color:#b7c5df}#prompt{flex:1;min-width:0;color:white;background:#212e48;border:0;padding:10px;border-radius:10px}#prompt::placeholder{color:#bac7e1}.pill #stop,.pill #mic.recording{font-size:14px;color:#ff899a;background:#432233;padding:9px 12px}.pill #stop:hover{background:#66283a}
+#island{background:transparent;overflow:hidden;padding:5px}
+#island .pill{
+  --slide:340ms cubic-bezier(.2,.86,.19,1);
+  display:grid;grid-template-columns:minmax(0,1fr) 216px;grid-template-rows:minmax(0,1fr);align-items:center;
+  position:relative;isolation:isolate;overflow:hidden;margin-inline:auto;
+  width:100%;height:70px;padding:0 16px 0 57px;
+  border-radius:37px;border:1px solid #526783;color:#f3f6ff;
+  background:linear-gradient(155deg,#192941,#10182b 62%);
+  box-shadow:inset 0 1px #ffffff12,0 2px 5px #0b1b3530;
+  transition:width var(--slide),height var(--slide),padding var(--slide),
+    grid-template-columns var(--slide),border-color .2s;
+}
+/* Soft light stays in window coordinates while the pill changes size. */
+.pill::before{
+  content:"";position:absolute;pointer-events:none;z-index:-1;
+  width:268px;height:144px;left:50%;top:0;
+  background:radial-gradient(ellipse,#78cfff2b,transparent 70%);
+  transform:translate(calc(var(--light-x,50vw) - 50vw - 50%),calc(var(--light-y,35px) - 50%));
+  opacity:0;transition:opacity .2s,transform 110ms ease-out;
+}
+.pill:hover::before{opacity:1}
+.pill .orbit{
+  position:absolute;left:20px;width:26px;aspect-ratio:1;border-radius:50%;
+  cursor:move;box-shadow:inset 0 0 0 2px #a6dcff30;
+  transition:left var(--slide),scale var(--slide);
+}
+/* Only the painted arc spins. The native drag target stays still. */
+.orbit::before,.orbit::after{
+  content:"";position:absolute;inset:0;border-radius:50%;pointer-events:none;
+  animation:island-orbit 1.65s linear infinite;
+}
+.orbit::before{
+  background:conic-gradient(from 0deg,transparent 18%,#719fff 56%,#78e1ff 86%,#efffff);
+  mask:radial-gradient(closest-side,transparent calc(100% - 3px),#000 calc(100% - 2px),#000 calc(100% - .6px),transparent);
+}
+.orbit::after{
+  background:radial-gradient(circle at 50% 1.6px,#fff 1.4px,#a8faff 2px,transparent 2.6px);
+  filter:drop-shadow(0 0 3px #66deff);
+}
+@keyframes island-orbit{to{transform:rotate(1turn)}}
+.pill button{color:#c4d1eb;padding:8px;line-height:1.25;transition:background .16s,color .16s,scale .16s}
+.pill button:hover{background:#b4dcff17;color:#fff}
+.pill svg{width:22px;height:22px;display:block}
+.pill #caption{min-width:0;color:white;text-align:left;padding:4px}
+.pill #caption:hover{background:transparent}
+.pill strong,.pill small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill strong{
+  position:relative;width:max-content;max-width:100%;font-size:16px;
+  left:0;translate:0 0;scale:1;transition:left var(--slide),translate var(--slide),scale var(--slide);
+}
+.pill #caption small{
+  margin-top:4px;height:15px;font-size:12px;color:#b7c5df;
+  transition:height var(--slide),margin var(--slide),opacity .18s .09s,translate .22s .08s,visibility 0s .08s;
+}
+.island-tools{
+  display:flex;align-items:center;justify-content:flex-end;gap:5px;white-space:nowrap;
+  transition:opacity .17s .12s,translate .22s .12s,visibility 0s .12s;
+}
+.island-tools button{border-radius:12px}
+.island-tools button:hover:enabled{scale:1.05}
+.island-tools button:active:enabled{scale:.95}
+.pill #stop,.pill #mic.recording{font-size:14px;color:#ff95a4;background:#482337;padding:9px 12px}
+.pill #stop:hover{background:#66283a}
+#prompt{flex:1;min-width:0;color:white;background:#212e48;border:0;padding:10px;border-radius:10px}
+#prompt::placeholder{color:#bac7e1}
+
+/* Collapse from the bottom. Retain the full keyboard and draft UI while editing. */
+#island .pill:not(:hover):not(:has(:focus-visible,#editor:not([hidden]))){
+  --slide:260ms cubic-bezier(.45,0,.18,1) 60ms;
+  grid-template-columns:minmax(0,1fr) 0px;width:min(168px,100%);height:36px;
+  padding-inline:28px;border-color:#425472;
+  .orbit{left:10px;scale:.72}
+  strong{left:50%;translate:-50% 0;scale:.875;max-width:112%}
+  #caption small,.island-tools{
+    opacity:0;visibility:hidden;pointer-events:none;translate:0 5px;
+    transition:opacity .1s,translate .12s,visibility 0s .12s,height var(--slide),margin var(--slide);
+  }
+  #caption small{margin:0;height:0}
+}
+@media (prefers-reduced-motion:reduce){
+  #island .pill,#island .pill *,#island .pill::before{transition:none!important}
+  .pill::before{display:none}
+  .orbit::before,.orbit::after{animation:none}
+  .island-tools button:is(:hover,:active):enabled{scale:1}
+}
+
 
 #memoryForm,#noteForm,#noteList>div,#memoryList>div{display:flex;align-items:center;gap:12px;margin:10px 0}
 #noteList,#memoryList{font-size:13px;line-height:1.6;color:#50606a}

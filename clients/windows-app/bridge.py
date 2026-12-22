@@ -255,7 +255,7 @@ def key_settings(req):
     path = key_path(provider)
     try:
         if op == "remove":
-            if not confirm("移除密钥", f"从当前 Windows 用户中移除星潜保存的 {label} API Key？"):
+            if not confirm("移除密钥", f"从当前 Windows 用户中移除 StarDive 保存的 {label} API Key？"):
                 raise Failure("已取消移除。")
             path.unlink(missing_ok=True)
             return dict(saved=False)

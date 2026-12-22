@@ -12,13 +12,13 @@ ManifestDPIAware true
 !include "nsDialogs.nsh"
 !include "WordFunc.nsh"
 !ifdef CAPTION_STAGE
- !define APP "星潜 StarDive (Caption)"
+ !define APP "StarDive (Caption)"
  !define APP_DIR "StarDiveCaption"
  !define APP_VERSION "0.0.7.0"
  !define APP_STAGE "${CAPTION_STAGE}"
  !define MANIFESTS "${CAPTION_MANIFESTS}"
  !define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"
- !define FINISH_NOTE "启动前请从托盘退出其他版本的星潜。登录和偏好设置沿用当前 Windows 用户的配置。"
+ !define FINISH_NOTE "启动前请从托盘退出其他版本的 StarDive。登录和偏好设置沿用当前 Windows 用户的配置。"
  OutFile "${CAPTION_OUTPUT}"
 !else
  !define APP "StarDive 智能助手"

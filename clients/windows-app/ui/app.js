@@ -370,6 +370,12 @@ function settings(){
 function island(){
   let busy=false, recording=false, generation=0, recorder, timer;
   const caption=$("caption"), input=$("prompt");
+  // Only the local WebView hover light uses these values.
+  addEventListener("pointermove",e=>{
+    const style=document.body.style;
+    style.setProperty("--light-x",e.clientX+"px");
+    style.setProperty("--light-y",e.clientY+"px");
+  },{passive:true});
   const say=(title,note)=>{
     caption.firstElementChild.textContent=title;
     caption.lastElementChild.textContent=note;

@@ -6,7 +6,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
  try{
   for(const [provider,speech,ok] of [["raixis","seed",false],["ark","raixis-live",false],
       ["raixis","raixis-live",true],["ark","seed",true]]){
-   const page=await browser.newPage();
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
@@ -28,6 +28,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
     }}};
    },{provider,speech});
    await page.goto("https://island.invalid/island.html");
+   const pill=page.locator(".pill");
+   await page.locator("#mic").waitFor({state:"hidden"});
+   assert.equal(await pill.evaluate(el=>el.offsetHeight),36);
+   const angle=()=>page.locator(".orbit").evaluate(el=>getComputedStyle(el,"::before").transform);
+   await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
+     await angle(),{timeout:1500});
+   await pill.hover();
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await page.click("#mic",{timeout:4000});
    if(!ok){
     assert.equal(await page.evaluate(()=>panels.includes("voice-settings")&&!window.req&&!captures),true);
@@ -49,6 +57,11 @@ const path=require("node:path"),assert=require("node:assert/strict");
      assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
     }
    }
+   await page.mouse.move(0,0);
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
+   assert.equal(await page.locator("#caption strong").isVisible(),true);
+   assert.equal(await page.locator("#caption small").isVisible(),false);
+   assert.equal(await page.locator("#stop").isVisible(),false);
    assert.deepEqual(errors,[]);
    console.log("PASS",provider,speech,ok?"live":"blocked before capture");
    await page.close();

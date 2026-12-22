@@ -74,7 +74,7 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 # Natural Mandarin dictation mapped onto the same platform and browser checks.
-_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:星潜|豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
+_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
 _ZH_COMMANDS = {
     # Scroll
     "向下滚动": "scroll down",
