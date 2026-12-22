@@ -525,7 +525,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            if c.single_window.is_none()
+                && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -578,8 +579,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        if c.open_folder.is_some() {
-            // This platform cannot revalidate a macOS directory row.
+        if c.open_folder.is_some() || c.single_window.is_some() {
+            // Neither Rust client can verify the macOS directory row or
+            // the unique window and its keyboard focus.
             return Err("stale_target".into());
         }
         if c.after_click.is_some() {

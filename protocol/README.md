@@ -39,6 +39,29 @@ ignore the field and execute the original gesture. Deploy the updated
 client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.
 
+For a plain arrow key that requires a single window, the brain must first
+check for `input.single_window` in this session's capabilities. Only a Mac
+client capturing one app in Background mode advertises it. Set
+`single_window: true` on the command, include its `frame_seq`, and use
+`press left`, `press right`, `press up` or `press down`. No modifiers,
+element references or other targeting fields are allowed. Omit the field
+for ordinary commands. Never send a guarded command to an older client.
+
+Before key-down the client checks the same bound process, its sole visible
+standard window and keyboard focus. Text entry, a dialog, a changed target
+or an inconclusive check stops the action. A capture can include helper
+surfaces, so its window count alone cannot establish this condition.
+Clients without support reject the command. Never retry as a plain key
+press. A successful receipt only confirms dispatch.
+
+`strategy_frame_advanced` is a negative receipt for this guarded command
+only. It guarantees that **no key event was posted**. A newer frame arrived
+before key-down while the original frame was still timely and the process,
+window, focus, permissions, sharing scope, display mapping and user control
+checks all passed. The brain may inspect the new frame and decide again.
+A missing receipt, timeout, takeover or any other refusal does not establish
+that condition. Never replay a previous key on the strength of this code.
+
 ## Who checks it
 
 | Implementation | Test |

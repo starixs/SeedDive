@@ -600,6 +600,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var after_click: String?
     /// A verified row for a result-only open request. Explicit gestures omit this.
     public var open_folder: ElementRef?
+    /// Only after input.single_window negotiation. Never send an unguarded replacement.
+    public var single_window: Bool?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID
@@ -608,6 +610,24 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cmd_id = try c.decode(String.self, forKey: .cmd_id)
+        line = try c.decode(String.self, forKey: .line)
+        target = try c.decodeIfPresent(Target.self, forKey: .target)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        image = try c.decodeIfPresent(Picture.self, forKey: .image)
+        frame_seq = try c.decodeIfPresent(UInt32.self, forKey: .frame_seq)
+        element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
+        ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
+        after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
+        open_folder = try c.decodeIfPresent(ElementRef.self, forKey: .open_folder)
+        // An explicit null must not silently become an ordinary key press.
+        if c.contains(.single_window) {
+            single_window = try c.decode(Bool.self, forKey: .single_window)
+        }
     }
 }
 
@@ -758,7 +778,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.12"
+    public static let version = "0.0.13"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

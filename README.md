@@ -5,7 +5,7 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="Agent Island 正在听，可随时开口打断"></p>
 
-**StarDive 0.0.12** 由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作；Windows 与 Linux 提供桌面与命令行客户端。桌面端安装包、CLI 和 MCP 均统一通过**星图锐识账号**登录，按积分计费，无需自行配置第三方 API 密钥。
+**StarDive 0.0.13** 由 [Starixs](https://github.com/starixs/StarDive) 维护。macOS 客户端支持中文按住说话、连续语音、屏幕指引和经授权的桌面操作；Windows 与 Linux 提供桌面与命令行客户端。桌面端安装包、CLI 和 MCP 均统一通过**星图锐识账号**登录，按积分计费，无需自行配置第三方 API 密钥。
 
 在「指导」模式下，等 Agent Island 显示「正在听」，试着说 **「搜索框在哪儿？指给我看。」** StarDive 会在共享画面上标出位置。它回答时，你可以直接插话，追问「那筛选按钮呢？」
 
@@ -45,6 +45,12 @@ make open
 
 **多屏联动（macOS）**　在「设置 → 隐私与共享 → 多屏联动」选择操作屏和只读参考屏。镜像显示器共用一个画面。可以问「比较第 1 屏和第 2 屏的金额」，或者先把需要输入的屏幕选为操作屏。布局变化后请重新确认。[共享范围与测试方法](docs/linked-displays.md)
 
+## 在 Mac 上试玩 2048
+
+在只有一个窗口的浏览器里打开 [2048 Classic](https://classic.play2048.co/)，关掉弹窗，确保地址、棋盘和计分器全部可见。选择「仅一个应用」，指定该浏览器并使用「后台」模式。退出地址栏编辑，点一下棋盘。按住 Control + 空格说 **「帮我玩到 2048」**，或在连续语音显示「正在听」时说出同样的话。也可以直接输入文字。
+
+锐识用当前请求选择策略。StarDive 在本机计算方向，并用新画面和辅助功能读数核对每一步。只有看见胜利画面和 2048 方块才会报告成功。游戏有随机性，每局最多操作 1,300 步，默认限时 20 分钟。共享变化、焦点不符或结果不清时会停止。点击「停止」或连按两次 Esc 可以随时接管。详见[执行与隐私边界](docs/adr/0001-native-input.md#逐步验证的本机策略)。
+
 ## 复现 macOS 浮窗问题
 
 按 ⇧⌘4，再按空格，点 StarDive 浮窗可单独截图。无需开启「让模型看到 StarDive」。这个开关控制共享屏幕时发给模型的画面，切换会重建当前屏幕共享会话。发图前请检查其中的指令、回答和确认信息。
@@ -83,7 +89,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.12。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.13。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 

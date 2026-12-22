@@ -49,7 +49,7 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines
+from . import routines, strategy
 from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
 
 HEADER = struct.Struct(">BdI")
@@ -1610,7 +1610,11 @@ class Session:
                 and resolve_platform(self.platform) == "linux"
             ):
                 return self.start_instant(text, intent, mode, decider, user=user)
+        before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
         await self._require_key_async(provider or self.cfg.provider)
+        self.idle()
+        if self._closed or before != (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode):
+            raise ValueError("session changed while checking provider")
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -1653,9 +1657,22 @@ class Session:
                 b.hints.append(
                     "This request names read-only screens. To act, ask the user to switch the input display."
                 )
-        if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
+        # Only a new user request or an accepted Ark utterance may authorize a
+        # long strategy. Never record its state-dependent moves as a routine.
+        options = {}
+        if (user or linked_voice) and key is None and not (routine or selection or screen_request.read_only):
+            options = strategy.eligible(self, b, text)
+        if (
+            not options
+            and not routine
+            and user
+            and self.private_capture
+            and "routines" in self.capabilities
+            and not b.cfg.guide
+        ):
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        job = self.plan(b, t, options=options) if options else self.plan(b, t, routine)
+        self.job = asyncio.create_task(job)
         return self.describe(t)
 
     async def display_context(self, request=NO_REQUEST, *, sink=None):
@@ -1869,12 +1886,12 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, *, options=None):
         candidate = None
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
                 await self.fresh(allow_held=True)
                 if (
                     self.display_inbox
@@ -1885,7 +1902,11 @@ class Session:
                     await self.display_inbox.wait_for_references(b.executor.display_request)
                 self.planning = b
                 try:
-                    if routine is None:
+                    if options:
+                        result = await strategy.execute(b, t.title, options, deadline)
+                        if result.status in ("done", "asked") and not (self.stopping or b._stopping()):
+                            await self.emit("say", text=result.summary)
+                    elif routine is None:
                         b.completion_trace = lambda line: log(f"completion task={t.id} {line}")
                         result = await b.run(t.title)
                     else:

@@ -5,9 +5,13 @@
 
 <p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island listening, with a Stop button"></p>
 
-**StarDive 0.0.12** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). Packaged desktop apps (macOS, Windows, Linux), the CLI, and the MCP server all use **Raixis account sign-in** and Raixis credits — no third-party API keys are required.
+**StarDive 0.0.13** is a desktop assistant maintained by [Starixs](https://github.com/starixs/StarDive). Packaged desktop apps (macOS, Windows, Linux), the CLI, and the MCP server all use **Raixis account sign-in** and Raixis credits — no third-party API keys are required.
 
 In Guide mode, wait for Agent Island to show **Listening**, then ask “Where’s the search box? Point it out.” StarDive marks it on the shared screen. You can interrupt the reply with a follow-up like “What about the filter button?”
+
+## Playing 2048 on a Mac
+
+Open [2048 Classic](https://classic.play2048.co/) in a single browser window. Dismiss dialogs and keep the address, scores and full board visible. Choose private app sharing and Background mode, select the browser, focus the board and say or type **“Win 2048”**. Raixis classifies the request once. StarDive chooses moves locally and verifies the result of each arrow key. The default limit is 20 minutes and 1,300 moves. You can stop at any time by pressing Esc twice. A win is not guaranteed.
 
 ## Start on a Mac
 

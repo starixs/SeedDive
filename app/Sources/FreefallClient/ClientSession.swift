@@ -326,6 +326,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if supportsSingleWindow { c.append("input.single_window") }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -334,6 +335,12 @@ public final class ClientSession {
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
+    }
+
+    private var supportsSingleWindow: Bool {
+        config.mode == .background && config.captureEnabled && config.isPrivate && config.linkedDisplays == nil
+            && config.targetApp?.isEmpty == false
+            && (config.capture.targetApp == nil || config.capture.targetApp == config.targetApp)
     }
 
     // MARK: - Lifecycle
@@ -582,6 +589,7 @@ public final class ClientSession {
     private var surfaceEpoch: UUID { generationLock.withLock { _surfaceEpoch } }
 
     private func invalidateSharedSurface(_ epoch: UUID = UUID()) {
+        windowProofs.removeAll()
         invalidThrough = history.latest?.seq
         generationLock.withLock { _surfaceEpoch = epoch }
     }
@@ -780,6 +788,7 @@ public final class ClientSession {
     }
 
     private func retireElementTables() {
+        windowProofs.removeAll()
         tableEpoch = UUID()
         tables.removeAll()
         lastTable = nil
@@ -1100,6 +1109,10 @@ public final class ClientSession {
     var tables = ElementTableStore<AXNode>()
     var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], truncated: Bool)?
     var readingElements = false
+    // Retain recent frame bindings only to distinguish a newer frame from
+    // a changed destination. A superseded frame can never authorize a key.
+    var windowProofs: [UInt32: SingleWindow] = [:]
+    var windowPermission: () -> Bool = { AXPermission.trusted && CGEventPoster.canPost }
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
 
@@ -1119,11 +1132,16 @@ public final class ClientSession {
         }
         readingElements = true
         let epoch = tableEpoch
+        let inputEpoch = generation
+        let surface = surfaceEpoch
         let target = config.targetApp
+        let single = supportsSingleWindow
         axWork.async { [weak self] in
             let t0 = Date()
             let app = AXSearch.app(target: target, bound: bound)
             let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let window = single && !truncated && !entries.isEmpty
+                ? bound.flatMap { SingleWindow.read($0, display: mapping.display) } : nil
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1131,6 +1149,14 @@ public final class ClientSession {
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
                 if epoch == self.tableEpoch && !self.stopped {
+                    if single, self.generation == inputEpoch, self.surfaceEpoch == surface {
+                        if let window {
+                            self.windowProofs[seq] = window
+                            if self.windowProofs.count > 4, let first = self.windowProofs.keys.min() {
+                                self.windowProofs[first] = nil
+                            }
+                        } else { self.windowProofs.removeAll() }
+                    }
                     self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
                 }
                 if let next = self.pendingElements {
@@ -1338,7 +1364,11 @@ public final class ClientSession {
                     }
                     return
                 }
-                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
+                queue += fresh.map { cmd in
+                    var w = cmd
+                    if w.frame_seq == nil && w.single_window == nil { w.frame_seq = c.frame_seq }
+                    return w
+                }
                 pump()
             }
         case EventType.safetyStarted, EventType.safetyFinished:
@@ -1827,6 +1857,30 @@ public final class ClientSession {
         }
         let frameDeadline: Double?
         let surface = surfaceEpoch
+        let windowCheck: ((ProcessIdentity) -> Executor.WindowCheck)?
+        if let required = cmd.single_window {
+            guard required, supportsSingleWindow, backend.mode == .background, cmd.mode == "background",
+                  cmd.target == nil, cmd.element == nil, cmd.ax_only == nil, cmd.open_folder == nil,
+                  cmd.after_click == nil, cmd.image == nil,
+                  ["press left", "press right", "press up", "press down"].contains(cmd.line),
+                  let seq = cmd.frame_seq, let original, original == latest, framesHeld == nil,
+                  let frame = history.entries.first(where: { $0.seq == seq }), invalidThrough.map({ seq > $0 }) ?? true,
+                  let proof = windowProofs.removeValue(forKey: seq) else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            let deadline = frame.ts + history.staleMs / 1000
+            windowCheck = { [weak self] target in
+                guard let self, target == proof.target, self.clock.now() <= deadline, proof.stillFocused(),
+                      self.windowPermission(), self.displayStillShared(original.display) else { return .denied }
+                return self.generationLock.withLock {
+                    guard self._generation == ticket, self._surfaceEpoch == surface,
+                          let latest = self._history.latest, latest.seq >= seq,
+                          self.clock.now() <= deadline else { return .denied }
+                    return latest.seq == seq ? .ready : .advanced
+                }
+            }
+        } else { windowCheck = nil }
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
             guard let original, let seq = cmd.frame_seq, original == latest, framesHeld == nil,
@@ -1929,7 +1983,7 @@ public final class ClientSession {
                 guard self.generation == ticket else { return }
                 out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
-                                      folder: folder)
+                                      folder: folder, singleWindow: windowCheck)
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -2042,6 +2096,7 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        windowProofs.removeAll()
         reports.discardRead()
         simulation.cancel()
         executor.cancel()
