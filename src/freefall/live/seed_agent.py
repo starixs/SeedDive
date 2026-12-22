@@ -1189,8 +1189,8 @@ class SeedRealtimeAgent(LiveAgent):
                     audio, self.hosted.audio = self.hosted.audio, bytearray()
                     serial = self.hosted.serial
                     generation = self._generation
-                    if audio and self._asr_at is not None:
-                        self.timing.sample("asr_to_playback", time.monotonic() - self._asr_at)
+                    asr_at = self._asr_at if self.speak and not self.heard_stop else None
+                    if audio:
                         self._asr_at = None
                     # Send a short first packet and recheck the turn after each
                     # await, including the final packet before publishing captions.
@@ -1198,6 +1198,8 @@ class SeedRealtimeAgent(LiveAgent):
                         if generation != self._generation or self.closed or self.s.live is not self:
                             return
                         await super()._on_event(LiveEvent("audio_out", audio=bytes(audio[i : i + 4800])))
+                        if i == 0 and asr_at is not None:
+                            self.timing.sample("asr_to_playback", time.monotonic() - asr_at)
                         if serial != self.hosted.serial or self.closed or self.s.live is not self:
                             return
             elif ev.kind in ("interrupted", "playback_interrupted"):

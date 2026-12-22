@@ -15,7 +15,7 @@ from .trace_store import TraceStore
 TRACE_DIRECTORY = "seed-traces"
 
 VERBS = frozenset("move click double scroll drag open press type wait".split())
-TOOLS = frozenset("cua_run_code act draw task inspect find say check".split())
+TOOLS = frozenset("cua_run_code act draw task submit_task inspect find say check".split())
 ERRORS = frozenset(
     """
     app_not_in_front opened_app_not_at_target invalid_app_name open_not_found off_target_app open_timeout
@@ -57,7 +57,10 @@ _VALUES = {
     "phase": set("created frames planning dispatch ack rejected no_ack verify feedback published terminal".split()),
     "cause": ERRORS
     | set(
-        "stop cancelled done asked error timeout refused stopped input escape spoken_stop scope_changed closed supplement replace unverified interrupted".split()
+        """
+        stop cancelled done asked error timeout refused stopped input escape spoken_stop scope_changed
+        closed supplement replace unverified interrupted incomplete no_change unchecked max_turns stuck
+    """.split()
     ),
     "tool": TOOLS,
     "verb": VERBS,
