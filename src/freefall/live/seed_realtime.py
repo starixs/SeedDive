@@ -24,6 +24,7 @@ from websockets.exceptions import InvalidStatus
 
 from ..audio.utterance import clean_transcript
 from ..audio.vad import EnergyVAD
+from ..capture.gate import draft
 from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
@@ -81,7 +82,9 @@ def _jpeg(data: bytes) -> str:
         image: Image.Image = source
         scale = min(1, 720 / min(image.size))
         if scale < 1:
-            image = image.resize(tuple(round(d * scale) for d in image.size), Image.Resampling.LANCZOS)
+            size = round(image.width * scale), round(image.height * scale)
+            draft(image, size)
+            image = image.resize(size, Image.Resampling.LANCZOS)
         out = io.BytesIO()
         image.convert("RGB").save(out, "JPEG", quality=75)
         return base64.b64encode(out.getvalue()).decode("ascii")

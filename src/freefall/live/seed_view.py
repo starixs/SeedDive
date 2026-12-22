@@ -7,6 +7,7 @@ from typing import cast
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from ..capture.gate import draft
 from ..commands import GRID, Command, format_command, grid_to_frame, parse_line
 from ..types import Frame
 
@@ -160,6 +161,8 @@ def same_scene(
             Image.open(BytesIO(a_jpeg), formats=["JPEG"]) as ia,
             Image.open(BytesIO(b_jpeg), formats=["JPEG"]) as ib,
         ):
+            draft(ia, (16, 12))
+            draft(ib, (16, 12))
             ta = ia.resize((16, 12), Image.Resampling.BOX).convert("RGB")
             tb = ib.resize((16, 12), Image.Resampling.BOX).convert("RGB")
     except (OSError, Image.DecompressionBombError):
@@ -200,6 +203,9 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
             if image.size != (source.width, source.height):
                 raise ValueError("JPEG dimensions disagree with frame")
             if image.size != size:
+                draft(image, size)
+                if image.size == size:
+                    return image.copy()
                 return image.resize(size, Image.Resampling.LANCZOS)
             return image.copy()
     except (OSError, Image.DecompressionBombError) as exc:
