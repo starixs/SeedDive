@@ -16,6 +16,10 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.addInitScript(()=>{
     window.calls=[];
+    navigator.mediaDevices.enumerateDevices=async()=>[
+      {kind:"audioinput",deviceId:"test-a",label:"样例麦克风"},
+      {kind:"audiooutput",deviceId:"test-b",label:"音箱"}
+    ];
     window.samples=[];
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
     Object.defineProperty(window,"speechSynthesis",{value:Object.assign(new EventTarget(),{
@@ -28,6 +32,10 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
+      if(req.op==="asr_model"){
+        if(req.action==="install")window.downloaded=req.asrModel;
+        return {installed:window.downloaded===req.asrModel};
+      }
       if(req.op==="speaker"){
         if(req.action==="remove")window.savedSpeaker=false;
         return {saved:window.savedSpeaker??true};
@@ -96,15 +104,38 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#whoami");
   assert.equal(await page.textContent("#profile"),"登录已过期，请重新登录");
   assert.equal(await page.isVisible("#login"),true);
-  // Voice tab: only local, raixis, and raixis-live exist (no Seed-Realtime standalone key or Ark).
+  // Local and cloud transcription share the same interaction mode selector.
   await page.click("#tabs button:last-child");
+  await page.selectOption("#micDevice","test-a");
+  assert.equal(await page.locator("#micDevice option").count(),2);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"test-a");
+  await page.selectOption("#micDevice","");
   const speechOptions=await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value));
-  assert.deepEqual(speechOptions,["local","raixis","raixis-live"]);
-  for(const mode of ["local","raixis","raixis-live"]){
-    await page.selectOption("#speech",mode);
-    assert.equal(await page.isVisible("#gatewayVoice"),mode==="raixis-live");
-    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).provider),"raixis");
+  assert.deepEqual(speechOptions,["local","whisper-local","raixis"]);
+  await page.selectOption("#speech","whisper-local");
+  assert.match(await page.innerText("#speechHint"),/127\.0\.0\.1:8178/);
+  await page.selectOption("#speechLanguage","zh");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speechLanguage),"zh");
+  assert.equal(await page.isDisabled("#speechMode"),true);
+  await page.selectOption("#speech","local");
+  assert.equal(await page.inputValue("#asrModel"),"sensevoice:small");
+  for(const model of ["qwen3-asr:0.6b","qwen3-asr:1.7b"]){
+    await page.selectOption("#asrModel",model);
+    await page.waitForSelector("#asrInstall:visible");
+    assert.notEqual(await page.evaluate(()=>window.downloaded),model);
+    await page.click("#asrInstall");
+    await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
+    await page.selectOption("#speechMode","live");
+    assert.equal(await page.isVisible("#gatewayVoice"),true);
+    assert.match(await page.innerText("#liveDisclosure"),/仅将转写文字/);
+    assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.asrModel]}),["raixis","local-live",model]);
+    await snap(model.endsWith("0.6b")?"qwen-small":"qwen-large");
+    await page.selectOption("#speechMode","single");
+    assert.equal(await page.isVisible("#gatewayVoice"),false);
   }
+  await page.selectOption("#speech","raixis");
+  assert.equal(await page.isVisible("#asrModel"),false);
+  await page.selectOption("#speechMode","live");
   assert.equal(await page.inputValue("#speaker"),"session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
@@ -152,6 +183,7 @@ const assets=path.resolve(__dirname,"../ui");
   });
   assert.equal(await page.isVisible("#personalVoice"),false);
   await page.selectOption("#speech","local");
+  await page.selectOption("#speechMode","single");
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.isDisabled("#ownerOnly"),true);
   await page.click("#voicePrepare");

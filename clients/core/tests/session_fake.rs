@@ -839,6 +839,28 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 }
 
 #[test]
+fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
+    for (private, owner, consent, reaches_backend) in [
+        (false, true, true, true),
+        (false, false, true, false),
+        (false, true, false, false),
+        (true, true, true, false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Drive, private);
+        c.cfg.platform = Some("windows".into());
+        c.cfg.owner_token = owner.then(|| "test".into());
+        c.cfg.drive_consent = consent;
+        let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
+        let result = command(&mut brain, &mut c, open);
+        // FakeInput uses the trait default. Reaching it is distinct from
+        // being refused by the mode/scope checks before app resolution.
+        assert_eq!(result[0]["error"] == "unsupported_app", reaches_backend);
+        assert_eq!(result[0]["ok"], false);
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
     let (mut c, mut brain, _) = session(Mode::DryRun, false);

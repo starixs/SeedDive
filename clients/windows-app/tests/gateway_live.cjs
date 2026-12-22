@@ -5,7 +5,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
  const browser=await chromium.launch({channel:"msedge",headless:true});
  try{
   for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
-      ["raixis","raixis-live"],["ark","seed"]]){
+      ["raixis","raixis-live"],["ark","seed"],["raixis","local-live"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
@@ -15,7 +15,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({provider,speech})=>{
-    localStorage.prefs=JSON.stringify({provider,speech,mode:"dry-run"});
+    localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"dry-run",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
@@ -24,7 +24,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
        {voiceURI:"local",lang:"zh-CN",localService:true}],
      speak:line=>lines.push([line.text,line.voice.voiceURI,line.rate]),cancel:()=>stops++
     }});
-    navigator.mediaDevices.getUserMedia=async()=>{
+    navigator.mediaDevices.getUserMedia=async options=>{
+     window.audioSource=options.audio.deviceId?.exact;
      window.captures++;
      const stream=new AudioContext().createMediaStreamDestination().stream;
      window.track=stream.getAudioTracks()[0];
@@ -65,7 +66,11 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});
-    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
+    assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
+    assert.equal(await page.evaluate(()=>"micDevice" in req),false);
+    assert.equal(await page.evaluate(()=>req.speechLanguage),"zh");
+    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",speech==="local-live"?speech:"raixis-live",1]);
+    if(speech==="local-live")assert.equal(await page.evaluate(()=>req.asrModel),"qwen3-asr:1.7b");
     assert.deepEqual(await signal(),['""',"none"]);
     await page.mouse.move(0,0);
     await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
@@ -158,7 +163,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await checkShape([186,5,354,41]);
    assert.deepEqual(await surface(),[0,255,true]);
    assert.deepEqual(errors,[]);
-   console.log("PASS",provider,speech,"-> raixis-live");
+   console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
    await page.close();
   }
  }finally{await browser.close();}

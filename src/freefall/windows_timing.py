@@ -13,6 +13,9 @@ from collections import deque
 _requests = itertools.count(1)
 _COMMAND = re.compile(r"c_\d{1,20}", re.ASCII)
 _NATIVE = {
+    "open_focus_requested",
+    "open_focus_denied",
+    "open_verified",
     "native_begin",
     "native_ok",
     "native_refused",
@@ -49,6 +52,10 @@ _VOICE_REASONS = {
     "aborted",
 }
 _STAGES = {
+    "local_asr_request",
+    "local_asr_completed",
+    "local_asr_failed",
+    "instant_match",
     *_VOICE,
     "speech_start",
     "speech_end",
@@ -65,6 +72,7 @@ _STAGES = {
     "via_uia",
     "via_postmessage",
     "via_sendinput",
+    "via_native_open",
     "command_rejected",
     "command_ack",
     "seed_audio_sent",
@@ -86,7 +94,7 @@ _STAGES = {
 } | {
     f"{kind}_{stage}"
     for kind in ("asr", "model", "assessment")
-    for stage in ("request", "first_event", "first_text", "completed", "aborted")
+    for stage in ("request", "upload_complete", "headers", "first_event", "first_text", "completed", "aborted")
 }
 VERBS = {
     "click",
@@ -170,6 +178,7 @@ class Timeline:
         self.closed = False
         self.legacy = []
         self.command = None
+        self.observer = None
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.writer.start()
 
@@ -194,6 +203,9 @@ class Timeline:
                 if legacy is not None:
                     self.legacy = legacy
                 self.dirty.set()
+        if self.observer:
+            # Keep journal data out of the bounded anonymous timing files.
+            self.observer({**row, "unix_ms": (self.wall + at - self.start) // 1_000_000})
 
     def service(self, msg):
         name = msg.get("stage")

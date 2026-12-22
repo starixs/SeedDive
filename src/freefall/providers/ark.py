@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
+import os
 from typing import Any
 
 import httpx
@@ -139,13 +140,6 @@ class ArkProvider:
     ) -> AsyncIterator[str]:
         received = sha256()
         part = _TextPart()
-        events = (sse or sse_json)(
-            f"{self.base_url}/responses",
-            headers=headers,
-            payload=payload,
-            timing=timing,
-            base_url=self.base_url,
-        )
         # Both Ark and Raixis stream through this adapter. Voice classification
         # uses JSON output too, so identify it by the input type, never by text.
         audio_input = any(
@@ -156,6 +150,15 @@ class ArkProvider:
         )
         route = "asr" if transcript or audio_input else "assessment" if buffered is not None else "model"
         request = request_number()
+        trace = {"journal_request": (route, request)} if os.environ.get("STARDIVE_JOURNAL") == "1" else {}
+        events = (sse or sse_json)(
+            f"{self.base_url}/responses",
+            headers=headers,
+            payload=payload,
+            timing=timing,
+            base_url=self.base_url,
+            **trace,
+        )
         first = True
         complete = False
         timeline_mark(route + "_request", request=request)

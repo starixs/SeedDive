@@ -950,6 +950,17 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
         if (
+            _windows_desktop(s)
+            and cmd.verb == "open"
+            and not (
+                isinstance(observed, dict)
+                and observed.get("via") == "windows-app"
+                and observed.get("open") == "app"
+                and observed.get("opened_app") == cmd.args["text"]
+            )
+        ):
+            return ExecResult(cmd, error="focus_unverified")
+        if (
             goal
             and selecting
             and isinstance(observed, dict)
@@ -966,6 +977,7 @@ class WireSink(Executor):
                     "ax-press": "uia",
                     "ax-focus": "uia",
                     "ax-value": "uia",
+                    "windows-app": "native_open",
                 }.get(via)
                 if isinstance(via, str)
                 else None

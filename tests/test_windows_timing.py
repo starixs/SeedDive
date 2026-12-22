@@ -9,6 +9,34 @@ from unittest.mock import patch
 from freefall.windows_timing import Timeline, mark
 
 
+def test_gateway_upload_does_not_count_proxy_tunnel():
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import httpx
+
+    from freefall.providers import _http
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        trace = kwargs["extensions"]["trace"]
+        for method in (b"CONNECT", b"POST"):
+            await trace("http11.send_request_body.started", {"request": SimpleNamespace(method=method)})
+            await trace("http11.send_request_body.complete", {})
+        yield httpx.Response(200, text='data: {"ok":true}\n\n')
+
+    async def check():
+        with (
+            patch.object(_http, "client", return_value=SimpleNamespace(stream=stream)),
+            patch("freefall.windows_timing.mark") as timing,
+        ):
+            rows = _http.sse_json("https://example.invalid/", headers={}, payload={}, journal_request=("model", 3))
+            assert [row async for row in rows] == [{"ok": True}]
+            assert [call.args[0] for call in timing.call_args_list] == ["model_upload_complete", "model_headers"]
+
+    asyncio.run(check())
+
+
 def test_session_orders_delayed_native_markers_and_drops_content(tmp_path):
     with patch.object(Path, "home", return_value=tmp_path):
         t = Timeline("live")

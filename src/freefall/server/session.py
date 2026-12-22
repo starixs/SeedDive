@@ -1393,6 +1393,19 @@ class Session:
                     )
                     b.hints.append(hint)
                     b.private_hints.append(hint)
+        if (
+            planning
+            and self.desktop
+            and self.owner
+            and self.platform == "windows"
+            and self.mode == "drive"
+            and not self.private_capture
+        ):
+            b.hints.append(
+                'To launch or activate an installed Windows app, use open "Exact display name" alone. '
+                "Never give paths, links or arguments. End the turn there and check the new foreground window. "
+                "If activation is uncertain, check the new screen before considering any further action."
+            )
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1623,9 +1636,26 @@ class Session:
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
         # Instant commands ("scroll down", "next tab", ...) run without a model.
-        # A task re-activated from the list or sent to a named provider is
-        # always planned by the model.
-        if selection is None and routine is None and key is None and provider is None and not screen_request.read_only:
+        # A named provider normally forces planning. Only the owner's active
+        # gateway turn may take the local app/scroll path after transcription.
+        local_voice = (
+            linked_voice
+            and self.owner
+            and self.desktop is not None
+            and self.platform == "windows"
+            and (mode or self.mode) == "drive"
+            and not self.private_capture
+            and provider is not None
+            and provider == self.cfg.provider
+            and provider.startswith("raixis:")
+        )
+        if (
+            selection is None
+            and routine is None
+            and key is None
+            and not screen_request.read_only
+            and (provider is None or local_voice)
+        ):
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1636,6 +1666,18 @@ class Session:
             if await self._needs_screen_open(text, intent):
                 intent = None
             self.idle()  # another task may have started during the table read
+            if intent and local_voice and intent.kind not in ("open", "scroll", "repeat"):
+                intent = None
+            if intent and intent.kind == "open" and self.platform == "windows" and self.desktop:
+                # Leave links, paths, private and background interactions to the
+                # regular planner. Never launch outside the selected desktop.
+                if (
+                    not self.owner
+                    or self.private_capture
+                    or (mode or self.mode) not in ("drive", "dry-run")
+                    or any(c in intent.text for c in (":", "/", "\\"))
+                ):
+                    intent = None
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.
@@ -1644,6 +1686,9 @@ class Session:
                 and (mode or self.mode) == "background"
                 and resolve_platform(self.platform) == "linux"
             ):
+                from ..windows_timing import mark
+
+                mark("instant_match", verb=intent.kind)
                 return self.start_instant(text, intent, mode, decider, user=user)
         before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
         await self._require_key_async(provider or self.cfg.provider)
@@ -2164,6 +2209,19 @@ class Session:
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
+                if (
+                    self.desktop
+                    and self.platform == "windows"
+                    and self.owner
+                    and isinstance(self.live, ArkConversation)
+                    and self.live.job is asyncio.current_task()
+                    and self.cfg.provider.startswith("raixis:")
+                    and not self.stopping
+                    and not b.cfg.dry_run
+                ):
+                    answer = f"已打开{intent.text}。" if intent.kind == "open" else "已滚动。"
+                    await self.emit("say", text=answer)
+                    self.desktop.send("live", kind="turn", state="done")
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -2310,11 +2368,19 @@ class Session:
                         agent.vad.min_db = -58.0
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
+                        if "STARDIVE_WINDOWS_ASR" in os.environ:
+                            from ..audio.windows_asr import recognizer
+
+                            agent.local_asr = recognizer(
+                                os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                            )
                         if microphone is not None:
                             from ..audio.local_speech import LocalTranscription, preload
 
-                            # Only a local caption. Never change the gateway's task or approval input.
-                            agent.captioner = LocalTranscription("sensevoice:small")
+                            # Lightweight preview only. Never use a partial result for a task or approval.
+                            agent.captioner = LocalTranscription(
+                                "sensevoice:small", os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                            )
                             preload(agent.captioner.name)
                     break
                 if split_spec(candidate)[0] == "seed-realtime":
