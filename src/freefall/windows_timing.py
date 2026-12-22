@@ -18,6 +18,8 @@ _NATIVE = {
     "native_refused",
     "glide_start",
     "glide_end",
+    "landing_ok",
+    "landing_refused",
     "move_seen",
     "button_down_seen",
     "button_up_seen",

@@ -296,6 +296,12 @@ type Pixel = (i32, i32);
 
 // Interior samples only. The original tagged batch still owns the exact
 // endpoint, button transitions and double-click timing.
+fn glide_budget(from: Pixel, to: Pixel) -> Duration {
+    let distance = (to.0 as f64 - from.0 as f64).hypot(to.1 as f64 - from.1 as f64);
+    Duration::from_millis((2.5 * distance.sqrt()).round().clamp(24.0, 96.0) as u64)
+}
+
+// Interior samples only. The original plan owns the exact endpoint.
 fn glide_path(from: Pixel, to: Pixel) -> Vec<Pixel> {
     let dx = to.0 as f64 - from.0 as f64;
     let dy = to.1 as f64 - from.1 as f64;
@@ -410,9 +416,11 @@ fn guarded_send(
             }
         }
         if let Err(e) = check() {
+            freefall_client_core::timing::mark("landing_refused");
             *reason = Some(e);
             return i;
         }
+        freefall_client_core::timing::mark("landing_ok");
         start = i;
     }
     start + post(&records[start..])
@@ -487,6 +495,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
     if allowed(from) {
         freefall_client_core::timing::mark("glide_start");
         let begin = std::time::Instant::now();
+        let budget = glide_budget(from, to);
         let mut n = 0;
         play_glide(&path, allowed, |(x, y)| {
             guard()?;
@@ -499,7 +508,10 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
                 return Err("input: move failed".into());
             }
             n += 1;
-            std::thread::sleep(Duration::from_millis(n * 16).saturating_sub(begin.elapsed()));
+            let due = budget * n / path.len() as u32;
+            if let Some(left) = due.checked_sub(begin.elapsed()) {
+                std::thread::sleep(left);
+            }
             Ok(())
         })?;
         freefall_client_core::timing::mark("glide_end");
@@ -791,6 +803,11 @@ mod motion_tests {
             assert_eq!((sent, posted.get()), (expected, expected));
             assert_eq!(refusal.is_some(), fail <= 2);
         }
+        assert_eq!(guarded_send(&records, |_| 1, || Ok(()), &mut None), 2);
+        assert_eq!(
+            guarded_send(&records[4..], |r| r.len(), || panic!("release"), &mut None),
+            1
+        );
         assert_eq!(guarded_send(&records, |_| 0, || panic!("failed move"), &mut None), 0);
     }
 
@@ -861,6 +878,19 @@ mod motion_tests {
             let actual = physical_cursor().unwrap();
             assert_eq!((actual.x, actual.y), (point.x, point.y));
         }
+    }
+
+    #[test]
+    fn short_and_long_glides_have_one_total_deadline() {
+        let from = (0, 0);
+        for (x, ms) in [(16, 24), (400, 50), (1600, 96), (4000, 96)] {
+            let path = glide_path(from, (x, 0));
+            let total = glide_budget(from, (x, 0));
+            assert_eq!(total, Duration::from_millis(ms));
+            assert!(total < Duration::from_millis(16 * path.len() as u64));
+            assert!(path.last().is_some_and(|p| p.0 < x));
+        }
+        assert_eq!(glide_budget((-1600, 0), from), glide_budget(from, (1600, 0)));
     }
 
     #[test]

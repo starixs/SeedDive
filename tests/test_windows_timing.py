@@ -31,6 +31,26 @@ def test_session_orders_delayed_native_markers_and_drops_content(tmp_path):
         assert rows[6]["verb"] == "click"
 
 
+def test_click_landing_is_scoped_to_the_native_command(tmp_path):
+    with patch.object(Path, "home", return_value=tmp_path):
+        t = Timeline("drive")
+        for phase in (
+            "native_begin c_1",
+            "landing_refused",
+            "native_refused",
+            "native_begin c_2",
+            "landing_ok",
+            "native_ok",
+        ):
+            t.native(f"SD timing {t.wall // 1000} {phase}".encode())
+        t.close()
+        rows = json.loads(t.path.read_text())["events"]
+        assert [(r["cmd_id"], r["event"]) for r in rows if r["event"].startswith("landing_")] == [
+            ("c_1", "landing_refused"),
+            ("c_2", "landing_ok"),
+        ]
+
+
 def test_bounded_history_preserves_previous_launch_and_unrelated_files(tmp_path):
     with patch.object(Path, "home", return_value=tmp_path):
         folder = tmp_path / ".stardive" / "timelines"
