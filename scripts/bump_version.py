@@ -138,6 +138,18 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         _replace_once(nsi, r'!define CAPTION_VERSION "[^"]+"', f'!define CAPTION_VERSION "{version}.0"')
         touched.append("windows-ui/Setup.nsi")
 
+    # Bilingual docs checked by tests/test_site_facts.py.
+    for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+        doc_path = root / doc_rel
+        if not doc_path.is_file():
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        updated = re.sub(r"(StarDive )\d+\.\d+\.\d+", rf"\g<1>{version}", text)
+        updated = re.sub(r"(\| 数据 \| )\d+\.\d+\.\d+( 的位置 \|)", rf"\g<1>{version}\g<2>", updated)
+        if updated != text:
+            doc_path.write_text(updated, encoding="utf-8")
+        touched.append(doc_rel)
+
     return touched
 
 
@@ -160,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
             problems.append("clients/windows-app/src-tauri/Cargo.toml")
         if f'!define CAPTION_VERSION "{ver}.0"' not in nsi:
             problems.append("windows-ui/Setup.nsi")
+        for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+            doc_path = ROOT / doc_rel
+            if doc_path.is_file() and ver not in doc_path.read_text(encoding="utf-8"):
+                problems.append(doc_rel)
         if problems:
             print("version mismatch:", ", ".join(problems), file=sys.stderr)
             return 1

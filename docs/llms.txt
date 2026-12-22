@@ -1,6 +1,6 @@
 # StarDive by Starixs
 
-StarDive 0.0.13 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. StarDive is maintained independently of the upstream Freefall project.
+StarDive 0.0.14 is a source revision for macOS, Windows and Linux. The graphical client runs on macOS. Windows and Linux are CLI previews. StarDive is maintained independently of the upstream Freefall project.
 
 ## Product
 
