@@ -13,10 +13,10 @@
 ## Setup and use
 
 - [Mac 和 Windows 安装说明](https://starixs.github.io/StarDive/install/) · [Installation guide](https://starixs.github.io/StarDive/en/install/) · [Official downloads](https://www.starixs.com/downloads/stardive/en)
-- The [Mac app](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md) and the [Windows desktop app on the main branch](https://github.com/starixs/StarDive/blob/main/clients/windows-app/README.md) use Raixis sign-in and credits. No personal API key is required.
-- Mac requires macOS 14 or later on Apple silicon. The Windows desktop app on main requires Windows x64 and WebView2.
-- Check the Windows version on the [official download page](https://www.starixs.com/downloads/stardive). Windows v0.0.6 does not support Raixis sign-in. Choose the desktop EXE for voice control. The [Windows MSI](https://github.com/starixs/StarDive/blob/main/clients/windows/README.md) installs the command-line client.
-- [Privacy](https://github.com/starixs/StarDive/blob/main/SECURITY.md) covers shared screen data, instructions and audio. Check the recipient and sharing scope first. Guide and Dry run can send screen data. Use Stop or press Esc twice to end the task and turn off the microphone.
+- Official desktop apps require a Raixis account and use credits. [Build from the v0.0.16 source](https://github.com/starixs/StarDive/tree/v0.0.16) to use your own API key or a local Ollama model without signing in. Raixis services still require sign-in.
+- [Mac v0.0.16 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/v0.0.16/StarDive-macOS.dmg) requires Apple silicon and macOS 14 or later. If permission switches are on after an update but access still fails, choose Restart and check in StarDive’s privacy settings. Reset only the affected permission if needed.
+- [Windows desktop v0.0.14](https://www.starixs.com/downloads/stardive) uses the EXE installer for Windows 10/11 x64 and requires WebView2. The [Windows MSI](https://github.com/starixs/StarDive/blob/main/clients/windows/README.md) installs the command-line client.
+- [Privacy](https://github.com/starixs/StarDive/blob/main/SECURITY.md) covers shared screen data, instructions and audio. Check the recipient and sharing scope first. Guide and Dry run can send screen data. On Mac, press Esc twice within one second to stop the task and turn off the mic. In hands-free mode, Stop Task can leave the mic on. Choose Stop Listening to mute it.
 
 ## Earlier Mac releases and evidence
 
