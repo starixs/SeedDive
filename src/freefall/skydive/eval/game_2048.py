@@ -30,7 +30,7 @@ from ...live.base import resample_pcm16
 from ...live.qwen_direct import QwenDirectLiveAgent
 from ...server.session import HEADER, Session
 from ..adapters import ArkSeedAdapter, DeepSeekVLMAdapter, QwenOmniHttpAdapter, QwenRealtimeAdapter
-from ..audio import QwenRealtimeASR, synthesize_mandarin_pcm
+from ..audio import QwenRealtimeASR, _find_ffmpeg, pcm16_to_wav, synthesize_mandarin_pcm
 from ..vision import TileDiffDetector
 from .chrome_cdp_env import ChromeCDPEnv
 
@@ -307,7 +307,7 @@ def _find_browser_bin() -> str:
 class _ChromeSessionBridgeWS:
     """Bridges real StarDive `Session` outgoing `computer.commands` directly into Chrome CDP."""
 
-    def __init__(self, env: ChromeCDPEnv) -> None:
+    def __init__(self, env: ChromeCDPEnv, *, record_dir: Path | None = None) -> None:
         self.env = env
         self.session: Session | None = None
         self.dispatched_keys: list[str] = []
@@ -315,6 +315,8 @@ class _ChromeSessionBridgeWS:
         self.last_board_changed: bool = True
         self._diff = TileDiffDetector(pixel_threshold=10, changed_tile_ratio=0.004, settle_ms=20.0)
         self._frame_seq = 0
+        self._record_dir = record_dir
+        self.recorded_frames: list[tuple[float, Path]] = []
 
     async def push_frame(self) -> tuple[bytes, bool]:
         """Capture real Chrome JPEG frame and feed it into StarDive `Session.media`.
@@ -327,13 +329,18 @@ class _ChromeSessionBridgeWS:
         import base64
         from io import BytesIO
 
+        now = time.monotonic()
         jpeg = base64.b64decode(res["data"])
         with Image.open(BytesIO(jpeg)) as im:
             w, h = im.size
             board_crop = im.crop((int(w * 0.06), int(h * 0.24), int(w * 0.94), int(h * 0.89)))
-            changed, _, _ = self._diff.feed(board_crop, time.monotonic())
+            changed, _, _ = self._diff.feed(board_crop, now)
         self._frame_seq += 1
-        self.session.media(HEADER.pack(1, time.monotonic(), self._frame_seq) + jpeg)
+        if self._record_dir is not None:
+            fpath = self._record_dir / f"f_{self._frame_seq:06d}.jpg"
+            fpath.write_bytes(jpeg)
+            self.recorded_frames.append((now, fpath))
+        self.session.media(HEADER.pack(1, now, self._frame_seq) + jpeg)
         return jpeg, changed
 
     async def send(self, raw) -> None:
@@ -368,13 +375,86 @@ class _ChromeSessionBridgeWS:
             self.session.resolve(item["cmd_id"], {"ok": ok, **({"error": err} if err else {})})
 
 
+def _encode_realtime_mp4(
+    frames: list[tuple[float, Path]],
+    voice_pcm16: bytes,
+    out_mp4: Path,
+    *,
+    hold_end_s: float = 2.5,
+) -> dict[str, Any]:
+    """Encode captured frames at exact 1x real-time wall-clock timing + opening voice WAV into H.264 MP4."""
+    import subprocess
+
+    if not frames:
+        return {"ok": False, "error": "no_frames"}
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    work = frames[0][1].parent
+    concat_file = work / "frames.txt"
+    lines: list[str] = []
+    for i, (ts, fpath) in enumerate(frames):
+        dur = (frames[i + 1][0] - ts) if (i + 1 < len(frames)) else hold_end_s
+        dur = max(0.04, min(5.0, dur))
+        lines.append(f"file '{fpath.as_posix()}'")
+        lines.append(f"duration {dur:.4f}")
+    # Repeat final frame per ffmpeg concat demuxer contract.
+    lines.append(f"file '{frames[-1][1].as_posix()}'")
+    concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    wav_path = work / "voice_open.wav"
+    wav_path.write_bytes(pcm16_to_wav(voice_pcm16))
+
+    ffmpeg = _find_ffmpeg()
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_file),
+        "-i",
+        str(wav_path),
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(out_mp4),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return {"ok": False, "error": r.stderr.strip()[:400]}
+    return {
+        "ok": True,
+        "path": str(out_mp4),
+        "bytes": out_mp4.stat().st_size,
+        "frames_captured": len(frames),
+    }
+
+
 async def run_2048_benchmark(
     *,
     provider: str = "qwen_realtime",
-    max_seconds: float = 120.0,
-    max_keys: int = 1200,
+    max_seconds: float = 0.0,
+    max_keys: int = 0,
     out_path: str | Path = "",
     screenshot_path: str | Path = "",
+    record_video: str | Path = "",
+    flywheel_dir: str | Path = "",
 ) -> dict[str, Any]:
     html_file = Path(tempfile.mkdtemp(prefix="stardive_2048_")) / "2048.html"
     model_badges = {
@@ -390,10 +470,12 @@ async def run_2048_benchmark(
         encoding="utf-8",
     )
 
+    rec_dir = Path(tempfile.mkdtemp(prefix="stardive_2048_frames_")) if record_video else None
+
     # Exact 32x32-aligned 384x448 viewport (168 visual tokens, zero resize, zero Windows scrollbar).
     env = ChromeCDPEnv(html_file, width=384, height=448, chrome_bin=_find_browser_bin())
     await env.start()
-    bridge = _ChromeSessionBridgeWS(env)
+    bridge = _ChromeSessionBridgeWS(env, record_dir=rec_dir)
 
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
@@ -414,21 +496,26 @@ async def run_2048_benchmark(
     session.mode = "drive"
     bridge.session = session
 
+    effective_max_steps = (max_keys + 5) if max_keys > 0 else 100_000
+
     # Exact 168-tile aligned budget (384x448 zero-copy pass-through) with in-place WS pruning.
     agent = QwenDirectLiveAgent(
         session,
         f"qwen-direct:{adapter.model}",
         adapter=adapter,
         bypass_gate=True,
-        max_steps=max_keys + 5,
+        max_steps=effective_max_steps,
         cruise_budget=168,
         system_prompt=prompt,
         enable_roi_guard=False,  # 2048 only uses keyboard arrows, never clicks
+        flywheel_dir=flywheel_dir or None,
     )
     agent.context.policy.max_turns_before_compact = 40 if adapter.arch == "realtime_ws" else 6
     session.live = agent
     await agent.start()
 
+    checkpoints: list[dict[str, Any]] = []
+    pcm16 = b""
     try:
         # Push initial real Chrome 2048 frame into StarDive Session.
         await bridge.push_frame()
@@ -443,7 +530,7 @@ async def run_2048_benchmark(
 
         last_report_k = 0
         stop_reason = "timeout"
-        deadline = t_start + max_seconds
+        deadline = (t_start + max_seconds) if max_seconds > 0 else float("inf")
         while time.monotonic() < deadline:
             st = await env.eval_js("window.__gameState()") or {}
             k = len(bridge.dispatched_keys)
@@ -452,6 +539,16 @@ async def run_2048_benchmark(
                 last_report_k = k
                 ttfts = agent.stats["ttfts_ms"]
                 med_t = round(statistics.median(ttfts), 1) if ttfts else 0.0
+                checkpoints.append(
+                    {
+                        "t_s": round(elapsed, 1),
+                        "keys": k,
+                        "valid": int(st.get("valid_moves", 0)),
+                        "score": int(st.get("score", 0)),
+                        "max_tile": int(st.get("max_tile", 0)),
+                        "med_ttft_ms": med_t,
+                    }
+                )
                 print(
                     f"  [2048 {provider}] t={elapsed:5.1f}s keys={k:4d} (valid={st.get('valid_moves',0):4d}) "
                     f"score={st.get('score',0):6d} max_tile={st.get('max_tile',0):4d} med_ttft={med_t}ms",
@@ -459,11 +556,13 @@ async def run_2048_benchmark(
                 )
             if st.get("won"):
                 stop_reason = "won_2048"
+                await bridge.push_frame()
                 break
             if st.get("over"):
                 stop_reason = "game_over"
+                await bridge.push_frame()
                 break
-            if k >= max_keys:
+            if max_keys > 0 and k >= max_keys:
                 stop_reason = "max_keys"
                 break
             if agent.stats["turns"] >= 1 and not agent._busy and (k > 0 or agent.stats["last_error"]):
@@ -479,6 +578,10 @@ async def run_2048_benchmark(
         await agent.close()
         await env.close()
 
+    video_info: dict[str, Any] = {}
+    if record_video and bridge.recorded_frames:
+        video_info = _encode_realtime_mp4(bridge.recorded_frames, pcm16, Path(record_video))
+
     ttfts = agent.stats["ttfts_ms"]
     total_keys = int(final_st.get("moves", len(bridge.dispatched_keys)))
     valid_keys = int(final_st.get("valid_moves", 0))
@@ -486,10 +589,12 @@ async def run_2048_benchmark(
         "provider": provider,
         "model": adapter.model,
         "platform": sys.platform,
+        "uncapped": (max_seconds <= 0 and max_keys <= 0),
         "elapsed_s": elapsed_s,
         "key_presses": total_keys,
         "valid_moves": valid_keys,
         "invalid_moves": max(0, total_keys - valid_keys),
+        "valid_rate": round(valid_keys / max(1, total_keys), 4),
         "keys_per_sec": round(total_keys / max(0.1, elapsed_s), 2),
         "ms_per_key": round((elapsed_s * 1000.0) / max(1, total_keys), 1),
         "score": int(final_st.get("score", 0)),
@@ -502,15 +607,20 @@ async def run_2048_benchmark(
         "ws_pruned_items": int(getattr(adapter, "_ws_pruned_items", 0)),
         "stop_reason": stop_reason,
         "last_error": agent.stats.get("last_error", ""),
+        "checkpoints": checkpoints,
         "screenshot": str(screenshot_path) if screenshot_path else "",
+        "video": video_info,
+        "flywheel_dir": str(flywheel_dir) if flywheel_dir else "",
     }
     print(
-        f"\n=== 2048 RESULT ({provider} / {adapter.model} on {sys.platform}) ===\n"
-        f"  用时={result['elapsed_s']}s | 按键数={result['key_presses']} (有效={result['valid_moves']}, 无效={result['invalid_moves']}) | "
+        f"\n=== 2048 RESULT ({provider} / {adapter.model} on {sys.platform}, uncapped={result['uncapped']}) ===\n"
+        f"  用时={result['elapsed_s']}s | 按键数={result['key_presses']} (有效={result['valid_moves']}, 无效={result['invalid_moves']}, 有效率={result['valid_rate']*100:.1f}%) | "
         f"分数={result['score']} | 最大方块={result['max_tile']} | 达成2048={result['won_2048']} | "
         f"GameOver={result['game_over']} | stop={stop_reason} | 速度={result['keys_per_sec']} keys/s ({result['ms_per_key']} ms/key) | "
         f"med_ttft={result['median_ttft_ms']}ms | ws_pruned={result['ws_pruned_items']} rollovers={result['ws_rollovers']}"
     )
+    if video_info:
+        print(f"  全程录像={video_info}", flush=True)
     if out_path:
         p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -525,5 +635,7 @@ async def run_2048_cli(args) -> int:
         max_keys=int(args.max_keys),
         out_path=args.out,
         screenshot_path=args.screenshot,
+        record_video=args.record_video,
+        flywheel_dir=args.flywheel_dir,
     )
     return 0

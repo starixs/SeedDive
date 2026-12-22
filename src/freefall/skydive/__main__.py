@@ -60,10 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="qwen_realtime",
         choices=["qwen_realtime", "qwen_realtime_cot", "deepseek_flash", "doubao_seed_21_lite", "qwen_omni_http"],
     )
-    g2048.add_argument("--max-seconds", type=float, default=120.0)
-    g2048.add_argument("--max-keys", type=int, default=1200)
+    g2048.add_argument("--max-seconds", type=float, default=0.0, help="0 = unlimited until win or game over")
+    g2048.add_argument("--max-keys", type=int, default=0, help="0 = unlimited until win or game over")
     g2048.add_argument("--out", default="", help="Optional JSON result path")
     g2048.add_argument("--screenshot", default="", help="Optional end-game PNG path")
+    g2048.add_argument("--record-video", default="", help="Optional 1x real-time H.264 MP4 recording path")
+    g2048.add_argument("--flywheel-dir", default="", help="Optional FlywheelRecorder synchronized bundle directory")
 
     osw = sub.add_parser("osworld-bench", help="Run OSWorld 2.1-aligned 5-domain Chrome CDP benchmark + flywheel")
     osw.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
