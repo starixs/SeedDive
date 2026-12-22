@@ -161,8 +161,6 @@ def same_scene(
             Image.open(BytesIO(a_jpeg), formats=["JPEG"]) as ia,
             Image.open(BytesIO(b_jpeg), formats=["JPEG"]) as ib,
         ):
-            draft(ia, (16, 12))
-            draft(ib, (16, 12))
             ta = ia.resize((16, 12), Image.Resampling.BOX).convert("RGB")
             tb = ib.resize((16, 12), Image.Resampling.BOX).convert("RGB")
     except (OSError, Image.DecompressionBombError):

@@ -1,4 +1,4 @@
-"""Reduced-scale JPEG decoding for the realtime views and scene comparison."""
+"""Reduced-scale JPEG decoding for the realtime views, without changing scene checks."""
 
 import base64
 import io
@@ -98,3 +98,15 @@ def test_same_scene_tolerates_a_small_mark_and_reports_an_overlay():
     dialog = screen_jpeg(size, [((700, 500, 2100, 1300), "#ffffff"), ((900, 850, 1500, 920), "#333333")])
     assert same_scene(base, cursor)
     assert not same_scene(base, dialog)
+
+
+def test_same_scene_keeps_full_decode_decisions_in_both_directions():
+    def frame(panel):
+        image = Image.new("RGB", (1280, 720), "white")
+        if panel:
+            image.paste((61, 65, 73), (350, 120, 510, 248))
+        return jpeg(image, quality=70)
+
+    plain, marked = frame(False), frame(True)
+    assert not same_scene(plain, marked)
+    assert not same_scene(marked, plain)

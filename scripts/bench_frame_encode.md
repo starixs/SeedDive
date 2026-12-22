@@ -26,16 +26,18 @@ A run on an Apple-silicon Mac with Python 3.12, medians in milliseconds:
 
 | size | encode_view | same_scene | seed_jpeg | live_thumb |
 | --- | ---: | ---: | ---: | ---: |
-| 2880x1800 | 27.2 -> 12.2 | 13.2 -> 4.8 | 26.9 -> 11.8 | 6.6 -> 2.5 |
-| 3024x1964 | 29.7 -> 12.9 | 15.3 -> 5.5 | 29.1 -> 12.5 | 7.7 -> 2.9 |
-| 2560x1600 | 22.8 -> 10.7 | 10.9 -> 4.2 | 22.5 -> 10.1 | 5.3 -> 2.2 |
-| 3840x2160 | 39.7 -> 17.4 | 20.5 -> 7.4 | 39.2 -> 16.8 | 10.0 -> 3.8 |
-| 1440x900 | 10.5 -> 10.5 | 3.6 -> 1.5 | 10.2 -> 10.0 | 1.9 -> 0.8 |
+| 2880x1800 | 26.4 -> 11.8 | 12.8 -> 12.9 | 25.7 -> 11.4 | 6.4 -> 2.5 |
+| 3024x1964 | 28.8 -> 12.5 | 14.7 -> 14.7 | 28.2 -> 12.2 | 7.3 -> 2.8 |
+| 2560x1600 | 22.3 -> 10.4 | 10.7 -> 10.5 | 21.8 -> 9.9 | 5.2 -> 2.1 |
+| 3840x2160 | 38.8 -> 16.9 | 20.1 -> 20.1 | 38.3 -> 16.3 | 9.9 -> 3.7 |
+| 1440x900 | 10.2 -> 10.2 | 3.5 -> 3.5 | 9.7 -> 9.6 | 1.9 -> 0.8 |
 
 The before column decoded the whole JPEG before resizing; the after column
-asks the decoder for a reduced scale first (`Image.draft`). At 1440x900 the
-720 px view needs only a 2x reduction and decoding was already a small part
-of the total, so `encode_view` and `seed_jpeg` stay about the same; the 16x12
-scene check and the 160 px Live thumbnail are much smaller and still gain
-2.3-2.5x. The Live crop path reopens the full JPEG when a small change needs
-a crop, so its crop pixels are unchanged.
+asks the decoder for a reduced scale first (`Image.draft`) in the view paths.
+The 16x12 `same_scene` check deliberately keeps its full decode so its exact
+threshold decisions and Windows click-history behavior do not change (hence
+about 1.0x). At 1440x900 the 720 px view needs only a 2x reduction and
+decoding was already a small part of the total, so `encode_view` and
+`seed_jpeg` stay about the same; the 160 px Live thumbnail is much smaller
+and gains 2.3-2.7x. The Live crop path keeps a single full decode when a
+baseline may need a crop, so crop pixels and crop latency are unchanged.
