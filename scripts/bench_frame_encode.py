@@ -6,13 +6,14 @@
     .venv/bin/python scripts/bench_frame_encode.py --compare before.json after.json
 
 No screen, keys, models or network. Each size is one synthetic screenshot
-encoded with Pillow, then measured the three ways the realtime code encodes
-it: the Seed view (`seed_view.encode_view`), the scene check
+encoded with Pillow, then measured the four ways the realtime code turns it
+into a frame: the Seed view (`seed_view.encode_view`), the scene check
 (`seed_view.same_scene` between the screenshot and a copy with one small
-mark) and the Seed-Realtime picture (`seed_realtime._jpeg`). Every call
-starts from the JPEG bytes, so no view or pixel cache is hit. Medians are
-milliseconds over `--runs` calls. --compare prints both files side by side
-and requires the same sizes in each.
+mark), the Seed-Realtime picture (`seed_realtime._jpeg`) and the Live frame
+thumbnail (`live.agent.LiveAgent._prepare_frame` without a baseline).
+Every call starts from the JPEG bytes, so no view or pixel cache is hit.
+Medians are milliseconds over `--runs` calls. --compare prints both files
+side by side and requires the same sizes in each.
 """
 
 from __future__ import annotations
@@ -25,15 +26,17 @@ import statistics
 import time
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image, ImageDraw, ImageFont
 
+from freefall.live import agent as live_agent
 from freefall.live import seed_realtime
 from freefall.live.seed_view import encode_view, same_scene
 from freefall.types import Frame
 
 SIZES = ((2880, 1800), (3024, 1964), (2560, 1600), (3840, 2160), (1440, 900))
-METRICS = ("encode_view", "same_scene", "seed_jpeg")
+METRICS = ("encode_view", "same_scene", "seed_jpeg", "live_thumb")
 
 
 def screen(size: tuple[int, int], mark: bool = False) -> bytes:
@@ -71,6 +74,7 @@ def measure(size: tuple[int, int], runs: int) -> dict:
         return round(statistics.median([once(fn) for _ in range(runs)]), 2)
 
     frame = Frame(jpeg, *size, 1.0, seq=17, meta={"display": 7, "windows": 1})
+    agent = SimpleNamespace(crop_below=0.1)
     return dict(
         size=list(size),
         view=[view.width, view.height],
@@ -78,6 +82,7 @@ def measure(size: tuple[int, int], runs: int) -> dict:
         encode_view=median(lambda: encode_view(frame, {}, private=True)),
         same_scene=median(lambda: same_scene(jpeg, marked)),
         seed_jpeg=median(lambda: seed_realtime._jpeg(jpeg)),
+        live_thumb=median(lambda: live_agent.LiveAgent._prepare_frame(agent, frame, None, False)),
     )
 
 

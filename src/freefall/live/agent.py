@@ -29,6 +29,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
+from ..capture.gate import draft
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..platforms import PLATFORM_NAMES
@@ -194,8 +195,13 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
 
 
-def _thumbnail(img: Image.Image) -> Image.Image:
-    return img.convert("L").resize((160, max(1, round(img.height * 160 / img.width))))
+def _thumb_size(size: tuple[int, int]) -> tuple[int, int]:
+    width, height = size
+    return 160, max(1, round(height * 160 / width))
+
+
+def _thumbnail(img: Image.Image, size: tuple[int, int] | None = None) -> Image.Image:
+    return img.convert("L").resize(size or _thumb_size(img.size))
 
 
 def diff_box(
@@ -551,15 +557,21 @@ class LiveAgent:
         self, f: Frame, baseline: Image.Image | None, crops: bool
     ) -> tuple[Image.Image, bool, tuple[Frame, str] | None]:
         with Image.open(BytesIO(f.jpeg)) as im:
+            original = im.size
+            size = _thumb_size(original)
+            draft(im, size)
             img = im if im.mode == "RGB" else im.convert("RGB")
-            thumb = _thumbnail(img)
-            if baseline is not None:
-                frac, box = _diff_thumbs(baseline, thumb, img.size)
-                if box is None:
-                    return thumb, False, None
-                if crops and frac < self.crop_below:
+            thumb = _thumbnail(img, size)
+        if baseline is not None:
+            frac, box = _diff_thumbs(baseline, thumb, original)
+            if box is None:
+                return thumb, False, None
+            if crops and frac < self.crop_below:
+                # A crop needs the full preview pixels, not the reduced thumbnail decode.
+                with Image.open(BytesIO(f.jpeg)) as full:
+                    img = full if full.mode == "RGB" else full.convert("RGB")
                     return thumb, True, self._crop(f, img, box)
-            return thumb, True, None
+        return thumb, True, None
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box

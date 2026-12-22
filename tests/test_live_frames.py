@@ -81,6 +81,27 @@ def test_full_keepalive_after_rejected_crop_replaces_the_baseline():
     assert a.metrics.frames_sent == 3 and a.metrics.crops_sent == 1 and a.metrics.frames_skipped == 1
 
 
+def test_large_frame_thumbnail_keeps_its_exact_size_and_crop_sees_full_pixels(monkeypatch):
+    screen = Image.new("RGB", (999, 777), "white")
+    screen.paste("black", (100, 100, 140, 140))
+    base = Frame(encode_jpeg(Image.new("RGB", (999, 777), "white")), 999, 777, 0)
+    patch = Frame(encode_jpeg(screen), 999, 777, 1)
+    agent = live.LiveAgent.__new__(live.LiveAgent)
+    agent.crop_below = 0.5
+    seen = []
+
+    def crop(f, img, box):
+        seen.append((img.size, box))
+        return f, "note"
+
+    monkeypatch.setattr(agent, "_crop", crop)
+    thumb, changed, result = agent._prepare_frame(base, None, True)
+    assert thumb.size == (160, 124) and changed and result is None
+    thumb, changed, result = agent._prepare_frame(patch, thumb, True)
+    assert changed and result is not None
+    assert seen and seen[0][0] == (999, 777)
+
+
 def test_small_gated_differences_do_not_move_the_baseline():
     frames = [Frame(encode_jpeg(Image.new("RGB", (64, 64), (v, v, v))), 64, 64, t) for t, v in enumerate([0, 17, 34])]
     a, sent = pump(frames)

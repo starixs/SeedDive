@@ -1,9 +1,10 @@
 # Realtime frame encoding
 
-How long a screenshot takes to become the picture the Seed realtime paths
-send: the Seed view (`seed_view.encode_view`), the scene comparison
-(`seed_view.same_scene`) and the Seed-Realtime picture (`seed_realtime._jpeg`).
-Run from a checkout with the Python environment active.
+How long a screenshot takes to become the picture the live paths send or
+compare: the Seed view (`seed_view.encode_view`), the scene comparison
+(`seed_view.same_scene`), the Seed-Realtime picture (`seed_realtime._jpeg`)
+and the Live frame thumbnail (`live.agent.LiveAgent._prepare_frame` with no
+baseline yet). Run from a checkout with the Python environment active.
 
 ```sh
 python scripts/bench_frame_encode.py
@@ -23,15 +24,18 @@ sizes in each.
 
 A run on an Apple-silicon Mac with Python 3.12, medians in milliseconds:
 
-| size | encode_view | same_scene | seed_jpeg |
-| --- | ---: | ---: | ---: |
-| 2880x1800 | 28.1 -> 12.9 | 13.6 -> 5.2 | 27.5 -> 12.4 |
-| 3024x1964 | 30.2 -> 13.5 | 15.4 -> 6.0 | 29.4 -> 13.2 |
-| 2560x1600 | 23.0 -> 11.2 | 11.2 -> 4.5 | 22.5 -> 10.8 |
-| 3840x2160 | 40.7 -> 18.2 | 21.5 -> 7.7 | 41.6 -> 17.1 |
-| 1440x900 | 10.8 -> 10.5 | 3.8 -> 1.6 | 10.7 -> 10.0 |
+| size | encode_view | same_scene | seed_jpeg | live_thumb |
+| --- | ---: | ---: | ---: | ---: |
+| 2880x1800 | 27.2 -> 12.2 | 13.2 -> 4.8 | 26.9 -> 11.8 | 6.6 -> 2.5 |
+| 3024x1964 | 29.7 -> 12.9 | 15.3 -> 5.5 | 29.1 -> 12.5 | 7.7 -> 2.9 |
+| 2560x1600 | 22.8 -> 10.7 | 10.9 -> 4.2 | 22.5 -> 10.1 | 5.3 -> 2.2 |
+| 3840x2160 | 39.7 -> 17.4 | 20.5 -> 7.4 | 39.2 -> 16.8 | 10.0 -> 3.8 |
+| 1440x900 | 10.5 -> 10.5 | 3.6 -> 1.5 | 10.2 -> 10.0 | 1.9 -> 0.8 |
 
 The before column decoded the whole JPEG before resizing; the after column
-asks the decoder for a reduced scale first (`Image.draft`). Captures that are
-not at least twice the view size (1440x900 here) cannot use a reduced decode
-and stay unchanged.
+asks the decoder for a reduced scale first (`Image.draft`). At 1440x900 the
+720 px view needs only a 2x reduction and decoding was already a small part
+of the total, so `encode_view` and `seed_jpeg` stay about the same; the 16x12
+scene check and the 160 px Live thumbnail are much smaller and still gain
+2.3-2.5x. The Live crop path reopens the full JPEG when a small change needs
+a crop, so its crop pixels are unchanged.
