@@ -58,7 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     g2048.add_argument(
         "--provider",
         default="qwen_realtime",
-        choices=["qwen_realtime", "qwen_realtime_cot", "deepseek_flash", "doubao_seed_21_lite", "qwen_omni_http"],
+        choices=[
+            "qwen_realtime",
+            "qwen_realtime_cot",
+            "deepseek_flash",
+            "doubao_seed_21_lite",
+            "doubao_seed_22_turbo",
+            "qwen_omni_http",
+        ],
     )
     g2048.add_argument("--max-seconds", type=float, default=0.0, help="0 = unlimited until win or game over")
     g2048.add_argument("--max-keys", type=int, default=0, help="0 = unlimited until win or game over")

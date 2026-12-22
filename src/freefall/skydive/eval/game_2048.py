@@ -462,6 +462,7 @@ async def run_2048_benchmark(
         "qwen_realtime_cot": "qwen3.8-omni-flash-realtime (CoT)",
         "deepseek_flash": "deepseek-flash",
         "doubao_seed_21_lite": "doubao-seed-2-1-lite",
+        "doubao_seed_22_turbo": "doubao-seed-2-2-turbo",
         "qwen_omni_http": "qwen3.8-omni-flash",
     }
     model_badge = model_badges.get(provider, provider)
@@ -481,13 +482,21 @@ async def run_2048_benchmark(
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
     ark_key = os.environ.get("ARK_API_KEY_1") or os.environ.get("ARK_API_KEY") or ""
 
-    prompt = PROMPT_2048_VISUAL_COT if provider in ("qwen_realtime_cot", "doubao_seed_21_lite", "qwen_omni_http") else PROMPT_2048
+    prompt = PROMPT_2048_VISUAL_COT if provider == "qwen_realtime_cot" else PROMPT_2048
     if provider == "deepseek_flash":
-        adapter = DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=QwenRealtimeASR(qwen_key) if qwen_key else None)
+        adapter = DeepSeekVLMAdapter(
+            ds_key, model="deepseek-flash", asr=QwenRealtimeASR(qwen_key) if qwen_key else None, max_tokens=32
+        )
     elif provider == "doubao_seed_21_lite":
-        adapter = ArkSeedAdapter(ark_key, model="doubao-seed-2-1-lite-260915", max_tokens=128)
+        adapter = ArkSeedAdapter(
+            ark_key, model="doubao-seed-2-1-lite-260915", use_previous_response_id=True, max_tokens=32
+        )
+    elif provider == "doubao_seed_22_turbo":
+        adapter = ArkSeedAdapter(
+            ark_key, model="doubao-seed-2-2-turbo-261215", use_previous_response_id=True, max_tokens=32
+        )
     elif provider == "qwen_omni_http":
-        adapter = QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash", max_tokens=128)
+        adapter = QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash", max_tokens=32)
     else:
         adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime", max_hot_ws_turns=2)
 
