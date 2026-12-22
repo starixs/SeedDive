@@ -38,14 +38,14 @@ function tick(ms){clock+=ms;frames.splice(0).forEach(fn=>fn(clock));}
   assert.equal(arcs.length,0);
   console.log("PASS retained anchor, interrupted motion, stale ack ignored");
   await point(5,500,20,{live:true,mode:"drive",origin:[1,15]});tick(0);
-  assert.deepEqual(tips.at(-1),[1.5,15.5]);
-  tick(350);assert.deepEqual(tips.at(-1),[1.5,15.5],"no speculative movement before Windows moves");
-  event("motion",{serial:5,pos:[207,28]});tick(16);assert.deepEqual(tips.at(-1),[207.5,28.5]);
-  event("motion",{serial:4,pos:[99,99]});tick(32);assert.deepEqual(tips.at(-1),[207.5,28.5]);
+  assert.deepEqual(tips.at(-1),[1,15]);
+  tick(350);assert.deepEqual(tips.at(-1),[1,15],"no speculative movement before Windows moves");
+  event("motion",{serial:5,pos:[207,28]});tick(16);assert.deepEqual(tips.at(-1),[207,28]);
+  event("motion",{serial:4,pos:[99,99]});tick(32);assert.deepEqual(tips.at(-1),[207,28]);
   event("motion",{serial:5,pos:[1000,40]});tick(16);
-  assert.deepEqual(tips.at(-1),[1000.5,40.5]);assert.equal(arcs.length,0);
+  assert.deepEqual(tips.at(-1),[1000,40]);assert.equal(arcs.length,0);
   event("arrival",{serial:5,verb:"click",ok:true,pos:[1000,40]});tick(16);
-  assert.deepEqual(tips.at(-1),[1000.5,40.5]);assert.equal(arcs.length,1);
+  assert.deepEqual(tips.at(-1),[1000,40]);assert.equal(arcs.length,1);
   assert.deepEqual(arcs.at(-1).slice(0,2),tips.at(-1),"pulse at actual landing");
   event("cancel");const count=tips.length;tick(800);assert.equal(tips.length,count);
   await point(6,4,4);event("arrival",{serial:6,ok:false});tick(100);
@@ -54,7 +54,7 @@ function tick(ms){clock+=ms;frames.splice(0).forEach(fn=>fn(clock));}
   const drive={live:true,mode:"drive",origin:[10,48]};
   await point(7,180,50,drive);tick(0);
   event("arrival",{serial:7,ok:true,verb:"click",pos:[360,100]});tick(16);
-  assert.deepEqual(tips.at(-1),[360.5,100.5],"direct jump uses the final OS sample");
+  assert.deepEqual(tips.at(-1),[360,100],"direct jump uses the final OS sample");
   assert.equal(arcs.length,2);
   await point(8,190,12,drive);tick(0);
   event("arrival",{serial:8,ok:true,verb:"click",pos:[10,48]});tick(16);
@@ -62,7 +62,7 @@ function tick(ms){clock+=ms;frames.splice(0).forEach(fn=>fn(clock));}
   await point(9,50,50,{...drive,origin:null});const hidden=tips.length;
   tick(0);tick(90);assert.equal(tips.length,hidden,"outside region stays hidden");
   event("motion",{serial:9,pos:[100,100]});tick(16);
-  assert.deepEqual(tips.at(-1),[100.5,100.5]);
+  assert.deepEqual(tips.at(-1),[100,100]);
   event("motion",{serial:9,pos:null});tick(16);assert.equal(tips.length,hidden+1);
   event("arrival",{serial:9,ok:true,verb:"click",pos:null});tick(16);assert.equal(arcs.length,2);
   console.log("PASS foreground never leads Windows, direct jumps, final physical sample and out-of-bounds");
@@ -70,4 +70,19 @@ function tick(ms){clock+=ms;frames.splice(0).forEach(fn=>fn(clock));}
   assert.equal(calls.at(-1)[0],"painted");assert.equal(calls.at(-1)[1].ok,true);
   assert.deepEqual(arcs.at(-1),[11,17,18]);
   console.log("PASS manual annotation preserved");
+  const stages=id=>calls.filter(([op,p])=>op==="ink_trace"&&p.serial===id).map(([,p])=>p.stage);
+  assert.deepEqual(stages(8),["ink_started","ink_off_target"]);
+  assert.deepEqual(stages(9),["ink_started","ink_no_sample"]);
+  for(const [serial,delay] of [[11,32],[12,6874],[13,1660]]){
+    const before=arcs.length;
+    await point(serial,150,100,drive);tick(0);
+    for(let elapsed=16;elapsed<delay;elapsed+=16)tick(16);
+    event("arrival",{serial,ok:true,verb:"click",pos:[301,201]});tick(16);tick(16);
+    assert.ok(arcs.length>before);
+    assert.deepEqual(stages(serial),["ink_started","ink_landed","ink_ripple_drawn"]);
+  }
+  await point(14,150,100,drive);tick(0);tick(30001);tick(890);
+  event("arrival",{serial:14,ok:true,verb:"click",pos:[301,201]});tick(16);
+  assert.deepEqual(stages(14),["ink_started","ink_expired","ink_late_ack"]);
+  console.log("PASS 32/6874/1660 ms receipts stay synchronized; late receipt after timeout ignored");
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -28,6 +28,8 @@ RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
 RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
+RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
+REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
 def is_ark_live_spec(spec: str) -> bool:

@@ -417,6 +417,8 @@ def _prune_imagemath(site: Path) -> None:
         return
     pil = site / "PIL"
     files = [pil / "ImageMath.py", pil / "_imagingmath.pyi", pil / "_imagingmath.so", *pil.glob("_imagingmath.*.so")]
+    # Windows ships the equivalent extension as a .pyd, including ABI-tagged builds.
+    files.extend([pil / "_imagingmath.pyd", *pil.glob("_imagingmath.*.pyd")])
     removed = {p.relative_to(site).as_posix() for p in files}
     record = dist / "RECORD"
     with record.open(encoding="utf-8", newline="") as src:

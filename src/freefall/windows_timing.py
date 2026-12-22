@@ -13,6 +13,28 @@ from collections import deque
 _requests = itertools.count(1)
 _COMMAND = re.compile(r"c_\d{1,20}", re.ASCII)
 _NATIVE = {
+    "open_lookup",
+    "open_existing",
+    "open_ambiguous",
+    "open_candidate_rejected",
+    "open_no_visible_candidate",
+    "open_spawned",
+    "open_packaged",
+    "open_restore_queued",
+    "open_restore_failed",
+    "open_focus_accepted",
+    "open_timeout",
+    "open_no_matching_window",
+    "open_hidden",
+    "open_hidden_main",
+    "open_reacquired",
+    "open_shell_invoke",
+    "open_shell_checked",
+    "open_needs_location",
+    "open_scope_mismatch",
+    "open_still_minimized",
+    "open_front_at_snapshot",
+    "open_not_foreground",
     "open_focus_requested",
     "open_focus_denied",
     "open_verified",
@@ -29,6 +51,21 @@ _NATIVE = {
     "sendinput_partial",
     "button_down_posted",
     "button_up_posted",
+}
+_INK = {
+    "ink_projection_failed",
+    "ink_started",
+    "ink_follow_elapsed",
+    "ink_expired",
+    "ink_replaced",
+    "ink_late_ack",
+    "ink_superseded",
+    "ink_delivery_failed",
+    "ink_rejected",
+    "ink_off_target",
+    "ink_no_sample",
+    "ink_landed",
+    "ink_ripple_drawn",
 }
 _VOICE = {"voice_check", "voice_preview", "voice_action"}
 _VOICE_REASONS = {
@@ -52,10 +89,28 @@ _VOICE_REASONS = {
     "aborted",
 }
 _STAGES = {
+    "local_asr_warm_start",
+    "local_asr_warm_failed",
+    "local_asr_warm_ready",
+    "local_asr_early",
+    "local_asr_reused",
+    "speaker_other_early",
     "local_asr_request",
     "local_asr_completed",
     "local_asr_failed",
     "instant_match",
+    "open_visual_plan",
+    "goal_activation",
+    "realtime_gateway",
+    "goal_skipped",
+    "goal_fresh",
+    "goal_read",
+    "goal_recheck",
+    "goal_visual",
+    "goal_confirmed",
+    "goal_incomplete",
+    "goal_unknown",
+    "goal_pending",
     *_VOICE,
     "speech_start",
     "speech_end",
@@ -67,6 +122,12 @@ _STAGES = {
     "fresh_ready",
     "planner_submit",
     "command_ready",
+    "click_revalidated",
+    "click_changed",
+    "speech_hold_begin",
+    "speech_hold_end",
+    "speech_hold_aborted",
+    "speech_hold_stale",
     "dispatch",
     "no_ack",
     "via_uia",
@@ -91,6 +152,17 @@ _STAGES = {
     "seed_tool_draw",
     "seed_tool_say",
     "seed_tool_result",
+    "voice_submit_start",
+    "voice_submit_supplement",
+    "voice_submit_replace",
+    "voice_submit_invalid",
+    "voice_submit_needs_clarification",
+    "voice_submit_task_changed",
+    "voice_submit_busy",
+    "voice_submit_unconfirmed_input",
+    "voice_submit_no_current_request",
+    "voice_submit_submitted",
+    "voice_submit_rejected",
 } | {
     f"{kind}_{stage}"
     for kind in ("asr", "model", "assessment")
@@ -178,6 +250,7 @@ class Timeline:
         self.closed = False
         self.legacy = []
         self.command = None
+        self.overlays = deque(maxlen=16)
         self.observer = None
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.writer.start()
@@ -218,6 +291,23 @@ class Timeline:
                 verb=msg.get("verb"),
                 voice=msg.get("voice"),
             )
+
+    def ink(self, msg):
+        # Only the native launcher binds a WebView serial to this session's command.
+        serial = msg.get("serial")
+        if type(serial) is not int or not 0 < serial < 2**64:
+            return
+        stage = msg.get("ink")
+        if stage == "ink_bound":
+            command = msg.get("cmd_id")
+            if isinstance(command, str) and _COMMAND.fullmatch(command):
+                self.overlays.append((serial, command))
+            return
+        if isinstance(stage, str) and stage in _INK:
+            for token, command in reversed(self.overlays):
+                if token == serial:
+                    self.add(stage, cmd_id=command)
+                    return
 
     def native(self, line):
         match = re.fullmatch(rb"SD timing (\d{1,20}) ([a-z_]{1,40})(?: (c_\d{1,20}))?", line.strip())

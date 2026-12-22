@@ -96,8 +96,8 @@ def show(client, cells, score, *, captured=1, won=False, left=84):
 
 
 @asynccontextmanager
-async def harness(tmp_path, monkeypatch, *, private=True, capable=True):
-    brain_host.as_brain_host(monkeypatch, "macos")
+async def harness(tmp_path, monkeypatch, *, private=True, capable=True, platform="macos"):
+    brain_host.as_brain_host(monkeypatch, platform)
     client = App(tmp_path)
     s = client.session
     m = RaixisProvider("doubao-seed-2-2-turbo", s.cfg)
@@ -112,7 +112,7 @@ async def harness(tmp_path, monkeypatch, *, private=True, capable=True):
             dict(
                 mode="background",
                 modes=["background"],
-                platform="macos",
+                platform=platform,
                 capture="app" if private else "screen",
                 target_app="FixtureApp",
                 capabilities=["routines"] + (["input.single_window"] if capable else []),
@@ -124,9 +124,10 @@ async def harness(tmp_path, monkeypatch, *, private=True, capable=True):
         await s.close()
 
 
-def test_one_spoken_task_has_one_route_one_command_and_a_verified_score(tmp_path, monkeypatch):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_one_spoken_task_has_one_route_one_command_and_a_verified_score(tmp_path, monkeypatch, platform):
     async def run():
-        async with harness(tmp_path, monkeypatch) as (client, route):
+        async with harness(tmp_path, monkeypatch, platform=platform) as (client, route):
             client.after = lambda c: show(c, END, 2048, won=True)
             done = await client.ask(GOAL, spoken=True)
             assert done["state"] == "done" and "routine" not in done

@@ -9,6 +9,45 @@ from unittest.mock import patch
 from freefall.windows_timing import Timeline, mark
 
 
+def test_focus_hold_and_overlay_share_only_local_command_ids(tmp_path):
+    with patch.object(Path, "home", return_value=tmp_path):
+        t = Timeline("live")
+        for stage in (
+            "native_begin c_1",
+            "open_existing",
+            "open_focus_denied",
+            "open_timeout",
+            "open_not_foreground",
+            "native_refused",
+        ):
+            t.native(f"SD timing {t.wall // 1000} {stage}".encode())
+        t.ink(dict(ink="ink_started", serial=10))
+        t.ink(dict(ink="ink_bound", serial=10, cmd_id="c_2"))
+        t.ink(dict(ink="ink_started", serial=10, text="private"))
+        t.service(dict(stage="speech_hold_begin", cmd_id="c_2"))
+        t.ink(dict(ink="ink_expired", serial=10))
+        t.service(dict(stage="speech_hold_end", cmd_id="c_2"))
+        t.ink(dict(ink="ink_bound", serial=11, cmd_id="c_3"))
+        t.ink(dict(ink="ink_late_ack", serial=10, cmd_id="c_3"))
+        t.ink(dict(ink="ink_ripple_drawn", serial=11))
+        t.ink(dict(ink="private", serial=11))
+        t.ink(dict(ink="ink_bound", serial=12, cmd_id="private"))
+        t.ink(dict(ink="ink_started", serial=12))
+        t.close()
+        data = t.path.read_text()
+        assert "private" not in data
+        rows = json.loads(data)["events"]
+        assert [r["cmd_id"] for r in rows] == ["c_1"] * 6 + ["c_2"] * 5 + ["c_3"]
+        assert [r["event"] for r in rows[-6:]] == [
+            "ink_started",
+            "speech_hold_begin",
+            "ink_expired",
+            "speech_hold_end",
+            "ink_late_ack",
+            "ink_ripple_drawn",
+        ]
+
+
 def test_gateway_upload_does_not_count_proxy_tunnel():
     from contextlib import asynccontextmanager
     from types import SimpleNamespace

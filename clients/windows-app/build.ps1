@@ -109,7 +109,7 @@ if (-not (Test-Path -LiteralPath $sileroLicense)) {
 }
 
 $root = [IO.Path]::GetFullPath($BuildRoot, (Get-Location).Path)
-$profileFlags = if ($Profile -eq 'release') { @('--release') } else { @() }
+$profileFlags = @(if ($Profile -eq 'release') { '--release' })
 $subDir = if ($Profile -eq 'release') { 'release' } else { 'debug' }
 
 function Build-DesktopComponent([string]$Manifest, [string]$Target, [string[]]$Options) {
@@ -159,6 +159,9 @@ robocopy $brainDir "$dest/brain" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pyca
 if ($LASTEXITCODE -ge 8) { throw 'Runtime copy failed' }
 robocopy "$repo/src/freefall" "$dest/brain/python/Lib/site-packages/freefall" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /XD __pycache__ /XF *.pyc
 if ($LASTEXITCODE -ge 8) { throw 'Python source copy failed' }
+
+& "$dest/brain/python/python.exe" -I -B "$repo/scripts/windows_pillow.py"
+if ($LASTEXITCODE) { throw "Windows Pillow check failed" }
 
 $bootSrc = Join-Path $repo 'scripts\brain_boot.py'
 if (Test-Path -LiteralPath $bootSrc) {

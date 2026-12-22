@@ -273,6 +273,7 @@ function settings(){
     }catch(e){modelNote.textContent=String(e);install.hidden=false;}
     finally{downloading=false;$("speech").disabled=$("asrModel").disabled=false;}
   };
+  let hostedVoice=false;
   function render(){
     $("modelSummary").textContent="星图锐识　〉";
     voice.disabled=rate.disabled=preview.disabled=!p.read;
@@ -289,6 +290,9 @@ function settings(){
     $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
       (local?"仅将转写文字、所选画面和控件":"将语音、指令、所选画面和控件")+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。";
+    if(hostedVoice&&p.speech==="raixis-live"){
+      $("liveDisclosure").textContent="本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。点停止或连按两次 Esc 可关麦并停止新增监听费用。";
+    }
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
       session:"请先独自说一句完整指令。识别到首句有效指令后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
@@ -302,7 +306,7 @@ function settings(){
       "whisper-local":"需自行启动兼容 Whisper 的本机服务（127.0.0.1:8178）。仅单次转写，服务不可用时不会转发云端。",
       raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
       "local-live":"录音留在本机，自动断句。"+(auto?"SenseVoice 预览，千问完成最终转写。":"")+"执行任务需要登录锐识。",
-      "raixis-live":"锐识账号支持自动断句、按句处理任务和文字回复，消耗锐识积分。"}[p.speech];
+      "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，消耗锐识积分。回复由本机朗读。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
@@ -565,32 +569,49 @@ function settings(){
   listen("memory-changed",()=>{
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
-  const buttons=["login","whoami","logout"].map($);
+  const buttons=["login","whoami","logout","recharge"].map($);
   let accountBusy=false;
   async function accountAction(op){
     if(accountBusy)return;
     accountBusy=true;
+    $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
-    $("accountNote").textContent=op==="whoami"?"正在同步账号…":"正在处理…";
+    $("accountNote").textContent=op==="whoami"?"正在同步账号…":op==="login"?"请在浏览器中完成登录授权…":"正在退出…";
     try{
       const a=await request(op);
+      $("accountBadge").textContent=a.signed?"已登录":a.expired?"已过期":"未登录";
+      $("accountEmail").hidden=!a.signed||!a.email||a.email===a.name;
+      $("accountEmail").textContent=a.email||"";
+      hostedVoice=a.signed===true&&a.realtime===true;
+      $("recharge").hidden=!a.signed;
+      render();
+
       $("profile").textContent=a.signed?a.name+" · "+a.credits+" 积分":
         a.expired?"登录已过期，请重新登录":"未登录";
       $("login").hidden=a.signed;
       $("logout").hidden=!a.signed;
-      $("accountNote").textContent=a.debt>0?"当前存在积分欠费。":"";
+      $("accountNote").textContent=a.debt>0?"当前欠费 "+a.debt+" 积分，请充值后继续使用。":a.signed&&a.credits<=0?"积分不足，请充值后继续使用。":"";
     }catch(e){
       if(op==="whoami"){
+        $("accountBadge").textContent="未同步";
+        $("accountEmail").hidden=$("recharge").hidden=true;
+        hostedVoice=false;render();
         $("profile").textContent="账号状态暂时无法确认";
         $("login").hidden=$("logout").hidden=false;
       }
       $("accountNote").textContent=String(e);
     }finally{
       accountBusy=false;
+      $("cancelLogin").hidden=true;
       buttons.forEach(x=>x.disabled=false);
     }
   }
-  buttons.forEach(b=>b.onclick=()=>accountAction(b.id));
+  buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
+  $("recharge").onclick=async()=>{
+    try{await request("recharge");}catch(e){$("accountNote").textContent=String(e);}
+  };
+  $("cancelLogin").onclick=()=>panel("cancel-login");
+  addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh")accountAction("whoami");});
   let updateBusy=false;
   async function loadVersion(){
     try{
@@ -780,7 +801,7 @@ function island(){
   let live=null;
   async function liveCall(p){
     edit(false);
-    const gateway=true;
+    let gateway=true;
     if(!continuous(p)){
       say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
@@ -804,13 +825,16 @@ function island(){
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
-      if(m.kind==="state"){
+      if(m.kind==="route"){
+        gateway=m.hosted!==true;
+        live.gateway=gateway;
+      }else if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;
         signal?.update();
-        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
+        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"本地监听中，说话时自动连接锐识");
         else {stopSpeech();reply="";flush();}
-      }else if(m.kind==="speaker"&&gateway){
+      }else if(m.kind==="speaker"){
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
         if(hint[m.state])say(hint[m.state],destination(p));
       }else if(m.kind==="speech"&&gateway&&connected){
@@ -891,20 +915,26 @@ function island(){
           .catch(()=>{if(current())panel("stop");}).finally(()=>queued--);
       };
       const inputNode=ctx.createMediaStreamSource(mic);
-      if(gateway){
+      {
         // Attenuate handling rumble and fan hum before the local speech detector.
         // Keep the original PCM clock and leave the reply audio path untouched.
         const highPass=ctx.createBiquadFilter();
         highPass.type="highpass";highPass.frequency.value=100;highPass.Q.value=-3;
         inputNode.connect(highPass).connect(processor);
-      }else inputNode.connect(processor);
+      }
       processor.connect(ctx.destination);
       unlisten=await listen("live",receive);
       if(!current())return;
       const end=await request("live",{...p,stream:id,journalId});
       if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
-    }catch(e){if(current())say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");}
-    finally{close();live=null;state(false);}
+    }catch(e){
+      if(current()){
+        if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
+          say("所选麦克风不可用","请重新连接设备，或在设置 → 模型与语音 → 语音中选择系统默认。","failure_visible");
+        else say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");
+      }
+    }
+    finally{close();live=null;state(false);localStorage.setItem("raixisBalanceRefresh",String(Date.now()));}
   }
   addEventListener("pagehide",()=>{if(live){generation++;live.close();panel("stop");}});
   let editing=null;

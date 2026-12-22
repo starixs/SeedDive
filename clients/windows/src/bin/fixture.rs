@@ -170,6 +170,16 @@ mod app {
                 [100, 110, 140, 34],
             )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let id = if std::env::args().any(|v| v == "--arrow-button") {
+                Some(BUTTON_ID)
+            } else if std::env::args().any(|v| v == "--arrow-edit") {
+                Some(NAME_ID)
+            } else {
+                None
+            };
+            if let Some(id) = id {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(GetDlgItem(Some(hwnd), id)?));
+            }
             SetTimer(Some(hwnd), 1, if full { 10_000 } else { LIFETIME_MS }, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();
@@ -178,6 +188,10 @@ mod app {
             while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
                 == freefall_windows::hooks::Pumped::Message
             {
+                if id.is_some() && msg.message == 0x0100 && msg.wParam.0 == 0x27 {
+                    println!("arrow right");
+                    let _ = std::io::stdout().flush();
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

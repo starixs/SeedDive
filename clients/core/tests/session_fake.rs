@@ -52,10 +52,15 @@ impl Brain {
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    platform_session(mode, private, None)
+}
+
+fn platform_session(mode: Mode, private: bool, platform: Option<&str>) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(private.then_some(APP));
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = mode;
+    cfg.platform = platform.map(str::to_owned);
     if private {
         cfg.scope = CaptureScope::Private {
             display: 1,
@@ -160,6 +165,11 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     let meta = brain.expect("media.frame.meta");
     assert_eq!((meta["width"].clone(), meta.get("region")), (json!(1280), None));
     assert!(brain.idle(), "no element table without a bound target");
+    brain.say("ax.query", json!({"query_id":"after-frame"}));
+    c.pump(T).unwrap();
+    let answer = brain.expect("ax.result");
+    assert_eq!(answer["frame"], json!([meta["width"], meta["height"]]));
+    assert_eq!(answer["elements"], json!([]));
     let r = command(
         &mut brain,
         &mut c,
@@ -235,6 +245,43 @@ fn unsupported_single_window_commands_never_become_plain_keystrokes() {
     assert_eq!(r[1]["cmd_id"], "plain");
     assert_eq!(r[1]["ok"], true);
     assert_eq!(h.posted.borrow().len(), 2);
+}
+
+#[test]
+fn windows_folder_requires_a_matching_surface_and_never_downgrades_to_clicks() {
+    let (mut c, mut brain, h) = platform_session(Mode::DryRun, true, Some("windows"));
+    let mut row = button("ProofFolder", [100, 100, 80, 30], true);
+    row.role = "row".into();
+    row.id = Some("explorer-child-1234567890abcdef".into());
+    h.tree.borrow_mut().push(row);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    let check = |id: &str, line: &str, display: u32| {
+        json!({
+            "cmd_id":id,"line":line,"mode":"dry-run","frame_seq":1,
+            "target":{"x":120,"y":115,"display":display},
+            "open_folder":{"table":table["table"],"n":1}
+        })
+    };
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([
+            check("correct", "double 120 115", 1),
+            check("other_display", "double 120 115", 2),
+            check("wrong_point", "double 123 115", 1),
+            check("ordinary", "click 120 115", 1)
+        ]),
+    );
+    assert_eq!(results[0]["ok"], true, "{:?}", results);
+    for r in &results[1..] {
+        assert_eq!(r["error"], "stale_target");
+    }
+    h.tree.borrow_mut()[0].id = Some("explorer-child-ffffffffffffffff".into());
+    let r = command(&mut brain, &mut c, json!([check("new_parent", "double 120 115", 1)]));
+    assert_eq!(r[0]["error"], "stale_target");
 }
 
 #[test]
@@ -1382,6 +1429,18 @@ struct OffTargetInput {
 }
 
 impl Input for OffTargetInput {
+    fn open_app(&mut self, name: &str) -> Result<(), String> {
+        if name == "FixtureApp" {
+            Ok(())
+        } else {
+            Err("unsupported_app".into())
+        }
+    }
+
+    fn open_state(&self) -> &'static str {
+        "foreground"
+    }
+
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -1402,6 +1461,33 @@ impl Input for OffTargetInput {
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         self.inner.release_all()
     }
+}
+
+#[test]
+fn foreground_readback_binds_latest_activation_and_never_returns_controls() {
+    let (mut c, mut brain, _) = off_target_session("fixture", Mode::Drive, "off_target_window");
+    c.cfg.platform = Some("windows".into());
+    c.cfg.owner_token = Some("test".into());
+    c.cfg.scope = CaptureScope::FullScreen { display: 1 };
+    let check = |c: &mut Client<MemTransport>, brain: &mut Brain, id: &str, expected: &str| {
+        brain.say("ax.query", json!({"query_id":"q", "open_cmd_id":id}));
+        c.pump(T).unwrap();
+        assert_eq!(
+            brain.expect("ax.result"),
+            json!({"query_id":"q","open_state":expected,"app":null,"elements":[]})
+        );
+    };
+    check(&mut c, &mut brain, "c1", "unknown");
+    let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
+    assert_eq!(command(&mut brain, &mut c, open)[0]["ok"], true);
+    check(&mut c, &mut brain, "stale", "unknown");
+    check(&mut c, &mut brain, "c1", "foreground");
+    c.cfg.drive_consent = false;
+    check(&mut c, &mut brain, "c1", "unknown");
+    c.cfg.drive_consent = true;
+    let bad = json!([{"cmd_id":"c2","line":"open \"Missing\"","frame_seq":1,"mode":"drive"}]);
+    assert_eq!(command(&mut brain, &mut c, bad)[0]["ok"], false);
+    check(&mut c, &mut brain, "c1", "unknown");
 }
 
 fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<MemTransport>, Brain, FakeHandles) {

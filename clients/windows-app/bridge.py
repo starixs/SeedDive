@@ -111,7 +111,7 @@ def read_request():
             continue
         body.extend(stream.read(end + 1))
         req = json.loads(body)
-        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task") else b""
+        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task", "login") else b""
         return req, extra
     raise EOFError
 
@@ -148,16 +148,52 @@ def watch_voice(timeout, extra):
         os._exit(2)
 
 
-def account(action):
+def _browser_login(extra):
+    from freefall import raixis_auth
+    from freefall.windows_pipe import lines
+
+    cancel = threading.Event()
+
+    def watch():
+        try:
+            for line in lines(sys.stdin.buffer, extra):
+                msg = json.loads(line)
+                if msg.get("cancel_login") or msg.get("stop"):
+                    break
+        finally:
+            cancel.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        profile = raixis_auth.login_via_browser(cancel=cancel)
+    except (raixis_auth.RaixisAuthError, OSError):
+        raise Failure("已取消登录。" if cancel.is_set() else "浏览器登录未完成，请重试。") from None
+    return _profile(profile)
+
+
+def _profile(data):
+    return dict(
+        signed=True,
+        name=data.get("display_name") or data.get("email") or "锐识",
+        email=data.get("email") or "",
+        realtime=data.get("realtime_available") is True,
+        credits=int(data.get("credits") or 0),
+        debt=int(data.get("credit_debt") or 0),
+    )
+
+
+def account(action, extra=b""):
     if action not in ("whoami", "login", "logout"):
         raise Failure("不支持的账号操作")
     if action == "logout" and not confirm("退出锐识", "退出本机锐识账号？"):
         raise Failure("已取消退出")
+    if action == "login":
+        return _browser_login(extra)
     result = sp.run(
         [*CLI, action, "--json"],
         capture_output=True,
         stdin=sp.DEVNULL,
-        timeout=315 if action == "login" else 35,
+        timeout=35,
         creationflags=sp.CREATE_NO_WINDOW,
     )
     data = json.loads(result.stdout)
@@ -176,12 +212,7 @@ def account(action):
         return dict(signed=False)
     if not (data.get("authenticated") or data.get("logged_in")):
         raise Failure("请先登录锐识账号")
-    return dict(
-        signed=True,
-        name=data.get("display_name") or data.get("email") or "锐识",
-        credits=int(data.get("credits") or 0),
-        debt=int(data.get("credit_debt") or 0),
-    )
+    return _profile(data)
 
 
 def allowed_account():
@@ -190,6 +221,15 @@ def allowed_account():
         raise Failure("登录已过期，请重新登录锐识账号。" if a.get("expired") else "请先登录锐识账号")
     if a["debt"] > 0 or a["credits"] <= 0:
         raise Failure("锐识积分不足或存在欠费，请检查账号。")
+    return a
+
+
+def live_route(speech, profile):
+    # Mirror AppState.hostedVoice. Only the authenticated account can select
+    # hosted A/V, never a model name or a capability supplied by the webview.
+    if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
+        return "Raixis-Realtime"
+    return "Raixis-Live"
 
 
 def key_path(provider):
@@ -307,6 +347,18 @@ def key_settings(req):
 
 
 def problem(message, provider="raixis"):
+    for notice in (
+        "锐识实时语音请求无效",
+        "锐识登录已过期，请重新登录",
+        "锐识积分不足，请充值后恢复监听",
+        "锐识实时语音未开通",
+        "锐识实时语音连接过多",
+        "锐识实时语音服务拒绝了请求",
+        "请检查锐识账号登录和实时语音权限",
+        "请先登录锐识账号",
+    ):
+        if notice in message:
+            return notice
     if provider == "deepseek":
         match = re.search(r"\bHTTP (\d{3}) from api\.deepseek\.com\b", message)
         status = match[1] if match else ""
@@ -354,6 +406,14 @@ def live_problem(code, message, refusal=None):
         return "画面已变化，未执行该步。请核对当前画面，已执行的步骤不会自动撤销。"
     if refusal == "ambiguous_app":
         return "找到多个目标窗口，未能确定应打开哪一个。"
+    if refusal == "open_not_found":
+        return "在已安装的应用中找不到指定名称，未打开目标。"
+    if refusal == "unsupported_app":
+        return "Windows 启动器不支持这个目标，未执行打开操作。"
+    if refusal == "open_failed":
+        return "Windows 未能启动目标应用。"
+    if refusal == "open_needs_location":
+        return "未能定位目标应用的窗口，没有发送输入。"
     if refusal in (
         "off_target_app",
         "off_target_window",
@@ -373,7 +433,15 @@ def live_problem(code, message, refusal=None):
         if status and status[1] not in ("401", "402", "502"):
             return f"锐识网关请求失败（HTTP {status[1]}）。"
         return problem(message)
+    if code == "voice_task" and message in (
+        "当前任务还在进行，请说明要补充还是改做其他任务。",
+        "上一步的操作结果还不确定，请先确认画面。",
+        "当前任务已变化，请重新说明需求。",
+    ):
+        return message
     return {
+        "voice_task": "本次语音指令未提交，请核对当前任务。",
+        "instant": "快捷操作未得到执行确认，请核对目标窗口。",
         "stopped": "本轮操作已停止，请核对已执行的步骤。",
         "unverified": "已操作，未能从新画面确认结果。",
         "max_turns": "已达到操作步骤上限，请核对当前画面。",
@@ -587,6 +655,10 @@ class Task:
                 if data.get("stop"):
                     reason = "manual"
                     break
+                if "ink" in data:
+                    if self.timeline is not None:
+                        self.timeline.ink(data)
+                    continue
                 if data.get("played") is True and self.reply_voice and data.get("stream") == self.live_id:
                     self.record("voice_played")
                     continue
@@ -846,7 +918,8 @@ class Task:
                     verb = "other"
                 self.record(event + "_" + verb)
                 if event == "ack" and verb in ("move", "double", "click", "drag", "scroll"):
-                    emit("pointer_end", verb=verb, ok=True)
+                    posted = msg.get("channel") in ("sendinput", "postmessage")
+                    emit("pointer_end", cmd_id=msg.get("cmd_id"), verb=verb, ok=posted)
             elif event == "speech_cancelled_job" and self.live_id:
                 self.record("speech_cancelled_job")
             elif (
@@ -880,6 +953,8 @@ class Task:
                     "unsupported_app",
                     "app_not_foreground_on_display",
                     "open_failed",
+                    "open_needs_location",
+                    "open_not_found",
                     "focus_unverified",
                     "off_target_app",
                     "element_disabled",
@@ -936,7 +1011,7 @@ class Task:
                 self.record(verb if verb in known else "step")
                 if self.timeline and msg.get("point") and msg.get("surface") and self.pointer and verb != "inspect":
                     self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
-                emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
+                emit("step", cmd_id=msg.get("cmd_id"), verb=verb, point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
                 if msg.get("shape") == "answer":
                     self.answer(str(msg["args"].get("text", "")), drawing=True)
@@ -1025,7 +1100,8 @@ class Task:
             route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
-                or route not in (("raixis", "raixis-live"), ("raixis", "local-live"))
+                or route[0] != "raixis"
+                or route[1] not in ("raixis-live", "local-live")
                 or req.get("mode") not in ("drive", "guide", "dry-run")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
@@ -1034,7 +1110,6 @@ class Task:
                 local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
-            self.record("voice_disabled")
             req = dict(req, provider="raixis", text="Raixis-Live")
         if req.get("provider", "raixis") != "raixis":
             raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
@@ -1074,15 +1149,20 @@ class Task:
         app, description, original_pin = selected
         pin = original_pin.copy()
         mode, text = req["mode"], req["text"].strip()
-        self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         if mode == "drive" and req.get("drive") is not True:
             raise Failure("请先在安全设置中开启前台控制。")
-        args = task_args(mode, app, text, island=island)
         self.provider = req.get("provider", "raixis")
         if self.provider != "raixis":
             raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
         emit("status", text="正在验证锐识账号")
-        allowed_account()
+        profile = allowed_account()
+        if self.live_id:
+            text = live_route(req["speech"], profile)
+            hosted = text == "Raixis-Realtime"
+            emit("live", stream=self.live_id, kind="route", hosted=hosted)
+            self.record("realtime_gateway" if hosted else "voice_disabled")
+        self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
+        args = task_args(mode, app, text, island=island)
         spec, label, cost = RAIXIS_SEED, "星图锐识", "可能消耗锐识积分"
         service_keys = {}
         self.record(self.provider)
@@ -1282,6 +1362,21 @@ def local_model(req):
 
 def run(req, extra=b""):
     op = req["op"]
+    if op == "recharge":
+        import webbrowser
+        from freefall import raixis_auth
+
+        # Do not accept a URL from the WebView. Use the Mac account page and
+        # its HTTPS Raixis host restriction for server-provided links.
+        profile = raixis_auth.fetch_account()
+        url = profile.get("recharge_url")
+        if not isinstance(url, str) or not re.fullmatch(
+            r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
+        ):
+            url = "https://www.raixis.com/recharge?tab=credits&from=stardive"
+        if not webbrowser.open(url):
+            raise Failure("无法打开锐识充值页面，请检查默认浏览器。")
+        return {}
     if op == "asr_model":
         from freefall.audio import windows_asr as asr
 
@@ -1396,6 +1491,7 @@ def run(req, extra=b""):
                 shell_version=shell,
                 deps_sha256=st["deps_sha256"],
                 patch_root=None,
+                windows_desktop=True,
             )
         except update.UpdateError as exc:
             raise Failure(f"检查更新失败：{exc}") from None
@@ -1450,7 +1546,7 @@ def run(req, extra=b""):
             raise
         finally:
             timeline.close()
-    return account(op)
+    return account(op, extra)
 
 
 def speech_language(req):

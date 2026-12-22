@@ -20,7 +20,7 @@ from ..windows_timing import mark as timeline_mark
 import certifi
 from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from ..audio.utterance import clean_transcript
 from ..audio.vad import EnergyVAD
@@ -28,6 +28,7 @@ from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
+from .local_wake import VoiceContext, VoiceContextChanged
 
 _URL = "wss://openspeech.bytedance.com/api/v3/realtime"
 _MODEL = SEED_REALTIME.partition(":")[2]
@@ -331,26 +332,59 @@ class SeedRealtimeBackend:
     guard_retries = True
     frame_allowed: Callable[[Frame], bool] | None = None
 
-    def __init__(self, model: str = _MODEL, *, api_key: str | None):
+    def __init__(self, model: str = _MODEL, *, api_key: str | None, hosted_session: str | None = None):
         if model != _MODEL:
             raise ProviderError("unsupported Seed-Realtime model")
-        if not api_key or not api_key.strip():
+        if not hosted_session and (not api_key or not api_key.strip()):
             raise ProviderError("missing SEED_REALTIME_API_KEY")
         self.model = model
-        self.name = f"seed-realtime:{model}"
-        self._key = api_key.strip()
+        self.name = f"raixis-realtime:{model}" if hosted_session else f"seed-realtime:{model}"
+        self._hosted_session = hosted_session
+        self.voice_context: VoiceContext | None = None
+        self.terminal_error = None
+        self._key = (api_key or "").strip()
         self._ws: ClientConnection | None = None
         self._read_lock = asyncio.Lock()
         self._closed_ack = False
         self._pcm = bytearray()
         self._next = 0.0
         self._replies = _Replies()
+        if hosted_session:
+            self.require_user_turns()
         self._onset = _SpeechOnset()
         self.playing: Callable[[], bool] | None = None
         self.classify_interruption: Callable[[str], Awaitable[str]] | None = None
         self.observe: Callable[[str], None] | None = None
         self._new_caption = True
         self.on_delivery: Callable[[str, str], None] | None = None
+
+    @property
+    def reply_pending(self) -> bool:
+        r = self._replies
+        # A bare ASR start can be room noise. Local speech keeps the idle
+        # clock alive independently. Never discard words or an early reply.
+        return bool(
+            r.phase is _Phase.ACTIVE
+            or r.batches
+            or r.classifying
+            or r.trigger
+            or r.early
+            or (r.asr_open and not self._new_caption)
+        )
+
+    @property
+    def partial_input_only(self) -> bool:
+        # The vendor may never finalize an empty or abandoned utterance.
+        # Local speech and each ASR delta independently reset the idle timer.
+        r = self._replies
+        return self.orphaned_input and r.asr_open and not r.early and not r.trigger
+
+    @property
+    def orphaned_input(self) -> bool:
+        # A reordered or lost reply can leave a speech trigger with no
+        # generation. Only recycle the transport, never replay a request.
+        r = self._replies
+        return not (r.phase is _Phase.ACTIVE or r.classifying or r.batches or r.trigger == "tool")
 
     @property
     def waiting_for_input(self) -> bool:
@@ -406,7 +440,20 @@ class SeedRealtimeBackend:
                 self.observe(kind)
 
     async def _receive(self, ws: ClientConnection) -> dict:
-        event = json.loads(await ws.recv())
+        try:
+            event = json.loads(await ws.recv())
+        except ConnectionClosed as exc:
+            if self._hosted_session and exc.rcvd:
+                self.terminal_error = {
+                    4400: "锐识实时语音请求无效",
+                    # An open socket may outlive its bearer. Reconnect once with a fresh token.
+                    4401: None if self._ws is ws else "锐识登录已过期，请重新登录",
+                    4402: "锐识积分不足，请充值后恢复监听",
+                    4403: "锐识实时语音未开通",
+                    4429: "锐识实时语音连接过多",
+                    4510: "锐识实时语音服务拒绝了请求",
+                }.get(exc.rcvd.code)
+            raise
         if not isinstance(event, dict):
             raise ValueError("invalid Seed-Realtime message")
         kind = _string(event, "type")
@@ -414,12 +461,17 @@ class SeedRealtimeBackend:
             self._observe(kind)
         return event
 
-    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+    def bind_voice_session(self, sid: str) -> None:
+        if not self._hosted_session or self._ws is not None:
+            raise ValueError("Cannot rebind an active or direct voice connection")
+        self._hosted_session = sid
+
+    async def connect(self, system: str | Callable[[], str], tools: Sequence[ToolSpec]) -> None:
         payload = {
             "type": "session.create",
             "session": {
                 "model": self.model,
-                "instructions": system,
+                "instructions": "",
                 "audio": {
                     "input": {"format": {"type": "pcm", "rate": 16000}},
                     "output": {
@@ -435,19 +487,55 @@ class SeedRealtimeBackend:
             # The vendor's Python, Go and Web demos put extension next to session.
             "extension": {"video": {"frame_format": "JPEG", "frame_rate": int(self.max_fps)}},
         }
+        url = _URL
+        headers = {"X-Api-Key": self._key}
+        if self._hosted_session:
+            from .. import raixis_auth
+
+            url = raixis_auth.api_base().replace("http", "ws", 1) + "/api/seeddive/v1/realtime"
+            token = await asyncio.to_thread(raixis_auth.get_access_token)
+            if not token:
+                raise ProviderError("请先登录锐识账号")
+            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self._hosted_session}
         ws = None
         try:
             async with asyncio.timeout(10):
                 ws = await _Connect(
-                    _URL,
-                    additional_headers={"X-Api-Key": self._key},
-                    ssl=ssl.create_default_context(cafile=certifi.where()),
-                    proxy=ws_proxy(_URL),
+                    url,
+                    additional_headers=headers,
+                    subprotocols=["raixis.context.v1"] if self.voice_context else None,
+                    ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
+                    proxy=ws_proxy(url),
                     close_timeout=2,
                 )
+                resume_owner = None
+                context = ""
+                if self.voice_context and getattr(ws, "subprotocol", None) == "raixis.context.v1":
+                    status = await self._receive(ws)
+                    if status["type"] != "raixis.context" or type(status.get("resuming")) is not bool:
+                        raise ValueError("Invalid voice context")
+                    context = self.voice_context.restore(status["owner"], status["resuming"])
+                    if status["resuming"]:
+                        resume_owner = status["owner"]
+                payload["session"]["instructions"] = (system() if callable(system) else system) + context
                 await ws.send(json.dumps(payload))
                 while True:
-                    kind = (await self._receive(ws))["type"]
+                    event = await self._receive(ws)
+                    kind = event["type"]
+                    if kind == "raixis.context":
+                        if (
+                            not resume_owner
+                            or not self.voice_context
+                            or event.get("owner") != resume_owner
+                            or event.get("resuming") is not False
+                        ):
+                            raise ValueError("Unexpected voice resume fallback")
+                        payload["session"]["instructions"] = (
+                            system() if callable(system) else system
+                        ) + self.voice_context.restore(resume_owner, False)
+                        resume_owner = None
+                        await ws.send(json.dumps(payload))
+                        continue
                     if kind == "session.created":
                         self._ws = ws
                         self._closed_ack = False
@@ -455,8 +543,12 @@ class SeedRealtimeBackend:
                         return
                     if kind in ("error", "session.closed"):
                         break
+        except VoiceContextChanged:
+            raise
         except InvalidStatus as exc:
             code = exc.response.status_code
+            if self._hosted_session and code in (401, 403):
+                raise ProviderError("请检查锐识账号登录和实时语音权限") from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
             raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
@@ -464,7 +556,7 @@ class SeedRealtimeBackend:
             raise ProviderError("Seed-Realtime connection timed out") from None
         except Exception:
             # Neither handshake failures nor server messages are safe to echo.
-            raise ProviderError("Could not connect to Seed-Realtime") from None
+            raise ProviderError(self.terminal_error or "Could not connect to Seed-Realtime") from None
         finally:
             if ws is not None and self._ws is not ws:
                 with suppress(Exception):
@@ -485,7 +577,7 @@ class SeedRealtimeBackend:
         except Exception:
             raise ProviderError("Seed-Realtime send failed") from None
 
-    async def send_audio(self, pcm: bytes, rate: int) -> None:
+    async def send_audio(self, pcm: bytes, rate: int, *, catching_up: bool = False) -> None:
         if rate != 24000:
             raise ProviderError("Seed-Realtime requires 24 kHz client PCM")
         # Packetize before resampling: even a split sample survives, and each
@@ -494,16 +586,18 @@ class SeedRealtimeBackend:
         while len(self._pcm) >= _PACKET:
             delay = self._next - time.monotonic()
             if delay > 0:
-                # Windows IOCP timers may round each 20 ms wait up to ~31 ms.
-                # Python 3.13's waitable timer keeps the desktop mic in real time.
                 if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1":
+                    # Windows IOCP timers may round a 20 ms wait up to ~31 ms.
                     await asyncio.to_thread(time.sleep, delay)
                 else:
                     await asyncio.sleep(delay)
-            # Absorb scheduler jitter but never catch up after a stall.
             now = time.monotonic()
-            tolerance = 0.015 if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1" else 0.005
-            self._next = (now if now - self._next > tolerance else self._next) + 0.020
+            if os.name == "nt" and os.environ.get("STARDIVE_LIVE") == "1" and not catching_up:
+                self._next = (now if now - self._next > 0.015 else self._next) + 0.020
+            else:
+                # Keep the packet clock anchored across jitter, with bounded wake catch-up.
+                interval = 0.010 if catching_up else 0.020
+                self._next = now + interval if now - self._next >= interval else max(self._next + interval, now + 0.010)
             if len(self._pcm) < _PACKET:
                 return  # takeover cleared the buffer during pacing
             pcm_packet = bytes(self._pcm[:_PACKET])
@@ -590,7 +684,9 @@ class SeedRealtimeBackend:
                 if self.on_delivery:
                     for cid in batch:
                         self.on_delivery(cid, state)
-            if self.response_id and not self._replies.trigger:
+            # A hosted submission is an acknowledgement, not a request for
+            # another generation. The independent planner owns all feedback.
+            if not self._hosted_session and self.response_id and not self._replies.trigger:
                 self._replies.trigger = "tool"
 
     def _events(self, event: dict) -> list[LiveEvent]:
@@ -636,7 +732,7 @@ class SeedRealtimeBackend:
                 replies.require_input
                 and replies.asr_open
                 and replies.trigger != "speech"
-                and (kind == "response.created" or replies.early)
+                and (kind in ("response.created", "response.output_audio.started") or replies.early)
                 and not (kind == "response.canceled" and event.get("response_id") == replies.rid)
             ):
                 # Some streams start generation before the final transcript.
@@ -712,6 +808,23 @@ class SeedRealtimeBackend:
                     yield item
                 if event["type"] == _ASR + "completed" and self._replies.early:
                     early, self._replies.early = self._replies.early, []
+                    # Seed can send synthesized audio before response.created. Bind it only
+                    # to the matching question, after acceptance of the user's transcript.
+                    if early[0]["type"] == "response.output_audio.started":
+                        qid = early[0].get("question_id")
+                        for i, candidate in enumerate(early):
+                            if candidate["type"] == "response.created":
+                                if (
+                                    qid
+                                    and qid == candidate.get("question_id")
+                                    and all(e["type"].startswith("response.output_audio.") for e in early[:i])
+                                ):
+                                    early.insert(0, early.pop(i))
+                                else:
+                                    early = early[i:]
+                                break
+                        else:
+                            early = []
                     for deferred in early:
                         if self._replies.phase is _Phase.WAITING_FOR_INPUT:
                             break

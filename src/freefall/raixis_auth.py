@@ -942,6 +942,7 @@ def login_via_browser(
     api_base_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
     timeout_s: float = LOGIN_TIMEOUT_S,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     w_base = web_base(web_base_url)
     a_base = api_base(api_base_url)
@@ -1036,11 +1037,13 @@ def login_via_browser(
                 on_browser_open_failed(auth_url)
         deadline = time.monotonic() + max(0.0, timeout_s)
         while not done.is_set():
+            if cancel is not None and cancel.is_set():
+                raise RaixisAuthError("Raixis sign-in canceled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RaixisAuthError("Raixis sign-in timed out waiting for browser callback")
             done.wait(timeout=min(0.25, remaining))
-        if result["denied"]:
+        if result["denied"] or (cancel is not None and cancel.is_set()):
             raise RaixisAuthError("Raixis sign-in was canceled or denied in the browser")
         code = result["code"]
         if not code:

@@ -23,6 +23,43 @@ _session = None
 _pending = {}
 _previous = None
 _prepared_mic = None
+_prepared_asr = None
+
+
+def prepare_asr():
+    """Overlap local model initialization with mic and gateway setup. No audio here."""
+    global _prepared_asr
+    spec = os.environ.get("STARDIVE_WINDOWS_ASR")
+    if not spec or os.environ.get("STARDIVE_LIVE") != "1":
+        return
+    from ..audio.windows_asr import recognizer
+    from ..windows_timing import mark
+
+    language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+    model = recognizer(spec, language)
+    _prepared_asr = (spec, language, model)
+
+    def load():
+        mark("local_asr_warm_start")
+        try:
+            asyncio.run(model.warm())
+        except Exception:
+            # Recognition retries locally under the same model lock.
+            mark("local_asr_warm_failed")
+        else:
+            mark("local_asr_warm_ready")
+
+    threading.Thread(target=load, name="windows-asr", daemon=True).start()
+
+
+def take_asr(spec, language):
+    global _prepared_asr
+    prepared, _prepared_asr = _prepared_asr, None
+    if prepared and prepared[:2] == (spec, language):
+        return prepared[2]
+    from ..audio.windows_asr import recognizer
+
+    return recognizer(spec, language)
 
 
 def take_microphone():
@@ -39,6 +76,7 @@ def take_microphone():
 def start():
     global _enabled, _previous, _prepared_mic
     _enabled = True
+    prepare_asr()
     if os.environ.get("STARDIVE_FILTER_MIC") == "1":
         # No dependency on the UI sending PCM: the island waits for live_on.
         send("mic_loading")

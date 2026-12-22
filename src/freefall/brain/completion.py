@@ -156,7 +156,61 @@ class FolderGoal(ListRow):
         )
 
 
-def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
+def explorer_target(app: str | None) -> bool:
+    return (app or "").casefold() in {"explorer", "explorer.exe"}
+
+
+@dataclass(frozen=True)
+class ExplorerGoal(FolderGoal):
+    """Private Windows UIA evidence. An identical basename alone never confirms a transition."""
+
+    child: str
+
+    def row_id(self, table: ElementTable) -> int:
+        return next(n for n, el in table.elements.items() if el.get("id") == "explorer-child-" + self.child)
+
+    def matches(self, table: ElementTable) -> bool:
+        header = _explorer_header(table)
+        return bool(
+            table.fits(self.width, self.height)
+            and header
+            and header["id"] == "explorer-dir-" + self.child
+            and header.get("title") == self.name
+        )
+
+
+def _explorer_header(table):
+    if table.truncated or any(el.get("dialog") or el.get("layer") for el in table.elements.values()):
+        return None
+    bars = [
+        el
+        for el in table.elements.values()
+        if element_role(el) == "text" and re.fullmatch(r"explorer-dir-[0-9a-f]{16}", el.get("id") or "")
+    ]
+    return bars[0] if len(bars) == 1 else None
+
+
+def _explorer_goal(table, header, name, quoted):
+    rows = [el for el in table.elements.values() if element_role(el) == "row" and el.get("title")]
+    matches = [el for el in rows if el["title"] == name]
+    if not matches and not quoted:
+        matches = [el for el in rows if _spoken_name(el["title"]) == _spoken_name(name)]
+    if len(matches) != 1:
+        return None, "target_ambiguous" if matches else "target_missing"
+    row = matches[0]
+    if row.get("enabled") is False:
+        return None, "target_disabled"
+    ident = row.get("id") or ""
+    if not re.fullmatch(r"explorer-child-[0-9a-f]{16}", ident):
+        return None, "folder_kind_missing"
+    if sum(el.get("id") == ident for el in table.elements.values()) != 1:
+        return None, "target_ambiguous"
+    return ExplorerGoal(
+        row["title"], header["y"], table.width, table.height, header["id"], ident.removeprefix("explorer-child-")
+    ), ""
+
+
+def _requested_name(raw: str) -> tuple[str, bool]:
     name = raw
     if name.endswith("文件夹"):
         name = name.removesuffix("文件夹").removesuffix("的").strip()
@@ -168,6 +222,11 @@ def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bo
             quoted = True
             name = name[1:-1]
             break
+    return name, quoted
+
+
+def _requested_rows(raw: str, elements: list[dict]) -> tuple[str, list[dict], bool]:
+    name, quoted = _requested_name(raw)
     rows = _row(elements, name)
     exact = bool(rows)
     if not rows and not quoted:
@@ -214,6 +273,8 @@ def selection_target(task: str, table: ElementTable | None, *, allow_file: bool)
     raw = navigation_target(task)
     if not raw:
         return None, "not_navigation"
+    if bar := _explorer_header(table):
+        return _explorer_goal(table, bar, *_requested_name(raw))
     folder_required = raw.endswith("文件夹") or bool(re.match(r"folder\s+", raw.removeprefix("名为"), re.I))
     elements, issue = _listing(table)
     if issue:

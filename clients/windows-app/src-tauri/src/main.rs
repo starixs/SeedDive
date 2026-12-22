@@ -51,16 +51,19 @@ fn relative_pixel(x: f64, y: f64, region: &Value) -> Option<[i32; 2]> {
 fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(900) {
+        while started.elapsed() < std::time::Duration::from_secs(30) {
             std::thread::sleep(std::time::Duration::from_millis(8));
             if MOTION.load(Ordering::Acquire) != id {
-                break;
+                return;
             }
             let pos = local_cursor(&app, &region);
             if pos != last {
                 let _ = app.emit_to("ink", "motion", json!({"serial":id,"pos":pos}));
                 last = pos;
             }
+        }
+        if MOTION.load(Ordering::Acquire) == id {
+            notify(&app, json!({"ink":"ink_follow_elapsed","serial":id}));
         }
     });
 }
@@ -94,6 +97,7 @@ fn stop(app: &AppHandle) {
 fn panel(app: AppHandle, action: &str) -> Result<(), String> {
     match action {
         "stop" => stop(&app),
+        "cancel-login" => notify(&app, json!({"cancel_login":true})),
         "settings" => show(&app, "main"),
         "voice-settings" => {
             show(&app, "main");
@@ -121,6 +125,13 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         _ => return Err("未知命令".into()),
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn ink_trace(app: AppHandle, window: WebviewWindow, serial: u64, stage: String) {
+    if window.label() == "ink" && stage != "ink_bound" && stage.len() <= 32 {
+        notify(&app, json!({"ink":stage,"serial":serial}));
+    }
 }
 
 #[tauri::command]
@@ -225,6 +236,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "login"
             | "logout"
             | "whoami"
+            | "recharge"
             | "task"
             | "live"
             | "voice"
@@ -286,7 +298,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         *lock = Some(pipe);
     }
     drop(lock);
-    let mut active: Option<(u64, Option<Value>)> = None;
+    let mut active: Option<(u64, Value, Option<Value>)> = None;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     for line in BufReader::new(child.stdout.take().unwrap())
         .lines()
@@ -321,20 +333,31 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 }
             }
             Some("pointer_end") => {
-                if let Some((id, region)) = active.take() {
+                if let Some((_, command, _)) = &active
+                    && (msg["ok"] == true || !msg["cmd_id"].is_null())
+                    && (*command != msg["cmd_id"] || !command.is_string())
+                {
+                    continue;
+                }
+                if let Some((id, _, region)) = active.take() {
                     if MOTION
                         .compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         // Direct jumps can finish before the first poll.
                         let pos = region.as_ref().and_then(|r| local_cursor(&app, r));
-                        let _ = app.emit_to(
+                        let sent = app.emit_to(
                             "ink",
                             "arrival",
                             json!({
                                 "serial":id, "ok":msg["ok"], "verb":msg["verb"], "pos":pos
                             }),
                         );
+                        if sent.is_err() {
+                            notify(&app, json!({"ink":"ink_delivery_failed","serial":id}));
+                        }
+                    } else {
+                        notify(&app, json!({"ink":"ink_superseded","serial":id}));
                     }
                 }
             }
@@ -356,11 +379,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                         point["mode"] = req["mode"].clone();
                         point["shape"] = json!("point");
                         point["args"] = msg["point"].clone();
+                        notify(&app, json!({"ink":"ink_bound","serial":id,"cmd_id":msg["cmd_id"]}));
                         if project(&app, &point).is_some() {
-                            active = Some((id, live.then(|| point["region"].clone())));
+                            active = Some((id, msg["cmd_id"].clone(), live.then(|| point["region"].clone())));
                             if live {
                                 follow(app.clone(), point["region"].clone(), id, start);
                             }
+                        } else {
+                            notify(&app, json!({"ink":"ink_projection_failed","serial":id}));
                         }
                     }
                 }
@@ -369,7 +395,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             _ => {}
         }
     }
-    if let Some((id, _)) = active {
+    if let Some((id, _, _)) = active {
         let _ = MOTION.compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire);
     }
     let status = child.wait().ok().and_then(|s| s.code());
@@ -433,6 +459,9 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
             req["op"].as_str(),
             Some(
                 "memory"
+                    | "login"
+                    | "recharge"
+                    | "logout"
                     | "voice_profile"
                     | "notes"
                     | "speaker"
@@ -472,6 +501,7 @@ fn main() {
             panel,
             island::island_shape,
             painted,
+            ink_trace,
             confirmation_default,
             live_pcm,
             voice_played

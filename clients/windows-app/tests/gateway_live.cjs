@@ -25,6 +25,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      speak:line=>lines.push([line.text,line.voice.voiceURI,line.rate]),cancel:()=>stops++
     }});
     navigator.mediaDevices.getUserMedia=async options=>{
+     if(window.missingMic)throw new DOMException("deviceId","OverconstrainedError");
      window.audioSource=options.audio.deviceId?.exact;
      window.captures++;
      const stream=new AudioContext().createMediaStreamDestination().stream;
@@ -64,6 +65,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await checkShape([5,5,535,75]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
+   if(provider==="raixis"&&speech==="raixis-live"){
+    await page.evaluate(()=>{window.missingMic=true;window.req=null;});
+    await page.click("#mic",{timeout:4000});
+    await page.waitForFunction(()=>document.querySelector("#caption").title.includes("系统默认"));
+    assert.equal(await page.evaluate(()=>window.req),null);
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"mock-mic");
+    await page.evaluate(()=>window.missingMic=false);
+   }
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");

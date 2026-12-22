@@ -142,6 +142,7 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<SentTable>,
     table_serial: u32,
+    last_open_id: Option<String>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -181,6 +182,7 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             table_serial: 0,
+            last_open_id: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
@@ -235,6 +237,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+            if self.cfg.mode == Mode::Background && self.b.input.supports_guarded_keys() {
+                capabilities.push("input.single_window".into());
+            }
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -310,8 +315,9 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
-        // Only the two explicit, desktop-owned routes. Never fall back to direct service.
+        // Only explicit desktop-owned routes. Never fall back to direct service.
         let payload = match route {
+            "Raixis-Realtime" => json!({"provider":"raixis-realtime:1.3.0.0","speak":true}),
             "Raixis-Live" => json!({"provider":"raixis:doubao-seed-2-2-turbo","speak":false}),
             "Seed-Realtime" => json!({"provider":"seed-realtime:1.3.0.0","speak":true}),
             _ => return Err("invalid desktop voice route".into()),
@@ -355,6 +361,11 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        if self.cfg.mode == Mode::Background
+            && let Some(target) = self.binding()
+        {
+            self.b.input.observe_receiver(target, plan.region);
+        }
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -592,13 +603,47 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
-                    _ => (Vec::new(), None),
+                if let Some(id) = &q.open_cmd_id {
+                    // Never fall through to a control-tree read on a missing or stale receipt.
+                    let state = if self.last_open_id.as_ref() == Some(id)
+                        && !self.stopped
+                        && self.cfg.platform.as_deref() == Some("windows")
+                        && self.cfg.owner_token.is_some()
+                        && self.cfg.mode == Mode::Drive
+                        && self.cfg.drive_consent
+                        && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+                        && self.b.capture.verify_display().is_ok()
+                    {
+                        self.b.input.open_state()
+                    } else {
+                        "unknown"
+                    };
+                    return self.send(
+                        ev::AX_RESULT,
+                        &AxResult {
+                            query_id: q.query_id.clone(),
+                            open_state: Some(state.into()),
+                            app: None,
+                            elements: vec![],
+                            windows: vec![],
+                            frame: None,
+                        },
+                    );
+                }
+                let binding = self.binding();
+                let mapping = self.frames.back().map(|(_, m)| *m);
+                let frame = mapping.map(|m| m.frame);
+                let inspection = if let Some(m) = mapping
+                    && (binding.is_some()
+                        || (self.cfg.platform.as_deref() == Some("windows")
+                            && self.cfg.owner_token.is_some()
+                            && self.cfg.mode == Mode::Drive
+                            && self.cfg.drive_consent))
+                {
+                    self.b.capture.verify_display()?;
+                    self.b.ax.inspect(binding, m.region, m.frame).unwrap_or_default()
+                } else {
+                    Default::default()
                 };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
@@ -610,9 +655,11 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        open_state: None,
                         query_id: q.query_id.clone(),
                         app,
-                        elements,
+                        elements: inspection.elements,
+                        windows: inspection.windows,
                         frame,
                     },
                 )?;
@@ -685,9 +732,26 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        if c.open_folder.is_some() || c.single_window.is_some() {
-            // Neither Rust client can verify the macOS directory row or
-            // the unique window and its keyboard focus.
+        if (c.open_folder.is_some()
+            && (self.cfg.platform.as_deref() != Some("windows")
+                || self.binding().is_none()
+                || c.element.is_some()
+                || c.single_window.is_some()
+                || c.after_click.is_some()
+                || !self.b.input.held().is_empty()))
+            || (c.single_window.is_some()
+                && (!self.b.input.supports_guarded_keys()
+                    || c.single_window != Some(Value::Bool(true))
+                    || c.mode != Some(Mode::Background)
+                    || self.cfg.mode != Mode::Background
+                    || self.binding().is_none()
+                    || c.frame_seq != Some(self.seq)
+                    || c.seq.is_some_and(|s| s != self.seq)
+                    || c.target.is_some()
+                    || c.element.is_some()
+                    || c.after_click.is_some()
+                    || !self.b.input.held().is_empty()))
+        {
             return Err("stale_target".into());
         }
         if c.after_click.is_some() {
@@ -698,6 +762,24 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if c.single_window.is_some()
+            && !matches!(&line, Line::Press{keys} if keys.len()==1 && matches!(keys[0].as_str(),"left"|"right"|"up"|"down"))
+        {
+            return Err("stale_target".into());
+        }
+        if c.open_folder.is_some()
+            && !matches!(
+                &line,
+                Line::Double { .. }
+                    | Line::Click {
+                        button: lines::Button::Left,
+                        count: 2,
+                        ..
+                    }
+            )
+        {
+            return Err("stale_target".into());
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -705,7 +787,7 @@ impl<T: Transport> Client<T> {
         self.b.capture.verify_display()?;
         let can_bind = target.is_some() || (self.cfg.owner_token.is_some() && self.b.input.screen_background());
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, can_bind)?;
-        if line.is_element() {
+        if line.is_element() || c.open_folder.is_some() {
             return self.run_element(c, &line);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
@@ -717,7 +799,12 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            self.last_open_id = None;
+            let receipt = self.open(target)?;
+            if receipt.get("via").and_then(Value::as_str) == Some("windows-app") {
+                self.last_open_id = Some(c.cmd_id.clone());
+            }
+            return Ok(receipt);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -753,6 +840,10 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if c.single_window.is_some() {
+            let via = self.b.input.guarded_arrow(&events, target.ok_or("stale_target")?)?;
+            return Ok(json!({"via":via}));
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
@@ -906,9 +997,14 @@ impl<T: Transport> Client<T> {
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
-        let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
+        let r = c
+            .element
+            .as_ref()
+            .or(c.open_folder.as_ref())
+            .ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
+            Line::Double { .. } | Line::Click { .. } if c.open_folder.is_some() => r.n,
             _ => unreachable!(),
         };
         if n != r.n {
@@ -921,7 +1017,22 @@ impl<T: Transport> Client<T> {
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let (now, truncated) = privacy::element_table(&tree, target, m.frame);
+        if let Line::Double { x, y } | Line::Click { x, y, .. } = line
+            && (truncated
+                || c.target.as_ref().is_none_or(|p| {
+                    p.x != *x as f64 || p.y != *y as f64 || p.display != Some(self.cfg.scope.display())
+                })
+                || el.role != "row"
+                || *x < el.x
+                || *x >= el.x + el.w
+                || *y < el.y
+                || *y >= el.y + el.h
+                || now.iter().any(|e| e.dialog.is_some())
+                || now.iter().filter(|e| e.role == "row" && e.title == el.title).count() != 1)
+        {
+            return Err("stale_target".into());
+        }
         let same = |e: &AxElement| {
             e.role == el.role
                 && e.window == el.window
@@ -956,7 +1067,7 @@ impl<T: Transport> Client<T> {
         let action = match line {
             // A recycled control can have the same name and bounds in a different row.
             _ if el.local_row.is_some() && el.local_row != current.local_row => return Err("stale_target".into()),
-            Line::PressElement { .. } => AxAction::Press,
+            Line::PressElement { .. } | Line::Double { .. } | Line::Click { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
             Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
             _ => unreachable!(),
@@ -998,7 +1109,11 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = if c.open_folder.is_some() {
+            self.b.ax.open_folder(target, &current)?
+        } else {
+            self.b.ax.act(target, &current, &action)?
+        };
         Ok(json!({ "via": via, "element": read_back }))
     }
 
