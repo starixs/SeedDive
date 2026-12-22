@@ -27,7 +27,29 @@ _NATIVE = {
     "button_down_posted",
     "button_up_posted",
 }
+_VOICE = {"voice_check", "voice_preview", "voice_action"}
+_VOICE_REASONS = {
+    "matched",
+    "other",
+    "pending",
+    "short",
+    "locked",
+    "empty",
+    "filtered",
+    "held",
+    "replaced",
+    "stop",
+    "timeout",
+    "batch_limit",
+    "invalid",
+    "too_long",
+    "error",
+    "no_frame",
+    "gap",
+    "aborted",
+}
 _STAGES = {
+    *_VOICE,
     "speech_start",
     "speech_end",
     "filter_start",
@@ -93,11 +115,34 @@ def request_number():
     return next(_requests)
 
 
-def mark(stage, *, cmd_id=None, request=None, verb=None):
+def _voice_fields(stage, details):
+    # Never forward arbitrary strings, PCM, transcripts or embedding data.
+    if stage not in _VOICE or not isinstance(details, dict):
+        return {}
+    fields = {}
+    for key in ("clip", "batch", "ms"):
+        v = details.get(key)
+        if type(v) is int and 0 <= v < 1_000_000:
+            fields[key] = v
+    for key in ("score", "threshold", "vad"):
+        v = details.get(key)
+        if type(v) in (int, float) and -1 <= v <= 1:
+            fields[key] = round(v, 4)
+    for key, choices in (("reason", _VOICE_REASONS), ("reference", {"saved", "pending", "session"})):
+        v = details.get(key)
+        if isinstance(v, str) and v in choices:
+            fields[key] = v
+    if type(details.get("cancelled")) is bool:
+        fields["cancelled"] = details["cancelled"]
+    return {"voice": fields} if fields else {}
+
+
+def mark(stage, *, cmd_id=None, request=None, verb=None, voice=None):
     """On the Python service pipe only. Nothing is added to model or controller protocols."""
     if os.environ.get("STARDIVE_TIMELINE") != "1" or stage not in _STAGES:
         return
     data = dict(event="timing", stage=stage, at_ns=time.monotonic_ns())
+    data.update(_voice_fields(stage, voice))
     if isinstance(cmd_id, str) and _COMMAND.fullmatch(cmd_id):
         data["cmd_id"] = cmd_id
     if type(request) is int:
@@ -128,7 +173,7 @@ class Timeline:
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.writer.start()
 
-    def add(self, stage, *, at=None, cmd_id=None, request=None, verb=None, legacy=None):
+    def add(self, stage, *, at=None, cmd_id=None, request=None, verb=None, legacy=None, voice=None):
         # Only internal phase names reach this method. Both pipe readers allowlist separately.
         if not isinstance(stage, str) or not re.fullmatch("[a-zA-Z0-9_]{1,64}", stage):
             return
@@ -136,6 +181,7 @@ class Timeline:
         if type(at) is not int or not self.start <= at <= now:
             at = now
         row = {"at_ms": (at - self.start) // 1_000_000, "event": stage}
+        row.update(_voice_fields(stage, voice))
         if isinstance(cmd_id, str) and _COMMAND.fullmatch(cmd_id):
             row["cmd_id"] = cmd_id
         if type(request) is int and 0 < request < 1_000_000:
@@ -153,7 +199,12 @@ class Timeline:
         name = msg.get("stage")
         if isinstance(name, str) and name in _STAGES:
             self.add(
-                name, at=msg.get("at_ns"), cmd_id=msg.get("cmd_id"), request=msg.get("request"), verb=msg.get("verb")
+                name,
+                at=msg.get("at_ns"),
+                cmd_id=msg.get("cmd_id"),
+                request=msg.get("request"),
+                verb=msg.get("verb"),
+                voice=msg.get("voice"),
             )
 
     def native(self, line):

@@ -142,9 +142,10 @@ async def conversation():
         s.live.captioner.transcribe.assert_not_awaited()
         await play("fangjun-sr-1")
         assert tasks == ["打开计算器"]
+        assert not any(c.kwargs.get("interrupted") for c in s.emit.await_args_list)
         first = s.job
         reference = s.live.speaker.reference
-        assert [event.args[0] for event in timing.call_args_list][-6:] == [
+        assert [event.args[0] for event in timing.call_args_list if not event.args[0].startswith("voice_")][-6:] == [
             "filter_start",
             "filter_end",
             "speech_accepted",
@@ -158,10 +159,25 @@ async def conversation():
         await play("leijun-sr-1")
         await play("liudehua-sr-2")
         assert not first.cancelling() and asr.await_count == 2 and s.job is first
+        assert not any(c.kwargs.get("interrupted") for c in s.emit.await_args_list)
         await play("fangjun-sr-2")
         assert tasks[-1] == "打开记事本" and first.cancelled()
+        assert sum(bool(c.kwargs.get("interrupted")) for c in s.emit.await_args_list) == 1
+        checks = [c.kwargs["voice"] for c in timing.call_args_list if c.args[0] == "voice_check"]
+        # VAD can split one recording into several clips in the same batch.
+        assert len(checks) >= 5 and [r["clip"] for r in checks] == list(range(1, len(checks) + 1))
+        assert checks[1]["reference"] == "pending" and checks[1]["score"] is None
+        assert checks[2]["reference"] == "session" and checks[2]["score"] < ws.THRESHOLD
+        assert checks[-1]["score"] >= ws.THRESHOLD and checks[-1]["ms"] > 0
+        assert all(c["reason"] == "other" for c in checks[2:-1])
+        actions = [c.kwargs["voice"]["reason"] for c in timing.call_args_list if c.args[0] == "voice_action"]
+        assert actions.count("replaced") == 1 and "locked" in actions and "empty" in actions
         await play("fangjun-sr-3")
         assert s.job.cancelled() and len(tasks) == 2
+        cancelled = [
+            c.kwargs["voice"]["reason"] for c in timing.call_args_list if c.kwargs.get("voice", {}).get("cancelled")
+        ]
+        assert cancelled == ["replaced", "stop"]
         await s.live.close()
         assert s.live.speaker.reference is None and not reference.any()
         s.live = None
@@ -183,10 +199,15 @@ async def conversation():
         await asyncio.wait_for(started.wait(), 3)
         feed("fangjun-sr-1")
         feed("leijun-sr-2")
+        feed("fangjun-sr-1")
         assert s.live.holding_input() and not s.job.cancelling()
         resume.set()
         await asyncio.wait_for(s.live.turn, 6)
         assert tasks[-1] == "打开计算器 算一下三加六" and asr.await_count == 7 and len(tasks) == 4
+        replacement = [
+            c.kwargs["voice"] for c in timing.call_args_list if c.kwargs.get("voice", {}).get("reason") == "replaced"
+        ][-1]
+        assert replacement["clip"] == s.live.ready - 1
         started.clear()
         resume.clear()
         feed("leijun-sr-1")

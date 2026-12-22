@@ -31,6 +31,44 @@ def test_session_orders_delayed_native_markers_and_drops_content(tmp_path):
         assert rows[6]["verb"] == "click"
 
 
+def test_voice_timing_is_local_numeric_and_allowlisted(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("STARDIVE_TIMELINE", "1")
+    mark(
+        "voice_check",
+        voice=dict(
+            clip=2,
+            ms=1100,
+            score=0.52031,
+            threshold=0.56,
+            vad=0.7,
+            reason="other",
+            reference="session",
+            pcm="private",
+            vector=[1],
+        ),
+    )
+    line = capsys.readouterr().out
+    assert "private" not in line and "vector" not in line
+    msg = json.loads(line.removeprefix("SDUI "))
+    with patch.object(Path, "home", return_value=tmp_path):
+        t = Timeline("live")
+        t.service(msg)
+        t.service(
+            dict(
+                stage="voice_action",
+                voice=dict(
+                    reason="private", ms=True, score=float("nan"), reference=["private"], raw="private", cancelled=True
+                ),
+            )
+        )
+        t.close()
+        rows = json.loads(t.path.read_text())["events"]
+        assert rows[0]["voice"] == dict(
+            clip=2, ms=1100, score=0.5203, threshold=0.56, vad=0.7, reason="other", reference="session"
+        )
+        assert rows[1]["voice"] == {"cancelled": True}
+
+
 def test_click_landing_is_scoped_to_the_native_command(tmp_path):
     with patch.object(Path, "home", return_value=tmp_path):
         t = Timeline("drive")
