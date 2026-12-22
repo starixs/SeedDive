@@ -132,15 +132,29 @@ async def conversation():
         patch("freefall.live.ark.RaixisProvider", return_value=NS(name="offline")),
         patch("freefall.server.session.voice_stays_local", return_value=False),
         patch("freefall.live.ark.recognize", asr),
+        patch("freefall.live.windows_speaker.timeline_mark") as timing,
     ):
         await Session.live_start(s, RAIXIS_SEED)
         assert s.live, s.emit.await_args
+        s.live.captioner = NS(transcribe=AsyncMock(return_value="预览文本"))
         await play("liudehua-sr-1")
         assert s.live.speaker.reference is None and not tasks
+        s.live.captioner.transcribe.assert_not_awaited()
         await play("fangjun-sr-1")
         assert tasks == ["打开计算器"]
         first = s.job
         reference = s.live.speaker.reference
+        assert [event.args[0] for event in timing.call_args_list][-6:] == [
+            "filter_start",
+            "filter_end",
+            "speech_accepted",
+            "fresh_requested",
+            "fresh_ready",
+            "planner_submit",
+        ]
+        assert not await s.live._preview_audio(sample("leijun-sr-1"))
+        assert await s.live._preview_audio(sample("fangjun-sr-2"))
+        assert tasks == ["打开计算器"] and asr.await_count == 2
         await play("leijun-sr-1")
         await play("liudehua-sr-2")
         assert not first.cancelling() and asr.await_count == 2 and s.job is first

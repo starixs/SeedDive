@@ -1086,6 +1086,7 @@ class Task:
             FREEFALL_OWNER_BRAIN=url,
             STARDIVE_LIVE="1" if self.live_id else "0",
             STARDIVE_SPEAKER="off",
+            STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
             STARDIVE_TIMELINE="1",
             STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             FREEFALL_EXIT_WITH_APP="1",

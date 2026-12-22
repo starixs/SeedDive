@@ -7,6 +7,7 @@ import re
 
 from ..audio.utterance import clean_transcript, is_stop
 from ..audio.windows_speaker import Speaker, SpeechGate
+from ..windows_timing import mark as timeline_mark
 from . import ark
 
 
@@ -23,6 +24,22 @@ class SpeakerConversation(ark.ArkConversation):
         self._count = 0
         self._batch = False
         self.ready = None
+
+    def _previewing(self):
+        return (
+            self._batch and self.speaker.reference is not None and self.confirmation is None and self.vad.in_utterance
+        )
+
+    async def _preview_audio(self, pcm):
+        # Serialize use of the speaker extractor with final recognition. A
+        # preview may never enroll a speaker, interrupt a job or dispatch text.
+        if self._serial.locked() or self.speaker.reference is None:
+            return None
+        async with self._serial:
+            vector = await asyncio.to_thread(self.speaker.extract, pcm, minimum=0.32)
+            if vector is not None and self.speaker.reference is not None and self.speaker.accepts(vector):
+                return pcm
+        return None
 
     def _notice(self, state):
         self.s.desktop.send("speaker", state=state)
@@ -52,6 +69,7 @@ class SpeakerConversation(ark.ArkConversation):
             self._timer.cancel()
             self._timer = None
         self._checking.set()
+        self._caption_seq += 1
         self._words.clear()
         self._count = 0
         self._batch = False
@@ -81,12 +99,17 @@ class SpeakerConversation(ark.ArkConversation):
         # Do not emit interrupted, clear playback or cancel a task at VAD onset.
         # Pause pending input until the candidate has been checked.
         self._checking.clear()
+        self._caption_seq += 1
+        self._preview_samples = 0
+        self._pause_preview = False
+        self._stage("onset")
 
     def _abort(self):
         self.generation += 1
         self._cancel_job()
         self._release()
         super()._discard_audio(gap=True)
+        self._stage("ignored")
         self._notice("retry")
 
     async def _finish(self, generation, ready, pcm):
@@ -107,19 +130,27 @@ class SpeakerConversation(ark.ArkConversation):
 
     async def _check_clip(self, generation, ready, pcm):
         s = self.s
+        timeline_mark("filter_start")
+        if ready is self.ready:
+            self._stage("checking")
         candidate = await asyncio.to_thread(
             self.speaker.extract, pcm, minimum=0.85 if self.speaker.reference is None else 0.32
         )
+        timeline_mark("filter_end")
         if not self._valid(generation):
             return
         if candidate is None:
+            timeline_mark("speech_rejected")
             self._notice("short")
         elif not self.speaker.accepts(candidate):
+            timeline_mark("speech_rejected")
             self._notice("other")
         else:
             # First candidate must pass the existing addressed-to-assistant
             # decision before enrollment. Unmatched later clips stay local.
             self._notice("recognizing")
+            if ready is self.ready:
+                self._stage("recognizing")
             async with asyncio.timeout(self.timeout) as deadline:
                 text = clean_transcript(await ark.recognize(self.backend, pcm, self.rate))
             if deadline.expired():
@@ -127,6 +158,7 @@ class SpeakerConversation(ark.ArkConversation):
             if not self._valid(generation):
                 return
             if is_stop(text):
+                self._stage("understood", text)
                 self._cancel_job()
                 self.generation += 1
                 self._release()
@@ -149,10 +181,12 @@ class SpeakerConversation(ark.ArkConversation):
                     self._notice("matched")
                 self._words.append(text)
             else:
+                timeline_mark("speech_rejected")
                 self._notice("ignored")
         if ready is not self.ready:
             return
         if not self._words:
+            self._stage("ignored")
             self._release()
             return
         await s.emit("live.activity", who="user", active=True, interrupted=True)
@@ -165,6 +199,10 @@ class SpeakerConversation(ark.ArkConversation):
         if not self._current(generation) or ready is not self.ready:
             return
         text = " ".join(self._words)
+        self._caption_seq += 1
+        self._stage("understood", text)
+        timeline_mark("speech_accepted")
+        timeline_mark("fresh_requested")
         await s.fresh()
         frame = await s.ring.wait_for(lambda f: s.clock.now() - f.t <= 4, 2)
         if not self._current(generation) or ready is not self.ready:
@@ -175,9 +213,11 @@ class SpeakerConversation(ark.ArkConversation):
         await s.emit("live.transcript", role="user", final=True, text=text[:400])
         if not self._current(generation) or ready is not self.ready:
             return
+        timeline_mark("fresh_ready")
         # The new batch must reference the newly launched job if audio
         # arrives while start() is waiting on the existing service.
         self._release()
+        timeline_mark("planner_submit")
         await s.start(text, provider=self.backend.name)
         self.job, self.task_id = s.job, s.current
         if generation != self.generation and self._batch:

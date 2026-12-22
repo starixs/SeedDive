@@ -46,7 +46,7 @@ foreach ($name in @("3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx", "siler
 Copy-Item -LiteralPath (Join-Path $SpeakerModels 'SILERO-LICENSE.txt') -Destination "$dest/LICENSES/"
 & "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.windows_speaker import Speaker, detector; Speaker(); detector()"
 if ($LASTEXITCODE) {throw 'Could not load speaker models'}
-# Only the small VAD is bundled. The two optional speaker models are fetched on user request.
+# The independent dictation/Seed filter only bundles its VAD. Enrollment models are opt-in.
 & "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.audio.windows_frontend import model, BUNDLED; model(BUNDLED, 'silero_vad.onnx', download=True)"
 if ($LASTEXITCODE) {throw 'Voice activity detector installation failed'}
 & "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.config import RAIXIS_SEED; from freefall.server import windows_ui; print(RAIXIS_SEED)"

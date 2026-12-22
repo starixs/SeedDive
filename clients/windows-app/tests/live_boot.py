@@ -54,7 +54,10 @@ def probe(folder, *, preload, fake_profile=False):
     env["TEST_FAKE_PROFILE"] = "1" if fake_profile else ""
     with subprocess.Popen(
         [sys.executable, "-IB", "-u", "-c", CHILD],
-        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     ) as p:
         try:
             if preload:

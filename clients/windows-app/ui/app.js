@@ -123,7 +123,7 @@ function settings(){
   function page(i){
     stopEnrollment();
     clearKey();
-    showVoice(i===3);
+    showVoice(i===3&&p.speech!=="raixis-live");
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
     document.querySelector("h1").textContent=labels[group];
@@ -148,6 +148,7 @@ function settings(){
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
     $("realtime").hidden=p.speech!=="seed";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
+    $("personalVoice").hidden=p.speech==="raixis-live";
     $("voiceCredentials").hidden=!(p.speech==="seed" || (p.speech==="raixis-live" && p.gatewaySpeak));
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
@@ -264,11 +265,13 @@ function settings(){
   addEventListener("pagehide",stopEnrollment);
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
   listen("cancel",stopEnrollment);
+  listen("cancel-recording",stopEnrollment);
   for (const id of ["pace","drive","confirmRisky","read","gatewaySpeak","pointer","tolerance","speech","speaker"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
       stopEnrollment();
       p[id]=id==="pace"?Number(el.value):el[key];
+      if(id==="speech")showVoice(p.speech!=="raixis-live");
       if(p.speaker==="saved"&&["speaker","speech"].includes(id))speakerAction("read");
       if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();

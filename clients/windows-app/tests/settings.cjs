@@ -148,6 +148,9 @@ const assets=path.resolve(__dirname,"../ui");
       async decodeAudioData(){return {getChannelData:()=>new Float32Array(288000)};}
     };
   });
+  assert.equal(await page.isVisible("#personalVoice"),false);
+  await page.selectOption("#speech","local");
+  assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.isDisabled("#ownerOnly"),true);
   await page.click("#voicePrepare");
   assert.equal(await page.evaluate(()=>opened),0);

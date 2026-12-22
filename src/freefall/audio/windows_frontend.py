@@ -177,7 +177,9 @@ class Speakers:
 class Microphone:
     def __init__(self, *, enrolling=False):
         self.lock = threading.Lock()
-        active, vector = (False, None) if enrolling else load()
+        # Gateway calls have their own session/saved/off policy and model.
+        gateway = os.environ.get("STARDIVE_GATEWAY_MIC") == "1"
+        active, vector = (False, None) if enrolling or gateway else load()
         self.owner = vector if active else None
         self.speakers = Speakers() if enrolling or active else None
         self.config = so.VadModelConfig()

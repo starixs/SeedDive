@@ -114,7 +114,7 @@ class ArkConversation:
         self._candidate = None
         self._listening = asyncio.Event()
         self._listening.set()
-        self._checking = 0
+        self._pending_phrases = 0
         self._check_lock = asyncio.Lock()
         self.captioner = None
         self._preview = None
@@ -204,12 +204,12 @@ class ArkConversation:
                         )
                     elif self._candidate is not None:
                         origin, self._candidate = self._candidate, None
-                        self._checking += 1
+                        self._pending_phrases += 1
                         self._stage("checking")
                         self._spawn(self._check_phrase(origin, None if too_long else event.pcm, self._caption_seq))
                     # A forced cutoff is not a sentence boundary. Never run the tail alone.
                     self.discard = too_long and self._pause_left > 0
-            if self._candidate is not None and self.captioner is not None:
+            if self.captioner is not None and self._previewing():
                 self._maybe_preview(count)
 
         if self.confirmation is not None and not self._pause_left and self.partial:
@@ -341,6 +341,9 @@ class ArkConversation:
         if self.captioner is not None and self.s.desktop and not self.closed:
             self.s.desktop.send("speech_stage", stage=stage, text=text[:400])
 
+    def _previewing(self):
+        return self._candidate is not None
+
     def _maybe_preview(self, samples):
         # Show a short phrase during the existing end-of-speech silence.
         # Longer dictation gets periodic updates, with at most one inference in flight.
@@ -359,9 +362,12 @@ class ArkConversation:
         # Never send an unverified prefix to the gateway or dispatch it as a task.
         self._preview = self._spawn(self._local_preview(pcm, self._caption_seq, self._scope()))
 
+    async def _preview_audio(self, pcm):
+        return await asyncio.to_thread(self.microphone.process, pcm)
+
     async def _local_preview(self, pcm, seq, scope):
         try:
-            audio = await asyncio.to_thread(self.microphone.process, pcm)
+            audio = await self._preview_audio(pcm)
             if not audio or seq != self._caption_seq:
                 return
             text = clean_transcript(await self.captioner.transcribe(audio, self.rate))
@@ -380,12 +386,20 @@ class ArkConversation:
             if seq == self._caption_seq:
                 self._stage("preview_error")
 
+    def holding_input(self):
+        return (
+            self.microphone is not None
+            and self.job is not None
+            and self.job is self.s.job
+            and not self._listening.is_set()
+        )
+
     async def wait_for_speech(self):
         if self.microphone is not None and self.job is self.s.job:
             await self._listening.wait()
 
     def _resume(self):
-        if self._candidate is None and not self._checking:
+        if self._candidate is None and not self._pending_phrases:
             self._listening.set()
 
     async def _check_phrase(self, origin, pcm, seq):
@@ -444,7 +458,7 @@ class ArkConversation:
                 self._caption_seq += 1
                 if not accepted and self.s.live is self:
                     self._stage("ignored")
-            self._checking -= 1
+            self._pending_phrases -= 1
             self._resume()
 
     def _begin(self):

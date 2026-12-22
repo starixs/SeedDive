@@ -33,7 +33,7 @@ def lines(stream, initial=b"", *, limit=131072):
             if end > limit:
                 return
             yield bytes(pending[:end])
-            del pending[:end + 1]
+            del pending[: end + 1]
         if len(pending) > limit or not peek(handle, None, 0, None, ctypes.byref(available), None):
             return
         if not available.value:

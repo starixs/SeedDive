@@ -58,6 +58,10 @@ class SpeechGate(EnergyVAD):
         self.tail = b""
         self.unvoiced = 0
 
+    @property
+    def in_utterance(self):
+        return self._active
+
     def _onset_ready(self, db):
         return self.model.is_speech_detected() and super()._onset_ready(db)
 
