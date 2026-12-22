@@ -33,22 +33,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         model: str = "qwen3.8-omni-flash-realtime",
         host: str = "dashscope.aliyuncs.com",
         timeout_s: float = 20.0,
+        max_hot_ws_turns: int | None = None,
     ) -> None:
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
         self.timeout_s = timeout_s
+        self.max_hot_ws_turns = max_hot_ws_turns
         self.name = f"qwen_realtime:{model}"
         super().__init__()
         self._ws = None
         self._system_prompt = ""
         self._sent_any_audio = False
+        self._ws_turn_items: list[tuple[bool, list[str]]] = []
+        self._pinned_goal: str = ""
+        self._ws_pruned_items: int = 0
 
     async def open(self, system_prompt: str) -> None:
         if self._ws is not None:
             return
         self._system_prompt = system_prompt
         self._sent_any_audio = False
+        self._ws_turn_items.clear()
+        self._pinned_goal = ""
         url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
         ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._ws = await ws_connect(
@@ -89,6 +96,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 pass
             self._ws = None
             self._sent_any_audio = False
+            self._ws_turn_items.clear()
+            self._pinned_goal = ""
 
     async def stream_turn(
         self,
@@ -111,6 +120,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             audio_mode="pcm_stream" if has_audio else "text",
         )
         self.last_telemetry = tel
+
+        # In-place WS hot-window pruning: evict oldest turn items via
+        # `conversation.item.delete` so visual tokens stay constant over
+        # hundreds of turns without WS reconnect stalls.
+        if self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0:
+            while len(self._ws_turn_items) > self.max_hot_ws_turns:
+                was_audio, old_ids = self._ws_turn_items.pop(0)
+                for oid in old_ids:
+                    await self._ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                    self._ws_pruned_items += 1
+                if was_audio and self._pinned_goal:
+                    await self._ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": f"[Active voice goal]: {self._pinned_goal}"}],
+                                },
+                            }
+                        )
+                    )
 
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_audio and audio_pcm:
@@ -176,6 +208,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
         first_tok_at: float | None = None
         acc: list[str] = []
+        cur_item_ids: list[str] = []
         deadline = t0 + self.timeout_s
 
         while True:
@@ -196,7 +229,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
             ev = json.loads(raw)
             et = ev.get("type", "")
-            if et == "response.text.delta":
+            if et == "conversation.item.created":
+                item = ev.get("item") or {}
+                iid = item.get("id")
+                content_list = item.get("content") or []
+                is_pinned = any(
+                    isinstance(c, dict) and str(c.get("text", "")).startswith("[Active voice goal]:")
+                    for c in content_list
+                )
+                if iid and not is_pinned:
+                    cur_item_ids.append(str(iid))
+            elif et == "response.text.delta":
                 delta = ev.get("delta") or ""
                 if delta:
                     if first_tok_at is None:
@@ -206,6 +249,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     yield delta
             elif et == "conversation.item.input_audio_transcription.completed":
                 tel.transcript = (ev.get("transcript") or "").strip()
+                if tel.transcript:
+                    self._pinned_goal = tel.transcript
             elif et == "response.done":
                 resp = ev.get("response") or {}
                 usage = resp.get("usage") or {}
@@ -217,8 +262,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
             elif et == "error":
-                tel.error = str(ev.get("error") or "realtime_error")
+                err_str = str(ev.get("error") or "realtime_error")
+                # Ignore benign delete-not-found races during pruning.
+                if "delete" in err_str.lower() or "item_id" in err_str.lower():
+                    continue
+                tel.error = err_str
                 break
+
+        if cur_item_ids and not tel.cancelled:
+            self._ws_turn_items.append((has_audio, cur_item_ids))
 
         end = time.monotonic()
         tel.total_ms = (end - t0) * 1000.0

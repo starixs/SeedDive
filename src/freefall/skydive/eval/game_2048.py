@@ -41,35 +41,36 @@ GAME_2048_HTML = """<!doctype html>
 <title>2048 · StarDive 实测</title>
 <style>
   * { box-sizing: border-box; user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
   body {
-    margin: 0; padding: 18px; background: #0b1622; color: #f8fafc;
+    margin: 0; padding: 8px 12px; background: #0b1622; color: #f8fafc;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    display: flex; flex-direction: column; align-items: center;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
   }
   .banner {
-    width: 500px; display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 10px; font-size: 14px; color: #94a3b8;
+    width: 356px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: #94a3b8;
   }
-  .banner strong { color: #f8fafc; font-size: 16px; }
+  .banner strong { color: #f8fafc; font-size: 12px; }
   .card {
-    width: 500px; background: #faf8ef; color: #776e65; border-radius: 14px; padding: 18px;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    width: 356px; background: #faf8ef; color: #776e65; border-radius: 10px; padding: 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
   }
-  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-  .title { font-size: 52px; font-weight: 800; line-height: 1; color: #776e65; }
-  .scores { display: flex; gap: 8px; }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+  .title { font-size: 32px; font-weight: 800; line-height: 1; color: #776e65; }
+  .scores { display: flex; gap: 6px; }
   .sbox {
-    background: #bbada0; color: #fff; border-radius: 6px; padding: 6px 16px; text-align: center; min-width: 86px;
+    background: #bbada0; color: #fff; border-radius: 5px; padding: 3px 10px; text-align: center; min-width: 68px;
   }
-  .sbox small { display: block; font-size: 11px; color: #eee4da; letter-spacing: 1px; }
-  .sbox b { font-size: 22px; }
-  .sub { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; font-size: 14px; }
-  .btn { background: #8f7a66; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font-weight: 700; cursor: pointer; }
-  .board-wrap { position: relative; background: #bbada0; border-radius: 8px; padding: 10px; width: 464px; height: 464px; }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; width: 100%; height: 100%; }
+  .sbox small { display: block; font-size: 9px; color: #eee4da; letter-spacing: 0.8px; }
+  .sbox b { font-size: 15px; }
+  .sub { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 11px; }
+  .btn { background: #8f7a66; color: #fff; border: 0; border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer; }
+  .board-wrap { position: relative; background: #bbada0; border-radius: 6px; padding: 7px; width: 336px; height: 300px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; width: 100%; height: 100%; }
   .cell {
-    border-radius: 6px; display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 40px; background: rgba(238,228,218,0.35); color: #776e65;
+    border-radius: 5px; display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 28px; background: rgba(238,228,218,0.35); color: #776e65;
   }
   .v2 { background:#eee4da; color:#776e65; }
   .v4 { background:#ede0c8; color:#776e65; }
@@ -77,26 +78,26 @@ GAME_2048_HTML = """<!doctype html>
   .v16 { background:#f59563; color:#f9f6f2; }
   .v32 { background:#f67c5f; color:#f9f6f2; }
   .v64 { background:#f65e3b; color:#f9f6f2; }
-  .v128 { background:#edcf72; color:#f9f6f2; font-size:34px; }
-  .v256 { background:#edcc61; color:#f9f6f2; font-size:34px; }
-  .v512 { background:#edc850; color:#f9f6f2; font-size:34px; }
-  .v1024 { background:#edc53f; color:#f9f6f2; font-size:28px; }
-  .v2048 { background:#edc22e; color:#f9f6f2; font-size:28px; box-shadow:0 0 24px rgba(243,215,116,0.9); }
+  .v128 { background:#edcf72; color:#f9f6f2; font-size:24px; }
+  .v256 { background:#edcc61; color:#f9f6f2; font-size:24px; }
+  .v512 { background:#edc850; color:#f9f6f2; font-size:24px; }
+  .v1024 { background:#edc53f; color:#f9f6f2; font-size:20px; }
+  .v2048 { background:#edc22e; color:#f9f6f2; font-size:20px; box-shadow:0 0 18px rgba(243,215,116,0.9); }
   .overlay {
-    position: absolute; inset: 0; border-radius: 8px; display: none;
+    position: absolute; inset: 0; border-radius: 6px; display: none;
     align-items: center; justify-content: center; flex-direction: column;
-    font-size: 46px; font-weight: 800;
+    font-size: 36px; font-weight: 800;
   }
   .overlay.win { display: flex; background: rgba(237,194,46,0.72); color: #fff; }
   .overlay.over { display: flex; background: rgba(238,228,218,0.78); color: #776e65; }
   .hud {
-    width: 500px; margin-top: 14px; display: flex; justify-content: space-between; align-items: center;
-    font-size: 16px;
+    width: 356px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px;
   }
-  .keys { display: flex; gap: 6px; }
+  .keys { display: flex; gap: 4px; }
   .kbadge {
-    width: 34px; height: 34px; border-radius: 6px; background: #1e293b; color: #cbd5e1;
-    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px;
+    width: 24px; height: 24px; border-radius: 4px; background: #1e293b; color: #cbd5e1;
+    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px;
   }
   .kbadge.last { background: #38bdf8; color: #0b1622; }
 </style>
@@ -257,18 +258,19 @@ You are StarDive playing 2048 on the user's screen.
 Reply ONLY with ONE plain-text DSL command per turn (no markdown, no prose):
 - key right
 - key up
-- key down
 - key left
+- key down
 - done 2048
 
-Strategy for highest score and reaching 2048:
-1. Keep the highest tile pinned strictly in the TOP-RIGHT corner.
-2. Keep the top row monotonic decreasing from right to left (e.g. [16, 64, 256, 1024]).
-3. Strongly prefer `key right` and `key up` to merge tiles into the top-right corner.
-4. NEVER press `key left` unless `key right` and `key up` cannot move anything (or top row is completely full of 4 tiles).
-5. Only press `key down` as a last resort when right, up, and left do not change the board.
-6. If the previous receipt says `board_unchanged`, immediately pick a DIFFERENT direction from the previous move.
-7. Output `done 2048` ONLY when you visually see a `2048` tile, `You win!`, or `Game over!` on the board.
+Strict Corner-Snake Strategy to reach 2048 fast:
+1. Keep the highest tile PERMANENTLY pinned in the TOP-RIGHT corner (row 1, col 4).
+2. Build a monotonic snake across row 1 right-to-left (col4 >= col3 >= col2 >= col1) and row 2 directly below it.
+3. Default moves are `key right` and `key up`: visually check which one merges tiles or slides tiles toward top-right, and pick that move.
+4. NEVER press `key left` unless row 1 already has all 4 cells non-empty with NO horizontal merge possible AND neither `key right` nor `key up` changes the board. Pressing `key left` with an incomplete row 1 breaks the top-right anchor!
+5. NEVER press `key down` unless `key right`, `key up`, and `key left` are ALL impossible.
+6. Before replying, visually verify that your chosen direction will actually move or merge at least one tile on the 4x4 grid.
+7. If `prev_receipt` contains `rejected:board_unchanged`, NEVER repeat that same direction — immediately pick a different valid direction in priority order: right -> up -> left -> down.
+8. Output `done 2048` ONLY when you visually see a `2048` tile, `You win!`, or `Game over!`.
 """
 
 
@@ -298,13 +300,21 @@ class _ChromeSessionBridgeWS:
         self._frame_seq = 0
 
     async def push_frame(self) -> tuple[bytes, bool]:
-        """Capture real Chrome JPEG frame and feed it into StarDive `Session.media`."""
+        """Capture real Chrome JPEG frame and feed it into StarDive `Session.media`.
+
+        Computes visual board-change strictly on the 4x4 board crop pixels so
+        the top elapsed clock or bottom key-history HUD never masks a no-op move.
+        """
         assert self.session is not None
-        res = await self.env._cdp("Page.captureScreenshot", {"format": "jpeg", "quality": 82})
+        res = await self.env._cdp("Page.captureScreenshot", {"format": "jpeg", "quality": 74})
         import base64
+        from io import BytesIO
 
         jpeg = base64.b64decode(res["data"])
-        changed, _, _ = self._diff.feed(jpeg, time.monotonic())
+        with Image.open(BytesIO(jpeg)) as im:
+            w, h = im.size
+            board_crop = im.crop((int(w * 0.06), int(h * 0.24), int(w * 0.94), int(h * 0.89)))
+            changed, _, _ = self._diff.feed(board_crop, time.monotonic())
         self._frame_seq += 1
         self.session.media(HEADER.pack(1, time.monotonic(), self._frame_seq) + jpeg)
         return jpeg, changed
@@ -333,7 +343,6 @@ class _ChromeSessionBridgeWS:
                 await self.env._cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": cdp_key})
                 self.dispatched_keys.append(key_name)
                 self.key_timestamps.append(time.monotonic())
-                await asyncio.sleep(0.02)
                 _, changed = await self.push_frame()
                 self.last_board_changed = changed
                 if not changed:
@@ -357,7 +366,8 @@ async def run_2048_benchmark(
         encoding="utf-8",
     )
 
-    env = ChromeCDPEnv(html_file, width=560, height=700, chrome_bin=_find_browser_bin())
+    # Exact 32x32-aligned 384x448 viewport (168 visual tokens, zero resize, zero Windows scrollbar).
+    env = ChromeCDPEnv(html_file, width=384, height=448, chrome_bin=_find_browser_bin())
     await env.start()
     bridge = _ChromeSessionBridgeWS(env)
 
@@ -367,25 +377,24 @@ async def run_2048_benchmark(
     if provider == "deepseek_flash":
         adapter = DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=QwenRealtimeASR(qwen_key) if qwen_key else None)
     else:
-        adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")
+        adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime", max_hot_ws_turns=2)
 
     cfg = Config(stt="none", live_silence_ms=650)
     session = Session(cfg, bridge)
     session.mode = "drive"
     bridge.session = session
 
-    # Use compact 256-tile cruise budget (512x512) for fast 2048 board reading via real StarDive Session!
+    # Exact 168-tile aligned budget (384x448 zero-copy pass-through) with in-place WS pruning.
     agent = QwenDirectLiveAgent(
         session,
         f"qwen-direct:{adapter.model}",
         adapter=adapter,
         bypass_gate=True,
         max_steps=max_keys + 5,
-        cruise_budget=256,
+        cruise_budget=168,
         system_prompt=PROMPT_2048,
     )
-    # Compact & roll over WS every 20 moves so 2048 stays permanently fast without image accumulation.
-    agent.context.policy.max_turns_before_compact = 20
+    agent.context.policy.max_turns_before_compact = 40
     session.live = agent
     await agent.start()
 
@@ -459,6 +468,7 @@ async def run_2048_benchmark(
         "median_ttft_ms": round(statistics.median(ttfts), 1) if ttfts else 0.0,
         "steps": agent.stats["steps"],
         "ws_rollovers": agent.stats.get("ws_rollovers", 0),
+        "ws_pruned_items": int(getattr(adapter, "_ws_pruned_items", 0)),
         "stop_reason": stop_reason,
         "last_error": agent.stats.get("last_error", ""),
         "screenshot": str(screenshot_path) if screenshot_path else "",
@@ -467,7 +477,8 @@ async def run_2048_benchmark(
         f"\n=== 2048 RESULT ({provider} / {adapter.model} on {sys.platform}) ===\n"
         f"  用时={result['elapsed_s']}s | 按键数={result['key_presses']} (有效={result['valid_moves']}, 无效={result['invalid_moves']}) | "
         f"分数={result['score']} | 最大方块={result['max_tile']} | 达成2048={result['won_2048']} | "
-        f"GameOver={result['game_over']} | stop={stop_reason} | 速度={result['keys_per_sec']} keys/s ({result['ms_per_key']} ms/key) | med_ttft={result['median_ttft_ms']}ms"
+        f"GameOver={result['game_over']} | stop={stop_reason} | 速度={result['keys_per_sec']} keys/s ({result['ms_per_key']} ms/key) | "
+        f"med_ttft={result['median_ttft_ms']}ms | ws_pruned={result['ws_pruned_items']} rollovers={result['ws_rollovers']}"
     )
     if out_path:
         p = Path(out_path)

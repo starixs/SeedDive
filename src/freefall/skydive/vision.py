@@ -137,12 +137,27 @@ def scale_frame(
     budget = budget_tokens or (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
     if isinstance(image, (bytes, bytearray)):
         with Image.open(BytesIO(image)) as im:
+            src_w, src_h = im.size
+            dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
+            # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions.
+            if im.format == "JPEG" and (dst_w, dst_h) == (src_w, src_h) and len(image) <= 180_000:
+                return ScaledFrame(
+                    jpeg=bytes(image),
+                    width=dst_w,
+                    height=dst_h,
+                    src_width=src_w,
+                    src_height=src_h,
+                    frame_ts=frame_ts,
+                    seq=seq,
+                    tiles=tiles,
+                    tier=tier,
+                )
             rgb = im.convert("RGB")
     else:
         rgb = image.convert("RGB")
+        src_w, src_h = rgb.size
+        dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
 
-    src_w, src_h = rgb.size
-    dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
     if (dst_w, dst_h) != (src_w, src_h):
         resized = rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
     else:

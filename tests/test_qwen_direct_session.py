@@ -151,3 +151,79 @@ def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
         await agent3.close()
 
     asyncio.run(_run())
+
+
+def test_scale_frame_zero_copy_and_qwen_ws_pruning():
+    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.skydive.context import ContextManager
+    from freefall.skydive.vision import scale_frame
+
+    # 1. Zero-copy JPEG pass-through when already 32x32-aligned within budget
+    raw_jpg = _jpeg(384, 448)
+    sf = scale_frame(raw_jpg, frame_ts=1.0, seq=1, tier="cruise", budget_tokens=168)
+    assert sf.width == 384 and sf.height == 448 and sf.tiles == 168
+    assert sf.jpeg == raw_jpg
+
+    # 2. In-place WS pruning deletes older turn items while preserving pinned voice goal
+    class _FakeRTWS:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+            self._queue: list[str] = []
+            self._seq = 0
+
+        async def send(self, raw: str) -> None:
+            import json
+
+            ev = json.loads(raw)
+            self.sent.append(ev)
+            et = ev.get("type")
+            if et == "conversation.item.create":
+                self._seq += 1
+                item = dict(ev.get("item") or {})
+                item["id"] = f"item_{self._seq}"
+                self._queue.append(json.dumps({"type": "conversation.item.created", "item": item}))
+            elif et == "response.create":
+                self._seq += 1
+                self._queue.append(json.dumps({"type": "conversation.item.created", "item": {"id": f"resp_{self._seq}"}}))
+                if self._seq == 1:
+                    self._queue.append(
+                        json.dumps({"type": "conversation.item.input_audio_transcription.completed", "transcript": "帮我玩到2048"})
+                    )
+                self._queue.append(json.dumps({"type": "response.text.delta", "delta": "key right"}))
+                self._queue.append(json.dumps({"type": "response.done", "response": {"usage": {"input_tokens": 200}}}))
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+        async def close(self) -> None:
+            return None
+
+    async def _run_prune():
+        ad = QwenRealtimeAdapter("sk-test-only", max_hot_ws_turns=2)
+        fake_ws = _FakeRTWS()
+        ad._ws = fake_ws
+        ctx = ContextManager(system_prompt="test")
+        for i in range(4):
+            ctx.start_turn(user_text=f"step {i}", frame=sf)
+            chunks = []
+            async for d in ad.stream_turn(
+                context=ctx,
+                frame=sf,
+                user_text="" if i == 0 else f"step {i}",
+                audio_pcm=(b"\x01\x00" * 640) if i == 0 else None,
+            ):
+                chunks.append(d)
+            assert "".join(chunks) == "key right"
+
+        deletes = [m["item_id"] for m in fake_ws.sent if m.get("type") == "conversation.item.delete"]
+        pinned = [
+            m
+            for m in fake_ws.sent
+            if m.get("type") == "conversation.item.create"
+            and any("[Active voice goal]: 帮我玩到2048" in str(c.get("text", "")) for c in (m.get("item") or {}).get("content", []))
+        ]
+        assert len(deletes) >= 1
+        assert len(pinned) == 1
+        assert ad._ws_pruned_items == len(deletes)
+
+    asyncio.run(_run_prune())

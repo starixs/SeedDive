@@ -154,7 +154,7 @@ class QwenDirectLiveAgent:
                     host = session.cfg.qwen_host()
                 except Exception:
                     host = "dashscope.aliyuncs.com"
-            self.adapter = QwenRealtimeAdapter(api_key, model=self.model, host=host)
+            self.adapter = QwenRealtimeAdapter(api_key, model=self.model, host=host, max_hot_ws_turns=4)
 
         self.backend = SimpleNamespace(name=f"qwen-direct:{self.model}", max_fps=2.0)
         self.context = ContextManager(
@@ -339,15 +339,17 @@ class QwenDirectLiveAgent:
                     frame=scaled,
                     receipt=last_receipt,
                 )
-                # Roll over long-running WS sessions cleanly on watermark compaction
-                # to prevent multi-hundred-step context bloat or server WS timeouts,
-                # carrying forward the compacted VFS/task snapshot to the fresh session.
+                # When in-place WS pruning (`max_hot_ws_turns`) is enabled, keep
+                # the warm WebSocket open across compactions (zero reconnect stall).
+                # Otherwise roll over the WS cleanly on compaction with VFS carry-over.
                 rollover_snapshot = ""
+                in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
                 if self.context.compactions != last_compactions and self.adapter.arch == "realtime_ws":
                     last_compactions = self.context.compactions
-                    await self.adapter.reset_session(self.context.system_prompt)
-                    self.stats["ws_rollovers"] += 1
-                    rollover_snapshot = self.context._window_header
+                    if not in_place_ws:
+                        await self.adapter.reset_session(self.context.system_prompt)
+                        self.stats["ws_rollovers"] += 1
+                        rollover_snapshot = self.context._window_header
                 step_text = pending_text
                 if rollover_snapshot:
                     step_text = f"{rollover_snapshot}\n{turn_rec.user_text}" if turn_rec.user_text else rollover_snapshot
@@ -360,27 +362,39 @@ class QwenDirectLiveAgent:
                 executed: list[str] = []
                 terminal = False
 
-                async for delta in self.adapter.stream_turn(
-                    context=self.context,
-                    frame=scaled,
-                    user_text=step_text,
-                    audio_pcm=step_pcm,
-                    cancel_event=self._cancel_event,
-                ):
-                    if self._cancel_event.is_set():
-                        break
-                    raw_chunks.append(delta)
-                    for ev in parser.feed(delta):
-                        if ev.kind == "ready" and ev.command is not None:
-                            rcpt, ctl = await self._dispatch_dsl(ev.command, raw_frame, frame_ts)
-                            executed.append(f"{ev.command.verb}->{rcpt}")
-                            if ctl == "inspect":
-                                next_tier = "inspect"
-                            elif ctl in ("done", "asked", "cancelled"):
-                                terminal = True
-                                break
-                    if terminal or self._cancel_event.is_set():
-                        break
+                try:
+                    async for delta in self.adapter.stream_turn(
+                        context=self.context,
+                        frame=scaled,
+                        user_text=step_text,
+                        audio_pcm=step_pcm,
+                        cancel_event=self._cancel_event,
+                    ):
+                        if self._cancel_event.is_set():
+                            break
+                        raw_chunks.append(delta)
+                        for ev in parser.feed(delta):
+                            if ev.kind == "ready" and ev.command is not None:
+                                rcpt, ctl = await self._dispatch_dsl(ev.command, raw_frame, frame_ts)
+                                executed.append(f"{ev.command.verb}->{rcpt}")
+                                if ctl == "inspect":
+                                    next_tier = "inspect"
+                                elif ctl in ("done", "asked", "cancelled"):
+                                    terminal = True
+                                    break
+                        if terminal or self._cancel_event.is_set():
+                            break
+                except Exception as exc:
+                    # Transparent 1-step recovery on transient WS drop during long sessions.
+                    if self.adapter.arch == "realtime_ws" and not self._cancel_event.is_set() and not self._closed:
+                        await self.adapter.reset_session(self.context.system_prompt)
+                        self.stats["ws_rollovers"] += 1
+                        self.stats["last_error"] = f"ws_recovered:{exc}"
+                        last_receipt = "ws_reconnected"
+                        pending_text = self.context._window_header or ""
+                        continue
+                    self.stats["last_error"] = str(exc)
+                    break
 
                 if self._cancel_event.is_set():
                     parser.cancel(self._interrupt_reason)
