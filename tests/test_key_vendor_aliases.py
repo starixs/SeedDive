@@ -31,6 +31,18 @@ def test_every_spec_name_reads_a_known_key(vendor):
     assert key is None or key in DEFAULT_KEY_ENVS or vendor in CONFIGURED_ONLY, (vendor, key)
 
 
+def test_hosted_realtime_uses_account_state_instead_of_a_vendor_key(monkeypatch):
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_REALTIME, SEED_REALTIME
+
+    cfg = Config()
+    assert _key_vendor(RAIXIS_REALTIME) is None
+    assert _key_vendor(SEED_REALTIME) == "seed-realtime"
+    for authenticated in (False, True, False):
+        monkeypatch.setattr(raixis_auth, "is_logged_in", lambda value=authenticated: value)
+        assert _vendor_has_key(cfg, RAIXIS_REALTIME) is authenticated
+
+
 def test_openai_responses_reads_the_openai_key(monkeypatch):
     _clear_keys(monkeypatch)
     spec = "openai-responses:gpt-5.4-mini"
