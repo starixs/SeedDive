@@ -38,6 +38,20 @@ def test_macos_identity_is_consistent_from_install_through_updates():
     assert "LICENSES/Freefall-MIT.txt" in read(ROOT / "app/scripts/bundle.sh")
 
 
+def test_macos_app_is_visible_in_the_dock_and_keeps_its_menu_bar_entry():
+    info = plistlib.loads((RES / "StarDive-Info.plist").read_bytes())
+    assert info["CFBundlePackageType"] == "APPL"
+    assert info["CFBundleIconFile"] == "AppIcon"
+    assert info.get("LSUIElement", False) is False
+    assert info.get("LSBackgroundOnly", False) is False
+
+    # A runtime override can hide the Dock icon even with a regular app bundle.
+    main = read(ROOT / "app/Sources/FreefallApp/main.swift")
+    assert "app.setActivationPolicy(.regular)" in main
+    assert "NSStatusBar.system.statusItem(" in main
+    assert "func applicationShouldHandleReopen(" in main
+
+
 def test_no_upstream_brand_in_user_facing_mac_views():
     for directory in ("FreefallApp", "FreefallClient/UI", "stardive-client"):
         for source in (ROOT / "app/Sources" / directory).glob("*.swift"):

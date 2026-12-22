@@ -6,6 +6,8 @@
 
 ## 在 macOS 安装
 
+从 DMG 安装时，将 **StarDive** 拖入「应用程序」文件夹。以后可以在「应用程序」面板搜索 `StarDive`，也可以从访达双击打开。运行时，程序坞和屏幕顶部菜单栏都会显示 StarDive 图标。点击程序坞图标可继续首次设置或唤起 Agent Island，右键点击菜单栏图标可打开设置或退出。
+
 使用 Apple 芯片 Mac、macOS 14 及以上。先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
 
 ```sh

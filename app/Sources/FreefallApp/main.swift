@@ -32,13 +32,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var updates: UpdateController?
     let updateItem = NSMenuItem(title: tr("检查更新…", "Check for Updates…"), action: nil, keyEquivalent: "")
 
-    /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
-    /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
-    /// nothing sends them to the focused field, so a key could not be pasted.
+    /// The main menu supplies editing shortcuts to focused text fields. The status
+    /// item stays available when another app is active.
     func installMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
-        let appMenu = NSMenu()
+        let appMenu = NSMenu(title: "StarDive")
+        appMenu.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "").target = self
+        appMenu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         updateItem.target = updates
         updateItem.action = #selector(UpdateController.menuAction)
         appMenu.addItem(updateItem)
@@ -509,6 +511,6 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)
     withExtendedLifetime(delegate) { app.run() }
 }

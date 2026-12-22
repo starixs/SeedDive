@@ -26,8 +26,6 @@
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<key>LSUIElement</key>
-	<true/>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>StarDive uses Accessibility to read controls, click and type in the selected apps when you ask it to.</string>
 	<key>NSAppleEventsUsageDescription</key>
