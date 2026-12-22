@@ -96,6 +96,10 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open com.apple.Messages", "open", dict(text="com.apple.Messages")),
         ("open the Messages.app", "open", dict(text="Messages.app")),
         ("open the Downloads folder", "open", dict(text="Downloads")),
+        # "Applications" is a real folder alias on macOS (OpenTarget.folders),
+        # not a bare kind word like "folder" in "open the folder".
+        ("open the Applications folder", "open", dict(text="Applications")),
+        ("open Applications", "open", dict(text="Applications")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
         ("open ~/Inbox", "open", dict(text="~/Inbox")),
