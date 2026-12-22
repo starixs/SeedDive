@@ -49,11 +49,13 @@ struct SharingControls: View {
         }
         if state.captureMode == .app {
             PreferenceRow(tr("共享应用", "App to share")) {
+                let prompt = tr("选择应用", "Choose an app")
                 SeedSelect(
                     tr("共享应用", "App to share"),
                     selection: $state.privateApp,
-                    options: apps.map { SeedSelectOption($0, title: $0) },
-                    placeholder: tr("选择应用", "Choose an app"),
+                    options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: state.privateApp),
+                    placeholder: prompt,
+                    fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
                     emptyText: tr("未检测到正在运行的应用", "No running apps found"),
                     onOpen: onRefreshApps
                 )

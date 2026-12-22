@@ -41,10 +41,6 @@ struct StopControl: View {
     }
 }
 
-private final class IslandHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
 /// One nonactivating surface for every provider, on the display where the
 /// person invoked it. Only editing should take focus from the target app.
 final class IslandPanel: NSPanel {
@@ -58,7 +54,7 @@ final class IslandPanel: NSPanel {
 
     init(session: IslandSession) {
         self.session = session
-        let host = IslandHostingView(rootView: AgentIsland(session: session))
+        let host = FirstMouseHostingView(rootView: AgentIsland(session: session))
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

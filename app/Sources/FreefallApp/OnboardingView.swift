@@ -263,11 +263,12 @@ struct OnboardingView: View {
     var privateAppRow: some View {
         HStack(spacing: 8) {
             Text(tr("共享应用", "App to share")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
+            let prompt = tr("选择应用", "Pick an app")
             SeedSelect(
                 tr("共享应用", "Shared app"),
                 selection: $state.privateApp,
-                options: apps.map { SeedSelectOption($0, title: $0) },
-                placeholder: tr("选择应用", "Pick an app"),
+                options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: state.privateApp),
+                placeholder: prompt,
                 fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
                 emptyText: tr("未检测到正在运行的应用", "No running apps found"),
                 onOpen: { if !isStatic { apps = SettingsView.appChoices(state.privateApp) } }

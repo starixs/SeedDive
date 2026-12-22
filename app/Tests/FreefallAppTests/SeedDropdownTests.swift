@@ -6,32 +6,39 @@ import Testing
 @testable import FreefallApp
 
 @Suite(.serialized) struct SeedDropdownTests {
-    @Test func displayResolvesSelectionTriggerTitleFallbackAndPlaceholder() {
+    @Test func displayResolvesSelectionFallbackAndPlaceholder() {
+        let prompt = "选择正在运行的应用"
         let options = [
-            SeedSelectOption("ark", title: "锐识 Dive 模型"),
+            SeedSelectOption("", title: prompt),
+            SeedSelectOption("ark", title: "火山方舟"),
             SeedSelectOption("key", title: "OPENAI_API_KEY", monospaced: true),
-            SeedSelectOption("local", title: "SenseVoice Small", triggerTitle: "SenseVoice", detail: "本机转写"),
+            SeedSelectOption("local", title: "SenseVoice Small", detail: "本机转写"),
         ]
 
-        let matched = SeedSelectModel.resolveDisplay(options: options, selection: "local", placeholder: "请选择")
-        #expect(matched == SeedSelectDisplay(text: "SenseVoice", isPlaceholder: false, isMonospaced: false))
+        let matched = SeedSelectModel.resolveDisplay(options: options, selection: "local", placeholder: prompt)
+        #expect(matched == SeedSelectDisplay(text: "SenseVoice Small", isPlaceholder: false, isMonospaced: false))
 
-        let mono = SeedSelectModel.resolveDisplay(options: options, selection: "key", placeholder: "请选择")
+        let mono = SeedSelectModel.resolveDisplay(options: options, selection: "key", placeholder: prompt)
         #expect(mono == SeedSelectDisplay(text: "OPENAI_API_KEY", isPlaceholder: false, isMonospaced: true))
 
-        let placeholder = SeedSelectModel.resolveDisplay(options: options, selection: "", placeholder: "选择正在运行的应用")
-        #expect(placeholder == SeedSelectDisplay(text: "选择正在运行的应用", isPlaceholder: true, isMonospaced: false))
+        // Selectable empty option displays muted placeholder styling when chosen.
+        let cleared = SeedSelectModel.resolveDisplay(options: options, selection: "", placeholder: prompt)
+        #expect(cleared == SeedSelectDisplay(text: prompt, isPlaceholder: true, isMonospaced: false))
 
-        let fallback = SeedSelectModel.resolveDisplay(options: options, selection: "custom", placeholder: "请选择", fallback: "自定义模型")
-        #expect(fallback == SeedSelectDisplay(text: "自定义模型", isPlaceholder: false, isMonospaced: false))
+        // When a previously selected app exits and leaves options, fallback keeps UI honest.
+        let exited = SeedSelectModel.resolveDisplay(options: options, selection: "Slack", placeholder: prompt, fallback: "Slack")
+        #expect(exited == SeedSelectDisplay(text: "Slack", isPlaceholder: false, isMonospaced: false))
+
+        let emptyList = SeedSelectModel.resolveDisplay(options: [SeedSelectOption<String>](), selection: "", placeholder: prompt)
+        #expect(emptyList == SeedSelectDisplay(text: prompt, isPlaceholder: true, isMonospaced: false))
     }
 
-    @Test func filterMatchesTitleDetailAndTriggerCaseInsensitively() {
+    @Test func filterMatchesTitleAndDetailCaseInsensitively() {
         let options = [
             SeedSelectOption("notes", title: "备忘录"),
             SeedSelectOption("wechat", title: "微信"),
             SeedSelectOption("safari", title: "Safari 浏览器"),
-            SeedSelectOption("sv", title: "SenseVoice Small", triggerTitle: "SenseVoice", detail: "本机转写"),
+            SeedSelectOption("sv", title: "SenseVoice Small", detail: "本机转写"),
         ]
 
         #expect(SeedSelectModel.filter(options, query: "   ").count == 4)
@@ -88,7 +95,8 @@ import Testing
         #expect(above.frame.minY == bottomAnchor.maxY + 4)
         #expect(above.frame.height == 220)
 
-        // Leading panel wider than trigger right-aligns to stay inside parent window margin.
+        // Leading panel wider than trigger right-aligns to stay inside parent window margin,
+        // both on initial placement and when dynamically widened after refresh.
         let parent = NSRect(x: 200, y: 200, width: 862, height: 622)
         let rightEdgeTrigger = NSRect(x: 840, y: 480, width: 196, height: 32)
         let aligned = SeedDropdownPlacement.frame(
@@ -99,6 +107,14 @@ import Testing
             alignment: .leading
         )
         #expect(aligned.frame.maxX == rightEdgeTrigger.maxX)
+        let widenedX = SeedDropdownPlacement.alignedX(
+            anchor: rightEdgeTrigger,
+            width: 280,
+            visibleScreen: screen,
+            parentFrame: parent,
+            alignment: .leading
+        )
+        #expect(widenedX + 280 == rightEdgeTrigger.maxX)
 
         // Custom vertical gap (e.g. compact floating pill) clears below the trigger cleanly.
         let pillAnchor = NSRect(x: 600, y: 830, width: 36, height: 28)
@@ -196,6 +212,22 @@ import Testing
             onClose: {}
         )
         #expect(coordinator.activePanel?.appearance?.name == .darkAqua)
+        // Dynamically widening a right-edge leading panel re-aligns flush inside parentFrame.
+        let rightAnchor = NSView(frame: NSRect(x: 200, y: 200, width: 200, height: 32))
+        parent.contentView?.addSubview(rightAnchor)
+        let resizeID = UUID()
+        coordinator.present(
+            id: resizeID,
+            from: rightAnchor,
+            preferredSize: NSSize(width: 200, height: 120),
+            content: Text("Resize"),
+            onKeyDown: { _ in false },
+            onClose: {}
+        )
+        coordinator.resize(height: 120, width: 260)
+        if let panelFrame = coordinator.activePanel?.frame {
+            #expect(panelFrame.maxX <= parent.frame.maxX)
+        }
         coordinator.close()
 
         // Background anchor view never intercepts pointer hit-testing.
@@ -249,6 +281,18 @@ import Testing
         }
     }
 
+    private static func keyEvent(
+        _ code: UInt16,
+        chars: String = "",
+        modifiers: NSEvent.ModifierFlags = []
+    ) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: 0, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+            isARepeat: false, keyCode: code
+        ))
+    }
+
     @MainActor
     @Test func selectPanelKeyboardFlowFiltersEscapesAndCommitsSelection() throws {
         var chosen: String?
@@ -266,13 +310,10 @@ import Testing
         #expect(state.isSearchable)
         #expect(state.highlightedIndex == 0)
 
-        func key(_ code: UInt16, chars: String = "") throws -> NSEvent {
-            try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: 0, context: nil, characters: chars, charactersIgnoringModifiers: chars,
-                isARepeat: false, keyCode: code
-            ))
-        }
+        // System shortcuts (Command/Control/Option) pass through untouched.
+        #expect(!state.handleKeyDown(try Self.keyEvent(36, modifiers: .command)) { closed += 1 })
+        #expect(!state.handleKeyDown(try Self.keyEvent(125, modifiers: .control)) { closed += 1 })
+        #expect(chosen == nil && closed == 0 && state.highlightedIndex == 0)
 
         // Filter narrows to 1 item; first Esc clears filter instead of closing.
         state.query = "微信"
@@ -280,18 +321,22 @@ import Testing
         #expect(state.highlightedIndex == 0)
         #expect(layoutChanges.last == false)
 
-        #expect(state.handleKeyDown(try key(53)) { closed += 1 })
+        #expect(state.handleKeyDown(try Self.keyEvent(53)) { closed += 1 })
         #expect(state.query.isEmpty && closed == 0)
 
         // Arrow down moves highlight from index 0 to index 1, Return commits app-2.
-        #expect(state.handleKeyDown(try key(125)) { closed += 1 })
+        #expect(state.handleKeyDown(try Self.keyEvent(125)) { closed += 1 })
         #expect(state.highlightedIndex == 1)
-        #expect(state.handleKeyDown(try key(36)) { closed += 1 })
+        #expect(state.handleKeyDown(try Self.keyEvent(36)) { closed += 1 })
         #expect(chosen == "app-2" && closed == 1)
 
-        // Second Esc when query is empty closes.
-        #expect(state.handleKeyDown(try key(53)) { closed += 1 })
+        // Second Esc when query is empty closes and consumes the key.
+        #expect(state.handleKeyDown(try Self.keyEvent(53)) { closed += 1 })
         #expect(closed == 2)
+
+        // Tab closes the dropdown without swallowing focus traversal.
+        #expect(!state.handleKeyDown(try Self.keyEvent(48)) { closed += 1 })
+        #expect(closed == 3)
     }
 
     @MainActor
@@ -308,27 +353,32 @@ import Testing
             ]),
         ]
         let menu = SeedMenuPanelState(sections: sections)
-        func key(_ code: UInt16) throws -> NSEvent {
-            try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
-                isARepeat: false, keyCode: code
-            ))
-        }
+
+        // System shortcuts pass through untouched.
+        #expect(!menu.handleKeyDown(try Self.keyEvent(36, modifiers: .command)) { closed += 1 })
+        #expect(fired.isEmpty && closed == 0)
 
         // First Down skips disabled index 0 and lands on index 1 ("后台").
-        #expect(menu.handleKeyDown(try key(125)) { closed += 1 })
+        #expect(menu.handleKeyDown(try Self.keyEvent(125)) { closed += 1 })
         #expect(menu.highlightedFlatIndex == 1)
         // Second Down lands on index 2 ("设置…"), Return closes and invokes action.
-        #expect(menu.handleKeyDown(try key(125)) { closed += 1 })
+        #expect(menu.handleKeyDown(try Self.keyEvent(125)) { closed += 1 })
         #expect(menu.highlightedFlatIndex == 2)
-        #expect(menu.handleKeyDown(try key(36)) { closed += 1 })
+        #expect(menu.handleKeyDown(try Self.keyEvent(36)) { closed += 1 })
         #expect(closed == 1 && fired == ["settings"])
+
+        // Tab closes menu while letting focus move in reading order.
+        #expect(!menu.handleKeyDown(try Self.keyEvent(48)) { closed += 1 })
+        #expect(closed == 2)
     }
 
     @MainActor
-    private static func pump(_ seconds: TimeInterval = 0.06) {
-        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    private static func waitUntil(timeout: TimeInterval = 2.0, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
     }
 
     @MainActor
@@ -355,24 +405,24 @@ import Testing
         ) {
             window.sendEvent(up)
         }
-        pump(0.10)
     }
 
     @MainActor
-    @Test func selectInsideSettingsStylesOpensAndCommitsRunningApp() throws {
+    @Test func selectInsideSettingsStylesOpensCommitsAndClearsRunningApp() throws {
         _ = NSApplication.shared
         let coordinator = SeedDropdownCoordinator.shared
         coordinator.close()
         defer { coordinator.close() }
 
+        let prompt = "选择正在运行的应用"
         let apps = ["备忘录", "访达", "Safari"]
         var selection = ""
         let binding = Binding(get: { selection }, set: { selection = $0 })
         let view = SeedSelect(
             "应用",
             selection: binding,
-            options: apps.map { SeedSelectOption($0, title: $0) },
-            placeholder: "选择正在运行的应用"
+            options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: selection),
+            placeholder: prompt
         )
         .frame(width: 240)
         .padding(16)
@@ -392,16 +442,37 @@ import Testing
         window.orderFront(nil)
         defer { window.orderOut(nil); window.close() }
 
-        Self.pump(0.15)
+        #expect(Self.waitUntil {
+            window.layoutIfNeeded()
+            guard let anchor = Self.firstAnchor(in: host) else { return false }
+            let rect = anchor.convert(anchor.bounds, to: nil)
+            return rect.width >= 200 && rect.minX > 0 && rect.minY > 0
+        })
         let anchor = try #require(Self.firstAnchor(in: host))
         let triggerRect = anchor.convert(anchor.bounds, to: nil)
         Self.sendClick(in: window, at: NSPoint(x: triggerRect.midX, y: triggerRect.midY))
 
+        #expect(Self.waitUntil {
+            guard let active = coordinator.activePanel, let root = active.contentView else { return false }
+            active.layoutIfNeeded()
+            return !root.subviews.isEmpty
+        })
         let panel = try #require(coordinator.activePanel)
-        // Row 1 ("访达"): top padding (4) + row 0 (30) + spacing (2) + half of row 1 (15) = 51pt from top.
-        Self.sendClick(in: panel, at: NSPoint(x: panel.frame.width / 2, y: panel.frame.height - 51))
-        #expect(!coordinator.isOpen)
-        #expect(selection == "访达")
+        // Row 0 is the clear option ("选择正在运行的应用"); row 2 is "访达":
+        // top padding (4) + 2 * (row 30 + spacing 2) + half row (15) = 83pt from top.
+        Self.sendClick(in: panel, at: NSPoint(x: panel.frame.width / 2, y: panel.frame.height - 83))
+        #expect(Self.waitUntil { !coordinator.isOpen && selection == "访达" })
+
+        // Reopen and pick row 0 to clear selection back to empty.
+        Self.sendClick(in: window, at: NSPoint(x: triggerRect.midX, y: triggerRect.midY))
+        #expect(Self.waitUntil {
+            guard let active = coordinator.activePanel, let root = active.contentView else { return false }
+            active.layoutIfNeeded()
+            return !root.subviews.isEmpty
+        })
+        let panel2 = try #require(coordinator.activePanel)
+        Self.sendClick(in: panel2, at: NSPoint(x: panel2.frame.width / 2, y: panel2.frame.height - 19))
+        #expect(Self.waitUntil { !coordinator.isOpen && selection.isEmpty })
     }
 
     @MainActor
@@ -422,21 +493,70 @@ import Testing
         panel.orderFront(nil)
         defer { panel.orderOut(nil); panel.close() }
 
-        Self.pump(0.15)
-        #expect(panel.contentView?.acceptsFirstMouse(for: nil) == true)
-
         let content = try #require(panel.contentView)
+        #expect(content.acceptsFirstMouse(for: nil) == true)
+        #expect(Self.waitUntil {
+            panel.layoutIfNeeded()
+            guard let anchor = Self.firstAnchor(in: content) else { return false }
+            let rect = anchor.convert(anchor.bounds, to: nil)
+            return rect.width > 0 && rect.minX > 0 && rect.minY > 0
+        })
+
         let anchor = try #require(Self.firstAnchor(in: content))
         let triggerRect = anchor.convert(anchor.bounds, to: nil)
         Self.sendClick(in: panel, at: NSPoint(x: triggerRect.midX, y: triggerRect.midY))
 
+        #expect(Self.waitUntil {
+            guard let active = coordinator.activePanel, let root = active.contentView else { return false }
+            active.layoutIfNeeded()
+            return !root.subviews.isEmpty
+        })
         let menuPanel = try #require(coordinator.activePanel)
         #expect(menuPanel.appearance?.name == .darkAqua)
+        #expect(menuPanel.styleMask.contains(.nonactivatingPanel))
+        #expect(menuPanel.canBecomeKey)
         #expect(menuPanel.contentView?.acceptsFirstMouse(for: nil) == true)
 
-        // Click the top row ("预演" / Dry run) inside the non-activating menu panel.
-        Self.sendClick(in: menuPanel, at: NSPoint(x: menuPanel.frame.width / 2, y: menuPanel.frame.height - 24))
-        #expect(!coordinator.isOpen)
-        #expect(state.mode == .dryRun)
+        // StarDive's own injected events must be ignored by both the panel and coordinator monitors.
+        let topRowPoint = NSPoint(x: menuPanel.frame.width / 2, y: menuPanel.frame.height - 24)
+        let screenPoint = menuPanel.convertPoint(toScreen: topRowPoint)
+        if let cgDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: screenPoint, mouseButton: .left),
+           let cgUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: screenPoint, mouseButton: .left) {
+            cgDown.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
+            cgUp.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
+            if let nsDown = NSEvent(cgEvent: cgDown), let nsUp = NSEvent(cgEvent: cgUp) {
+                #expect(InjectedInput.isOurs(nsDown.cgEvent))
+                menuPanel.sendEvent(nsDown)
+                menuPanel.sendEvent(nsUp)
+            }
+        }
+        if let cgEsc = CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true) {
+            cgEsc.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
+            if let nsEsc = NSEvent(cgEvent: cgEsc) {
+                #expect(InjectedInput.isOurs(nsEsc.cgEvent))
+                NSApplication.shared.postEvent(nsEsc, atStart: true)
+                if let dequeued = NSApplication.shared.nextEvent(
+                    matching: .keyDown,
+                    until: Date(timeIntervalSinceNow: 0.1),
+                    inMode: .default,
+                    dequeue: true
+                ) {
+                    NSApplication.shared.sendEvent(dequeued)
+                }
+            }
+        }
+        if let cgScroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -5, wheel2: 0, wheel3: 0) {
+            cgScroll.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
+            if let nsScroll = NSEvent(cgEvent: cgScroll) {
+                #expect(InjectedInput.isOurs(nsScroll.cgEvent))
+                menuPanel.sendEvent(nsScroll)
+            }
+        }
+        #expect(coordinator.isOpen)
+        #expect(state.mode == .background)
+
+        // A real user click on the top row ("预演" / Dry run) commits and closes.
+        Self.sendClick(in: menuPanel, at: topRowPoint)
+        #expect(Self.waitUntil { !coordinator.isOpen && state.mode == .dryRun })
     }
 }

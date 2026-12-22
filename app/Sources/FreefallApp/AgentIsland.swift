@@ -499,7 +499,7 @@ struct AgentIsland: View {
                     .frame(minHeight: 28)
             } else {
                 Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(P.ink2).frame(width: 26, height: 28)
+                    .foregroundStyle(P.ink2).frame(width: 28, height: 28)
             }
         }
         .fixedSize()

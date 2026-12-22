@@ -115,6 +115,11 @@ extension SettingsView {
         return names
     }
 
+    static func appSelectOptions(apps: [String], emptyTitle: String, selection: String) -> [SeedSelectOption<String>] {
+        guard !apps.isEmpty || !selection.isEmpty else { return [] }
+        return [SeedSelectOption("", title: emptyTitle)] + apps.map { SeedSelectOption($0, title: $0) }
+    }
+
     func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
         PermissionSettingRow(name: kind.displayName(), allowed: ok, request: request, sawFrame: sawFrame,
                              repair: state.permissionRepairs[kind], action: action)
@@ -285,11 +290,13 @@ extension SettingsView {
                 }
             }
             PreferenceRow(tr("应用", "App")) {
+                let prompt = tr("选择正在运行的应用", "Choose a running app")
                 SeedSelect(
                     tr("应用", "App"),
                     selection: $noteApp,
-                    options: appNotes.choices.map { SeedSelectOption($0, title: $0) },
-                    placeholder: tr("选择正在运行的应用", "Choose a running app"),
+                    options: Self.appSelectOptions(apps: appNotes.choices, emptyTitle: prompt, selection: noteApp),
+                    placeholder: prompt,
+                    fallbackTitle: noteApp.isEmpty ? nil : noteApp,
                     emptyText: tr("未检测到正在运行的应用", "No running apps found"),
                     onOpen: { if !preview { appNotes.refreshChoices() } }
                 )

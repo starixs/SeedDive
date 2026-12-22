@@ -8,28 +8,41 @@ import SwiftUI
 struct SeedSelectOption<Value: Hashable>: Equatable {
     let value: Value
     let title: String
-    var triggerTitle: String? = nil
     var detail: String? = nil
     var monospaced: Bool = false
     var isDisabled: Bool = false
 
-    init(_ value: Value, title: String, triggerTitle: String? = nil, detail: String? = nil,
+    init(_ value: Value, title: String, detail: String? = nil,
          monospaced: Bool = false, isDisabled: Bool = false) {
         self.value = value
         self.title = title
-        self.triggerTitle = triggerTitle
         self.detail = detail
         self.monospaced = monospaced
         self.isDisabled = isDisabled
     }
-
-    var displayOnTrigger: String { triggerTitle ?? title }
 }
 
 struct SeedSelectDisplay: Equatable {
     let text: String
     let isPlaceholder: Bool
     let isMonospaced: Bool
+}
+
+enum SeedDropdownNavigation {
+    static func stepIndex(count: Int, isDisabled: (Int) -> Bool, from current: Int?, delta: Int) -> Int? {
+        guard count > 0, delta != 0 else { return nil }
+        let step = delta > 0 ? 1 : -1
+        let start = current ?? (step > 0 ? -1 : count)
+        for offset in 1...count {
+            let candidate = ((start + step * offset) % count + count) % count
+            if !isDisabled(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    static func hasSystemModifier(_ event: NSEvent) -> Bool {
+        !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+    }
 }
 
 enum SeedSelectModel {
@@ -42,9 +55,10 @@ enum SeedSelectModel {
         fallback: String? = nil
     ) -> SeedSelectDisplay {
         if let matched = options.first(where: { $0.value == selection }) {
+            let actsAsPlaceholder = !placeholder.isEmpty && matched.title == placeholder
             return SeedSelectDisplay(
-                text: matched.displayOnTrigger,
-                isPlaceholder: false,
+                text: matched.title,
+                isPlaceholder: actsAsPlaceholder,
                 isMonospaced: matched.monospaced
             )
         }
@@ -60,7 +74,6 @@ enum SeedSelectModel {
         return options.filter { option in
             option.title.localizedCaseInsensitiveContains(trimmed)
                 || (option.detail?.localizedCaseInsensitiveContains(trimmed) ?? false)
-                || (option.triggerTitle?.localizedCaseInsensitiveContains(trimmed) ?? false)
         }
     }
 
@@ -72,15 +85,12 @@ enum SeedSelectModel {
     }
 
     static func stepIndex<V: Hashable>(in options: [SeedSelectOption<V>], from current: Int?, delta: Int) -> Int? {
-        guard !options.isEmpty, delta != 0 else { return nil }
-        let count = options.count
-        let step = delta > 0 ? 1 : -1
-        let start = current ?? (step > 0 ? -1 : count)
-        for offset in 1...count {
-            let candidate = ((start + step * offset) % count + count) % count
-            if !options[candidate].isDisabled { return candidate }
-        }
-        return nil
+        SeedDropdownNavigation.stepIndex(
+            count: options.count,
+            isDisabled: { options[$0].isDisabled },
+            from: current,
+            delta: delta
+        )
     }
 
     static func boundaryIndex<V: Hashable>(in options: [SeedSelectOption<V>], last: Bool) -> Int? {
@@ -150,6 +160,25 @@ enum SeedDropdownPlacement {
         let opensAbove: Bool
     }
 
+    static func alignedX(
+        anchor: NSRect,
+        width: CGFloat,
+        visibleScreen: NSRect,
+        parentFrame: NSRect? = nil,
+        alignment: HorizontalAlignment = .leading,
+        margin: CGFloat = 8
+    ) -> CGFloat {
+        var desiredX = alignment == .trailing ? anchor.maxX - width : anchor.minX
+        if alignment == .leading, let parentFrame,
+           desiredX + width > parentFrame.maxX - margin,
+           anchor.maxX - width >= parentFrame.minX + margin {
+            desiredX = anchor.maxX - width
+        }
+        let minX = visibleScreen.minX + margin
+        let maxX = max(minX, visibleScreen.maxX - margin - width)
+        return min(max(desiredX, minX), maxX).rounded()
+    }
+
     static func frame(
         anchor: NSRect,
         preferredSize: NSSize,
@@ -161,15 +190,14 @@ enum SeedDropdownPlacement {
     ) -> Result {
         let maxWidth = max(120, visibleScreen.width - margin * 2)
         let width = min(maxWidth, max(preferredSize.width, anchor.width))
-        var desiredX = alignment == .trailing ? anchor.maxX - width : anchor.minX
-        if alignment == .leading, let parentFrame,
-           desiredX + width > parentFrame.maxX - margin,
-           anchor.maxX - width >= parentFrame.minX + margin {
-            desiredX = anchor.maxX - width
-        }
-        let minX = visibleScreen.minX + margin
-        let maxX = max(minX, visibleScreen.maxX - margin - width)
-        let x = min(max(desiredX, minX), maxX).rounded()
+        let x = alignedX(
+            anchor: anchor,
+            width: width,
+            visibleScreen: visibleScreen,
+            parentFrame: parentFrame,
+            alignment: alignment,
+            margin: margin
+        )
 
         let spaceBelow = max(0, anchor.minY - gap - (visibleScreen.minY + margin))
         let spaceAbove = max(0, (visibleScreen.maxY - margin) - (anchor.maxY + gap))
@@ -207,9 +235,21 @@ private final class SeedDropdownPanel: NSPanel {
     var allowsKeyFocus = false
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown, .keyUp, .flagsChanged, .scrollWheel,
+             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged:
+            if InjectedInput.isOurs(event.cgEvent) { return }
+        default: break
+        }
+        super.sendEvent(event)
+    }
 }
 
-private final class SeedDropdownHostingView<Content: View>: NSHostingView<Content> {
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -221,6 +261,7 @@ final class SeedDropdownCoordinator {
     private weak var parentWindow: NSWindow?
     private var parentWasKey = false
     private var anchorScreenRect: NSRect = .zero
+    private var horizontalAlignment: SeedDropdownPlacement.HorizontalAlignment = .leading
     private var opensAbove = false
     private var visibleScreen: NSRect = .zero
     private var onClose: (() -> Void)?
@@ -296,7 +337,7 @@ final class SeedDropdownCoordinator {
         let root = content
             .environment(\.colorScheme, isDark ? .dark : .light)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        let host = SeedDropdownHostingView(rootView: root)
+        let host = FirstMouseHostingView(rootView: root)
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(origin: .zero, size: placement.frame.size)
@@ -309,6 +350,7 @@ final class SeedDropdownCoordinator {
         self.parentWindow = parent
         self.parentWasKey = parent.isKeyWindow
         self.anchorScreenRect = anchorRect
+        self.horizontalAlignment = alignment
         self.opensAbove = placement.opensAbove
         self.visibleScreen = visible
         self.onClose = onClose
@@ -338,9 +380,13 @@ final class SeedDropdownCoordinator {
             let maxWidth = max(120, visibleScreen.width - 16)
             let clampedWidth = min(maxWidth, max(anchorScreenRect.width, width)).rounded()
             if abs(clampedWidth - current.width) > 0.5 {
-                let minX = visibleScreen.minX + 8
-                let maxX = max(minX, visibleScreen.maxX - 8 - clampedWidth)
-                current.origin.x = min(max(current.minX, minX), maxX).rounded()
+                current.origin.x = SeedDropdownPlacement.alignedX(
+                    anchor: anchorScreenRect,
+                    width: clampedWidth,
+                    visibleScreen: visibleScreen,
+                    parentFrame: parentWindow?.frame,
+                    alignment: horizontalAlignment
+                )
                 current.size.width = clampedWidth
             }
         }
@@ -394,6 +440,7 @@ final class SeedDropdownCoordinator {
 
     private func installMonitors(parent: NSWindow, panel: NSPanel) {
         let localMouse = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            if InjectedInput.isOurs(event.cgEvent) { return event }
             guard let self, let active = self.activePanel else { return event }
             if event.window === active { return event }
             let screenPoint = NSEvent.mouseLocation
@@ -409,6 +456,7 @@ final class SeedDropdownCoordinator {
         if let localMouse { localMonitors.append(localMouse) }
 
         let localScroll = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+            if InjectedInput.isOurs(event.cgEvent) { return event }
             guard let self, let active = self.activePanel else { return event }
             if active.frame.contains(NSEvent.mouseLocation) { return event }
             self.close()
@@ -417,6 +465,7 @@ final class SeedDropdownCoordinator {
         if let localScroll { localMonitors.append(localScroll) }
 
         let localKey = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            if InjectedInput.isOurs(event.cgEvent) { return event }
             guard let self, let active = self.activePanel else { return event }
             if let client = active.firstResponder as? NSTextInputClient, client.hasMarkedText() {
                 return event
@@ -426,7 +475,8 @@ final class SeedDropdownCoordinator {
         }
         if let localKey { localMonitors.append(localKey) }
 
-        let globalMouse = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let globalMouse = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if InjectedInput.isOurs(event.cgEvent) { return }
             Task { @MainActor [weak self] in self?.close() }
         }
         if let globalMouse { globalMonitors.append(globalMouse) }
@@ -527,6 +577,7 @@ final class SeedSelectPanelState<Value: Hashable>: ObservableObject {
     }
 
     func handleKeyDown(_ event: NSEvent, close: () -> Void) -> Bool {
+        guard !SeedDropdownNavigation.hasSystemModifier(event) else { return false }
         let items = filtered
         switch event.keyCode {
         case 125: // Down arrow
@@ -554,9 +605,9 @@ final class SeedSelectPanelState<Value: Hashable>: ObservableObject {
                 close()
             }
             return true
-        case 48: // Tab
+        case 48: // Tab: close dropdown and allow focus to advance in reading order
             close()
-            return true
+            return false
         case 49 where !isSearchable: // Space (non-searchable)
             if let idx = highlightedIndex, items.indices.contains(idx), !items[idx].isDisabled {
                 onSelect(items[idx].value)
@@ -565,7 +616,6 @@ final class SeedSelectPanelState<Value: Hashable>: ObservableObject {
             return true
         default:
             if !isSearchable,
-               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                let chars = event.characters,
                let scalar = chars.unicodeScalars.first,
                !CharacterSet.controlCharacters.contains(scalar) {
@@ -630,15 +680,14 @@ enum SeedSelectMetrics {
 }
 
 struct SeedSelect<Value: Hashable>: View {
+    private static var defaultMaxMenuWidth: CGFloat { 340 }
+
     let title: String
     @Binding var selection: Value
     let options: [SeedSelectOption<Value>]
     var placeholder: String = ""
     var fallbackTitle: String? = nil
     var emptyText: String = tr("暂无可选项", "No options available")
-    var searchable: Bool? = nil
-    var minMenuWidth: CGFloat? = nil
-    var maxMenuWidth: CGFloat = 340
     var onOpen: (() -> Void)? = nil
 
     @Environment(\.isEnabled) private var enabled
@@ -657,9 +706,6 @@ struct SeedSelect<Value: Hashable>: View {
         placeholder: String = "",
         fallbackTitle: String? = nil,
         emptyText: String = tr("暂无可选项", "No options available"),
-        searchable: Bool? = nil,
-        minMenuWidth: CGFloat? = nil,
-        maxMenuWidth: CGFloat = 340,
         onOpen: (() -> Void)? = nil
     ) {
         self.title = title
@@ -668,9 +714,6 @@ struct SeedSelect<Value: Hashable>: View {
         self.placeholder = placeholder
         self.fallbackTitle = fallbackTitle
         self.emptyText = emptyText
-        self.searchable = searchable
-        self.minMenuWidth = minMenuWidth
-        self.maxMenuWidth = maxMenuWidth
         self.onOpen = onOpen
     }
 
@@ -767,21 +810,20 @@ struct SeedSelect<Value: Hashable>: View {
         let model = SeedSelectPanelState(
             options: options,
             selection: selection,
-            searchable: searchable,
+            searchable: nil,
             emptyText: emptyText
         ) { chosen in
             selection = chosen
             SeedDropdownCoordinator.shared.close()
         }
         let anchorWidth = anchorView.bounds.width
-        let minWidth = minMenuWidth
-        let maxWidth = maxMenuWidth
+        let maxWidth = Self.defaultMaxMenuWidth
         model.onLayoutChange = { [weak model] recomputeWidth in
             guard let model else { return }
             let nextHeight = SeedSelectMetrics.panelHeight(for: model.filtered, searchable: model.isSearchable)
             let nextWidth = recomputeWidth
                 ? SeedSelectMetrics.preferredWidth(for: model.options, anchorWidth: anchorWidth,
-                                                   minWidth: minWidth, maxWidth: maxWidth)
+                                                   minWidth: nil, maxWidth: maxWidth)
                 : nil
             SeedDropdownCoordinator.shared.resize(
                 height: nextHeight,
@@ -795,7 +837,7 @@ struct SeedSelect<Value: Hashable>: View {
         let width = SeedSelectMetrics.preferredWidth(
             for: options,
             anchorWidth: anchorWidth,
-            minWidth: minWidth,
+            minWidth: nil,
             maxWidth: maxWidth
         )
         let height = SeedSelectMetrics.panelHeight(for: options, searchable: model.isSearchable)
@@ -818,15 +860,25 @@ struct SeedSelect<Value: Hashable>: View {
     }
 }
 
+private extension View {
+    func seedDropdownPanelSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        let strokeColor = Theme.Accessibility.increaseContrast ? P.ink.opacity(0.45) : P.hairlineStrong
+        let strokeWidth: CGFloat = Theme.Accessibility.increaseContrast ? 1.2 : 0.9
+        return self
+            .background(P.surface, in: shape)
+            .overlay(shape.inset(by: 0.5).stroke(strokeColor, lineWidth: strokeWidth).allowsHitTesting(false))
+            .clipShape(shape)
+            .font(T.body)
+            .foregroundStyle(P.ink)
+    }
+}
+
 private struct SeedSelectPanelContent<Value: Hashable>: View {
     @ObservedObject var model: SeedSelectPanelState<Value>
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        let strokeColor = Theme.Accessibility.increaseContrast ? P.ink.opacity(0.45) : P.hairlineStrong
-        let strokeWidth: CGFloat = Theme.Accessibility.increaseContrast ? 1.2 : 0.9
-
         VStack(spacing: 0) {
             if model.isSearchable {
                 HStack(spacing: 6) {
@@ -844,14 +896,17 @@ private struct SeedSelectPanelContent<Value: Hashable>: View {
                             model.query = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
+                                .font(.system(size: 14))
                                 .foregroundStyle(P.ink3)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(tr("清除筛选", "Clear filter"))
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.leading, 10)
+                .padding(.trailing, model.query.isEmpty ? 10 : 3)
                 .frame(height: SeedSelectMetrics.searchHeaderHeight - 1)
                 Rectangle().fill(P.hairline).frame(height: 1)
             }
@@ -894,11 +949,7 @@ private struct SeedSelectPanelContent<Value: Hashable>: View {
                 }
             }
         }
-        .background(P.surface, in: shape)
-        .overlay(shape.inset(by: 0.5).stroke(strokeColor, lineWidth: strokeWidth).allowsHitTesting(false))
-        .clipShape(shape)
-        .font(T.body)
-        .foregroundStyle(P.ink)
+        .seedDropdownPanelSurface()
     }
 
     private func optionRow(_ option: SeedSelectOption<Value>, index: Int) -> some View {
@@ -920,7 +971,7 @@ private struct SeedSelectPanelContent<Value: Hashable>: View {
                     if let detail = option.detail {
                         Text(verbatim: detail)
                             .font(T.caption)
-                            .foregroundStyle(option.isDisabled ? P.ink3 : isSelected ? P.accent.opacity(0.85) : P.ink2)
+                            .foregroundStyle(option.isDisabled ? P.ink3 : isSelected ? P.accent : P.ink2)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -982,6 +1033,7 @@ final class SeedMenuPanelState: ObservableObject {
     }
 
     func handleKeyDown(_ event: NSEvent, close: () -> Void) -> Bool {
+        guard !SeedDropdownNavigation.hasSystemModifier(event) else { return false }
         switch event.keyCode {
         case 125: // Down
             highlightedFlatIndex = nextEnabled(from: highlightedFlatIndex, delta: 1)
@@ -998,23 +1050,24 @@ final class SeedMenuPanelState: ObservableObject {
                 close()
             }
             return true
-        case 53, 48: // Escape / Tab
+        case 53: // Escape
             close()
             return true
+        case 48: // Tab: close menu and let focus advance
+            close()
+            return false
         default:
             return false
         }
     }
 
     private func nextEnabled(from current: Int?, delta: Int) -> Int? {
-        guard !flatItems.isEmpty else { return nil }
-        let count = flatItems.count
-        let start = current ?? (delta > 0 ? -1 : count)
-        for offset in 1...count {
-            let idx = ((start + delta * offset) % count + count) % count
-            if !flatItems[idx].isDisabled { return idx }
-        }
-        return nil
+        SeedDropdownNavigation.stepIndex(
+            count: flatItems.count,
+            isDisabled: { flatItems[$0].isDisabled },
+            from: current,
+            delta: delta
+        )
     }
 }
 
@@ -1085,7 +1138,7 @@ struct SeedMenu<Label: View>: View {
             preferredSize: size,
             alignment: alignment,
             gap: verticalGap,
-            allowsKeyFocus: false,
+            allowsKeyFocus: true,
             colorScheme: colorScheme,
             content: SeedMenuPanelContent(model: model) { action in
                 SeedDropdownCoordinator.shared.close()
@@ -1124,36 +1177,40 @@ private struct SeedMenuPanelContent: View {
     let trigger: (@escaping () -> Void) -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        let strokeColor = Theme.Accessibility.increaseContrast ? P.ink.opacity(0.45) : P.hairlineStrong
-        let strokeWidth: CGFloat = Theme.Accessibility.increaseContrast ? 1.2 : 0.9
-
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(model.sections.enumerated()), id: \.offset) { sectionIdx, section in
-                    let base = sectionStartIndex(sectionIdx)
-                    if sectionIdx > 0 {
-                        Rectangle()
-                            .fill(P.hairline)
-                            .frame(height: 1)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                    }
-                    VStack(spacing: 2) {
-                        ForEach(Array(section.items.enumerated()), id: \.offset) { offset, item in
-                            menuRow(item, flatIndex: base + offset)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(model.sections.enumerated()), id: \.offset) { sectionIdx, section in
+                        let base = sectionStartIndex(sectionIdx)
+                        if sectionIdx > 0 {
+                            Rectangle()
+                                .fill(P.hairline)
+                                .frame(height: 1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                        }
+                        VStack(spacing: 2) {
+                            ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, item in
+                                let flatIndex = base + offset
+                                menuRow(item, flatIndex: flatIndex)
+                                    .id(flatIndex)
+                            }
                         }
                     }
                 }
+                .padding(SeedSelectMetrics.panelPadding)
             }
-            .padding(SeedSelectMetrics.panelPadding)
+            .scrollBounceBehavior(.basedOnSize)
+            .onChange(of: model.highlightedFlatIndex) { _, target in
+                guard let target else { return }
+                if Theme.Motion.reduce {
+                    proxy.scrollTo(target)
+                } else {
+                    withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(target) }
+                }
+            }
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .background(P.surface, in: shape)
-        .overlay(shape.inset(by: 0.5).stroke(strokeColor, lineWidth: strokeWidth).allowsHitTesting(false))
-        .clipShape(shape)
-        .font(T.body)
-        .foregroundStyle(P.ink)
+        .seedDropdownPanelSurface()
     }
 
     private func sectionStartIndex(_ sectionIdx: Int) -> Int {
@@ -1191,7 +1248,7 @@ private struct SeedMenuPanelContent: View {
                     if let detail = item.detail {
                         Text(verbatim: detail)
                             .font(T.caption)
-                            .foregroundStyle(item.isDisabled ? P.ink3 : item.isSelected ? P.accent.opacity(0.85) : P.ink2)
+                            .foregroundStyle(item.isDisabled ? P.ink3 : item.isSelected ? P.accent : P.ink2)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -1248,7 +1305,7 @@ struct SeedSelectShowcase: View {
         )
         let shortModel = SeedSelectPanelState(
             options: [
-                SeedSelectOption("ark", title: tr("锐识 Dive 模型", "Raixis Dive")),
+                SeedSelectOption("ark", title: tr("火山方舟", "Volcengine Ark")),
                 SeedSelectOption("openai", title: "OpenAI"),
                 SeedSelectOption("anthropic", title: "Anthropic"),
                 SeedSelectOption("local", title: tr("本地模型 (Ollama)", "Local (Ollama)"), detail: tr("仅本机处理", "On this Mac")),

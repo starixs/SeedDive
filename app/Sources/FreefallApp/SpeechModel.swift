@@ -132,7 +132,7 @@ struct SpeechRecognitionSection: View {
                 let speechOptions = [SeedSelectOption("", title: defaultName)]
                     + LocalSpeechModel.all
                         .filter { models.state($0.id).isReady || $0.id == state.speechModel }
-                        .map { SeedSelectOption($0.id, title: $0.name, triggerTitle: $0.name, detail: tr("本机转写", "On this Mac")) }
+                        .map { SeedSelectOption($0.id, title: $0.name, detail: tr("本机转写", "On this Mac")) }
                 SeedSelect(
                     tr("识别方式", "Transcription"),
                     selection: $state.speechModel,
