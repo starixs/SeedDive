@@ -51,3 +51,62 @@ def test_expired_mapping_requires_a_complete_identical_image():
         item = {"seq": 1, "frame_seq": 1}
         assert not _refresh_windows_mapping(s, original, item)
         assert item["frame_seq"] == 1
+
+
+def test_only_single_activation_then_observation_is_read_only():
+    from freefall.server.dispatch import _click_then_observe
+
+    for task in ("请点击画面中间的按钮，然后告诉我背景变成了什么颜色。", "Click Start then tell me the result"):
+        assert _click_then_observe(task)
+    for task in (
+        "点击两次，再告诉我",
+        "点击输入框，输入内容再回答",
+        "依次点击两处，查看结果",
+        "Click twice then report",
+    ):
+        assert not _click_then_observe(task)
+
+
+def test_readback_rejects_cross_channel_replays_and_old_answers_before_dispatch():
+    from freefall.server.dispatch import SessionBrain
+
+    async def run():
+        for verb, seq in (("click", 11), ("el_press", 12), ("press", 12), ("done", 10), ("type", 11)):
+            brain = NS(
+                _observe_seq=10,
+                _releasing=False,
+                _lets_go=lambda c: False,
+                _not_run=Mock(),
+                executor=NS(s=NS(desktop=Mock())),
+                feedback=[],
+                interrupt=Mock(),
+            )
+            assessment = Mock()
+            await SessionBrain._dispatch(brain, NS(verb=verb), None, NS(seq=seq), assessment)
+            assessment.cancel.assert_called_once()
+            brain.interrupt.assert_called_once_with("readback only")
+            brain.executor.s.desktop.send.assert_called_once_with("readback_only")
+
+    asyncio.run(run())
+
+
+def test_readback_stops_after_one_correction_without_dispatch():
+    from freefall.server.dispatch import SessionBrain
+
+    brain = NS(_observe_seq=20, _readback_turns=2, killswitch=Mock())
+    assert asyncio.run(SessionBrain._turn(brain, 4)) == (0, True)
+    brain.killswitch.trigger.assert_called_once_with("no readback after click")
+
+
+def test_late_old_capture_cannot_verify_a_windows_click():
+    from freefall.server.dispatch import _after_input
+
+    session = NS(frame_hold=lambda f: None)
+    executor = NS(last_input_clock=(12, 6))
+    frame = NS(seq=11, t=13, meta={"captured": 5})
+    assert not _after_input(session, executor, frame, 10)
+    frame.meta["captured"] = 7
+    assert _after_input(session, executor, frame, 10)
+    assert not _after_input(session, executor, frame, 11)
+    session.frame_hold = lambda f: "stale"
+    assert not _after_input(session, executor, frame, 10)

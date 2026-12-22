@@ -26,8 +26,101 @@ addEventListener("keydown", e=>{
   escapeAt=now;
 });
 
+const micOptions={audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}};
+function voiceProfile(){
+  const toggle=$("ownerOnly"),prepare=$("voicePrepare"),record=$("voiceRecord"),
+    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage");
+  let status={},prepared=false,deleting=false,active=null,pending=false;
+  function render(message){
+    const busy=pending||!!active;
+    toggle.disabled=busy||!status.enrolled||status.broken;
+    toggle.checked=!!status.enabled;
+    prepare.hidden=prepared||busy||deleting;
+    prepare.disabled=!status.loaded;
+    record.hidden=!prepared||busy||deleting;
+    record.textContent=status.enrolled?"重新录制":"开始录制";
+    cancel.hidden=!active&&!deleting;
+    remove.hidden=!status.enrolled||busy;
+    remove.textContent=deleting?"确认删除":"删除声纹";
+    note.textContent=message||(status.broken?"声纹无法读取，请删除并重新录制。":
+      status.enabled?"已开启，本机优先核对说话人。":status.enrolled?"已录制，过滤未开启。":"未录制，默认关闭。");
+  }
+  async function change(action,fields={}){
+    if(pending||active)return;
+    pending=true;deleting=false;
+    render(({prepare:"正在准备本机模型…",enroll:"正在本机核对声纹…"})[action]||"正在读取…");
+    try{
+      status={...await request("voice_profile",{action,...fields}),loaded:true};
+      if(action==="prepare")prepared=true;
+      render(action==="prepare"?"准备完成。点击录制后请独自朗读 12 秒。":"");
+    }catch(e){render(String(e));}
+    finally{pending=false;render(note.textContent);}
+  }
+  function release(take){
+    clearInterval(take.timer);
+    take.stream?.getTracks().forEach(t=>t.stop());
+    if(take.rec?.state==="recording")take.rec.stop();
+  }
+  function reset(){
+    const old=active;active=null;deleting=false;
+    if(old)release(old);
+    if(!pending)render();
+  }
+  prepare.onclick=()=>change("prepare");
+  toggle.onchange=()=>change("toggle",{enabled:toggle.checked});
+  remove.onclick=()=>{
+    if(deleting)return change("delete");
+    deleting=true;render("确认删除本机声纹并关闭过滤？");
+  };
+  cancel.onclick=reset;
+  record.onclick=async event=>{
+    if(!event.isTrusted||pending||active||!prepared)return;
+    if(localStorage.getItem("state")==="处理中"){render("请先停止小岛任务或通话。");return;}
+    const take=active={},chunks=[];
+    render("请允许麦克风访问，准备朗读。");
+    try{
+      take.stream=await navigator.mediaDevices.getUserMedia(micOptions);
+      if(active!==take){release(take);return;}
+      take.rec=new MediaRecorder(take.stream);
+      take.rec.ondataavailable=e=>chunks.push(e.data);
+      take.rec.onerror=()=>{if(active===take){reset();render("录音失败，请重试。");}};
+      take.rec.onstop=async()=>{
+        release(take);
+        if(active!==take)return;
+        try{
+          const data=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(chunks).arrayBuffer());
+          if(active!==take)return;
+          const pcm=Int16Array.from(data.getChannelData(0).subarray(0,288000),v=>Math.max(-1,Math.min(1,v))*32767);
+          const bytes=new Uint8Array(pcm.buffer);
+          let s="";
+          for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
+          active=null;
+          await change("enroll",{pcm:btoa(s)});
+        }catch{if(active===take){reset();render("未录到有效声音，请重试。");}}
+      };
+      let left=12;
+      const prompt=()=>render("录制中 · "+left+" 秒　请朗读“今天的阳光很好，我准备整理桌面上的文件，再打开日历，安排明天下午的工作。录制结束后，我可以随时关闭语音过滤。”");
+      take.rec.start();prompt();
+      take.timer=setInterval(()=>{if(--left<=0)release(take);else prompt();},1000);
+    }catch{if(active===take){reset();render("麦克风不可用，请检查权限。");}}
+  };
+  addEventListener("pagehide",reset);
+  addEventListener("visibilitychange",()=>{if(document.hidden)reset();});
+  addEventListener("blur",()=>{if(active?.rec)reset();});
+  addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")reset();});
+  listen("cancel",reset);
+  listen("cancel-recording",reset);
+  return selected=>{reset();if(selected)change("status");};
+}
+
 function settings(){
+  const showVoice=voiceProfile();
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
+  const legacyPrefs=JSON.parse(localStorage.getItem("prefs")||"{}");
+  if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
+    delete legacyPrefs.gatewaySpeak;
+    save({...legacyPrefs,provider:p.provider,speech:p.speech});
+  }
   const labels=nav.map(b=>b.textContent);
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
     "M3 10v4m4-9v14m5-17v20M17 6v12m4-8v4",
@@ -36,6 +129,7 @@ function settings(){
   const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[]];
   function page(i){
     stopEnrollment();
+    showVoice(i===3&&p.speech!=="raixis-live");
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
     document.querySelector("h1").textContent=labels[group];
@@ -57,6 +151,7 @@ function settings(){
     $("modelSummary").textContent="星图锐识　〉";
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
+    $("personalVoice").hidden=p.speech==="raixis-live";
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
       session:"请先独自说一句完整指令。首次有效指令经网关确认后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
@@ -152,11 +247,13 @@ function settings(){
   addEventListener("pagehide",stopEnrollment);
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
   listen("cancel",stopEnrollment);
+  listen("cancel-recording",stopEnrollment);
   for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speech","speaker"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
       stopEnrollment();
       p[id]=id==="pace"?Number(el.value):el[key];
+      if(id==="speech")showVoice(p.speech!=="raixis-live");
       if(p.speaker==="saved"&&["speaker","speech"].includes(id))speakerAction("read");
       if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
@@ -353,9 +450,63 @@ function settings(){
   accountAction("whoami");
 }
 
+// Paint only the surface at monitor resolution. Text, icons and input stay
+// in the DOM, outside the soft edge filter. No native mask tracks the animation.
+function observeIsland(pill){
+  const canvas=$("islandSurface"), ctx=canvas.getContext("2d");
+  listen("island-hover",({payload:over})=>{pill.dataset.over=String(over);});
+  let pending=null, sending=false;
+  async function sync(){
+    if(!innerWidth||!innerHeight)return;
+    const {left,top,right,bottom,width,height}=pill.getBoundingClientRect();
+    const radius=parseFloat(getComputedStyle(pill).borderTopLeftRadius);
+    const w=Math.round(innerWidth*devicePixelRatio), h=Math.round(innerHeight*devicePixelRatio);
+    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+    ctx.clearRect(0,0,w,h);
+    ctx.save();
+    ctx.scale(w/innerWidth,h/innerHeight);
+    const shade=ctx.createLinearGradient(0,top,0,bottom);
+    shade.addColorStop(0,"#242529");shade.addColorStop(1,"#131417");
+    ctx.fillStyle=shade;
+    ctx.filter="blur("+Math.max(.65,.48*devicePixelRatio)+"px)";
+    ctx.beginPath();ctx.roundRect(left,top,width,height,radius);ctx.fill();
+    ctx.restore();
+
+    // Never queue a second animation behind a slow IPC round trip.
+    pending={bounds:[left/innerWidth,top/innerHeight,right/innerWidth,bottom/innerHeight],radius:radius/innerHeight};
+    if(sending)return;
+    sending=true;
+    try{
+      while(pending){
+        const geometry=pending;pending=null;
+        await invoke("island_shape",geometry).catch(()=>console.warn("Island hit area update failed"));
+      }
+    }finally{sending=false;}
+  }
+  new ResizeObserver(sync).observe(pill,{box:"border-box"});
+  addEventListener("resize",sync);
+}
+
 function island(){
+  if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, recording=false, generation=0, recorder, timer;
   const caption=$("caption"), input=$("prompt");
+  // Loading ends on the live service acknowledgement or MediaRecorder.start().
+  function voiceSignal(phase){
+    const icon=$("voiceSignal");
+    icon.dataset.phase=phase;
+    icon.setAttribute("aria-label",phase==="loading"?"正在加载语音":phase==="listening"?"麦克风正在收音":"麦克风未收音");
+  }
+  function watchCapture(stream,active){
+    const track=stream.getAudioTracks()[0];
+    const update=()=>voiceSignal(active()&&track.readyState==="live"&&!track.muted&&track.enabled?"listening":"idle");
+    const events=["mute","unmute","ended"];
+    events.forEach(name=>track.addEventListener(name,update));
+    return {update,close(){
+      events.forEach(name=>track.removeEventListener(name,update));
+      voiceSignal("idle");
+    }};
+  }
   // Only the local WebView hover light uses these values.
   addEventListener("pointermove",e=>{
     const style=document.body.style;
@@ -363,7 +514,13 @@ function island(){
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
   const say=(title,note)=>{
-    caption.firstElementChild.textContent=title;
+    const split=title.indexOf(" · ");
+    caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
+    if(split>=0){
+      const detail=document.createElement("span");
+      detail.textContent=title.slice(split);
+      caption.firstElementChild.append(detail);
+    }
     caption.lastElementChild.textContent=note;
     caption.title=title+"　"+note;
   };
@@ -391,11 +548,12 @@ function island(){
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     const current=()=>gen===generation;
-    let ctx, mic, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function close(){
       connected=false;unlisten?.();unlisten=null;flush();
       if(processor){processor.onaudioprocess=null;processor.disconnect();}
+      signal?.close();signal=null;voiceSignal("idle");
       mic?.getTracks().forEach(t=>t.stop());
       if(ctx&&ctx.state!=="closed")ctx.close();
     }
@@ -403,26 +561,49 @@ function island(){
       if(!current()||m.stream!==id)return;
       if(m.kind==="state"){
         connected=m.on;
+        live.connected=connected;
+        signal?.update();
         if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
         else flush();
       }else if(m.kind==="speaker"&&gateway){
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
         if(hint[m.state])say(hint[m.state],destination(p));
+      }else if(m.kind==="speech"&&gateway&&connected){
+        if(m.stage==="onset"){
+          if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
+          live.partial="";live.hearing=true;live.recognizing=false;
+          say("正在听你说","停顿后自动识别");
+        }else if(m.stage==="preview"&&live.hearing){
+          live.partial=m.text;
+          say(live.recognizing?"正在理解 · 本机预览":"本机预览 · 待确认",m.text);
+        }else if(m.stage==="checking"||m.stage==="recognizing"){
+          live.recognizing=m.stage==="recognizing";
+          say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
+        }else if(m.stage==="understood"){
+          live.hearing=false;live.before=null;live.partial="";
+          say("已识别 · 可继续说",m.text);
+        }else if(m.stage==="ignored"){
+          live.hearing=false;live.partial="";
+          if(live.before)say(...live.before);
+          live.before=null;
+        }
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
+        live.hearing=false;live.before=null;
         say("本句未完成",m.text);
       }else if(m.kind==="turn"&&gateway){
-        say(m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句");
+        const result=[m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句"];
+        if(live.hearing)live.before=result;else say(...result);
       }else if(m.kind==="view"){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
         else if(m.status==="ready"&&live.stale){live.stale=false;say("画面已更新","正在重新核对目标");}
       }else if(m.kind==="interrupted"){
-        flush();say("已打断","正在听");
+        flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.final){live.stale=false;live.lastAnswer="";}
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
-        say(m.role==="user"?"听到":"星图锐识",m.text);
+        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":"听到"):"星图锐识",m.text);
       }else if(m.kind==="audio"&&connected){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
         const buffer=ctx.createBuffer(1,pcm.length,24000);
@@ -436,13 +617,14 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
-    live={close};state(true);panel("clear");speechSynthesis.cancel();
-    say(gateway?"准备连续语音":"准备实时音视频",gateway?destination(p):"豆包语音 · "+destination(p));
+    live={close,gateway};state(true);panel("clear");speechSynthesis.cancel();
+    voiceSignal("loading");say("正在加载语音",destination(p));
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
       if(!current())return;
-      mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+      mic=await navigator.mediaDevices.getUserMedia(micOptions);
       if(!current())return;
+      signal=watchCapture(mic,()=>connected);
       mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
       processor=ctx.createScriptProcessor(1024,1,1);
       processor.onaudioprocess=e=>{
@@ -465,8 +647,8 @@ function island(){
       processor.connect(ctx.destination);
       unlisten=await listen("live",receive);
       if(!current())return;
-      await request("live",{...p,stream:id});
-      if(current())say("通话已结束","已停止语音和画面共享");
+      const end=await request("live",{...p,stream:id});
+      if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
     }catch(e){if(current())say(gateway?"连续语音中断":"实时音视频中断",String(e));}
     finally{close();live=null;state(false);}
   }
@@ -515,14 +697,20 @@ function island(){
   }
   listen("progress",({payload:m})=>{
     if(!busy)return;
-    const verbs={click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动"};
+    const verbs={click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
+    if(live?.gateway&&live.connected&&m.event==="step"){
+      const verb=String(m.verb||"").toLowerCase();
+      const status=[verb==="wait"?"等待中 · 可插话":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
+      if(live.hearing)live.before=status;else say(...status);
+      return;
+    }
     say(m.event==="answer"?"回复":"正在处理",m.text||verbs[m.verb]||m.verb||"正在观察");
   });
   listen("input",openInput);
   listen("cancel",()=>{
     generation++;speechSynthesis.cancel();
     live?.close();
-    if(recording&&recorder?.state==="recording")recorder.stop();
+    if(recording){voiceSignal("idle");if(recorder?.state==="recording")recorder.stop();}
     panel("clear");edit(false);
     say("已停止","已执行的操作不会自动撤销");
   });
@@ -541,15 +729,15 @@ function island(){
     if(recording){if(recorder?.state==="recording")recorder.stop();return;}
     if(busy)return;
     if(prefs().speech==="raixis-live")return liveCall(prefs());
-    edit(false);const gen=++generation;let stream;
+    edit(false);const gen=++generation;let stream,signal;
     try{
-      recording=true;
-      stream=await navigator.mediaDevices.getUserMedia({audio:true});
-      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;return;}
+      recording=true;voiceSignal("loading");say("正在加载语音","正在连接麦克风");
+      stream=await navigator.mediaDevices.getUserMedia(micOptions);
+      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;voiceSignal("idle");return;}
       const parts=[];recorder=new MediaRecorder(stream);
       recorder.ondataavailable=e=>parts.push(e.data);
       recorder.onstop=async()=>{
-        clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
+        signal?.close();clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
         $("mic").classList.remove("recording");
         if(gen!==generation)return;
         const speech=prefs().speech;
@@ -567,9 +755,10 @@ function island(){
         }catch(e){if(gen===generation)say("转写失败",String(e));}
         finally{state(false);}
       };
-      recorder.start();timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
+      recorder.start();signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
+      timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
       $("mic").classList.add("recording");say("正在听","再次点麦克风结束录音");
-    }catch{stream?.getTracks().forEach(t=>t.stop());recording=false;say("无法录音","请检查麦克风权限");}
+    }catch{signal?.close();voiceSignal("idle");stream?.getTracks().forEach(t=>t.stop());recording=false;say("无法录音","请检查麦克风权限");}
   };
   ready();edit(false);
 }

@@ -103,6 +103,14 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
+    def center(self, n: int, space: str) -> tuple[int, int]:
+        """Use the same coordinate space for the element list and action hints."""
+        el = self.elements[n]
+        cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+        if space == "norm1000":
+            return round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
+        return cx, cy
+
     def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
@@ -111,9 +119,7 @@ class ElementTable:
         """
         out = []
         for n, el in list(self.elements.items())[:limit]:
-            cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
-            if space == "norm1000":
-                cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
+            cx, cy = self.center(n, space)
             name = element_name(el)
             line = f"#{n} {element_role(el)}"
             if name:

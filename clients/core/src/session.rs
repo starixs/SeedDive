@@ -551,8 +551,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        #[cfg(windows)]
+        let trace = crate::timing::begin(&c.cmd_id);
         let outcome = self.run(c);
         let at = self.now();
+        #[cfg(windows)]
+        if let Some(start) = trace {
+            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
+        }
         match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
@@ -572,6 +578,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if c.open_folder.is_some() {
+            // This platform cannot revalidate a macOS directory row.
+            return Err("stale_target".into());
+        }
         if c.after_click.is_some() {
             // This backend cannot prove which AX field received the click.
             return Err("focus_unverified".into());

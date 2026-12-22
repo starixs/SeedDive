@@ -90,7 +90,7 @@ def test_island_bridge():
         text="查看样例",
         pace=1,
         tolerance="standard",
-        provider="deepseek",
+        provider="raixis",
     )
     for mode, result, option in [
         ("drive", "wrong_provider", False),
@@ -106,8 +106,8 @@ def test_island_bridge():
         service, client = Mock(), Mock()
         service.poll.return_value = None
         client.poll.return_value = client.wait.return_value = 0 if result == "done" else 2
-        client.stdout.read.return_value = b"SD verified\nSD terminal done\n"
-        provider = bridge.ARK_RECIPIENT if result == "wrong_provider" else bridge.DEEPSEEK_RECIPIENT
+        client.stdout = [b"SD verified\n", b"SD terminal done\n"]
+        provider = bridge.ARK_RECIPIENT if result == "wrong_provider" else bridge.RECIPIENT
         probe = NS(
             returncode=0,
             stdout=(
@@ -123,8 +123,7 @@ def test_island_bridge():
                 bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample monitor", pointer=True)]
             ),
             patch.object(bridge, "focus_bound_app", return_value="target_focused") as focus,
-            patch.object(bridge, "saved_key", return_value="sample"),
-            patch.object(bridge, "check_key_format", return_value="sample"),
+            patch.object(bridge, "allowed_account"),
             patch.object(bridge.threading, "Thread"),
             patch.object(bridge.threading, "Timer"),
             patch.object(bridge.socket, "socket") as sock,

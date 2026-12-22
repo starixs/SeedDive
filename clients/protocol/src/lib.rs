@@ -383,6 +383,8 @@ pub struct WireCommand {
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_click: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_folder: Option<ElementRef>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]

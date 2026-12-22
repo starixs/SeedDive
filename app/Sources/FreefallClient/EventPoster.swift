@@ -49,10 +49,12 @@ public final class CGEventPoster: EventPoster {
     }
 
     public static var canPost: Bool { CGPreflightPostEventAccess() }
+    var hasPostAccess: () -> Bool = { CGEventPoster.canPost }
 
     typealias Window = (id: CGWindowID, frame: CGRect)
     private var presses: [pid_t: (id: CGWindowID, number: Int)] = [:]
     private var nextNumber = 0
+    private var clickWindow: (pid: pid_t, window: Window, point: CGPoint, button: MouseButton)?
 
     /// Visible on-screen windows belonging to `pid` in front-to-back Z-order,
     /// including floating panels, sheets, popovers, and dropdown menus up to
@@ -88,7 +90,8 @@ public final class CGEventPoster: EventPoster {
         windows(pid: pid).first { $0.frame.contains(p) }?.id
     }
 
-    func processMouse(_ e: OSEvent, pid: pid_t, point: CGPoint, windows: [Window]) throws -> CGEvent {
+    func processMouse(_ e: OSEvent, pid: pid_t, point: CGPoint, windows: [Window],
+                      expectedWindow: Window? = nil) throws -> CGEvent {
         let continuing = e.kind == .mouseDrag || e.kind == .mouseUp
         let press = continuing ? presses[pid] : nil
         defer { if e.kind == .mouseUp { presses[pid] = nil } }
@@ -97,6 +100,9 @@ public final class CGEventPoster: EventPoster {
             return w.frame.contains(point)
         }) else { throw PostError.createFailed("target window") }
 
+        if let expectedWindow, window.id != expectedWindow.id || window.frame != expectedWindow.frame {
+            throw PostError.createFailed("changed target window")
+        }
         if e.kind == .mouseDown { nextNumber = nextNumber % 32767 + 1 }
         // For a foreign window AppKit flips the input around the main display.
         // The receiving process interprets the resulting Quartz point relative
@@ -111,6 +117,8 @@ public final class CGEventPoster: EventPoster {
                   pressure: e.kind == .mouseDown || e.kind == .mouseDrag ? 1 : 0)?.cgEvent
         else { throw PostError.createFailed(e.kind.rawValue) }
         event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(mouse.button.rawValue))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
         tag(event, flags: e.flags)
         if e.kind == .mouseDrag { event.flags.insert(.maskNonCoalesced) }
         if e.kind == .mouseDown { presses[pid] = (window.id, nextNumber) }
@@ -155,6 +163,11 @@ public final class CGEventPoster: EventPoster {
     private var downStrokes: [String: KeyStroke] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
+        // CGEvent.post and postToPid return void even when TCC drops the
+        // event. Never acknowledge that case. Still try to release held input.
+        if e.kind != .sleep && e.kind != .keyUp && e.kind != .mouseUp && !hasPostAccess() {
+            throw PostError.noPostAccess
+        }
         let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
         switch e.kind {
         case .sleep:
@@ -164,7 +177,19 @@ public final class CGEventPoster: EventPoster {
             switch target {
             case .process(let pid):
                 let pressed = e.kind == .mouseDrag || e.kind == .mouseUp ? presses[pid]?.id : nil
-                ev = try processMouse(e, pid: pid, point: point, windows: Self.windows(pid: pid, pressed: pressed))
+                let windows = Self.windows(pid: pid, pressed: pressed)
+                var expected: Window?
+                if e.kind == .mouseDown && e.clickState > 1 {
+                    guard let first = clickWindow, first.pid == pid, first.point == point, first.button == e.button else {
+                        throw PostError.createFailed("changed click target")
+                    }
+                    expected = first.window
+                }
+                ev = try processMouse(e, pid: pid, point: point, windows: windows, expectedWindow: expected)
+                if e.kind == .mouseMove || e.kind == .mouseDrag { clickWindow = nil }
+                if e.kind == .mouseDown, let window = windows.first(where: { $0.id == presses[pid]?.id }) {
+                    clickWindow = (pid, window, point, e.button)
+                }
             case .system:
                 let mouse = mouseType(e)
                 guard let event = CGEvent(mouseEventSource: source, mouseType: mouse.type, mouseCursorPosition: point, mouseButton: mouse.button) else {

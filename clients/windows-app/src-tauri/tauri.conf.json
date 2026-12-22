@@ -3,7 +3,7 @@
   "build":{"frontendDist":"../ui"},
   "app":{"withGlobalTauri":true, "windows":[
     {"label":"main","title":"StarDive","width":900,"height":650,"minWidth":750,"minHeight":550,"center":true,"visible":false,"contentProtected":true},
-    {"label":"island","title":"StarDive 小岛","url":"island.html","width":540,"height":82,"decorations":false,"transparent":true,"resizable":false,"alwaysOnTop":true,"skipTaskbar":true,"contentProtected":true,"visible":false},
+    {"label":"island","title":"StarDive 小岛","url":"island.html","width":540,"height":82,"decorations":false,"shadow":false,"transparent":true,"resizable":false,"alwaysOnTop":true,"skipTaskbar":true,"contentProtected":true,"visible":false},
     {"label":"ink","title":"StarDive 指示器","url":"ink.html","decorations":false,"transparent":true,"focusable":false,"alwaysOnTop":true,"skipTaskbar":true,"contentProtected":true,"visible":false}
   ],"security":{"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"}},
   "bundle":{"active":false,"icon":["icon.ico"]}

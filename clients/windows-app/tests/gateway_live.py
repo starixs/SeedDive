@@ -30,7 +30,7 @@ probe = NS(
 service, client = Mock(), Mock()
 service.poll.return_value = None
 client.poll.return_value = client.wait.return_value = 0
-client.stdout.read.return_value = b"SD verified\nSD terminal done\n"
+client.stdout = [b"SD verified\n", b"SD terminal done\n"]
 task = bridge.Task()
 task.record = Mock()
 with (
@@ -53,8 +53,19 @@ with (
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
     client.stdin.write.assert_called_once_with(b"dry-run\tRaixis-Live\n")
-    service.stdout = [b'SDUI {"event":"say","text":"blue"}\n', b'SDUI {"event":"live","kind":"turn","state":"done"}\n']
+    service.stdout = [
+        b'SDUI {"event":"speech_stage","stage":"preview","text":"draft only"}\n',
+        b'SDUI {"event":"speech_stage","stage":"preview_error"}\n',
+        b'SDUI {"event":"speech_stage","stage":"unknown","text":"secret"}\n',
+        b'SDUI {"event":"say","text":"blue"}\n',
+        b'SDUI {"event":"live","kind":"turn","state":"done"}\n',
+    ]
     task.events()
+    emit.assert_any_call("live", stream=req["stream"], kind="speech", stage="preview", text="draft only")
+    task.record.assert_any_call("speech_preview")
+    task.record.assert_any_call("speech_preview_error")
+    assert "draft only" not in str(task.record.call_args_list)
+    assert "secret" not in str(emit.call_args_list) and "preview_error" not in str(emit.call_args_list)
     emit.assert_any_call("live", stream=req["stream"], kind="transcript", role="agent", final=True, text="blue")
     emit.assert_any_call("live", stream=req["stream"], kind="turn", state="done")
     for changes in [dict(provider="ark"), dict(speech="seed"), dict(mode="background")]:

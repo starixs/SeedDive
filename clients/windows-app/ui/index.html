@@ -48,6 +48,19 @@
 </div>
 <p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
 </div>
+<div id="personalVoice">
+<h3>个人声纹（单次转写）</h3>
+<label>只响应我的声音<input id="ownerOnly" type="checkbox" disabled></label>
+<p>可选。首次准备从 GitHub 和 Hugging Face 下载约 30 MB 模型。录制只在本机进行，仅保存加密的声纹特征。删除声纹会关闭过滤。</p>
+<p>开启后，单次转写会先核对声纹。锐识连续语音单独使用说话人校验。短句可能被漏听。声纹不能替代身份验证。紧急停止请连按两次 Esc。</p>
+<div class="actions">
+<button id="voicePrepare" disabled>准备声纹模型</button>
+<button id="voiceRecord" hidden>开始录制</button>
+<button id="voiceCancel" hidden>取消</button>
+<button id="voiceDelete" hidden>删除声纹</button>
+</div>
+<p id="voiceMessage" role="status"></p>
+</div>
 <h3>语音输出</h3><label>朗读文字任务的回复<input id="read" type="checkbox"></label>
 </section>
 <section hidden>

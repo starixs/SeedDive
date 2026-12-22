@@ -15,20 +15,44 @@ import sys
 import threading
 import uuid
 
+from ..windows_pipe import lines
+
 _enabled = False
 _loop = None
 _session = None
 _pending = {}
 _previous = None
+_prepared_mic = None
+
+
+def take_microphone():
+    """Each live agent gets a fresh detector, never a previous call's buffers."""
+    global _prepared_mic
+    if _prepared_mic is not None:
+        mic, _prepared_mic = _prepared_mic, None
+        return mic
+    from ..audio.windows_frontend import Microphone
+
+    return Microphone()
 
 
 def start():
-    global _enabled, _previous
+    global _enabled, _previous, _prepared_mic
     _enabled = True
+    if os.environ.get("STARDIVE_FILTER_MIC") == "1":
+        # No dependency on the UI sending PCM: the island waits for live_on.
+        send("mic_loading")
+        try:
+            _prepared_mic = take_microphone()
+        except Exception:
+            send("mic_failed")
+            raise RuntimeError("Windows microphone initialization failed") from None
+        send("mic_ready")
+    incoming = lines(sys.stdin.buffer)
     # One launcher-owned pipe per job. Consume the optional private preamble
     # before starting the regular reader; history cannot be an approval/PCM message.
     if os.environ.pop("STARDIVE_CONTEXT_PIPE", "") == "1":
-        _previous = json.loads(sys.stdin.buffer.readline(131072))
+        _previous = json.loads(next(incoming))
     if os.environ.get("STARDIVE_SPEAKER", "off") != "off":
         # Import native speech libraries before the input reader blocks in stdin.
         from importlib import import_module
@@ -37,7 +61,7 @@ def start():
 
     def reader():
         try:
-            for line in sys.stdin.buffer:
+            for line in incoming:
                 if not _loop or len(line) > 4096:
                     continue
                 try:
@@ -113,6 +137,19 @@ def save_context(session):
     send("private_context", value=dict(tasks=tasks, guide=guide))
 
 
+async def _filter_packets(session, agent):
+    # Keep stop requests and screen acknowledgements independent of CPU inference.
+    try:
+        while agent.mic_packets and session.live is agent and not session._closed:
+            pcm = await asyncio.to_thread(agent.windows_input.push, agent.mic_packets.popleft())
+            if session.live is agent and not session._closed and not agent.mic_overflow:
+                agent.feed_audio(pcm)
+    except Exception:
+        if session.live is agent:
+            send("problem", code="audio", text="本地语音过滤异常，已停止通话。")
+            await session.live_stop()
+
+
 def _receive(msg):
     if "pcm" in msg:
         session = _session
@@ -130,6 +167,21 @@ def _receive(msg):
             except ValueError:
                 return
             if len(pcm) == 2048:
+                stream = getattr(session.live, "windows_input", None)
+                if stream is not None:
+                    agent = session.live
+                    if agent.mic_overflow:
+                        return
+                    if len(agent.mic_packets) >= 8:
+                        agent.mic_overflow = True
+                        agent.mic_packets.clear()
+                        send("problem", code="audio", text="本机处理积压，已停止通话。")
+                        asyncio.create_task(session.live_stop())
+                        return
+                    agent.mic_packets.append(pcm)
+                    if agent.mic_task is None or agent.mic_task.done():
+                        agent.mic_task = asyncio.create_task(_filter_packets(session, agent))
+                    return
                 session.live.feed_audio(pcm)
         return
     key = msg.get("id")

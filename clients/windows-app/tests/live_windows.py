@@ -15,6 +15,44 @@ from freefall.live.seed_realtime import SeedRealtimeBackend
 
 
 class LiveTests(unittest.TestCase):
+    def test_call_limit_turn_timeout_and_launcher_watchdog_are_distinct(self):
+        t = bridge.Task()
+        t.record = Mock()
+        t.live_id = "isolated"
+        self.assertIn("本轮", bridge.live_problem("timeout", ""))
+        with self.assertRaisesRegex(bridge.Failure, "345 秒"):
+            t.finish("", 1, expired=True)
+        t.record.assert_called_with("live_watchdog")
+        result = t.finish("SD verified\nSD live_limit\nSD terminal done\n", 0)
+        self.assertTrue(result["limit"])
+        self.assertIn("5 分钟", result["text"])
+        with self.assertRaisesRegex(bridge.Failure, "拒绝"):
+            t.finish("SD verified\nSD refused\nSD live_limit\nSD terminal done\n", 0)
+        t.live_id = None
+        with self.assertRaisesRegex(bridge.Failure, "任务超时"):
+            t.finish("", 1, expired=True)
+
+    def test_diagnostics_are_allowlisted_and_do_not_drop_done_summary(self):
+        t = bridge.Task()
+        t.record = Mock()
+        messages = [
+            {"event": "input_refused", "reason": "off_target_window", "detail": "landing"},
+            {"event": "ack", "verb": "click", "channel": "sendinput"},
+            {"event": "post_frame", "fresh": True},
+            {"event": "summary", "text": "isolated test"},
+            {"event": "summary", "text": "duplicate"},
+            {"event": "input_refused", "reason": "off_target_window", "detail": "private"},
+        ]
+        t.service = SimpleNamespace(stdout=[b"SDUI " + json.dumps(m).encode() for m in messages])
+        with patch.object(bridge, "emit"):
+            t.events()
+        t.record.assert_any_call("guard_landing")
+        t.record.assert_any_call("via_sendinput")
+        t.record.assert_any_call("fresh_after_input")
+        self.assertNotIn("private", str(t.record.call_args_list))
+        self.assertEqual(t.answers, ["isolated test"])
+        self.assertEqual(t.refusal, "off_target_window")
+
     def test_pending_dialog_does_not_block_live_or_approve_after_dismiss(self):
         task = bridge.Task()
         task.live_id = "call"

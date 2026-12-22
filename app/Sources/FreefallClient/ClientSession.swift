@@ -1839,6 +1839,20 @@ public final class ClientSession {
         }
         let liveID = seedLive ? cmd.cmd_id : nil
         let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
+        // A result-only directory open is bound to a table entry and a
+        // point. Never degrade a missing reference to a pixel double-click.
+        let folder: ElementEntry<AXNode>?
+        if let ref = cmd.open_folder {
+            guard backend.mode == .background, !seedLive, !directPixels, linkedSelection == nil,
+                  cmd.mode == "background", cmd.element == nil, cmd.after_click == nil,
+                  cmd.ax_only != true, framesHeld == nil, let original, original == latest,
+                  Executor.isFolderGesture(command), ref.n > 0,
+                  let entry = tables.lookup(table: ref.table, n: ref.n) else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            folder = entry
+        } else { folder = nil }
         if let prior = cmd.after_click {
             guard case .type = command, seedLive, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
@@ -1914,7 +1928,8 @@ public final class ClientSession {
             } else {
                 guard self.generation == ticket else { return }
                 out = backend.execute(command, mapping: mapping, directPixels: directPixels,
-                                      commandID: liveID, afterClick: cmd.after_click)
+                                      commandID: liveID, afterClick: cmd.after_click,
+                                      folder: folder)
             }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }

@@ -21,7 +21,8 @@ DIGESTS = {
 }
 RATE = 16000
 DIM = 192
-THRESHOLD = 0.52
+THRESHOLD = 0.45
+VAD_THRESHOLD = 0.70
 
 
 def checked(name):
@@ -41,7 +42,7 @@ def resample(pcm):
 def detector():
     cfg = sherpa.VadModelConfig()
     cfg.silero_vad.model = checked("silero_vad.onnx")
-    cfg.silero_vad.threshold = 0.55
+    cfg.silero_vad.threshold = VAD_THRESHOLD
     cfg.silero_vad.min_speech_duration = 0.096
     cfg.silero_vad.min_silence_duration = 0.32
     cfg.silero_vad.max_speech_duration = 35
@@ -57,6 +58,10 @@ class SpeechGate(EnergyVAD):
         self.model = detector()
         self.tail = b""
         self.unvoiced = 0
+
+    @property
+    def in_utterance(self):
+        return self._active
 
     def _onset_ready(self, db):
         return self.model.is_speech_detected() and super()._onset_ready(db)
@@ -136,8 +141,12 @@ class Speaker:
             return None
         return v / norm
 
+    def similarity(self, vector):
+        return None if self.reference is None or vector is None else float(self.reference @ vector)
+
     def accepts(self, vector):
-        return self.reference is None or float(self.reference @ vector) >= THRESHOLD
+        score = self.similarity(vector)
+        return vector is not None and (score is None or score >= THRESHOLD)
 
     def clear(self):
         if self.reference is not None:

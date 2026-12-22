@@ -461,12 +461,16 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
+        "open_folder": {"description": "macOS background only. For a result-only directory request, bind the two-click line to this verified folder row. Never sent for explicit gestures. Recheck identity and unique selection before performing one native open. No replay.",
+                        "type": "object", "required": ["table", "n"], "additionalProperties": false,
+                        "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
       },
       "examples": [{"cmd_id": "0003", "line": "press #2", "seq": 18, "frame_seq": 18, "mode": "background", "element": {"table": "t1", "n": 2}},
+                   {"cmd_id": "c_6", "line": "double 170 118", "frame_seq": 20, "mode": "background", "open_folder": {"table": "t2", "n": 4}},
                    {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"}]
     },
     "SafetyEvent": {

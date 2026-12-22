@@ -1,7 +1,14 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive 小岛</title>
 <link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
-<body id="island"><div class="pill">
-<span class="orbit" data-tauri-drag-region></span>
+<body id="island">
+<canvas id="islandSurface" aria-hidden="true"></canvas>
+<div class="pill">
+<span id="voiceSignal" class="orbit" data-phase="idle" data-tauri-drag-region role="img" aria-label="麦克风未收音">
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <rect x="8.5" y="2" width="7" height="13" rx="3.5"/>
+    <path d="M5 11.5a7 7 0 0 0 14 0M12 18.5V22m-3 0h6"/>
+  </svg>
+</span>
 <button id="caption" title="点击展开输入"><strong>随时听候</strong><small></small></button>
 <div id="editor" hidden><input id="prompt" maxlength="2000" placeholder="输入指令，回车执行" aria-label="指令" aria-describedby="destination" hidden>
 <small id="destination"></small></div>

@@ -384,6 +384,9 @@ pub fn run_with_output(
                     last = Instant::now();
                 }
             }
+            if !c.stopped() && start.elapsed() >= Duration::from_secs(300) {
+                println!("SD live_limit");
+            }
             c.stop_seed_live()
         }
         Some(text) => {

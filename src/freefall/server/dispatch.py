@@ -4,6 +4,7 @@ import base64
 import asyncio
 import math
 import os
+import re
 import unicodedata
 import uuid
 from asyncio import CancelledError, current_task
@@ -12,9 +13,12 @@ from io import BytesIO
 
 from PIL import Image
 from .. import draw
+from ..windows_timing import mark as timeline_mark
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.completion import FolderGoal, result_only_navigation
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
+from ..capture.ring import shows_after
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -28,11 +32,68 @@ from ..commands import (
     quote,
 )
 from ..elements import MAX_TEXT, ElementTable, _clean_text
+from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import AX_FOCUS_FAILED, MODIFIER_KEYS, SafetyGate, _unside, plain_line
 from ..tasks.routines import Recording
 from .display_stream import AnswerView
+
+
+def input_diagnostics(observed: object) -> dict:
+    """Closed vocabulary only. Never log AX labels, coordinates or PIDs."""
+    if not isinstance(observed, dict):
+        return {}
+    result = {}
+    for key, maximum in (("front", 1), ("posted", 4096)):
+        raw = observed.get(key)
+        if isinstance(raw, str) and 1 <= len(raw) <= 4 and raw.isascii() and raw.isdecimal() and int(raw) <= maximum:
+            result[key] = int(raw)
+    action = observed.get("ax_action")
+    if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
+        result["ax_action"] = action
+    code = observed.get("ax_code")
+    if isinstance(code, str) and 1 <= len(code) <= 11 and code.isascii() and code.removeprefix("-").isdecimal():
+        value = int(code)
+        if -(2**31) <= value < 2**31 and str(value) == code:
+            result["ax_code"] = value
+    reason = observed.get("ax_result")
+    if reason in (
+        "selected",
+        "selection_unverified",
+        "list_not_focused",
+        "menu_no_bar",
+        "menu_window_ambiguous",
+        "menu_modifier_held",
+        "menu_ambiguous",
+        "menu_missing",
+        "menu_command_mismatch",
+        "menu_modifiers_unknown",
+        "menu_disabled",
+        "menu_no_press",
+        "menu_changed",
+        "row_changed",
+        "selection_changed",
+        "success",
+        "cannot_complete",
+        "unsupported",
+        "invalid_element",
+        "api_disabled",
+        "illegal_argument",
+        "invalid_observer",
+        "attribute_unsupported",
+        "notification_unsupported",
+        "not_implemented",
+        "notification_already_registered",
+        "notification_not_registered",
+        "no_value",
+        "parameterized_attribute_unsupported",
+        "not_enough_precision",
+        "failure",
+        "other",
+    ):
+        result["ax_result"] = reason
+    return result
 
 
 def requires_display_target(cmd: Command) -> bool:
@@ -525,6 +586,9 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.trace_receipt = None
+        self.folder_context = lambda: (None, None)
+        self._selected_folder = None
         self.clipboard_said = False
         self._type_retry: tuple[str, int, ElementTable] | None = None
         # The brain's stop check (SessionBrain sets it): asked again after the
@@ -590,7 +654,9 @@ class WireSink(Executor):
                 shown = await s.desktop.show(s, cmd, frame)
                 return ExecResult(cmd, posted_t=s.clock.now(), error=None if shown else "drawing unavailable")
             # Never send typed content, field values or raw command strings to the history.
-            s.desktop.send("step", verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame))
+            s.desktop.send(
+                "step", cmd_id=s.cmd_id, verb=cmd.verb, point=target(cmd, frame), surface=s.desktop.surface(s, frame)
+            )
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -682,6 +748,84 @@ class WireSink(Executor):
             and (not s.display_inbox or not s.display_inbox.still_current(self.display_versions, s.clock.now()))
         ):
             return ExecResult(cmd, error="stale_target: reread the changed or missing reference screen")
+        # Approval can take longer than a Finder refresh. Check both the
+        # planner's row and the latest list before sending anything. A key
+        # depends on the preceding client-verified selection in this turn.
+        selected, self._selected_folder = self._selected_folder, None
+        task, source = self.folder_context()
+        selecting = cmd.verb == "el_press" or (
+            cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 1
+        )
+        opening = cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"}
+        goal = None
+        if not action and task and (cmd.verb in ("click", "el_press", "double") or opening):
+            goal, issue = FolderGoal.resolve(task, source)
+            # A missing or ambiguous source cannot authorize opening whatever
+            # the shared window happens to have selected. Plain shortcuts
+            # outside a named navigation request do not use this guard.
+            if opening and goal is None:
+                if self.trace_receipt is not None:
+                    self.trace_receipt(
+                        check="folder_selection",
+                        stage="preflight",
+                        reason=issue,
+                        verb=cmd.verb,
+                        serial=s.serial,
+                        frame=frame.seq,
+                        selected=0,
+                    )
+                return ExecResult(cmd, error="selection_unverified")
+            if goal and source:
+                latest = s.elements.for_frame(frame.width, frame.height)
+
+                def trace_guard(reason: str) -> None:
+                    if self.trace_receipt is not None:
+                        self.trace_receipt(
+                            check="folder_selection" if opening else "folder_row",
+                            stage="preflight",
+                            reason=reason,
+                            verb=cmd.verb,
+                            serial=s.serial,
+                            frame=frame.seq,
+                            source_seq=source.frame_seq,
+                            latest_seq=latest.frame_seq if latest else None,
+                            refreshed=int(bool(latest and latest.table != source.table)),
+                            selected=int(selected == (goal, frame.seq)),
+                            native_folder=int("open_folder" in item),
+                        )
+
+                if source.frame_seq < frame.seq or not latest or latest.frame_seq < source.frame_seq:
+                    trace_guard("table_missing" if not latest else "table_stale")
+                    return ExecResult(cmd, error="folder_target_changed")
+                current, issue = FolderGoal.resolve(task, latest)
+                if goal != current:
+                    trace_guard(
+                        issue
+                        or (
+                            "parent_changed" if current and current.parent != goal.parent else "folder_evidence_changed"
+                        )
+                    )
+                    return ExecResult(cmd, error="folder_target_changed")
+                if not goal.same_row(source, latest):
+                    trace_guard("row_changed")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                if opening:
+                    if selected != (goal, frame.seq):
+                        trace_guard("no_selection_proof" if selected is None else "selection_expired")
+                        return ExecResult(cmd, error="selection_unverified")
+                elif not goal.contains(source, cmd.args):
+                    trace_guard("wrong_element" if "el" in cmd.args else "outside_row")
+                    return ExecResult(cmd, error="folder_target_mismatch")
+                if (
+                    s.mode == "background"
+                    and not linked
+                    and resolve_platform(s.platform) == "macos"
+                    and s.target_app
+                    and opens_by_double_click(cmd)
+                    and result_only_navigation(task)
+                ):
+                    item["open_folder"] = dict(table=latest.table, n=current.row_id(latest))
+                trace_guard("passed")
         if approved and not action and cmd.verb in ("click", "type", "press"):
             # A click refers to the model's source image. Keys refer to the
             # focused view at approval, which may already contain typed text.
@@ -705,12 +849,33 @@ class WireSink(Executor):
             sent_at = s.clock.now()
             serial = s.serial
             action.trace_command("dispatch", cmd, serial)
+        timeline_mark("dispatch", cmd_id=s.cmd_id, verb=cmd.verb)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        timeline_mark(
+            "no_ack" if not reply else "command_ack" if reply.get("ok") is True else "command_rejected",
+            cmd_id=item["cmd_id"],
+            verb=cmd.verb,
+        )
+        if self.trace_receipt is not None:
+            observed = (reply or {}).get("observed")
+            via = observed.get("via") if isinstance(observed, dict) else None
+            receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            self.trace_receipt(
+                receipt=receipt,
+                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                verb=cmd.verb,
+                serial=s.serial,
+                **input_diagnostics(observed),
+            )
         if action:
             if reply:
                 action.agent.timing.sample("action_ack", s.clock.now() - sent_at)
             phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
             action.trace_command(phase, cmd, serial, reply=reply)
+        at = (reply or {}).get("at")
+        client_t = (
+            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
+        )
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if _windows_desktop(s):
@@ -739,12 +904,28 @@ class WireSink(Executor):
                     "chat_button",
                     "chat_send_point",
                 }
-                s.desktop.send("input_refused", reason=category if category in known else "other")
+                detail = (
+                    {
+                        "off_target_window: hit": "hit",
+                        "off_target_window: landing": "landing",
+                        "off_target_window: changed": "changed",
+                        "off_target_window: the target app is not in front": "keys",
+                        "off_target_window: another window came to the front while typing": "typing",
+                        "input: interrupted": "interrupted",
+                    }.get(error)
+                    if isinstance(error, str)
+                    else None
+                )
+                s.desktop.send(
+                    "input_refused",
+                    reason=category if category in known else "other",
+                    **({"detail": detail} if detail else {}),
+                )
             if approved and error == "stale_target":
                 return _expired_approval(s, cmd, "client")
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
-            return ExecResult(cmd, error=error)
+            return ExecResult(cmd, error=error, posted_client_t=client_t)
         if linked and cmd.verb == "say":
             # Do not expose even the first line before the desktop receipt.
             if self.stopping() or s.stopping or s._closed:
@@ -753,8 +934,30 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="display_answer_changed")
             await s.emit("say", text=cmd.args["text"])
         observed = reply.get("observed")
+        if (
+            goal
+            and selecting
+            and isinstance(observed, dict)
+            and observed.get("via") == "ax-value"
+            and observed.get("ax_result") == "selected"
+        ):
+            self._selected_folder = (goal, frame.seq)
         if _windows_desktop(s):
-            s.desktop.send("ack", verb=cmd.verb)
+            via = observed.get("via") if isinstance(observed, dict) else None
+            channel = (
+                {
+                    "hid-events": "sendinput",
+                    "pid-events": "postmessage",
+                    "ax-press": "uia",
+                    "ax-focus": "uia",
+                    "ax-value": "uia",
+                }.get(via)
+                if isinstance(via, str)
+                else None
+            )
+            if channel:
+                timeline_mark("via_" + channel, cmd_id=item["cmd_id"], verb=cmd.verb)
+            s.desktop.send("ack", verb=cmd.verb, **({"channel": channel} if channel else {}))
             if cmd.verb in MUTATING:
                 self.last_input_seq = s.ring.seq
             if cmd.verb == "click" and self.caption_points and self.caption_points[0] == frame.seq:
@@ -798,10 +1001,8 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
-        at = reply.get("at")
-        client_t = (
-            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
-        )
+        if cmd.verb in MUTATING and _windows_desktop(s):
+            self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
@@ -870,13 +1071,54 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
+def _after_input(s, executor, frame, marker):
+    if frame.seq <= marker or s.frame_hold(frame) is not None:
+        return False
+    clock = getattr(executor, "last_input_clock", None)
+    return clock is None or shows_after(frame, *clock)
+
+
+def _click_then_observe(task: str) -> bool:
+    """One activation followed only by a question. Never infer this for a workflow."""
+    text = task.strip().casefold()
+    if not re.match(r"^(?:(?:请|帮我|麻烦|please)\s*)*(?:点击|点按|单击|点一下|click\b)", text):
+        return False
+    if len(re.findall(r"点击|点按|单击|点一下|\bclick\b", text)) != 1:
+        return False
+    if re.search(
+        r"双击|多次|重复|连续|依次|分别|直到|每个|[两二三四五六七八九十\d]次|输入|键入|按下|拖动|滚动|"
+        r"\b(?:twice|times|repeat|each|until|type|press|drag|scroll)\b",
+        text,
+    ):
+        return False
+    return bool(re.search(r"告诉我|回答|报告|读出|说出|看看|查看|观察|核对|tell me|report|read out|describe", text))
+
+
 class SessionBrain(Brain):
     recording: Recording | None = None
+    _observe_seq: int | None = None
+    _readback_turns = 0
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     async def _frame_hints(self, frame):
         s = getattr(self.executor, "s", None)
+        if self._observe_seq is not None:
+            from ..live.seed_view import majority_rgb
+
+            hints = [
+                "The requested click was acknowledged. This is the new view. Only report what is visible "
+                "now using done. Do not click, activate or type again. If unclear, say what cannot be verified."
+            ]
+            # Same captured JPEG as the planner, never a second screen or a private control.
+            if color := await asyncio.to_thread(majority_rgb, frame.jpeg):
+                channel = ("red", "green", "blue")[color.index(max(color))]
+                balance = f" Strongly {channel}-dominant." if max(color) - sorted(color)[1] >= 96 else ""
+                hints.append(
+                    f"Measured on the new image: over half of all pixels are RGB {color}.{balance} "
+                    "Use this measurement for the background rather than earlier images. Check controls separately."
+                )
+            return hints
         if not _windows_desktop(s) or s.private_capture or not isinstance(self.executor, WireSink):
             return []
         from . import windows_caption
@@ -914,6 +1156,8 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.trace_receipt = self._progress
+            self.executor.folder_context = lambda: (self.task, self.table) if self._navigation else (None, None)
             self.executor.releasing = lambda: self._releasing
 
     @contextmanager
@@ -1012,6 +1256,22 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if (
+            self._observe_seq is not None
+            and not self._releasing
+            and (cmd.verb in MUTATING | {"point", "move"} or frame.seq <= self._observe_seq)
+            and not self._lets_go(cmd)
+        ):
+            # Includes later lines in the same response, UIA -> coordinates,
+            # and keyboard activation. Never accept a summary from before the click.
+            if assessment:
+                assessment.cancel()
+            self._not_run(cmd)
+            self.executor.s.desktop.send("readback_only")
+            self.feedback.append("The click already ran. Inspect the new image and report the answer only.")
+            self._done_summary = None
+            self.interrupt("readback only")
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -1054,6 +1314,7 @@ class SessionBrain(Brain):
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
         cmd_id = s.cmd_id
+        timeline_mark("command_ready", cmd_id=cmd_id, verb=cmd.verb)
         if self.gate.direct:
             preview = None
         elif preview:
@@ -1078,6 +1339,23 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if self._navigation and (error or timing.extra.get("verdict") == "deny"):
+            reason = (
+                error if error in ("folder_target_changed", "folder_target_mismatch", "selection_unverified") else None
+            )
+            sent = s.sent_cmd_id == cmd_id
+            self._progress(
+                check="navigation_guard",
+                stage="client" if sent else "safety" if timing.extra.get("verdict") == "deny" else "dispatch",
+                reason=reason or ("denied" if not error else error_code(error)),
+                verb=cmd.verb,
+                serial=s.serial,
+                sent=int(sent),
+                frame=frame.seq,
+                risk=timing.extra.get("risk"),
+                risk_ms=timing.extra.get("risk_ms"),
+                verify_only=int(bool(timing.extra.get("verify_only"))),
+            )
         if error == "display_answer_changed" and getattr(s, "display_inbox", None):
             # Brain records say/answer before asking its executor. A rejected
             # reply must not become a spoken result or a remembered answer.
@@ -1101,6 +1379,10 @@ class SessionBrain(Brain):
             # many on screen, drawing paused), or an inspect the client failed:
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
+            return
+        if timing.extra.get("verify_only"):
+            # The queue is closed. A negative receipt is retained for diagnostics,
+            # but this request may still have opened the intended directory.
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
@@ -1131,6 +1413,13 @@ class SessionBrain(Brain):
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif error == "mode_unavailable":
+                # A remote request must never lift a local stop.
+                self.killswitch.trigger(
+                    "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
+                    if self.cfg.language.startswith("zh")
+                    else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
+                )
             elif error == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (
@@ -1152,6 +1441,16 @@ class SessionBrain(Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            if (
+                _windows_desktop(s)
+                and cmd.verb in ("click", "el_press")
+                and self.executor.live_action is None
+                and timing.extra.get("verdict") in ("allow", "confirm")
+                and hasattr(self.executor, "last_input_seq")
+                and _click_then_observe(getattr(self, "task", ""))
+            ):
+                self._observe_seq = self.executor.last_input_seq
+                s.desktop.send("readback_begin")
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:
@@ -1243,18 +1542,27 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         self._bound_field = None
+        marker = self._observe_seq
+        if marker is not None:
+            # One observation plus one correction for a non-compliant response.
+            # Do not spend the remaining action budget trying the same click.
+            if self._readback_turns >= 2:
+                self.killswitch.trigger("no readback after click")
+                return 0, True
+            self._readback_turns += 1
+            s = self.executor.s
+            if not await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5):
+                self.killswitch.trigger("no fresh frame")
+                return 0, True
         result = await super()._turn(turn)
         await self.report_updates()
         return result
 
     async def run(self, task):
         s = self.executor.s
-        gateway = (
-            _windows_desktop(s)
-            and getattr(s, "live", None) is not None
-            and s.cfg.provider.startswith("raixis:")
-            and not s.target_app
-        )
+        self._observe_seq = None
+        self._readback_turns = 0
+        require_fresh = _windows_desktop(s)
         result = await super().run(task)
         click = getattr(self.executor, "caption_click", None)
         if click and result.status == "done":
@@ -1270,10 +1578,11 @@ class SessionBrain(Brain):
             # A second window could have the same position. Never retry the click.
             if state != "changed":
                 result.status, result.error = "unverified", "window close could not be verified"
-        if gateway and result.status == "done" and hasattr(self.executor, "last_input_seq"):
+        if require_fresh and result.status == "done" and hasattr(self.executor, "last_input_seq"):
             # Acknowledged input is not proof that a screen became available afterwards.
             marker = self.executor.last_input_seq
-            fresh = await s.ring.wait_for(lambda f: f.seq > marker and s.frame_hold(f) is None, 5)
+            fresh = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5)
+            s.desktop.send("post_frame", fresh=fresh is not None)
             if fresh is None:
                 result.status, result.error = "unverified", "no fresh frame after input"
         await self.report_updates()

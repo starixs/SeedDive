@@ -63,13 +63,19 @@ function reset(){
 listen("cancel",reset);
 listen("reset-ink",reset);
 
+// Foreground input is driven by Rust. Animate only sampled Windows pixels.
+// Background/guide projections still use their own visual travel.
+function sample(f,pos){
+  if(!Array.isArray(pos)||!pos.every(Number.isFinite)||pos.length!==2||
+      pos[0]<0||pos[0]>=canvas.width||pos[1]<0||pos[1]>=canvas.height){
+    f.sample=null;f.history.length=0;return;
+  }
+  f.sample={x:pos[0]+.5,y:pos[1]+.5};
+}
 listen("motion",({payload:m})=>{
   const f=flight;
   if(!f || !f.live || f.serial!==m.serial || f.done)return;
-  const p={x:m.pos[0]+.5,y:m.pos[1]+.5};
-  // A direct jump has no intermediate OS samples. Keep its visual transition.
-  if(!f.tracked && f.verb!=="drag" && dist(p,f.to)<2)return;
-  f.tracked=true;f.sample=p;
+  sample(f,m.pos);
 });
 
 listen("arrival",({payload:m})=>{
@@ -80,7 +86,9 @@ listen("arrival",({payload:m})=>{
   }
   if(f.verb!==m.verb)return;
   f.done=true;
-  f.clicked=["drive","background"].includes(f.mode) && ["click","double"].includes(m.verb);
+  if(f.live)sample(f,m.pos);
+  const landed=!f.live || (f.sample && dist(f.sample,f.to)<=f.pixelSize);
+  f.clicked=landed && ["drive","background"].includes(f.mode) && ["click","double"].includes(m.verb);
 });
 
 function travel(e,current){
@@ -97,7 +105,8 @@ function travel(e,current){
   const duration=d<2?0:Math.min(508,200+8.4*Math.sqrt(d));
   const history=previous && previous.left===left && previous.top===top &&
     dist(previous.p,from)<3 ? previous.history : [];
-  const f=flight={...e,from,to,left,top,p:from,history};
+  const f=flight={...e,from,to,left,top,p:from,history,pixelSize:Math.max(2,Math.hypot(w/e.width,h/e.height))};
+  if(f.live)sample(f,e.origin);
   let start,arrived,clickedAt;
   function draw(now){
     if(current!==revision)return;
@@ -105,9 +114,14 @@ function travel(e,current){
     const dpi=window.devicePixelRatio||1;
     const t=duration ? clamp((now-start)/duration,0,1) : 1;
     const s=t*t*(3-2*t);
-    let p={x:from.x+(to.x-from.x)*s,y:from.y+(to.y-from.y)*s};
-    if(f.tracked)p=f.done&&f.verb!=="drag"?to:f.sample;
-    if((f.tracked?f.done:t===1) || now-start>900)arrived??=now;
+    const p=f.live ? f.sample : {x:from.x+(to.x-from.x)*s,y:from.y+(to.y-from.y)*s};
+    if((f.live?f.done:t===1) || now-start>900)arrived??=now;
+    if(!p){
+      c.clearRect(0,0,w,h);
+      if(arrived==null)requestAnimationFrame(draw);
+      else {flight=anchor=null;invoke("panel",{action:"fade"});}
+      return;
+    }
     if(f.clicked && arrived!=null)clickedAt??=now;
     f.p=p;anchor={x:p.x+left,y:p.y+top};
     if(!history.length || dist(history.at(-1),p)>.1)history.push({...p,t:now});
@@ -120,7 +134,7 @@ function travel(e,current){
       const u=age/380;
       press=Math.sin(Math.PI*Math.min(1,age/175));
       c.save();c.globalAlpha=1-u;
-      c.beginPath();c.arc(to.x,to.y,dpi*(8+23*(1-(1-u)**2)),0,Math.PI*2);
+      c.beginPath();c.arc(p.x,p.y,dpi*(8+23*(1-(1-u)**2)),0,Math.PI*2);
       c.lineWidth=5*dpi;c.strokeStyle="#2450ab";c.stroke();
       c.lineWidth=2.4*dpi;c.strokeStyle="#89ffff";c.stroke();c.restore();
     }

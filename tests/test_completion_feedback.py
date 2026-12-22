@@ -143,7 +143,7 @@ def test_selection_and_open_shortcut_require_actual_navigation():
 def test_real_planner_context_names_current_row_and_success_condition_only_for_single_goal():
     from freefall.elements import ElementStore
 
-    for task, guided in [
+    for task, prefer_double in [
         ("打开Archive", True),
         ("双击Archive文件夹", True),
         ("打开Archive然后找合同", False),
@@ -155,8 +155,8 @@ def test_real_planner_context_names_current_row_and_success_condition_only_for_s
         asyncio.run(brain.run(task))
         context = provider.calls[0]["messages"][1].content
         assert task in context
-        assert ("double the center of row #4" in context) == guided
-        if guided:
+        assert ("double the center of row #4" in context) == prefer_double
+        if prefer_double:
             assert "empty folder" in context and "title" in context
             assert "wait" in context and "selection" in context
 
@@ -217,5 +217,89 @@ def test_planner_and_verifier_agree_on_explicit_shortcut_with_whitespace():
     brain.elements.put(listing(brain.ring.seq, "Home", ["Archive"]))
     asyncio.run(brain.run("Select\tArchive then press Command+O"))
     context = provider.calls[0]["messages"][1].content
-    assert "requested shortcut" in context
+    assert "press #4" in context and "press cmd+o" in context
     assert "double the center" not in context
+
+
+def test_unquoted_unique_folder_uses_exact_visible_spelling_for_verification():
+    from freefall.brain.completion import FolderGoal
+
+    table = listing(1, "Home", ["样本pdf.txt", "样本pdf"])
+    goal = FolderGoal.from_table("打开样本 PDF", table)
+    assert goal and goal.name == "样本pdf" and goal.row_id(table) == 6
+    assert goal.matches(listing(2, "样本pdf", []))
+    assert not goal.matches(listing(2, "样本 PDF", []))
+    assert FolderGoal.from_table("打开「样本 PDF」", table) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "Home", ["样本pdf.txt"])) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "Home", ["样本pdf", "样本PDF"])) is None
+    assert FolderGoal.from_table("打开样本 PDF", listing(1, "样本pdf", ["样本pdf"])) is None
+    assert FolderGoal.from_table("打开A B", listing(1, "Home", ["AB"])) is None
+    mixed = listing(1, "Home", ["样本 PDF", "样本pdf"])
+    mixed.elements[5]["value"] = "Plain text"
+    assert FolderGoal.from_table("打开样本 PDF", mixed) is None
+    assert FolderGoal.from_table("打开样本 pDf", mixed) is None
+    mixed.elements[5]["value"] = "Folder"
+    assert FolderGoal.from_table("打开样本 PDF", mixed).row_id(mixed) == 4
+
+
+@pytest.mark.parametrize(
+    "task,expected",
+    [
+        ("打开样本 PDF", "double the center of row #4"),
+        ("open 样本pdf", "double the center of row #4"),
+        ("选中样本pdf文件夹，然后按 Command+O", "press #4"),
+        ("请双击样本pdf文件夹", "double the center of row #4"),
+        ("double-click 样本pdf", "double the center of row #4"),
+    ],
+)
+def test_planner_chooses_one_method_and_keeps_the_actual_goal(task, expected):
+    from freefall.elements import ElementStore
+
+    brain, provider, *_ = navigation(['say "clarify"\n'])
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", ["样本pdf", "样本pdf.txt"]))
+    asyncio.run(brain.run(task))
+    context = provider.calls[0]["messages"][1].content
+    assert task in context and expected in context
+    assert ("press cmd+o" in context) == (expected == "press #4")
+    assert ("double the center" in context) == (expected != "press #4")
+    assert "empty folder" in context and "title" in context
+
+
+def test_visible_control_and_shortcut_policy_is_mac_acting_only():
+    from freefall.brain.prompt import system_prompt
+
+    mac = system_prompt(platform="macos", app_client=True)
+    assert "selection alone" in mac and "visible button" in mac
+    assert "Prefer keyboard shortcuts inside an app" not in mac
+    for options in (dict(platform="windows"), dict(platform="macos", guide=True), dict(platform="linux")):
+        assert "selection alone" not in system_prompt(app_client=True, **options)
+
+
+@pytest.mark.parametrize("space,point", [("pixels", "185 118"), ("norm1000", "145 142")])
+def test_folder_gesture_uses_the_same_coordinates_as_the_list(space, point):
+    from freefall.elements import ElementStore
+
+    brain, provider, *_ = navigation(['say "clarify"\n'])
+    brain.space = space
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", ["样本pdf", "样本pdf.txt"]))
+    asyncio.run(brain.run("打开样本 PDF"))
+    context = provider.calls[0]["messages"][1].content
+    assert "@" + point.replace(" ", ",") in context
+    assert f"double {point}" in context
+    assert "press cmd+o" not in context
+
+
+def test_mac_element_guidance_allows_list_gestures_without_changing_other_clients():
+    from freefall.brain.prompt import system_prompt
+
+    mac = system_prompt(platform="macos", app_client=True, elements=True)
+    assert "Use coordinates only for things the list does not have" not in mac
+    assert "they are faster and do not miss" not in mac
+    assert "double X Y" in mac and "press #N selects" in mac
+    assert "stale_target" in mac
+    for platform, app_client in [("macos", False), ("windows", True), ("linux", True)]:
+        other = system_prompt(platform=platform, app_client=app_client, elements=True)
+        assert "Use coordinates only for things the list does not have" in other
+        assert "press #N selects" not in other
