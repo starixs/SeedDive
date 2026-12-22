@@ -1737,7 +1737,7 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         self._bound_field = None
-        if isinstance(self.executor, WireSink) and turn == 1:
+        if turn == 1 and isinstance(self.executor, WireSink):
             s = self.executor.s
             self.executor.screen_directory = None
             self._directory_lines = []
