@@ -111,35 +111,36 @@ def test_doctor_marks_the_selected_model_without_key_as_fail(monkeypatch):
     assert lines[0].startswith("Selected model: openrouter:google/gemini-3.1-flash-lite. FAIL:")
     assert "OPENROUTER_API_KEY is NOT set" in lines[0]
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg)
-    assert len(fixes) == 1 and "needs OPENROUTER_API_KEY, which is not set" in fixes[0]
+    assert len(fixes) == 1 and "no longer supported" in fixes[0]
 
 
-def test_doctor_says_the_terminal_fix_does_not_apply_to_the_app(monkeypatch):
-    """The reporter's case: the terminal default is OpenRouter, the app uses Local."""
+def test_doctor_reports_raixis_sign_in_for_cli_and_app(monkeypatch):
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_SEED
+
     _clear_keys(monkeypatch)
-    cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
-    fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("Local", None))
-    assert len(fixes) == 1
-    assert fixes[0].endswith("This is only for a brain you start in this terminal: StarDive.app uses Local.")
-    # Same provider in the app and here: the fix applies to both, no note.
-    fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
-    assert "only for a brain you start in this terminal" not in fixes[0]
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
+    cfg = Config(provider=RAIXIS_SEED, decider="local")
+    fixes = doctor_fixes(ALL_OK, set(), set(), cfg, app=("Raixis", False))
+    assert len(fixes) == 2 and all("stardive login" in f for f in fixes)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    assert doctor_fixes(ALL_OK, set(), {"raixis"}, cfg, app=("Raixis", True)) == []
 
 
 def test_doctor_fails_when_the_app_model_has_no_saved_key(monkeypatch):
-    """A key in this terminal must not hide that the app's own model has none: never "All good"."""
+    """A signed-in CLI does not hide that the app reports no saved Raixis session."""
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_SEED
+
     _clear_keys(monkeypatch)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    cfg = Config(provider="openrouter:x/y", decider="local")
-    assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", True)) == []
-    fixes = doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", False))
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    cfg = Config(provider=RAIXIS_SEED, decider="local")
+    assert doctor_fixes(ALL_OK, set(), {"raixis"}, cfg, app=("Raixis", True)) == []
+    fixes = doctor_fixes(ALL_OK, set(), {"raixis"}, cfg, app=("Raixis", False))
     assert len(fixes) == 1
-    assert "StarDive.app uses Anthropic, which needs ANTHROPIC_API_KEY, but none is saved" in fixes[0]
-    assert "pick Local" in fixes[0]
-    line = selected_key_report(cfg, "Anthropic", False)[1]
-    assert line.startswith("FAIL: StarDive.app uses Anthropic")
-    # Keyless app models are never a fix.
-    assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Local", None)) == []
+    assert "StarDive.app needs a Raixis login" in fixes[0]
+    line = selected_key_report(cfg, "Raixis", False)[1]
+    assert line.startswith("FAIL: StarDive.app uses Raixis")
 
 
 def test_every_no_key_message_starts_the_same_way(monkeypatch):

@@ -59,9 +59,11 @@ def serve_config(env, *argv):
 
 
 def test_the_premise_a_key_in_the_shell_picks_openai(env):
+    from freefall.config import RAIXIS_SEED
+
     cfg = serve_config(env)
     assert (cfg.decider, cfg.stt) == (HOSTED_DECIDER, HOSTED_STT)
-    assert HOSTED_DECIDER.startswith("openai:") and HOSTED_STT.startswith("openai:")
+    assert HOSTED_DECIDER == f"structured:{RAIXIS_SEED}" and HOSTED_STT == RAIXIS_SEED
 
 
 def test_only_named_hosted_keeps_unnamed_jobs_on_this_computer(env, capsys):
@@ -92,9 +94,11 @@ def test_only_named_hosted_keeps_the_config_files_choice(env, tmp_path):
 
 
 def test_the_apps_brain_without_an_openai_key_reports_no_openai_job(env, capsys):
-    # The default app setup: a hosted planner that is not OpenAI, its key from
-    # the Keychain, no OpenAI key saved. Nothing may name OpenAI, or the saved
-    # consent would never cover what session.created reports.
+    # The default app setup: a hosted planner without Raixis sign-in or OpenAI key.
+    # Nothing may silently route to an unauthenticated hosted service.
+    from freefall import raixis_auth
+
+    env.setattr(raixis_auth, "is_logged_in", lambda: False)
     env.delenv("OPENAI_API_KEY")
     env.delenv("ANTHROPIC_API_KEY")
     env.setenv("OPENROUTER_API_KEY", "sk-or-test-not-real")
@@ -105,16 +109,22 @@ def test_the_apps_brain_without_an_openai_key_reports_no_openai_job(env, capsys)
         seen["cfg"] = cfg
 
     env.setattr(server_mod, "serve", fake_serve)
+    env.setattr(cli, "_require_cli_login", lambda: True)
     args = cli.build_parser().parse_args(["serve", "--provider", "openrouter:google/gemini-3.1-flash-lite"])
     args.func(args)
     cfg = seen["cfg"]
     assert (cfg.decider, cfg.stt) == ("local", "off")
-    assert f"note: speech-to-text {HOSTED_STT} has no key, so push to talk is off" in capsys.readouterr().out
+    assert (
+        f"note: speech-to-text {HOSTED_STT} is not signed in to Raixis, so push to talk is off"
+        in capsys.readouterr().out
+    )
 
 
 def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
     # "off" needs no key: it must not become deepseek:asr, DeepSeek's
     # stand-in for a speech-to-text without a key.
+    from freefall import raixis_auth
+
     env.setenv("DEEPSEEK_API_KEY", "sk-ds-test-not-real")
     assert cli._key_vendor("off") is None
     seen = {}
@@ -126,7 +136,9 @@ def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
     args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4", "--only-named-hosted"])
     args.func(args)
     assert seen["cfg"].stt == "off"
-    # Without the flag, a missing OpenAI key still gives DeepSeek's own speech-to-text.
+    # Without the flag, an unauthenticated default STT still falls back to DeepSeek's own speech-to-text.
+    env.setattr(raixis_auth, "is_logged_in", lambda: False)
+    env.setattr(cli, "_require_cli_login", lambda: True)
     env.delenv("OPENAI_API_KEY")
     args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4"])
     args.func(args)

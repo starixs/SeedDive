@@ -101,74 +101,78 @@ extension OnboardingView {
 
     @ViewBuilder var agentStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                peerChoiceCard(
-                    title: tr("锐识账号", "Raixis account"),
-                    line: tr("登录即用，按积分计费，无需配置密钥", "Sign in with credits, no API key needed"),
-                    selected: state.usesRaixis,
-                    label: tr("接入方式，锐识账号", "Connection: Raixis account"),
-                    hint: tr("使用锐识账号登录，按积分计费，免配 API 密钥", "Sign in with your Raixis account using credits, no API key needed")
-                ) { pick(RaixisAccount.providerName) }
-
-                peerChoiceCard(
-                    title: tr("自有密钥 / 开源方式", "Own key / Open-source"),
-                    line: tr("方舟、OpenRouter、OpenAI、本地模型等", "Ark, OpenRouter, OpenAI, local Ollama & more"),
-                    selected: !state.usesRaixis,
-                    label: tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source"),
-                    hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
-                ) { pickOpenSource() }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            if state.usesRaixis {
+            if RaixisAccount.isRaixisOnly(edition: state.edition) {
                 RaixisSignInCard(state: state)
             } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
-                                line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
-                                selected: state.usesArk) { pick(Doubao.name) }
-                        .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
-                                   hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
-                    if state.usesArk {
-                        VStack(alignment: .leading, spacing: 8) {
-                            keyRow
-                            Button {
-                                showArkModel.toggle()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
-                                    Text(tr("模型选项", "Model options"))
-                                    if state.model != Doubao.model {
-                                        Text(state.model).lineLimit(1).truncationMode(.middle)
-                                    }
-                                }.font(T.callout)
+                HStack(spacing: 10) {
+                    peerChoiceCard(
+                        title: tr("锐识账号", "Raixis account"),
+                        line: tr("登录即用，按积分计费，无需配置密钥", "Sign in with credits, no API key needed"),
+                        selected: state.usesRaixis,
+                        label: tr("接入方式，锐识账号", "Connection: Raixis account"),
+                        hint: tr("使用锐识账号登录，按积分计费，免配 API 密钥", "Sign in with your Raixis account using credits, no API key needed")
+                    ) { pick(RaixisAccount.providerName) }
+
+                    peerChoiceCard(
+                        title: tr("自有密钥 / 开源方式", "Own key / Open-source"),
+                        line: tr("方舟、OpenRouter、OpenAI、本地模型等", "Ark, OpenRouter, OpenAI, local Ollama & more"),
+                        selected: !state.usesRaixis,
+                        label: tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source"),
+                        hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
+                    ) { pickOpenSource() }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                if state.usesRaixis {
+                    RaixisSignInCard(state: state)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
+                                    line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
+                                    selected: state.usesArk) { pick(Doubao.name) }
+                            .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
+                                       hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
+                        if state.usesArk {
+                            VStack(alignment: .leading, spacing: 8) {
+                                keyRow
+                                Button {
+                                    showArkModel.toggle()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
+                                        Text(tr("模型选项", "Model options"))
+                                        if state.model != Doubao.model {
+                                            Text(state.model).lineLimit(1).truncationMode(.middle)
+                                        }
+                                    }.font(T.callout)
+                                }
+                                .buttonStyle(.plain).foregroundStyle(P.ink2)
+                                .obControl(tr("模型选项", "Model options"),
+                                           hint: tr("查看或更改模型 ID", "Show or change the model ID"))
+                                if showArkModel { modelRow }
                             }
-                            .buttonStyle(.plain).foregroundStyle(P.ink2)
-                            .obControl(tr("模型选项", "Model options"),
-                                       hint: tr("查看或更改模型 ID", "Show or change the model ID"))
-                            if showArkModel { modelRow }
                         }
                     }
-                }
-                Divider()
-                if state.edition.supportsLocalAgentAccounts,
-                   !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
-                    if state.usesArk && state.chatgptSigningIn == .idle {
-                        DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
-                            signedInSection.padding(.top, 8)
-                        }.font(T.headline)
-                    } else {
-                        signedInSection
+                    Divider()
+                    if state.edition.supportsLocalAgentAccounts,
+                       !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
+                        if state.usesArk && state.chatgptSigningIn == .idle {
+                            DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
+                                signedInSection.padding(.top, 8)
+                            }.font(T.headline)
+                        } else {
+                            signedInSection
+                        }
                     }
-                }
-                manualSection
-                if state.provider == "Demo" {
-                    SetupStatus(on: true, onText: tr("已选择离线演示模型", "Offline demo selected"))
-                } else {
-                    Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
-                        .buttonStyle(SetupTextButton(accent: true))
-                        .obControl(tr("使用离线演示模型", "Use offline demo model"),
-                                   hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                    manualSection
+                    if state.provider == "Demo" {
+                        SetupStatus(on: true, onText: tr("已选择离线演示模型", "Offline demo selected"))
+                    } else {
+                        Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
+                            .buttonStyle(SetupTextButton(accent: true))
+                            .obControl(tr("使用离线演示模型", "Use offline demo model"),
+                                       hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                    }
                 }
             }
         }
@@ -316,7 +320,7 @@ extension OnboardingView {
     }
 
     @ViewBuilder var keyRow: some View {
-        if let account = chosen.keyAccount {
+        if chosen.keyAccount != nil {
             HStack(spacing: 8) {
                 if hasKey && !keyDraft.replacing {
                     SetupStatus(on: true, onText: keyCheck == .done(.notVerified) ? tr("已保存，未验证", "Key saved, not verified") : tr("已存入钥匙串", "Key saved in Keychain"))

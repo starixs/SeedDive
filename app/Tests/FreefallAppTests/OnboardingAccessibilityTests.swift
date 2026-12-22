@@ -39,12 +39,12 @@ import Testing
 // real view body runs. Each screen is rendered once and the record checked.
 
 @MainActor
-func onboardingState() -> AppState {
+func onboardingState(edition: AppEdition = .openSource) -> AppState {
     KeychainStore.service = "com.starixs.StarDive.onboarding-tests"  // never the real keys
     let suite = "com.starixs.StarDive.onboarding-tests"
     let store = UserDefaults(suiteName: suite)!  // never the real settings
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store)
+    let s = AppState(store: store, edition: edition)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt  // no `codex` process in tests
     s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]  // no CLI runs in tests

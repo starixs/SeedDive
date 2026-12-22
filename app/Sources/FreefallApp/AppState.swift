@@ -917,15 +917,16 @@ final class AppState: ObservableObject {
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
+        let initialProvider: String
         if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
             if edition.allows(providerName: normalized) {
-                provider = normalized
+                initialProvider = normalized
                 model = d.string(forKey: "model") ?? BrainLaunch.provider(named: normalized, edition: edition).defaultModel
             } else {
                 let fallback = edition.fallbackProvider
                 let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                provider = fallback
+                initialProvider = fallback
                 model = fallbackModel
                 d.set(fallback, forKey: "provider")
                 d.set(fallbackModel, forKey: "model")
@@ -936,14 +937,14 @@ final class AppState: ObservableObject {
                 // only when it changed: its implicit choice was OpenAI. Keep it
                 // (and save it), so the consent it gave names the same company.
                 let kept = d.string(forKey: "model") ?? "gpt-6-luna"
-                provider = "OpenAI"
+                initialProvider = "OpenAI"
                 model = kept
                 d.set("OpenAI", forKey: "provider")
                 d.set(kept, forKey: "model")
             } else {
                 let fallback = edition.fallbackProvider
                 let fallbackModel = ModelChoice.preselectedModel(provider: fallback, edition: edition)
-                provider = fallback
+                initialProvider = fallback
                 model = fallbackModel
                 d.set(fallback, forKey: "provider")
                 d.set(fallbackModel, forKey: "model")
@@ -955,7 +956,7 @@ final class AppState: ObservableObject {
             // this provider's company.
             let first = ModelChoice.firstWorking(keySaved: { AppState.keyPresence.has($0) }, chatgpt: .unchecked,
                                                  ollamaModels: [], edition: edition)
-            provider = first.provider
+            initialProvider = first.provider
             model = first.model
             // didSet does not run in init: save the pick, or the next launch
             // would see an existing install and fall back to OpenAI.
@@ -963,6 +964,7 @@ final class AppState: ObservableObject {
             d.set(first.model, forKey: "model")
             d.set(true, forKey: "providerPickedForMe")
         }
+        provider = initialProvider
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
@@ -980,8 +982,8 @@ final class AppState: ObservableObject {
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
-        seedRealtime = d.bool(forKey: "seedRealtime")
-        doubaoLive = d.bool(forKey: "doubaoLive")
+        seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
+        doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
@@ -1024,13 +1026,22 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model, edition: edition) }
+    /// Internal `--self-test` offline smoke check uses the scripted Demo model
+    /// while normal user launches stay strictly on Raixis.
+    private var selfTestDemo: Bool { quietSessions && provider == "Demo" }
+
+    var providerSpec: String {
+        selfTestDemo ? "fake:demo" : BrainLaunch.spec(provider: provider, model: model, edition: edition)
+    }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live sends audio to its model, so it stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        let args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+        return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -1314,6 +1325,7 @@ final class AppState: ObservableObject {
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
+        if selfTestDemo { return nil }
         let p = BrainLaunch.provider(named: provider, edition: edition)
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
@@ -1923,10 +1935,12 @@ final class AppState: ObservableObject {
     var demoSaid = ""
     var demoTaskID: String?
 
-    /// Onboarding's "Use the Demo model": the scripted model, no key, no network.
+    /// Onboarding's "Use the Demo model": retained for internal `--self-test`
+    /// and open-source library callers; user-facing official builds stay on Raixis.
     func useDemoModel() {
+        guard quietSessions || edition.allows(providerName: "Demo") else { return }
         provider = "Demo"
-        model = BrainLaunch.provider(named: "Demo").defaultModel
+        model = BrainLaunch.provider(named: "Demo", edition: .openSource).defaultModel
     }
 
     /// A safe first run: a dry-run session (nothing is posted to any app) with
@@ -1965,7 +1979,8 @@ final class AppState: ObservableObject {
 
     /// Offered when the app can start its own brain on this Mac and nothing is connected.
     var firstLookAvailable: Bool {
-        OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: brainURL, sessionOpen: session != nil)
+        !RaixisAccount.isRaixisOnly(edition: edition)
+            && OnboardingFlow.firstLookAllowed(autoStartBrain: autoStartBrain, brainURL: brainURL, sessionOpen: session != nil)
     }
 
     /// Keychain accounts read for the brain we start: none during the first look.
@@ -1973,7 +1988,7 @@ final class AppState: ObservableObject {
 
     /// The model spec the brain we start gets: the Demo model during the first look.
     var brainProviderSpec: String {
-        firstLook ? BrainLaunch.spec(provider: OnboardingFlow.firstLookProvider, model: "") : providerSpec
+        firstLook ? BrainLaunch.spec(provider: OnboardingFlow.firstLookProvider, model: "", edition: .openSource) : providerSpec
     }
 
     /// A session that captures nothing: plain gray frames, no input tap, no

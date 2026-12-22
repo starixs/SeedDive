@@ -27,58 +27,32 @@
 </section>
 <section hidden>
 <h3>模型服务</h3>
-<div class="segments" id="providers" aria-label="选择模型服务">
-<button data-provider="raixis">锐识网关</button><button data-provider="ark">火山方舟直连</button></div>
-<p id="chooseProvider" role="status" hidden>此版本不再提供原来的选项。密钥仍保存在本机，请重新选择任务服务。</p>
 <div id="raixisPanel">
-<label>豆包 Seed<span>doubao-seed-2-2-turbo</span></label>
-<p>任务通过锐识网关发送，可能消耗账号积分。无需填写模型密钥。</p>
+<label>锐识网关 · 豆包 Seed<span>doubao-seed-2-2-turbo</span></label>
+<p>注册并登录锐识账号即可使用，任务通过锐识网关发送并消耗账号积分，无需填写 API 密钥。</p>
 <button class="row" data-jump="3">连续语音<span>在语音中选择锐识网关　〉</span></button>
 <h3>锐识账号</h3><label id="profile" aria-live="polite"></label><div class="actions">
-<button id="login" hidden>登录锐识账号</button><button id="whoami">刷新账号</button><button id="logout" hidden>退出登录</button></div>
+<button id="login" hidden>登录 / 注册锐识账号</button><button id="whoami">刷新账号</button><button id="logout" hidden>退出登录</button></div>
 <p id="accountNote" role="status"></p>
-</div>
-<div id="arkPanel" hidden>
-<label id="directModel"></label>
-<p id="directInfo"></p>
-<h3 id="keyTitle"></h3>
-<input id="arkKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096" aria-label="方舟 API Key" placeholder="粘贴你的方舟 API Key">
-<div class="actions"><button id="arkSave" disabled>保存密钥</button><button id="arkVerify" disabled>验证密钥</button><button id="arkRemove" disabled>移除密钥</button></div>
-<p id="arkNote" role="status"></p>
-<p>密钥在本机分别加密保存。点击验证并确认后，仅查询一次所选服务的模型列表，不发送屏幕或指令。</p>
 </div>
 </section>
 <section hidden>
-<h3>语音输入</h3><label>语音服务<select id="speech"><option value="local">本机转写 · SenseVoice</option><option value="raixis">锐识网关 · 豆包转写</option><option value="raixis-live">连续语音 · 锐识网关</option><option value="seed">实时对话 · 豆包直连</option></select></label>
+<h3>语音输入</h3><label>语音服务<select id="speech"><option value="local">本机转写 · SenseVoice</option><option value="raixis">锐识网关 · 豆包转写</option><option value="raixis-live">连续语音 · 锐识网关</option></select></label>
 <p id="speechHint"></p>
 <div id="gatewayVoice" hidden>
-<button class="row" data-jump="2">任务服务<span id="gatewayState"></span></button>
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话 · 自动识别</option><option value="saved">使用本机声纹</option><option value="off">关闭校验</option></select></label>
 <p id="speakerHint"></p>
 <div id="speakerSetup" hidden>
 <p id="speakerStatus" role="status"></p>
 <button id="speakerEnroll">录入 6 秒</button> <button id="speakerRemove" hidden>删除本机声纹</button>
 </div>
-<label>豆包原声播报回复<input id="gatewaySpeak" type="checkbox"></label>
-<p>开启后，仅把本轮回复文字直传豆包 Seed-Realtime 合成语音，使用已保存的豆包语音密钥，可能另行计费。画面与录音仍只交给锐识网关。</p>
-<p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给锐识网关的豆包 Seed，可能消耗积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
-</div>
-<div id="realtime" hidden>
-<button class="row" id="route" data-jump="2">任务服务<span id="routeState"></span></button>
-<p>点击小岛麦克风开始连续对话，自动断句。麦克风和所选画面直传豆包语音，方舟可处理画面、控件和指令，可能计费。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
-</div>
-<div id="voiceCredentials" hidden>
-<h3>豆包实时音视频 · Seed-Realtime</h3>
-<p>使用豆包语音控制台的独立 API Key，在本机加密保存。保存不会开麦、共享画面或更换方舟密钥。</p>
-<input id="seedKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096" aria-label="豆包语音 Seed-Realtime API Key" placeholder="粘贴独立的豆包语音 API Key">
-<div class="actions"><button id="seedSave" disabled>保存语音密钥</button><button id="seedRemove" disabled>移除语音密钥</button></div>
-<p id="seedNote" role="status"></p>
+<p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给锐识网关的豆包 Seed，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
 </div>
 <div id="personalVoice">
-<h3>个人声纹（单次转写与豆包实时语音）</h3>
+<h3>个人声纹（单次转写）</h3>
 <label>只响应我的声音<input id="ownerOnly" type="checkbox" disabled></label>
 <p>可选。首次准备从 GitHub 和 Hugging Face 下载约 30 MB 模型。录制只在本机进行，仅保存加密的声纹特征。删除声纹会关闭过滤。</p>
-<p>开启后，单次转写和豆包实时语音会先核对声纹。锐识连续语音单独使用说话人校验。短句可能被漏听。声纹不能替代身份验证。紧急停止请连按两次 Esc。</p>
+<p>开启后，单次转写会先核对声纹。锐识连续语音单独使用说话人校验。短句可能被漏听。声纹不能替代身份验证。紧急停止请连按两次 Esc。</p>
 <div class="actions">
 <button id="voicePrepare" disabled>准备声纹模型</button>
 <button id="voiceRecord" hidden>开始录制</button>

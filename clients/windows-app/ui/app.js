@@ -5,11 +5,13 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: {...options, op}});
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,gatewaySpeak:false,speaker:"session",speech:"local",provider:"raixis"};
+  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"local",provider:"raixis"};
 function prefs() {
   const p={...defaults,...JSON.parse(localStorage.getItem("prefs") || "{}")};
-  // An unavailable saved route must never silently send data to a different provider.
-  if(!["raixis","ark"].includes(p.provider))p.provider="";
+  // User-facing Windows builds route exclusively through the Raixis account gateway.
+  p.provider="raixis";
+  if(!["local","raixis","raixis-live"].includes(p.speech))p.speech="raixis-live";
+  delete p.gatewaySpeak;
   return p;
 }
 function save(p) { localStorage.setItem("prefs",JSON.stringify(p)); }
@@ -114,6 +116,11 @@ function voiceProfile(){
 function settings(){
   const showVoice=voiceProfile();
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
+  const legacyPrefs=JSON.parse(localStorage.getItem("prefs")||"{}");
+  if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
+    delete legacyPrefs.gatewaySpeak;
+    save({...legacyPrefs,provider:p.provider,speech:p.speech});
+  }
   const labels=nav.map(b=>b.textContent);
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
     "M3 10v4m4-9v14m5-17v20M17 6v12m4-8v4",
@@ -122,7 +129,6 @@ function settings(){
   const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[]];
   function page(i){
     stopEnrollment();
-    clearKey();
     showVoice(i===3&&p.speech!=="raixis-live");
     const group=Math.floor(i/2);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
@@ -138,47 +144,23 @@ function settings(){
     resetMemory();
     resetNotes();
     if(i===4){refresh();memoryAction("read");notesAction("read");}
-    if(i===2&&p.provider==="ark")keyAction("status");
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
   document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
   function render(){
-    const direct=p.provider==="ark";
-    $("modelSummary").textContent=(!p.provider?"请重新选择服务":direct?"豆包 · 火山方舟直连":"锐识网关 · 豆包 Seed")+"　〉";
+    $("modelSummary").textContent="锐识网关 · 豆包 Seed　〉";
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
-    $("realtime").hidden=p.speech!=="seed";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
     $("personalVoice").hidden=p.speech==="raixis-live";
-    $("voiceCredentials").hidden=!(p.speech==="seed" || (p.speech==="raixis-live" && p.gatewaySpeak));
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
       session:"请先独自说一句完整指令。首次有效指令经网关确认后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
       saved:"请独自连续说话。录入时仅在本机处理，用 Windows 加密保存声纹特征，不保留录音。仅在此模式使用。",
       off:"不区分说话人。"
     }[p.speaker]+" 校验可能误判短句和重叠语音，紧急停止请连按两次 Esc。";
-    $("gatewayState").textContent=p.provider==="raixis"?"锐识网关　〉":"需手动选择锐识网关　〉";
     $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后可编辑，最长 30 秒。",
       raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
-      "raixis-live":p.gatewaySpeak?"锐识网关负责听写和执行。豆包语音密钥仅用于播报回复。":"当前听写和执行使用锐识账号。开启下方原声播报后，才会使用豆包语音密钥。",
-      seed:p.provider==="raixis"?"当前任务走锐识网关。请将语音服务改为「连续语音 · 锐识网关」，或选择火山方舟直连。":"实时对话使用独立的豆包语音密钥，支持前台、指导和预演。"}[p.speech];
-    $("routeState").textContent=direct?"火山方舟直连　〉":"需手动选择火山方舟直连　〉";
-    $("chooseProvider").hidden=!!p.provider;
-    $("raixisPanel").hidden=p.provider!=="raixis";
-    $("arkPanel").hidden=!direct;
-    if(direct){
-      const model=document.createElement("span");
-      model.textContent="coze-2-2-turbo-261215";
-      $("directModel").replaceChildren("豆包 · 北京区",model);
-      const company="火山方舟";
-      $("directInfo").textContent="提交指令后，任务、画面和控件信息直接发送到 "+company+"，费用由 "+company+" 账号承担。语音转写单独设置。";
-      $("keyTitle").textContent=company+" API Key";
-      $("arkKey").setAttribute("aria-label",$("keyTitle").textContent);
-    }
-    for(const b of $("providers").children){
-      const active=b.dataset.provider===p.provider;
-      b.classList.toggle("active",active);
-      b.setAttribute("aria-pressed",String(active));
-    }
+      "raixis-live":"锐识账号支持自动断句、按句处理任务和文字回复，消耗锐识积分。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
@@ -266,7 +248,7 @@ function settings(){
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
   listen("cancel",stopEnrollment);
   listen("cancel-recording",stopEnrollment);
-  for (const id of ["pace","drive","confirmRisky","read","gatewaySpeak","pointer","tolerance","speech","speaker"]){
+  for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speech","speaker"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
       stopEnrollment();
@@ -277,81 +259,6 @@ function settings(){
       save(p);render();
     };
   }
-  // Keep the key out of preferences, status messages and task requests.
-  const keyBox=$("arkKey");
-  const seedBox=$("seedKey");
-  let seedBusy=false,seedSaved=false;
-  seedBox.oninput=()=>{
-    $("seedSave").disabled=seedBusy||!seedBox.value.trim();
-    $("seedRemove").disabled=seedBusy||!seedSaved||!!seedBox.value;
-  };
-  function clearKey(){keyBox.value="";keyBox.oninput();seedBox.value="";seedBox.oninput();}
-  async function seedKeyAction(op){
-    if(seedBusy)return;
-    seedBusy=true;
-    const data=op==="save"?{key:seedBox.value.trim()}:{};
-    seedBox.value="";seedBox.disabled=true;seedBox.oninput();
-    try{
-      const result=await request("seed_"+op,data);
-      seedSaved=result.saved;
-      $("seedNote").textContent=seedSaved?"语音密钥已在本机加密保存。连接时验证服务权限。":"尚未保存语音密钥。";
-    }catch(e){$("seedNote").textContent=String(e);}
-    finally{seedBusy=false;seedBox.disabled=false;seedBox.oninput();}
-  }
-  $("seedSave").onclick=()=>seedKeyAction("save");
-  $("seedRemove").onclick=()=>seedKeyAction("remove");
-  seedKeyAction("status");
-  document.addEventListener("visibilitychange",()=>{if(document.hidden)clearKey();});
-  let keyBusy=false, hasKey=false;
-  keyBox.oninput=()=>{
-    const draft=!!keyBox.value.trim();
-    $("arkSave").disabled=keyBusy||!draft;
-    $("arkVerify").disabled=$("arkRemove").disabled=keyBusy||!hasKey||draft;
-  };
-  function keyResult(result,company){
-    if(result.status===200)return result.visible
-      ?"密钥验证通过，列表中可见当前模型。尚未验证推理权限。"
-      :"密钥验证通过，列表中未找到当前模型。请核对模型权限。";
-    if(result.status===401){
-      const code=result.code==="AuthenticationError"?"401 AuthenticationError":"401";
-      return company+" 拒绝了密钥（"+code+"）。请检查密钥和访问权限。";
-    }
-    if(result.status)return company+" 模型列表查询失败（HTTP "+result.status+"），未确认模型权限。";
-    return result.saved?"已保存到本机。可点击「验证密钥」检查授权。":"尚未保存 "+company+" 密钥。";
-  }
-  async function keyAction(op){
-    if(keyBusy)return;
-    const provider=p.provider, company="方舟";
-    if(provider!=="ark")return;
-    keyBusy=true;
-    const data=op==="save"?{key:keyBox.value.trim()}:{};
-    for(const b of $("providers").children)b.disabled=true;
-    clearKey();
-    keyBox.disabled=true;
-    $("arkNote").textContent=op==="verify"?"等待确认并查询 "+company+" 模型列表…":"正在读取本机设置…";
-    try{
-      const result=await request(provider+"_"+op,data);
-      hasKey=result.saved;
-      $("arkNote").textContent=keyResult(result,company);
-    }catch(e){$("arkNote").textContent=String(e);}
-    finally{
-      keyBusy=false;keyBox.disabled=false;keyBox.oninput();
-      keyBox.placeholder=hasKey?"输入新密钥可替换原密钥":"粘贴你的 "+company+" API Key";
-      for(const b of $("providers").children)b.disabled=false;
-    }
-  }
-  for(const b of $("providers").children)b.onclick=()=>{
-    if(keyBusy||p.provider===b.dataset.provider)return;
-    hasKey=false;
-    keyBox.placeholder="";
-    clearKey();
-    p.provider=b.dataset.provider;save(p);render();
-    if(p.provider==="raixis")accountAction("whoami");
-    else keyAction("status");
-  };
-  $("arkSave").onclick=()=>keyAction("save");
-  $("arkVerify").onclick=()=>keyAction("verify");
-  $("arkRemove").onclick=()=>keyAction("remove");
   let version=0;
   async function refresh(){
     const n=++version, full=p.scope==="screen";
@@ -473,10 +380,9 @@ function settings(){
     $("memoryClear").disabled=!list.children.length&&!value.enabled;
   }
   async function memoryAction(action,fields={}){
-    const n=++memoryVersion, provider=p.provider;
+    const n=++memoryVersion, provider="raixis";
     cancelClear();
-    $("memoryRoute").textContent=provider?"当前服务 · "+(provider==="ark"?"火山方舟直连":"锐识网关"):"请先选择模型服务。";
-    if(!provider)return;
+    $("memoryRoute").textContent="当前服务 · 锐识网关";
     $("memoryNote").textContent="正在读取…";
     for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
     for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
@@ -541,7 +447,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
   render();page(0);
   if(p.speaker==="saved")speakerAction("read");
-  if(p.provider==="raixis")accountAction("whoami");
+  accountAction("whoami");
 }
 
 function island(){
@@ -559,25 +465,22 @@ function island(){
     caption.title=title+"　"+note;
   };
   const destination=p=>{
-    const provider={raixis:"锐识网关",ark:"方舟直连"}[p.provider]||"请重新选择模型";
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
-    const voice=p.provider==="raixis"&&p.speech==="raixis-live"&&p.gatewaySpeak?" + 豆包播报":"";
-    return [mode,provider+voice,p.target?scope:"请选择共享范围"].join(" · ");
+    return [mode,"锐识网关",p.target?scope:"请选择共享范围"].join(" · ");
   };
   function ready(){
-    const p=prefs(), realtime=p.speech==="seed", gateway=p.speech==="raixis-live";
-    const mismatch=(gateway&&p.provider!=="raixis")||(realtime&&p.provider!=="ark");
+    const p=prefs(), gateway=p.speech==="raixis-live";
     const check={session:" · 本次自动识别说话人",saved:" · 使用本机声纹",off:""}[p.speaker]||"";
-    $("mic").title=mismatch?"选择匹配的语音服务":gateway?"开始连续语音 · 锐识网关"+check:realtime?"开始实时对话 · 豆包直连":"开始语音转写";
-    say(!p.provider?"请选择模型服务":mismatch?"请匹配语音服务":gateway?"连续语音":realtime?"实时对话":"随时听候",destination(p));
+    $("mic").title=gateway?"开始连续语音 · 锐识网关"+check:"开始语音转写";
+    say(gateway?"连续语音":"随时听候",destination(p));
   }
   let live=null;
   async function liveCall(p){
     edit(false);
-    const gateway=p.speech==="raixis-live";
-    if(p.provider!==(gateway?"raixis":"ark")){
-      say("请匹配语音服务",p.provider==="raixis"?"请选择「连续语音 · 锐识网关」":"请核对模型与语音服务");
+    const gateway=true;
+    if(p.speech!=="raixis-live"){
+      say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
     }
     if(p.mode==="background"||!p.target){
@@ -762,7 +665,7 @@ function island(){
     if(!event.isTrusted)return;
     if(recording){if(recorder?.state==="recording")recorder.stop();return;}
     if(busy)return;
-    if(["seed","raixis-live"].includes(prefs().speech))return liveCall(prefs());
+    if(prefs().speech==="raixis-live")return liveCall(prefs());
     edit(false);const gen=++generation;let stream;
     try{
       recording=true;
@@ -775,7 +678,7 @@ function island(){
         $("mic").classList.remove("recording");
         if(gen!==generation)return;
         const speech=prefs().speech;
-        if(speech==="seed"){say("语音设置已变化","请重新开始实时对话");return;}
+        if(speech==="raixis-live"){say("语音设置已变化","请重新开始连续语音");return;}
         state(true);say("语音转写",speech==="local"?"正在本机识别":"请确认本次录音");
         try{
           const ctx=new OfflineAudioContext(1,1,24000);

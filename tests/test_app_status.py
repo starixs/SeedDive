@@ -114,21 +114,23 @@ def test_age_words(ago, words):
 
 
 def test_doctor_fixes_leave_the_terminal_out_when_the_app_is_installed(monkeypatch):
-    for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY"):
-        monkeypatch.setenv(k, "x")
+    from freefall import raixis_auth
+
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     perms = [("Screen Recording", "MISSING", ""), ("Accessibility", "MISSING", ""), ("Microphone", "DENIED", "")]
     cfg = Config()
-    with_app = cli.doctor_fixes(perms, {"openrouter", "openai"}, set(), cfg, host_app="Ghostty", app_installed=True)
+    with_app = cli.doctor_fixes(perms, set(), {"raixis"}, cfg, host_app="Ghostty", app_installed=True)
     assert with_app == []
-    cli_only = cli.doctor_fixes(perms, {"openrouter", "openai"}, set(), cfg, host_app="Ghostty")
+    cli_only = cli.doctor_fixes(perms, set(), {"raixis"}, cfg, host_app="Ghostty")
     assert len(cli_only) == 3 and "turn on Ghostty" in "\n".join(cli_only)
 
 
 def run_doctor(monkeypatch, capsys, tmp_path, app_status_data, perms):
     """`stardive doctor` with a stubbed host: the app's status file in tmp_path,
-    the terminal's permissions `perms`, keys for the default model."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    the terminal's permissions `perms`, and signed-in Raixis."""
+    from freefall import raixis_auth
+
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     write(tmp_path, app_status_data)
     real_check = app_status.check  # the conftest's, pinned to an empty home
     monkeypatch.setattr(app_status, "check", lambda: real_check(tmp_path))
@@ -136,7 +138,7 @@ def run_doctor(monkeypatch, capsys, tmp_path, app_status_data, perms):
     monkeypatch.setattr(cli, "_perm_checks", lambda: perms)
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
     monkeypatch.setattr(cli, "_port_open", lambda *args: True)
-    monkeypatch.setattr(cli, "app_selection", lambda: ("OpenAI", True))
+    monkeypatch.setattr(cli, "app_selection", lambda: ("Raixis", True))
     monkeypatch.setattr(cli, "_host_app", lambda: "Ghostty")
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
     for check in ("pointer_check", "voice_check", "chatgpt_plan_check"):

@@ -1,11 +1,10 @@
-"""doctor must not say "All good" when the selected local provider cannot serve a model (#113)."""
+"""doctor flags non-Raixis local provider overrides as unsupported on the Raixis-only CLI."""
 
-import httpx
 import pytest
 
-from freefall import cli
+from freefall import cli, raixis_auth
 from freefall.cli import doctor_fixes, main
-from freefall.config import Config
+from freefall.config import RAIXIS_SEED, Config
 
 ALL_OK = [
     ("Screen Recording", "ok", ""),
@@ -15,99 +14,48 @@ ALL_OK = [
     ("Microphone", "ok", ""),
 ]
 PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
-MODELS = {"object": "list", "data": [{"id": "m"}]}
 
 
-def _clear_keys(monkeypatch):
-    for name in (
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "CLAUDE_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-        "TYPESAFE_API_KEY",
-    ):
-        monkeypatch.delenv(name, raising=False)
-
-
-def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
-    """Run `stardive doctor` end to end with the OS checks stubbed and the local servers mocked."""
-    _clear_keys(monkeypatch)
-    # Voice is set up (its default needs this key), so only the planner is checked.
-    monkeypatch.setenv("OPENAI_API_KEY", "x")
+def _doctor(monkeypatch, capsys, tmp_path, provider: str, *, signed_in: bool = True) -> str:
+    """Run `stardive doctor` end to end with OS checks stubbed."""
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: signed_in)
     monkeypatch.chdir(tmp_path)
     toml = tmp_path / "stardive.toml"
     toml.write_text(f'provider = "{provider}"\ndecider = "local"\n')
-    real = cli._local_servers
-    monkeypatch.setattr(cli, "_local_servers", lambda cfg: real(cfg, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(cli, "_perm_checks", lambda: ALL_OK)
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     monkeypatch.setattr(cli, "_port_open", lambda host, port: True)
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))
-    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
-    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])  # no real CLI runs
+    monkeypatch.setattr(cli, "voice_check", lambda cfg: ("ok", None))
     assert main(["doctor", "--config", str(toml)]) == 0
     return capsys.readouterr().out
 
 
-def _only(vendor: str, response):
-    """A handler where only `vendor`'s port gives `response`; the others answer with a model list."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.port != PORTS[vendor]:
-            return httpx.Response(200, json=MODELS)
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    return handler
-
-
-BROKEN = {
-    "refused": httpx.ConnectError("connection refused"),
-    "http 503": httpx.Response(503, text="Service Unavailable"),
-    "no models": httpx.Response(200, json={"object": "list", "data": []}),
-    "null models": httpx.Response(200, json={"object": "list", "data": None}),
-    "not json": httpx.Response(200, text="<html>not a model server</html>"),
-}
-
-
 @pytest.mark.parametrize("vendor", sorted(PORTS))
-@pytest.mark.parametrize("case", sorted(BROKEN))
-def test_doctor_flags_selected_local_provider_that_cannot_serve(monkeypatch, capsys, tmp_path, vendor, case):
-    out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", _only(vendor, BROKEN[case]))
+def test_doctor_flags_local_provider_override_as_unsupported_on_raixis_only_cli(monkeypatch, capsys, tmp_path, vendor):
+    out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", signed_in=True)
     assert "All good" not in out
     assert "To fix (1):" in out
-    assert f"The configured model {vendor}:fixture" in out
+    assert f"Configured model {vendor}:fixture is no longer supported" in " ".join(out.split())
 
 
-@pytest.mark.parametrize("vendor", sorted(PORTS))
-def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, capsys, tmp_path, vendor):
-    out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", lambda request: httpx.Response(200, json=MODELS))
+def test_doctor_all_good_when_signed_in_to_raixis(monkeypatch, capsys, tmp_path):
+    out = _doctor(monkeypatch, capsys, tmp_path, RAIXIS_SEED, signed_in=True)
     assert "All good" in out
 
 
-def test_doctor_fix_names_the_server_and_another_local_one(monkeypatch):
-    _clear_keys(monkeypatch)
-    fixes = doctor_fixes(ALL_OK, set(), {"lmstudio"}, Config(provider="ollama:llama3", decider="local"))
+def test_doctor_flags_signed_out_raixis(monkeypatch, capsys, tmp_path):
+    out = _doctor(monkeypatch, capsys, tmp_path, RAIXIS_SEED, signed_in=False)
+    assert "All good" not in out
+    assert "stardive login" in out
+
+
+@pytest.mark.parametrize("provider", ["ollama:llama3", "lmstudio:qwen", "vllm:qwen"])
+def test_doctor_fixes_guides_local_provider_overrides_to_raixis(provider):
+    fixes = doctor_fixes(ALL_OK, set(), {"ollama", "vllm", "lmstudio"}, Config(provider=provider, decider="local"))
     assert len(fixes) == 1
-    assert "Ollama" in fixes[0] and "ollama serve" in fixes[0] and "--provider lmstudio:" in fixes[0]
-
-
-def test_doctor_flags_selected_local_server_even_with_another_local_up_and_a_key(monkeypatch):
-    # Another local server lists models and a cloud key is set: neither runs the selected model.
-    _clear_keys(monkeypatch)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    fixes = doctor_fixes(ALL_OK, {"openrouter"}, {"ollama", "vllm"}, Config(provider="lmstudio:qwen", decider="local"))
-    assert len(fixes) == 1 and "LM Studio" in fixes[0] and "--provider ollama:" in fixes[0]
-
-
-def test_doctor_fix_for_unreachable_local_provider_with_a_key_for_another(monkeypatch):
-    _clear_keys(monkeypatch)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    fixes = doctor_fixes(ALL_OK, {"openrouter"}, set(), Config(provider="vllm:qwen", decider="local"))
-    assert len(fixes) == 1 and "vLLM" in fixes[0] and "--provider openrouter:" in fixes[0]
+    assert f"Configured model {provider} is no longer supported" in fixes[0]
+    assert "stardive login" in fixes[0]
 
 
 def test_local_servers_with_no_models_are_not_up():

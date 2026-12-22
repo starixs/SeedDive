@@ -1,8 +1,8 @@
 import Foundation
 
 /// Pure logic and data types for Raixis account authentication (`raixis:*` provider).
-/// Official and self-built packages are unified and always support both Raixis
-/// accounts and every open-source provider side by side.
+/// User-facing StarDive builds use Raixis account sign-in exclusively while
+/// retaining underlying multi-provider code in the repository.
 public enum RaixisAccount {
     public static let providerName = "Raixis"
     public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
@@ -10,8 +10,13 @@ public enum RaixisAccount {
     public static let defaultModel = "doubao-seed-2-2-turbo"
     public static let rechargeURL = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
 
-    /// Official and self-built packages are unified; builds never lock the UI to Raixis-only.
-    public static let officialRaixisOnly = false
+    /// StarDive app builds lock the user-facing UI to Raixis account sign-in only.
+    public static let officialRaixisOnly = true
+
+    /// True when `edition` restricts the UI strictly to Raixis account sign-in.
+    public static func isRaixisOnly(edition: AppEdition = .current) -> Bool {
+        edition == .official || officialRaixisOnly && !edition.allows(providerName: Doubao.name)
+    }
 
     public struct Profile: Equatable, Sendable {
         public let email: String
@@ -183,14 +188,16 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI: Raixis alongside all open-source providers.
-    public static func visibleProviders(edition: AppEdition = .openSource) -> [BrainLaunch.Provider] {
+    /// Providers shown in the app UI: Raixis only in official (default) builds.
+    public static func visibleProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
         let raixis = BrainLaunch.provider(named: providerName, edition: edition)
+        if isRaixisOnly(edition: edition) { return [raixis] }
         return [raixis] + BrainLaunch.providers(for: edition).filter { $0.name != providerName }
     }
 
-    /// Open-source providers shown in the "Own key / Open-source" mode (excludes Raixis).
-    public static func openSourceProviders(edition: AppEdition = .openSource) -> [BrainLaunch.Provider] {
-        BrainLaunch.providers(for: edition).filter { $0.name != providerName }
+    /// Open-source providers (empty in Raixis-only official builds).
+    public static func openSourceProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
+        if isRaixisOnly(edition: edition) { return [] }
+        return BrainLaunch.providers(for: edition).filter { $0.name != providerName }
     }
 }

@@ -20,9 +20,8 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
-# All builds are unified: every packaged StarDive.app supports both Raixis
-# account sign-in and all open-source providers (BYOK API keys, local models,
-# ChatGPT/Codex CLI, etc.) without distinguishing official vs self-built editions.
+# All packaged builds use Raixis account sign-in and Raixis credits only
+# (underlying multi-provider implementations remain in source code).
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.

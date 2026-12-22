@@ -25,8 +25,13 @@ def test_bilingual_guides_identify_the_source_product_and_document_the_profile()
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         page = read(name)
         assert "StarDive" in page and version in page, name
-        assert "coze-2-2-turbo-261215" in page, name
         assert "starixs/StarDive" in page, name
+        if name == "README.md":
+            assert "锐识账号" in page, name
+        elif name == "README.en.md":
+            assert "Raixis" in page, name
+        else:
+            assert "coze-2-2-turbo-261215" in page, name
 
 
 def test_published_source_links_resolve():

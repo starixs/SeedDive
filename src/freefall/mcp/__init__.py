@@ -21,9 +21,9 @@ from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
-from .. import raixis_auth
-from ..config import load_config
-from ..server import Session, _task_id_start, active_control_path, socket_path
+from freefall import raixis_auth
+from freefall.config import Config, load_config
+from freefall.server import Session, _task_id_start, active_control_path, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 QUERY_TIMEOUT_S = 10.0
@@ -31,6 +31,19 @@ QUERY_TIMEOUT_S = 10.0
 # freefall_wait_task: how often it asks the brain, and the longest one call waits.
 WAIT_POLL_S = 0.5
 WAIT_MAX_S = 120.0
+
+
+def require_raixis_login() -> None:
+    """Require a signed-in Raixis account before invoking operational MCP tools."""
+    if not raixis_auth.is_logged_in():
+        raise ValueError(
+            "请先运行 `stardive login` 注册或登录锐识账号后再通过 MCP 使用 StarDive"
+            "（模型任务消耗锐识积分，本地看屏与原子操作需登录锐识账号后可用）。"
+        )
+
+
+async def _check_raixis_login() -> None:
+    await _to_thread(require_raixis_login)
 
 
 class LocalHTTP(FastMCP):
@@ -222,7 +235,10 @@ class Bridge:
             )
         async with self._local_lock():
             if not self.local:
-                self.local = Session(load_config(), task_ids=self.task_ids)
+                cfg = load_config()
+                if isinstance(cfg, Config):
+                    cfg = raixis_auth.enforce_raixis_config(cfg)
+                self.local = Session(cfg, task_ids=self.task_ids)
             local = self.local
         return local, await local.call(op, **args)
 
@@ -252,7 +268,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label, task states and the
         accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
-        element commands take in modes that need them)."""
+        element commands take in modes that need them). Requires a Raixis login (`stardive login`)."""
+        await _check_raixis_login()
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -268,7 +285,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Uses your signed-in Raixis account and consumes Raixis credits
+        (`raixis:*` only). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        await _check_raixis_login()
+        if provider is not None and not raixis_auth.is_raixis_provider(provider):
+            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 provider={provider!r}）")
+        if decider is not None and not raixis_auth.is_raixis_decider(decider):
+            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 decider={decider!r}）")
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -279,6 +302,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
         what actually happened before submitting the task again. An unknown id never answers
         for another task."""
+        await _check_raixis_login()
         return await bridge.call("task_status", id=id)
 
     @m.tool()
@@ -291,6 +315,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         same id to keep waiting. If the session that ran the task closes while waiting, the
         result is an unknown task error, never another task's result: check what happened
         before submitting it again."""
+        await _check_raixis_login()
         if not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
             raise ValueError("timeout_s must be a number of seconds, 1 to 120")
         deadline = asyncio.get_running_loop().time() + min(max(float(timeout_s), 1.0), WAIT_MAX_S)
@@ -345,11 +370,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """List this session's active, queued, done and stopped tasks. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
         "stopped", or null while active or queued."""
+        await _check_raixis_login()
         return await bridge.call("tasks")
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        await _check_raixis_login()
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -357,6 +384,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
+        await _check_raixis_login()
         instruction = instruction.strip()
         if not instruction:
             # Otherwise the empty line reaches the command parser and comes back
@@ -368,16 +396,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
+        await _check_raixis_login()
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
     @m.tool()
     async def freefall_stop() -> dict:
         """Cancel the current task and pending commands. A fresh frame is required to resume."""
+        await _check_raixis_login()
         return await bridge.call("stop")
 
     @m.tool()
     async def freefall_set_mode(mode: Mode) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
+        await _check_raixis_login()
         return await bridge.call("set_mode", mode=mode)
 
     return m

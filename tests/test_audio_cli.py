@@ -273,7 +273,7 @@ def test_openai_transcription_language(monkeypatch, tmp_path, setting, expected)
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
             monkeypatch.setattr(stt_mod, "client", lambda _: mock_client)
-            rec = stt_mod.make_stt(cfg.stt, cfg)
+            rec = stt_mod.make_stt("openai:gpt-4o-mini-transcribe", cfg)
             assert await rec.transcribe(pcm, RATE) == "test transcript"
 
     asyncio.run(run())

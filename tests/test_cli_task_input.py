@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from freefall import cli
+from freefall import cli, raixis_auth
 
 
 @pytest.mark.parametrize("args", [[], ["--text", ""], ["--text", " \t\n"], ["--live", "--text", "  "]])
@@ -14,7 +14,7 @@ def test_empty_run_stops_before_confirmation_or_session_setup(monkeypatch, capsy
     monkeypatch.setattr(cli, "_run_async", start)
     monkeypatch.setattr("builtins.input", confirm)
 
-    assert cli.main(["run", "--provider", "ollama:test", *args]) == 2
+    assert cli.main(["run", *args]) == 2
     assert "pass --text or --voice/--voice-file" in capsys.readouterr().out
     confirm.assert_not_called()
     start.assert_not_awaited()
@@ -25,7 +25,7 @@ def test_empty_run_stops_before_confirmation_or_session_setup(monkeypatch, capsy
 def test_blank_voice_file_never_falls_back_to_another_input(monkeypatch, capsys, path, other):
     start = AsyncMock(return_value=0)
     monkeypatch.setattr(cli, "_run_async", start)
-    assert cli.main(["run", "--provider", "fake:demo", "--voice-file", path, *other]) == 2
+    assert cli.main(["run", "--voice-file", path, *other]) == 2
     assert "--voice-file" in capsys.readouterr().err
     start.assert_not_awaited()
 
@@ -33,9 +33,10 @@ def test_blank_voice_file_never_falls_back_to_another_input(monkeypatch, capsys,
 @pytest.mark.parametrize("args", [["--text", "  keep spaces  "], ["--voice"], ["--voice-file", "  voice sample.wav"]])
 def test_text_and_voice_requests_reach_session_setup_unchanged(monkeypatch, args):
     start = AsyncMock(return_value=0)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "_run_async", start)
 
-    assert cli.main(["run", "--provider", "fake:demo", *args]) == 0
+    assert cli.main(["run", *args]) == 0
     start.assert_awaited_once()
     request, _ = start.await_args.args
     assert request.text == ("  keep spaces  " if "--text" in args else None)

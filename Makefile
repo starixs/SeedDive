@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain doctor demo dmg dmg-cn dmg-signed dmg-signed-cn dmg-check publish-oss release-cn test test-python test-swift clean help
+.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain login doctor dmg dmg-cn dmg-signed dmg-signed-cn dmg-check publish-oss release-cn test test-python test-swift clean help
 
 STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
@@ -16,8 +16,8 @@ help:
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
 	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/StarDive.app"
-	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
-	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
+	@echo "make doctor      check Raixis sign-in, permissions and voice setup, with fixes in plain words"
+	@echo "make login       sign in to your Raixis account in the browser"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/StarDive.dmg with the brain inside (scripts/build_dmg.sh)"
 	@echo "make dmg-cn      same as make dmg, using China mirrors (npmmirror/Aliyun PyPI/hf-mirror, SHA-256 verified)"
@@ -79,11 +79,11 @@ $(PY):
 brain: $(PY)
 	$(CLI) serve
 
+login: $(PY)
+	$(CLI) login
+
 doctor: $(PY)
 	$(CLI) doctor
-
-demo: $(PY)
-	$(CLI) run --provider fake:demo --decider local --text "show me a dry run"
 
 dmg:
 	scripts/build_dmg.sh

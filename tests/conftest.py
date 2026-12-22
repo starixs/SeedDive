@@ -124,6 +124,76 @@ def _isolate_raixis_credentials_in_tests(tmp_path_factory: pytest.TempPathFactor
     monkeypatch.setenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
 
 
+# Orthogonal offline plumbing tests that exercise MCP/CLI subsystems with synthetic
+# `fake:*` / local providers rather than testing the Raixis-only policy gate itself.
+# Raixis login & Raixis-only enforcement are tested directly without this harness in
+# tests/test_raixis_auth_and_provider.py and related policy tests.
+_OFFLINE_MCP_HARNESS_FILES = frozenset(
+    {
+        "tests/test_bridge_task_ids.py",
+        "tests/test_mcp_bridge.py",
+        "tests/test_mcp_capture_recovery.py",
+        "tests/test_mcp_decide_label.py",
+        "tests/test_mcp_earlier_action.py",
+        "tests/test_mcp_early_reply.py",
+        "tests/test_mcp_final_log_error.py",
+        "tests/test_mcp_http_empty.py",
+        "tests/test_mcp_http_flag.py",
+        "tests/test_mcp_observe_table.py",
+        "tests/test_mcp_pending_start.py",
+        "tests/test_mcp_planner_finish.py",
+        "tests/test_mcp_query_timeout.py",
+        "tests/test_mcp_requeued_task.py",
+        "tests/test_mcp_status_wait.py",
+        "tests/test_mcp_tool_errors.py",
+        "tests/test_mcp_wait_resume.py",
+        "tests/test_pointer.py",
+        "tests/test_repeat_scroll.py",
+        "tests/test_server.py",
+        "tests/test_stardive_integration.py",
+    }
+)
+_OFFLINE_MCP_HARNESS_EXCLUDED = frozenset(
+    {
+        "tests/test_mcp_status_wait.py::test_status_names_the_mode_and_models_without_a_screenshot",
+    }
+)
+_OFFLINE_CLI_HARNESS_FILES = frozenset(
+    {
+        "tests/test_acting_lock.py",
+        "tests/test_app_provider.py",
+        "tests/test_cli_capture_loss.py",
+        "tests/test_cli_task_history.py",
+        "tests/test_hosted_services_disclosed_1250.py",
+        "tests/test_local_speech.py",
+        "tests/test_run_log_write_errors.py",
+        "tests/test_voice_file_stt_errors.py",
+        "tests/test_voice_local.py",
+        "tests/test_windows_policy.py",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _offline_mcp_and_cli_harness(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    _isolate_raixis_credentials_in_tests,
+):
+    nodeid = request.node.nodeid.split("[", 1)[0].replace("\\", "/")
+    path = nodeid.split("::", 1)[0]
+    if path in _OFFLINE_MCP_HARNESS_FILES and nodeid not in _OFFLINE_MCP_HARNESS_EXCLUDED:
+        from freefall import raixis_auth
+
+        monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+        monkeypatch.setattr(raixis_auth, "enforce_raixis_config", lambda cfg, **_kw: cfg)
+    if path in _OFFLINE_CLI_HARNESS_FILES:
+        from freefall import cli, raixis_auth
+
+        monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+        monkeypatch.setattr(cli, "_enforce_cli_raixis", lambda _args, cfg, **_kw: cfg)
+
+
 @pytest.fixture(autouse=True)
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host

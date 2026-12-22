@@ -10,7 +10,7 @@ private func freshState(suite: String = "com.starixs.StarDive.first-model-tests"
     AppState.keyPresence.clear()
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store)
+    let s = AppState(store: store, edition: .openSource)
     s.keyIsSaved = { _ in false }
     s.checkCodexSignIn = { done in done() }  // no `codex` process in tests
     s.listOllamaModels = { done in done([]) }  // no network in tests
@@ -165,7 +165,7 @@ private func freshState(suite: String = "com.starixs.StarDive.first-model-tests"
         let store = UserDefaults(suiteName: suite)!
         store.removePersistentDomain(forName: suite)
         store.set(seed.1, forKey: seed.0)
-        let s = AppState(store: store)
+        let s = AppState(store: store, edition: .openSource)
         #expect(s.provider == "OpenAI", "\(seed.0)")
         #expect(s.model == "gpt-6-luna")
         #expect(!s.providerPickedForMe)
@@ -181,7 +181,7 @@ private func freshState(suite: String = "com.starixs.StarDive.first-model-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
     store.set(true, forKey: "disclosureAccepted")
-    let s = AppState(store: store)
+    let s = AppState(store: store, edition: .openSource)
     #expect(s.provider == "OpenAI")
     #expect(s.consent.covers(["OpenAI"]))
     let openRouter = Disclosure.recipients(provider: "OpenRouter", model: ModelChoice.defaultModel, liveProvider: nil, openAIKey: false)
@@ -212,7 +212,7 @@ private func freshState(suite: String = "com.starixs.StarDive.first-model-tests"
 /// The next launch reads the same store: it keeps the provider and model the
 /// first launch ended on, never the OpenAI fallback for old installs.
 @MainActor private func nextLaunch(_ store: UserDefaults) -> AppState {
-    let s = AppState(store: store)
+    let s = AppState(store: store, edition: .openSource)
     s.keyIsSaved = { _ in false }
     s.checkCodexSignIn = { done in done() }
     s.listOllamaModels = { done in done([]) }

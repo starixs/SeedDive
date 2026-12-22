@@ -190,17 +190,6 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "live"
             | "voice"
             | "voice_profile"
-            | "seed_status"
-            | "seed_save"
-            | "seed_remove"
-            | "ark_status"
-            | "ark_verify"
-            | "ark_save"
-            | "ark_remove"
-            | "deepseek_status"
-            | "deepseek_verify"
-            | "deepseek_save"
-            | "deepseek_remove"
     ) {
         return Err("未知操作".into());
     }
@@ -209,10 +198,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
         && !(op == "voice_profile" && req["action"] == "status")
-        && !matches!(
-            op,
-            "screens" | "apps" | "whoami" | "seed_status" | "ark_status" | "deepseek_status"
-        );
+        && !matches!(op, "screens" | "apps" | "whoami");
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?)?;
@@ -226,7 +212,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let context = app.state::<Context>();
     let task = matches!(op, "task" | "live");
     let scope = context_scope(&req);
-    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout" | "ark_save" | "ark_remove") {
+    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout") {
         let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
         if task && let Some((previous_scope, state)) = cache.as_ref() {
             if previous_scope == &scope {
@@ -375,23 +361,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2000)))
         || (matches!(
             req["op"].as_str(),
-            Some(
-                "memory"
-                    | "voice_profile"
-                    | "notes"
-                    | "speaker"
-                    | "ark_save"
-                    | "seed_save"
-                    | "seed_status"
-                    | "seed_remove"
-                    | "ark_remove"
-                    | "ark_status"
-                    | "ark_verify"
-                    | "deepseek_save"
-                    | "deepseek_remove"
-                    | "deepseek_status"
-                    | "deepseek_verify"
-            )
+            Some("memory" | "voice_profile" | "notes" | "speaker")
         ) && window.label() != "main")
     {
         return Err("拒绝请求".into());

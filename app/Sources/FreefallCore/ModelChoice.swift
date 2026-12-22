@@ -109,6 +109,9 @@ public enum ModelChoice {
     public static func firstWorking(keySaved: (String) -> Bool, chatgpt: ChatGPTPlan.SignIn,
                                     ollamaModels: [String], picks: ModelPicks = .shared,
                                     edition: AppEdition = .openSource) -> (provider: String, model: String) {
+        if RaixisAccount.isRaixisOnly(edition: edition) {
+            return (RaixisAccount.providerName, RaixisAccount.defaultModel)
+        }
         let keyed = keyedProviders(for: edition)
         let measured = picks.measuredSafeOrder(vendors: keyed.map(\.vendor))
         for vendor in measured {
@@ -131,6 +134,7 @@ public enum ModelChoice {
     /// checks (Codex sign-in, Ollama's list) answer: anything below the ChatGPT plan.
     public static func mayImprove(provider name: String, picks: ModelPicks = .shared,
                                   edition: AppEdition = .openSource) -> Bool {
+        if RaixisAccount.isRaixisOnly(edition: edition) || name == RaixisAccount.providerName { return false }
         let vendor = BrainLaunch.provider(named: name, edition: edition).vendor
         if edition.supportsChatGPTPlan && name == ChatGPTPlan.providerName { return false }
         return !picks.measuredSafeOrder(vendors: keyedProviders(for: edition).map(\.vendor)).contains(vendor)
