@@ -61,10 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[
             "qwen_realtime",
             "qwen_realtime_cot",
+            "qwen35_omni_plus_rt",
             "deepseek_flash",
             "doubao_seed_21_lite",
             "doubao_seed_22_turbo",
             "qwen_omni_http",
+            "qwen35_omni_plus",
+            "qwen4_max",
+            "qwen38_max",
         ],
     )
     g2048.add_argument("--max-seconds", type=float, default=0.0, help="0 = unlimited until win or game over")

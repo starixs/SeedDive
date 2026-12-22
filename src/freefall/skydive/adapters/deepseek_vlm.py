@@ -55,6 +55,7 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
         asr: QwenRealtimeASR | None = None,
         max_tokens: int = 128,
         timeout_s: float = 30.0,
+        thinking_param: str = "deepseek",
     ) -> None:
         self.api_key = api_key.strip()
         self.model = model
@@ -62,7 +63,9 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
         self.asr = asr
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
-        self.name = f"deepseek_vlm:{model}"
+        self.thinking_param = thinking_param
+        prefix = "dashscope_vlm" if thinking_param == "dashscope" else "deepseek_vlm"
+        self.name = f"{prefix}:{model}"
         super().__init__()
         self._client: httpx.AsyncClient | None = None
 
@@ -115,12 +118,15 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": _format_openai_messages(raw_msgs),
-            "thinking": {"type": "disabled"},
             "temperature": 0.0,
             "max_tokens": self.max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if self.thinking_param == "deepseek":
+            payload["thinking"] = {"type": "disabled"}
+        elif self.thinking_param == "dashscope":
+            payload["enable_thinking"] = False
 
         t0 = time.monotonic()
         first_tok_at: float | None = None

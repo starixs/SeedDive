@@ -119,47 +119,58 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
         first_tok_at: float | None = None
         acc: list[str] = []
 
-        async with self._client.stream(
-            "POST",
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json=payload,
-        ) as resp:
-            if resp.status_code != 200:
-                body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                tel.error = f"HTTP {resp.status_code}: {body}"
-                tel.total_ms = (time.monotonic() - t0) * 1000.0
-                return
+        retry_delays = (2.5, 6.0, 12.0)
+        for attempt in range(len(retry_delays) + 1):
+            async with self._client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json=payload,
+            ) as resp:
+                if resp.status_code == 429 and attempt < len(retry_delays):
+                    await resp.aread()
+                    if cancel_event is not None and cancel_event.is_set():
+                        tel.cancelled = True
+                        return
+                    await asyncio.sleep(retry_delays[attempt])
+                    t0 = time.monotonic()
+                    continue
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                    tel.error = f"HTTP {resp.status_code}: {body}"
+                    tel.total_ms = (time.monotonic() - t0) * 1000.0
+                    return
 
-            async for line in resp.aiter_lines():
-                if cancel_event is not None and cancel_event.is_set():
-                    tel.cancelled = True
-                    break
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data or data == "[DONE]":
-                    if data == "[DONE]":
+                async for line in resp.aiter_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        tel.cancelled = True
                         break
-                    continue
-                ev = json.loads(data)
-                if ev.get("usage"):
-                    u = ev["usage"]
-                    tel.input_tokens = int(u.get("prompt_tokens") or 0)
-                    tel.output_tokens = int(u.get("completion_tokens") or 0)
-                    det = u.get("prompt_tokens_details") or {}
-                    tel.cached_tokens = int(det.get("cached_tokens") or 0)
-                    tel.audio_tokens = int(det.get("audio_tokens") or 0)
-                    tel.image_tokens = int(det.get("image_tokens") or 0)
-                choices = ev.get("choices") or []
-                if choices:
-                    tok = (choices[0].get("delta") or {}).get("content") or ""
-                    if tok:
-                        if first_tok_at is None:
-                            first_tok_at = time.monotonic()
-                            tel.ttft_ms = (first_tok_at - t0) * 1000.0
-                        acc.append(tok)
-                        yield tok
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        if data == "[DONE]":
+                            break
+                        continue
+                    ev = json.loads(data)
+                    if ev.get("usage"):
+                        u = ev["usage"]
+                        tel.input_tokens = int(u.get("prompt_tokens") or 0)
+                        tel.output_tokens = int(u.get("completion_tokens") or 0)
+                        det = u.get("prompt_tokens_details") or {}
+                        tel.cached_tokens = int(det.get("cached_tokens") or 0)
+                        tel.audio_tokens = int(det.get("audio_tokens") or 0)
+                        tel.image_tokens = int(det.get("image_tokens") or 0)
+                    choices = ev.get("choices") or []
+                    if choices:
+                        tok = (choices[0].get("delta") or {}).get("content") or ""
+                        if tok:
+                            if first_tok_at is None:
+                                first_tok_at = time.monotonic()
+                                tel.ttft_ms = (first_tok_at - t0) * 1000.0
+                            acc.append(tok)
+                            yield tok
+                break
 
         end = time.monotonic()
         tel.total_ms = (end - t0) * 1000.0

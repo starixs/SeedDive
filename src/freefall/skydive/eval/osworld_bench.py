@@ -317,10 +317,42 @@ async def run_osworld_bench(
     adapter_specs = []
     if "A_qwen_realtime" in want and qwen_key:
         adapter_specs.append(("A_qwen_realtime", lambda: QwenRealtimeAdapter(qwen_key, max_hot_ws_turns=6)))
+    if "A1_qwen35_omni_plus_rt" in want and qwen_key:
+        adapter_specs.append(
+            ("A1_qwen35_omni_plus_rt", lambda: QwenRealtimeAdapter(qwen_key, model="qwen3.5-omni-plus-realtime", max_hot_ws_turns=6))
+        )
     if "B_qwen_omni_http" in want and qwen_key:
         adapter_specs.append(("B_qwen_omni_http", lambda: QwenOmniHttpAdapter(qwen_key)))
+    if "B_qwen35_omni_plus" in want and qwen_key:
+        adapter_specs.append(("B_qwen35_omni_plus", lambda: QwenOmniHttpAdapter(qwen_key, model="qwen3.5-omni-plus")))
     if "C_deepseek_flash_asr" in want and ds_key:
         adapter_specs.append(("C_deepseek_flash_asr", lambda: DeepSeekVLMAdapter(ds_key, asr=QwenRealtimeASR(qwen_key) if qwen_key else None)))
+    if "C_qwen4_max_asr" in want and qwen_key:
+        adapter_specs.append(
+            (
+                "C_qwen4_max_asr",
+                lambda: DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen4-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    asr=QwenRealtimeASR(qwen_key),
+                    thinking_param="dashscope",
+                ),
+            )
+        )
+    if "C_qwen38_max_asr" in want and qwen_key:
+        adapter_specs.append(
+            (
+                "C_qwen38_max_asr",
+                lambda: DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen3.8-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    asr=QwenRealtimeASR(qwen_key),
+                    thinking_param="dashscope",
+                ),
+            )
+        )
 
     env = ChromeCDPEnv(html_file, width=1280, height=800, chrome_bin=_find_browser_bin())
     await env.start()

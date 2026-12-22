@@ -211,7 +211,31 @@ def make_adapters(selection: str = "all") -> list[ModelSessionAdapter]:
     all_specs: list[tuple[str, ModelSessionAdapter]] = []
     if qwen_key:
         all_specs.append(("qwen_realtime", QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")))
+        all_specs.append(("qwen35_omni_plus_rt", QwenRealtimeAdapter(qwen_key, model="qwen3.5-omni-plus-realtime")))
         all_specs.append(("qwen_omni", QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash")))
+        all_specs.append(("qwen35_omni_plus", QwenOmniHttpAdapter(qwen_key, model="qwen3.5-omni-plus")))
+        all_specs.append(
+            (
+                "qwen4_max",
+                DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen4-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    thinking_param="dashscope",
+                ),
+            )
+        )
+        all_specs.append(
+            (
+                "qwen38_max",
+                DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen3.8-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    thinking_param="dashscope",
+                ),
+            )
+        )
     if seed_rt_key:
         all_specs.append(("doubao_realtime", DoubaoSeedRealtimeAdapter(seed_rt_key, model="1.3.0.0", use_tool_channel=False)))
     if ark_key:

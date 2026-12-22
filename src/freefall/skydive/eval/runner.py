@@ -36,15 +36,42 @@ def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSe
     specs: list[tuple[str, ModelSessionAdapter]] = []
     if qwen_key:
         specs.append(("A_qwen_realtime", QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")))
+        specs.append(("A1_qwen35_omni_plus_rt", QwenRealtimeAdapter(qwen_key, model="qwen3.5-omni-plus-realtime")))
     if seed_rt_key:
         specs.append(("A2_doubao_realtime", DoubaoSeedRealtimeAdapter(seed_rt_key, model="1.3.0.0", use_tool_channel=True)))
     if qwen_key:
         specs.append(("B_qwen_omni_http", QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash")))
+        specs.append(("B_qwen35_omni_plus", QwenOmniHttpAdapter(qwen_key, model="qwen3.5-omni-plus")))
     if ark_key:
         specs.append(("B_seed_21_lite", ArkSeedAdapter(ark_key, model="doubao-seed-2-1-lite-260915", use_previous_response_id=True)))
         specs.append(("B_seed_22_turbo", ArkSeedAdapter(ark_key, model="doubao-seed-2-2-turbo-261215", use_previous_response_id=True)))
     if ds_key:
         specs.append(("C_deepseek_flash_asr", DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=asr)))
+    if qwen_key:
+        specs.append(
+            (
+                "C_qwen4_max_asr",
+                DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen4-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    asr=asr,
+                    thinking_param="dashscope",
+                ),
+            )
+        )
+        specs.append(
+            (
+                "C_qwen38_max_asr",
+                DeepSeekVLMAdapter(
+                    qwen_key,
+                    model="qwen3.8-max",
+                    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    asr=asr,
+                    thinking_param="dashscope",
+                ),
+            )
+        )
 
     if wanted is None:
         return specs

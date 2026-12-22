@@ -460,10 +460,14 @@ async def run_2048_benchmark(
     model_badges = {
         "qwen_realtime": "qwen3.8-omni-flash-realtime",
         "qwen_realtime_cot": "qwen3.8-omni-flash-realtime (CoT)",
+        "qwen35_omni_plus_rt": "qwen3.5-omni-plus-realtime",
         "deepseek_flash": "deepseek-flash",
         "doubao_seed_21_lite": "doubao-seed-2-1-lite",
         "doubao_seed_22_turbo": "doubao-seed-2-2-turbo",
         "qwen_omni_http": "qwen3.8-omni-flash",
+        "qwen35_omni_plus": "qwen3.5-omni-plus",
+        "qwen4_max": "qwen4-max",
+        "qwen38_max": "qwen3.8-max",
     }
     model_badge = model_badges.get(provider, provider)
     html_file.write_text(
@@ -497,6 +501,28 @@ async def run_2048_benchmark(
         )
     elif provider == "qwen_omni_http":
         adapter = QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash", max_tokens=32)
+    elif provider == "qwen35_omni_plus":
+        adapter = QwenOmniHttpAdapter(qwen_key, model="qwen3.5-omni-plus", max_tokens=32)
+    elif provider == "qwen35_omni_plus_rt":
+        adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.5-omni-plus-realtime", max_hot_ws_turns=2)
+    elif provider == "qwen4_max":
+        adapter = DeepSeekVLMAdapter(
+            qwen_key,
+            model="qwen4-max",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            asr=QwenRealtimeASR(qwen_key) if qwen_key else None,
+            max_tokens=32,
+            thinking_param="dashscope",
+        )
+    elif provider == "qwen38_max":
+        adapter = DeepSeekVLMAdapter(
+            qwen_key,
+            model="qwen3.8-max",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            asr=QwenRealtimeASR(qwen_key) if qwen_key else None,
+            max_tokens=32,
+            thinking_param="dashscope",
+        )
     else:
         adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime", max_hot_ws_turns=2)
 
