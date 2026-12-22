@@ -21,7 +21,7 @@ DIGESTS = {
 }
 RATE = 16000
 DIM = 192
-THRESHOLD = 0.55
+THRESHOLD = 0.52
 
 
 def checked(name):
