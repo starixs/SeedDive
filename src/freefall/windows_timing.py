@@ -18,8 +18,6 @@ _NATIVE = {
     "native_refused",
     "glide_start",
     "glide_end",
-    "probe_start",
-    "probe_end",
     "move_seen",
     "button_down_seen",
     "button_up_seen",
@@ -115,7 +113,7 @@ class Timeline:
 
     def __init__(self, mode):
         self.start = time.monotonic_ns()
-        self.wall = time.time_ns()
+        self.wall = time.time_ns() // 1000 * 1000  # Match the native timestamp precision.
         self.mode = mode
         self.rows = deque(maxlen=4096)
         self.folder = Path.home() / ".stardive" / "timelines"
@@ -144,7 +142,7 @@ class Timeline:
             row["verb"] = verb
         with self.lock:
             if not self.closed:
-                self.rows.append(row)
+                self.rows.append((at, row))
                 if legacy is not None:
                     self.legacy = legacy
                 self.dirty.set()
@@ -172,10 +170,10 @@ class Timeline:
 
     def snapshot(self):
         with self.lock:
-            rows = sorted(self.rows, key=lambda r: r["at_ms"])
+            rows = sorted(self.rows, key=lambda r: r[0])
         previous = 0
         result = []
-        for row in rows:
+        for _, row in rows:
             result.append(dict(row, delta_ms=row["at_ms"] - previous))
             previous = row["at_ms"]
         return {"mode": self.mode, "started_unix_ms": self.wall // 1_000_000, "events": result}

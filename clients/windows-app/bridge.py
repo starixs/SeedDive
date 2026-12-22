@@ -576,7 +576,8 @@ class Task:
                                     self.service.stdin.flush()
                                     if self.first_pcm:
                                         self.first_pcm = False
-                                        self.record("first_pcm")
+                                        if self.timeline:
+                                            self.timeline.add("first_pcm")
                                 except (OSError, ValueError):
                                     # A final audio chunk can race service shutdown. Keep reading
                                     # stop requests and let run_once return the native result.
@@ -751,7 +752,8 @@ class Task:
                     final = msg.get("final") is True
                     if not final and not self.partial_received:
                         self.partial_received = True
-                        self.record("partial_" + msg["role"])
+                        if self.timeline:
+                            self.timeline.add("partial_" + msg["role"])
                     if final:
                         self.partial_received = False
                         if msg["role"] == "user":
@@ -895,7 +897,7 @@ class Task:
                 verb = msg.get("verb")
                 known = ("click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
                 self.record(verb if verb in known else "step")
-                if self.timeline and msg.get("point") and msg.get("surface") and self.pointer:
+                if self.timeline and msg.get("point") and msg.get("surface") and self.pointer and verb != "inspect":
                     self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
                 emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
