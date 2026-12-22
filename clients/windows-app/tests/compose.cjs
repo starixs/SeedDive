@@ -6,10 +6,11 @@ const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
 function island(prefs,defaultAsk=false,reply){
   const events={}, ids={}, tasks=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
-    value:"",firstElementChild:{},lastElementChild:{},focus(){}
+    value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};}
   });
   const tauri={
     core:{invoke(name,payload){
+      if(name==="journal_ui")return Promise.resolve(true);
       if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(defaultAsk);}};
       if(name==="request"){
         tasks.push(payload.req);
@@ -19,6 +20,7 @@ function island(prefs,defaultAsk=false,reply){
     event:{listen(name,fn){events[name]=fn;}}
   };
   vm.runInNewContext(src,{
+    crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(){},
     localStorage:{getItem:()=>JSON.stringify(prefs),setItem(){}}
   });

@@ -117,6 +117,7 @@ class ArkConversation:
         self._pending_phrases = 0
         self._check_lock = asyncio.Lock()
         self.captioner = None
+        self.local_asr = None
         self._preview = None
         self._caption_seq = 0
         self._preview_samples = 0
@@ -297,6 +298,20 @@ class ArkConversation:
             and self.scope == self._scope()
         )
 
+    async def _recognize(self, pcm):
+        # All final audio paths, including interruptions and pending confirmations,
+        # must honor the same route. Never upload audio after a local failure.
+        if self.local_asr is not None:
+            timeline_mark("local_asr_request")
+            try:
+                text = await self.local_asr.transcribe(pcm, self.rate)
+            except (Exception, asyncio.CancelledError):
+                timeline_mark("local_asr_failed")
+                raise
+            timeline_mark("local_asr_completed")
+            return text
+        return await recognize(self.backend, pcm, self.rate)
+
     async def _listen_for_decision(self, key, pcm, decision):
         # Independent of the planner turn: another phrase must not cancel a pending stop.
         if not self._waiting(key):
@@ -307,7 +322,7 @@ class ArkConversation:
                     pcm = await asyncio.to_thread(self.microphone.process, pcm)
                     if not pcm or not self._waiting(key):
                         return
-                text = await recognize(self.backend, pcm, self.rate)
+                text = await self._recognize(pcm)
         except Exception:
             return  # Keep waiting for the explicit client decision.
         if deadline.expired() or not self._waiting(key):
@@ -433,7 +448,7 @@ class ArkConversation:
                         return
                     if seq == self._caption_seq:
                         self._stage("recognizing")
-                    text = clean_transcript(await recognize(self.backend, pcm, self.rate))
+                    text = clean_transcript(await self._recognize(pcm))
                 if (
                     not current()
                     or not text
@@ -542,7 +557,7 @@ class ArkConversation:
                 return
             if verified is None:
                 async with asyncio.timeout(self.timeout) as deadline:
-                    text = clean_transcript(await recognize(self.backend, pcm, self.rate))
+                    text = clean_transcript(await self._recognize(pcm))
                 if deadline.expired():
                     raise TimeoutError
             else:
@@ -563,8 +578,8 @@ class ArkConversation:
             if frame is None:
                 await s.emit("error", code="audio", message="Waiting for a fresh screen. Please repeat the request.")
                 return
-            # A Live transcript is model output, not a typed request, shortcut
-            # or saved routine. Give it the ordinary planner, gate and consent checks.
+            # Keep the provider and voice provenance. Session.start only recognizes
+            # a bounded set of owner-side actions, never saved routines or raw typing.
             timeline_mark("fresh_ready")
             timeline_mark("planner_submit")
             await s.start(text, provider=self.backend.name)

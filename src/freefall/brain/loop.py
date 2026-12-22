@@ -22,6 +22,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -546,6 +547,7 @@ class Brain:
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
+        self._turn_arrows: list[str] = []  # successful plain arrow presses, with aliases normalized
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         # Turns in a row that ran nothing because every line was refused, or
@@ -1538,6 +1540,9 @@ class Brain:
             # and in dry-run nothing reaches the desktop (the app's Dry-run
             # client answers ok with no input posted).
             self._actions_run += 1
+            keys = cmd.args["keys"] if cmd.verb == "press" else []
+            if not held and len(keys) == 1 and keys[0] in {"left", "right", "up", "down"}:
+                self._turn_arrows.append(keys[0])
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -2278,9 +2283,33 @@ class Brain:
                     return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
         self._refused_streak = self._unread_streak = 0
+        latest = self.ring.newest() if len(self._turn_arrows) == len(acts) else None
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        # A different order or number of arrows evades the exact repeat check.
+        # Report only an unchanged *whole* turn with evidence after its last
+        # press. This is planning feedback, never a reason to reject done.
+        if (
+            latest is not None
+            and changes0 is not None
+            and not moved
+            and not self._stopping()
+            and self._seq_at_mutation is not None
+            and latest.seq > self._seq_at_mutation
+            and self._last_dispatch_t is not None
+            # With a client post time, neither JPEG arrival nor the client's
+            # send time proves the pixels were captured after the key press.
+            and (self._last_dispatch_client_t is None or type(latest.meta.get("captured")) in (int, float))
+            and shows_after(latest, self._last_dispatch_t, self._last_dispatch_client_t)
+            and not self._frames_held_now()
+        ):
+            directions = ", ".join(dict.fromkeys(self._turn_arrows))
+            self.feedback.append(
+                f"No visible screen change after arrow keys ({directions}). "
+                "If you expected movement, avoid repeating those directions on this screen. "
+                "Check for a different direction that fits the request, or stop and explain the obstacle."
+            )
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2751,6 +2780,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._turn_arrows = []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0

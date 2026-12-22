@@ -185,6 +185,7 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    public enum WindowCheck { case ready, advanced, denied }
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
     static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
@@ -291,7 +292,7 @@ public final class Executor {
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
-                        folder: ElementEntry<AXNode>? = nil) -> ExecOutcome {
+                        folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         cancelled = false
         let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
@@ -323,6 +324,13 @@ public final class Executor {
             }
             if case .type = cmd, shortcutModifierHeld {
                 return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
+            }
+        }
+        if singleWindow != nil {
+            guard mode == .background, restrictClicksToTarget, targetApp != nil, linkedDisplay == nil,
+                  held.isEmpty, folder == nil, afterClick == nil, !directPixels, case .press(let keys) = cmd,
+                  keys.count == 1, ["left", "right", "up", "down"].contains(keys[0]) else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
             }
         }
         if folder != nil && !((mode == .background || (mode == .drive && restrictClicksToTarget)) &&
@@ -479,7 +487,7 @@ public final class Executor {
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
-                              folder: folder)
+                              folder: folder, singleWindow: singleWindow)
         }
     }
 
@@ -555,7 +563,7 @@ public final class Executor {
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
                     directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
-                    folder: ElementEntry<AXNode>? = nil) -> ExecOutcome {
+                    folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -574,7 +582,11 @@ public final class Executor {
 
         let pid: pid_t
         var capture: ProcessIdentity?
-        if directPixels, let cursor {
+        if singleWindow != nil {
+            guard let target = boundTarget(), targetAlive(target) else { return fail("stale_target") }
+            pid = target.pid
+            capture = target
+        } else if directPixels, let cursor {
             // A background pixel belongs to this capture, never the last app
             // used for keyboard input or an AX ancestor of the point.
             if targetApp != nil {
@@ -670,10 +682,26 @@ public final class Executor {
         var observed = ["pid": String(pid)]
         if !directPixels { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
-        let t = clock.now()
+        var t = clock.now()
+        var windowCheck = WindowCheck.denied
+        if let singleWindow {
+            guard let capture else { return fail("stale_target") }
+            beforeKey = { [unowned self] in
+                let check = singleWindow(capture)
+                guard boundTarget() == capture, targetAlive(capture), !cancelled else { return false }
+                windowCheck = check
+                t = clock.now()
+                return check == .ready
+            }
+        }
         do {
             try postAll(planned, to: .process(pid), beforeKey: beforeKey)
         } catch is TargetLeftFront {
+            if singleWindow != nil {
+                // Only a bare arrow can reach this check, before its first OS event.
+                return fail(windowCheck == .advanced && postedCount == sentBefore && !cancelled
+                            ? "strategy_frame_advanced" : "stale_target")
+            }
             return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
         } catch let refused as RefusedKeys {
             return fail(refused.message)
@@ -686,7 +714,9 @@ public final class Executor {
             clickedField = textTarget
             return true
         }) { observed["text_target"] = "bound" }
-        if !directPixels, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if !directPixels, singleWindow == nil, let f = app.focused {
+            observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a })
+        }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 

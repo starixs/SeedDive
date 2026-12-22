@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import uuid
@@ -77,8 +78,25 @@ class RaixisProvider(ArkProvider):
         # Pure local check (no network refresh) so synchronous readiness probes stay fast.
         return not raixis_auth.is_logged_in()
 
+    async def select_strategy(self, request: str, candidates: list[str]) -> str | None:
+        """Ask once, with no frame. Older gateways see only a request to decline."""
+        fallback = [{"role": "user", "content": 'Return only JSON: {"strategy":"none"}'}]
+        route = {"request": request, "candidates": candidates}
+        chunks = [part async for part in self.responses(fallback, 64, json_object=True, strategy=route)]
+        try:
+            result = json.loads("".join(chunks), object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            return None
+        return next((name for name in candidates if result == [("strategy", name)]), None)
+
     async def responses(
-        self, items: list[dict], max_tokens: int, *, transcript: bool = False, json_object: bool = False
+        self,
+        items: list[dict],
+        max_tokens: int,
+        *,
+        transcript: bool = False,
+        json_object: bool = False,
+        strategy: dict | None = None,
     ) -> AsyncIterator[str]:
         raw_env = os.environ.get("RAIXIS_ACCESS_TOKEN", "")
         if raw_env.strip():
@@ -104,6 +122,8 @@ class RaixisProvider(ArkProvider):
         }
         if json_object:
             payload["text"] = {"format": {"type": "json_object"}}
+        if strategy is not None:
+            payload["stardive_strategy"] = strategy
 
         for attempt in range(2):
             # The structured decider can have several risk checks in flight.

@@ -29,7 +29,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
-use super::probe;
+use super::{monitor, probe};
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -257,6 +257,7 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
@@ -282,6 +283,67 @@ impl Accessibility for WinAx {
             }
         }
         .map_err(err("act"))?;
+        // A posted UIA call is not proof of focus or a completed edit. Re-read
+        // this element only, never the desktop, and never post a second time.
+        if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
+            wait_for_field(|| {
+                if monitor::motion_epoch() != Some(epoch) {
+                    return Err("input: stopped");
+                }
+                // SAFETY: read only the bound process's existing UIA element.
+                unsafe {
+                    if live.CurrentProcessId().ok().map(|p| p as u32) != Some(target.pid)
+                        || probe::start_time(target.pid) != Some(target.start_time)
+                    {
+                        return Err("focus_unverified");
+                    }
+                    match &act {
+                        UiaAct::Focus => Ok(live.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())),
+                        UiaAct::SetValue(expected) => {
+                            if e.is_password || !live.CurrentIsPassword().is_ok_and(|v| !v.as_bool()) {
+                                return Err("focus_unverified");
+                            }
+                            let value = live
+                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                                .and_then(|p| p.CurrentValue())
+                                .map_err(|_| "focus_unverified")?;
+                            Ok(value.to_string().replace("\r\n", "\n") == expected.replace("\r\n", "\n"))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            })?;
+        }
         Ok(act.via())
+    }
+}
+
+fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        if read()? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("focus_unverified".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_field;
+    #[test]
+    fn read_until_ready_without_reposting() {
+        let mut reads = 0;
+        wait_for_field(|| {
+            reads += 1;
+            Ok(reads >= 2)
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(wait_for_field(|| Err("stopped")).unwrap_err(), "stopped");
+        assert_eq!(wait_for_field(|| Ok(false)).unwrap_err(), "focus_unverified");
     }
 }

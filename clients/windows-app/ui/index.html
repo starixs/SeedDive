@@ -37,7 +37,18 @@
 </div>
 </section>
 <section hidden>
-<h3>语音输入</h3><label>语音服务<select id="speech"><option value="local">本机转写 · SenseVoice</option><option value="raixis">星图锐识 · 云端转写</option><option value="raixis-live">连续语音 · 星图锐识</option></select></label>
+<h3>语音输入</h3>
+<p id="journalNotice" hidden>本机诊断版记录转写、操作与回复的时间，不保存对话正文、录音或截图。</p>
+<label>麦克风<select id="micDevice"><option value="">系统默认</option></select></label>
+<p id="micHint" role="status"></p>
+<label>语音服务<select id="speech"><option value="local">本机识别</option><option value="whisper-local">本机 Whisper 服务</option><option value="raixis">星图锐识 · 云端转写</option></select></label>
+<label>交互方式<select id="speechMode"><option value="single">单次录音</option><option value="live">连续语音</option></select></label>
+<div id="localAsr" hidden>
+<label>本地语音模型<select id="asrModel"><option value="sensevoice:small">SenseVoice Small · 内置</option><option value="qwen3-asr:0.6b">千问 Qwen3-ASR 0.6B</option><option value="qwen3-asr:1.7b">千问 Qwen3-ASR 1.7B</option></select></label>
+<p id="asrStatus" role="status"></p>
+<button id="asrInstall" hidden>下载模型</button>
+</div>
+<label id="languageRow"><span id="languageLabel">口语语言</span><select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
 <p id="speechHint"></p>
 <div id="gatewayVoice" hidden>
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话 · 自动识别</option><option value="saved">使用本机声纹</option><option value="off">关闭校验</option></select></label>
@@ -46,7 +57,7 @@
 <p id="speakerStatus" role="status"></p>
 <button id="speakerEnroll">录入 6 秒</button> <button id="speakerRemove" hidden>删除本机声纹</button>
 </div>
-<p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
+<p id="liveDisclosure"></p>
 </div>
 <div id="personalVoice">
 <h3>个人声纹（单次转写）</h3>

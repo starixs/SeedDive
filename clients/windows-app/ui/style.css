@@ -108,7 +108,7 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 #prompt::placeholder{color:#bac7e1}
 
 /* Collapse from the bottom. Retain the full keyboard and draft UI while editing. */
-#island .pill:not([data-over="true"],:hover:not([data-over])):not(:has(:focus-visible,#editor:not([hidden]))){
+#island .pill:not([data-reply="true"],[data-over="true"],:hover:not([data-over])):not(:has(:focus-visible,#editor:not([hidden]))){
   --slide:260ms cubic-bezier(.45,0,.18,1) 60ms;
   grid-template-columns:minmax(0,1fr) 0px;width:min(168px,100%);height:36px;
   padding-inline:29px;border-radius:11px;

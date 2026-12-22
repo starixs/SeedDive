@@ -209,6 +209,35 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn unsupported_single_window_commands_never_become_plain_keystrokes() {
+    assert!(!CAPABILITIES.contains(&"input.single_window"));
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    assert_eq!(brain.expect(ev::FRAME_META)["windows"], 1);
+    brain.expect(ev::AX_ELEMENTS);
+
+    let plain = json!({"cmd_id": "plain", "line": "press left", "frame_seq": 1, "mode": "background"});
+    for value in [json!(true), json!(false), Value::Null, json!("true"), json!(1)] {
+        let mut guarded = plain.clone();
+        guarded["single_window"] = value;
+        guarded["cmd_id"] = json!("guarded");
+        let r = command(&mut brain, &mut c, json!([guarded]));
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[0]["error"], "stale_target");
+        assert!(h.posted.borrow().is_empty());
+    }
+
+    // Even an invalid guarded wait is rejected before it can delay the queue.
+    let wait = json!({"cmd_id": "wait", "line": "wait 10000", "single_window": true});
+    let r = command(&mut brain, &mut c, json!([wait, plain]));
+    assert_eq!(r[0]["error"], "stale_target");
+    assert_eq!(r[1]["cmd_id"], "plain");
+    assert_eq!(r[1]["ok"], true);
+    assert_eq!(h.posted.borrow().len(), 2);
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
@@ -807,6 +836,28 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     drop(c);
     assert_eq!(h.released.borrow().last().unwrap(), &vec!["option".to_string()]);
     assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
+    for (private, owner, consent, reaches_backend) in [
+        (false, true, true, true),
+        (false, false, true, false),
+        (false, true, false, false),
+        (true, true, true, false),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Drive, private);
+        c.cfg.platform = Some("windows".into());
+        c.cfg.owner_token = owner.then(|| "test".into());
+        c.cfg.drive_consent = consent;
+        let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
+        let result = command(&mut brain, &mut c, open);
+        // FakeInput uses the trait default. Reaching it is distinct from
+        // being refused by the mode/scope checks before app resolution.
+        assert_eq!(result[0]["error"] == "unsupported_app", reaches_backend);
+        assert_eq!(result[0]["ok"], false);
+        assert!(h.posted.borrow().is_empty());
+    }
 }
 
 #[test]

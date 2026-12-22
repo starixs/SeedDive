@@ -391,40 +391,35 @@ def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
 
 
 def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_path):
+    from freefall import __version__ as bundled_ver
+
+    patch_ver = f"{bundled_ver}.1"
     brain_dir = tmp_path / "brain"
     brain_dir.mkdir()
     boot = brain_dir / "boot.py"
     boot.write_text((ROOT / "scripts" / "brain_boot.py").read_text(encoding="utf-8"), encoding="utf-8")
     deps_sha = "1" * 64
     (brain_dir / "manifest.json").write_text(
-        json.dumps({"freefall": {"version": "0.0.12"}, "deps_sha256": deps_sha}),
+        json.dumps({"freefall": {"version": bundled_ver}, "deps_sha256": deps_sha}),
         encoding="utf-8",
     )
 
-    # Bundled site-packages directory (passed via helper script to test under -I -B).
-    bundled_site = tmp_path / "bundled_site"
-    (bundled_site / "freefall").mkdir(parents=True)
-    (bundled_site / "freefall" / "__init__.py").write_text('__version__ = "0.0.12"\n', encoding="utf-8")
-
     probe = tmp_path / "probe.py"
     probe.write_text(
-        "import os, sys\n"
-        f"sys.path.append({str(bundled_site)!r})\n"
-        "import freefall\n"
-        "print(freefall.__version__, os.environ.get('STARDIVE_PATCH_VERSION', ''))\n",
+        "import os\nimport freefall\nprint(freefall.__version__, os.environ.get('STARDIVE_PATCH_VERSION', ''))\n",
         encoding="utf-8",
     )
 
     patch_root = tmp_path / "patches"
-    overlay = patch_root / "versions" / "0.0.12.1" / "freefall"
+    overlay = patch_root / "versions" / patch_ver / "freefall"
     overlay.mkdir(parents=True)
-    (overlay / "__init__.py").write_text('__version__ = "0.0.12.1"\n', encoding="utf-8")
+    (overlay / "__init__.py").write_text(f'__version__ = "{patch_ver}"\n', encoding="utf-8")
     active = {
         "schema": 1,
-        "patch_version": "0.0.12.1",
-        "base_version": "0.0.12",
+        "patch_version": patch_ver,
+        "base_version": bundled_ver,
         "deps_sha256": deps_sha,
-        "path": "versions/0.0.12.1",
+        "path": f"versions/{patch_ver}",
         "failures": 0,
         "healthy": False,
     }
@@ -440,23 +435,23 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
 
     # Valid overlay overrides freefall.__version__.
     ok = run_boot()
-    assert ok.stdout.strip() == "0.0.12.1 0.0.12.1"
+    assert ok.stdout.strip() == f"{patch_ver} {patch_ver}"
 
     # --no-patch skips overlay.
     no_patch = run_boot("--no-patch")
-    assert no_patch.stdout.strip() == "0.0.12"
+    assert no_patch.stdout.strip() == bundled_ver
 
     # Native binary inside overlay causes boot.py to refuse the overlay.
     evil_bin = overlay / "native.dylib"
     evil_bin.write_bytes(b"binary")
     refused = run_boot()
-    assert refused.stdout.strip() == "0.0.12"
+    assert refused.stdout.strip() == bundled_ver
     evil_bin.unlink()
 
     # Broken overlay raising ImportError falls back immediately in the same run and increments failures.
     (overlay / "__init__.py").write_text("import nonexistent_broken_module_xyz\n", encoding="utf-8")
     fallback = run_boot()
-    assert fallback.stdout.strip() == "0.0.12"
+    assert fallback.stdout.strip() == bundled_ver
     assert "falling back to bundled brain" in fallback.stderr
     recorded = json.loads((patch_root / "active.json").read_text(encoding="utf-8"))
     assert recorded["failures"] == 1

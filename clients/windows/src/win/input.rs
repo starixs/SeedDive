@@ -664,6 +664,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn open_app(&mut self, name: &str) -> Result<(), String> {
+        super::launch::activate(name)
+    }
+
     fn screen_background(&self) -> bool {
         true
     }

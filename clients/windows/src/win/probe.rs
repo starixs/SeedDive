@@ -41,6 +41,20 @@ fn open(pid: u32) -> Option<Process> {
         .map(Process)
 }
 
+pub(super) fn package_app_id(pid: u32) -> Option<String> {
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    let process = open(pid)?;
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: caller-owned writable buffer, length in UTF-16 units including the NUL.
+    let status =
+        unsafe { GetApplicationUserModelId(process.0, &mut len, Some(windows::core::PWSTR(buf.as_mut_ptr()))) };
+    if status.is_err() || len < 2 || len as usize > buf.len() {
+        return None;
+    }
+    String::from_utf16(&buf[..len as usize - 1]).ok()
+}
+
 /// The creation time of a running process (FILETIME ticks), None when the
 /// pid is gone, has exited, or cannot be opened.
 pub fn start_time(pid: u32) -> Option<u64> {

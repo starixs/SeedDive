@@ -58,6 +58,12 @@ pub trait Accessibility {
 }
 
 pub trait Input {
+    /// Only called for an owner-authorized full-display Drive session.
+    /// Success requires a verified foreground window, never just a launch receipt.
+    fn open_app(&mut self, _name: &str) -> Result<(), String> {
+        Err("unsupported_app".into())
+    }
+
     /// Resolve a screen point to a single process for a background batch.
     /// Backends without this capability require an explicit private binding.
     fn screen_background(&self) -> bool {

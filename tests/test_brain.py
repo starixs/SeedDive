@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -490,6 +492,81 @@ def test_press_return_with_no_screen_change_gives_actionable_feedback():
     assert result.status == "done" and len(provider.calls) == 2
     assert "No visible screen change after press return" in provider.calls[1]["messages"][1].content
     assert "Submit button" in provider.calls[1]["messages"][1].content
+
+
+def _arrow_frames(brain, *, moved_first=False, posted=1.5, meta=None, interrupt=False):
+    run = brain.executor.execute
+
+    async def execute(cmd, frame):
+        res = await run(cmd, frame)
+        if cmd.verb == "press":
+            res.posted_client_t = posted
+            if interrupt:
+                brain.interrupt()
+            moved = moved_first and brain.ring.seq == 1
+            pixels = b"\xff\xd8moved" if moved else brain.ring.newest().jpeg
+            info = {"captured": 2} if meta is None else meta.copy()
+            brain.ring.push(Frame(pixels, 1280, 831, res.posted_t + 0.01, display=DISPLAY, changed=moved, meta=info))
+        return res
+
+    brain.executor.execute = execute
+
+
+def test_unchanged_arrow_batches_report_each_direction_to_the_next_turn():
+    brain, provider, backend, _ = _live(
+        ["press arrowdown\nwait 10\npress arrowleft\npress down\n", "press left\npress down\n", 'done "sent"\n'],
+        verify_done=False,
+    )
+    _arrow_frames(brain)
+    result = asyncio.run(brain.run("navigate the grid"))
+    assert result.status == "done"
+    assert [e.key for e in backend.posted if e.kind == "key_down"] == ["down", "left", "down", "left", "down"]
+    for call, directions in zip(provider.calls[1:], ["down, left", "left, down"], strict=True):
+        text = call["messages"][1].content
+        assert f"No visible screen change after arrow keys ({directions})" in text
+        assert "different direction" in text and "stop" in text
+
+
+@pytest.mark.parametrize("case", ["no_frame", "late_capture", "moved_first", "shortcut", "mixed"])
+def test_arrow_feedback_requires_plain_arrows_and_a_fresh_unchanged_screen(case):
+    lines = {"shortcut": "press shift+left\n", "mixed": "press tab\npress down\n"}
+    brain, provider, _, _ = _live([lines.get(case, "press up\npress down\n"), 'done "sent"\n'], verify_done=False)
+    if case != "no_frame":
+        _arrow_frames(
+            brain, moved_first=case == "moved_first", meta={"captured": 1.4} if case == "late_capture" else None
+        )
+    asyncio.run(brain.run("navigate the grid"))
+    assert "No visible screen change after arrow keys" not in provider.calls[1]["messages"][1].content
+
+
+def test_takeover_discards_arrow_advice():
+    brain, provider, _, _ = _live(["press down\n", 'done "sent"\n'], verify_done=False)
+    _arrow_frames(brain, interrupt=True)
+    asyncio.run(brain.run("navigate the grid"))
+    text = provider.calls[1]["messages"][1].content
+    assert "The user interrupted" in text and "No visible screen change after arrow keys" not in text
+
+
+@pytest.mark.parametrize(
+    "posted, meta, expected",
+    [
+        (1.5, {"client_ts": 1.45}, False),  # delayed JPEG, capture metadata pending
+        (1.5, {"client_ts": 2, "meta_received": True}, False),  # sent later, capture time unknown
+        (None, {}, True),  # local dispatch and frames share the session clock
+    ],
+)
+def test_arrow_feedback_requires_comparable_timestamps(posted, meta, expected):
+    brain, provider, _, _ = _live(["press down\n", 'done "sent"\n'], verify_done=False)
+    _arrow_frames(brain, posted=posted, meta=meta)
+    asyncio.run(brain.run("navigate the grid"))
+    assert ("No visible screen change after arrow keys" in provider.calls[1]["messages"][1].content) is expected
+
+
+def test_an_explicit_arrow_press_can_still_finish_in_one_turn():
+    brain, provider, _, _ = _live(['press up\ndone "sent"\n'], verify_done=False)
+    _arrow_frames(brain)
+    result = asyncio.run(brain.run("press up once"))
+    assert result.status == "done" and len(provider.calls) == 1
 
 
 def test_no_change_feedback_sends_no_extra_frames():

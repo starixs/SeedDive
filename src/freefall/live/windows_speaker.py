@@ -201,7 +201,7 @@ class SpeakerConversation(ark.ArkConversation):
             if ready == self.ready:
                 self._stage("recognizing")
             async with asyncio.timeout(self.timeout) as deadline:
-                text = clean_transcript(await ark.recognize(self.backend, pcm, self.rate))
+                text = clean_transcript(await self._recognize(pcm))
             if deadline.expired():
                 raise TimeoutError
             if not self._valid(generation):
