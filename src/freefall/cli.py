@@ -193,17 +193,20 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.risk_timeout_s = 8.0
 
 
+_RAIXIS_LOGIN_VENDORS = ("raixis", "raixis-realtime")
+
+
 def _is_raixis_spec(spec: str) -> bool:
     vendor, rest = split_spec(spec)
     if vendor == "structured":
         return _is_raixis_spec(rest)
-    return vendor == "raixis"
+    return vendor in _RAIXIS_LOGIN_VENDORS
 
 
 def _key_vendor(spec: str) -> str | None:
-    """The vendor whose key a spec needs (None = no key needed)."""
+    """The vendor whose API key a spec needs. Raixis checks account login separately."""
     vendor, rest = split_spec(spec)
-    if vendor in {
+    if vendor in _RAIXIS_LOGIN_VENDORS or vendor in {
         "local",
         "heuristic",
         "none",
@@ -217,7 +220,6 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
-        "raixis",
         "sensevoice",
         "qwen3-asr",
     }:

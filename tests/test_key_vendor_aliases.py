@@ -10,8 +10,9 @@ import asyncio
 import pytest
 from test_firstrun import ALL_OK, _clear_keys, _session
 
+from freefall import raixis_auth
 from freefall.cli import _key_vendor, _vendor_has_key, doctor_fixes, serve_notes
-from freefall.config import DEFAULT_KEY_ENVS, Config
+from freefall.config import DEFAULT_KEY_ENVS, RAIXIS_REALTIME, SEED_REALTIME, Config
 from freefall.decide import DECIDERS
 from freefall.live import LIVE_VENDORS
 from freefall.providers import VENDORS
@@ -29,6 +30,15 @@ def test_every_spec_name_reads_a_known_key(vendor):
     model = "openai-responses:gpt-5.4-mini" if vendor == "structured" else "some-model"
     key = _key_vendor(f"{vendor}:{model}")
     assert key is None or key in DEFAULT_KEY_ENVS or vendor in CONFIGURED_ONLY, (vendor, key)
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_raixis_realtime_uses_account_login_even_when_a_direct_seed_key_exists(monkeypatch, signed_in):
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: signed_in)
+    monkeypatch.setenv("SEED_REALTIME_API_KEY", "fixture")
+    assert _key_vendor(RAIXIS_REALTIME) is None
+    assert _vendor_has_key(Config(), RAIXIS_REALTIME) is signed_in
+    assert _key_vendor(SEED_REALTIME) == "seed-realtime"
 
 
 def test_openai_responses_reads_the_openai_key(monkeypatch):
