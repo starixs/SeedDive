@@ -954,15 +954,92 @@ def _default_releases_page() -> str:
         return OFFICIAL_MIRROR_NOTES
 
 
+def _pick_combined_update(
+    current: str,
+    platform: str | None,
+    *,
+    shell_version: str,
+    deps_sha256: str,
+    patch_root: Path | None,
+    feed: Feed | None = None,
+) -> dict:
+    """Check full installers and signed brain hotfixes, routing to a ~1 MB hotfix whenever eligible."""
+    from freefall import hotfix
+
+    status = hotfix.runtime_status(patch_root=patch_root)
+    eff_shell = shell_version or status["bundled_version"] or current
+    eff_deps = deps_sha256 or status["deps_sha256"]
+    eff_current = current
+    if status["patch_version"] and hotfix.parse_version4(status["patch_version"]) > hotfix.parse_version4(eff_current):
+        eff_current = status["patch_version"]
+
+    # Always check full installer feed (compare using the base 3-part tuple when current is a 4-part hotfix).
+    cur4 = hotfix.parse_version4(eff_current)
+    base_current_3 = f"{cur4[0]}.{cur4[1]}.{cur4[2]}"
+    installer_err: UpdateError | None = None
+    installer_out: dict | None = None
+    try:
+        installer_out = check(base_current_3, platform, feed=feed)
+    except UpdateError as exc:
+        if not exc.recoverable:
+            raise
+        installer_err = exc
+
+    hotfix_out = hotfix.check_hotfix(
+        eff_current,
+        shell_version=eff_shell,
+        deps_sha256=eff_deps,
+        platform=platform,
+        feed=feed,
+    )
+
+    hotfix_available = hotfix_out.get("status") == "available"
+    installer_available = (
+        installer_out is not None
+        and installer_out.get("status") == "available"
+        and hotfix.parse_version4(installer_out["version"]) > cur4
+    )
+
+    if hotfix_available:
+        # Prefer fast hotfix whenever it is at least as new as the full installer (or no full installer is newer).
+        if not installer_available or hotfix.parse_version4(hotfix_out["version"]) >= hotfix.parse_version4(
+            installer_out["version"]
+        ):
+            return hotfix_out
+
+    if installer_out is not None:
+        if installer_out.get("status") == "available":
+            installer_out = {**installer_out, "kind": "installer", "current": eff_current}
+        elif installer_out.get("status") == "up_to_date":
+            installer_out = {**installer_out, "current": eff_current}
+        return installer_out
+
+    if installer_err is not None:
+        raise installer_err
+    return {"status": "up_to_date", "current": eff_current, "message": "StarDive is up to date."}
+
+
 def cmd_update(args) -> int:
-    """`stardive update check|download --json`: one JSON object on stdout. Exit 0
-    for an answer (any status), 1 for a refusal or failure (status error)."""
+    """`stardive update check|download|apply-hotfix|hotfix-status|hotfix-health --json`: one JSON object on stdout."""
     as_json = getattr(args, "json", False)
     current = args.current or _own_version()
+    patch_root_arg = getattr(args, "patch_root", None)
+    patch_root = Path(patch_root_arg).expanduser() if patch_root_arg else None
+    shell_version = getattr(args, "shell_version", None) or ""
+    deps_sha256 = getattr(args, "deps_sha256", None) or ""
     try:
         if args.update_cmd == "check":
-            out = check(current, args.platform)
-        else:
+            if getattr(args, "include_hotfix", False):
+                out = _pick_combined_update(
+                    current,
+                    args.platform,
+                    shell_version=shell_version,
+                    deps_sha256=deps_sha256,
+                    patch_root=patch_root,
+                )
+            else:
+                out = check(current, args.platform)
+        elif args.update_cmd == "download":
             report = None
             if getattr(args, "progress", False):
                 step = {"last": -1}
@@ -974,6 +1051,48 @@ def cmd_update(args) -> int:
                         print(json.dumps({"progress": got, "total": total}), file=sys.stderr, flush=True)
 
             out = download(current, args.to, args.platform, progress=report)
+        elif args.update_cmd == "apply-hotfix":
+            from freefall import hotfix
+
+            status = hotfix.runtime_status(patch_root=patch_root)
+            eff_shell = shell_version or status["bundled_version"] or current
+            eff_deps = deps_sha256 or status["deps_sha256"]
+            eff_current = current
+            if status["patch_version"] and hotfix.parse_version4(status["patch_version"]) > hotfix.parse_version4(
+                eff_current
+            ):
+                eff_current = status["patch_version"]
+            report = None
+            if getattr(args, "progress", False):
+                step = {"last": -1}
+
+                def report(got: int, total: int) -> None:
+                    pct = got * 100 // max(total, 1)
+                    if pct != step["last"]:
+                        step["last"] = pct
+                        print(json.dumps({"progress": got, "total": total}), file=sys.stderr, flush=True)
+
+            out = hotfix.download_and_apply(
+                eff_current,
+                shell_version=eff_shell,
+                deps_sha256=eff_deps,
+                patch_root=patch_root,
+                platform=args.platform,
+                progress=report,
+            )
+        elif args.update_cmd == "hotfix-status":
+            from freefall import hotfix
+
+            out = {"status": "ok", **hotfix.runtime_status(patch_root=patch_root)}
+        elif args.update_cmd == "hotfix-health":
+            from freefall import hotfix
+
+            if getattr(args, "clear", False):
+                out = hotfix.clear_patch(patch_root=patch_root)
+            else:
+                out = hotfix.record_health(patch_root=patch_root, ok=bool(getattr(args, "ok", False)))
+        else:
+            raise UpdateError(f"Unknown update subcommand: {args.update_cmd}")
     except UpdateError as exc:
         # The releases page, so the app can offer "View releases".
         out = {
@@ -998,7 +1117,11 @@ def cmd_update(args) -> int:
 def _sentence(out: dict) -> str:
     if out["status"] == "downloaded":
         return f"StarDive {out['version']} downloaded and verified: {out['path']}"
-    return f"StarDive {out['version']} is available (you have {out['current']}). Notes: {out['notes_url']}"
+    if out["status"] == "applied":
+        return f"StarDive hotfix {out['version']} applied and verified: {out['patch_dir']}"
+    if out.get("version"):
+        return f"StarDive {out['version']} is available (you have {out['current']}). Notes: {out.get('notes_url', '')}"
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _own_version() -> str:
@@ -1013,12 +1136,32 @@ def add_parser(sub) -> None:
     for name, text in (
         ("check", "say whether a verified newer release exists"),
         ("download", "download the installer with resume and verify it; prints its path"),
+        ("apply-hotfix", "download, verify, and activate a signed pure-Python brain hotfix"),
+        ("hotfix-status", "report bundled version, active hotfix version, and dependency lock hash"),
+        ("hotfix-health", "record startup health for the active hotfix or roll it back"),
     ):
         sp = usub.add_parser(name, help=text)
         sp.add_argument("--json", action="store_true", help="print one JSON object")
         sp.add_argument("--current", help="the installed version (default: this brain's)")
         sp.add_argument("--platform", choices=PLATFORMS, help="default: this computer")
+        sp.add_argument("--patch-root", help="directory storing verified brain hotfixes")
+        if name in ("check", "apply-hotfix"):
+            sp.add_argument("--shell-version", help="native app shell version (default: bundled manifest)")
+            sp.add_argument("--deps-sha256", help="bundled dependency lock SHA-256")
+        if name == "check":
+            sp.add_argument(
+                "--include-hotfix",
+                action="store_true",
+                help="also check signed brain hotfix manifest and prefer eligible hotfix updates",
+            )
         if name == "download":
             sp.add_argument("--to", required=True, metavar="DIR", help="folder for the verified file (created 0700)")
             sp.add_argument("--progress", action="store_true", help="JSON progress lines on stderr")
+        if name == "apply-hotfix":
+            sp.add_argument("--progress", action="store_true", help="JSON progress lines on stderr")
+        if name == "hotfix-health":
+            grp = sp.add_mutually_exclusive_group(required=True)
+            grp.add_argument("--ok", action="store_true", help="mark active hotfix as healthy")
+            grp.add_argument("--failed", action="store_true", help="record a startup failure (rolls back after 2)")
+            grp.add_argument("--clear", action="store_true", help="deactivate active hotfix immediately")
         sp.set_defaults(func=cmd_update)

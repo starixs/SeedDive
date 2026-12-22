@@ -12,9 +12,12 @@ ManifestDPIAware true
 !include "nsDialogs.nsh"
 !include "WordFunc.nsh"
 !ifdef CAPTION_STAGE
- !define APP "StarDive (Caption)"
- !define APP_DIR "StarDiveCaption"
- !define APP_VERSION "0.0.7.0"
+ !define APP "StarDive"
+ !define APP_DIR "StarDiveDesktop"
+ !ifndef CAPTION_VERSION
+  !define CAPTION_VERSION "0.0.12.0"
+ !endif
+ !define APP_VERSION "${CAPTION_VERSION}"
  !define APP_STAGE "${CAPTION_STAGE}"
  !define MANIFESTS "${CAPTION_MANIFESTS}"
  !define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"

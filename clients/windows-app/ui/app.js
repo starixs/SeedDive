@@ -207,6 +207,7 @@ function settings(){
     resetMemory();
     resetNotes();
     if(i===4){refresh();memoryAction("read");notesAction("read");}
+    if(i===6){loadVersion();}
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
   document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
@@ -504,6 +505,63 @@ function settings(){
     }
   }
   buttons.forEach(b=>b.onclick=()=>accountAction(b.id));
+  let updateBusy=false;
+  async function loadVersion(){
+    try{
+      const info=await request("version_info");
+      if(info?.version){
+        $("appVersion").textContent=info.patch_version?info.version+"（热更新）":info.version;
+      }
+    }catch{}
+  }
+  $("checkUpdate").onclick=async()=>{
+    if(updateBusy)return;
+    updateBusy=true;
+    $("checkUpdate").disabled=true;
+    $("applyUpdate").hidden=true;
+    $("updateNote").textContent="正在检查更新…";
+    try{
+      const r=await request("update_check");
+      if(r.status==="available"&&r.kind==="brain_patch"){
+        const mb=r.size?(r.size/1048576).toFixed(1):"1.0";
+        $("applyUpdate").textContent="立即热更新到 "+r.version;
+        $("applyUpdate").hidden=false;
+        $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
+      }else if(r.status==="available"){
+        $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级），请前往官方发布页下载新版安装包。";
+      }else if(r.status==="up_to_date"){
+        $("updateNote").textContent="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
+      }else{
+        $("updateNote").textContent=r.message||"暂时没有可用更新。";
+      }
+    }catch(e){
+      $("updateNote").textContent=String(e);
+    }finally{
+      updateBusy=false;
+      $("checkUpdate").disabled=false;
+    }
+  };
+  $("applyUpdate").onclick=async()=>{
+    if(updateBusy)return;
+    if(localStorage.getItem("state")==="处理中"){
+      $("updateNote").textContent="请先停止当前任务或通话后再更新。";
+      return;
+    }
+    updateBusy=true;
+    $("checkUpdate").disabled=$("applyUpdate").disabled=true;
+    $("updateNote").textContent="正在下载并验证签名…";
+    try{
+      const r=await request("update_apply");
+      $("applyUpdate").hidden=true;
+      $("updateNote").textContent="已更新到 "+r.version+"，下一次任务将直接使用新版本。";
+      await loadVersion();
+    }catch(e){
+      $("updateNote").textContent=String(e);
+    }finally{
+      updateBusy=false;
+      $("checkUpdate").disabled=$("applyUpdate").disabled=false;
+    }
+  };
   $("open").onclick=()=>{panel("hide");panel("input");};
   $("quit").onclick=()=>panel("quit");
   listen("voice-settings",()=>page(3));

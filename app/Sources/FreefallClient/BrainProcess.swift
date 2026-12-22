@@ -45,9 +45,17 @@ public final class BrainProcess {
     /// Overrides for tests; the app uses the defaults.
     public var install: BrainLaunch.Install? = BrainProcess.readInstall()
     public var bundlePath = Bundle.main.bundlePath
+    public var patchRoot: String? = BrainProcess.defaultPatchRoot
     public var logURL = BrainProcess.defaultLogURL
     public var baseEnvironment = ProcessInfo.processInfo.environment
     let queue = DispatchQueue(label: "com.starixs.StarDive.brain")
+
+    public static var defaultPatchRoot: String? {
+        if let p = ProcessInfo.processInfo.environment["FREEFALL_UPDATE_PROFILE"], p.hasPrefix("/") {
+            return p + "/brain-patches"
+        }
+        return nil
+    }
 
     public static var defaultLogURL: URL {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -75,7 +83,8 @@ public final class BrainProcess {
     /// A `freefall` subcommand run with the installed brain's Python.
     public static func tool(_ arguments: [String]) throws -> BrainLaunch.Command {
         try BrainLaunch.tool(install: readInstall(), bundlePath: Bundle.main.bundlePath, uvCandidates: uvCandidates,
-                             arguments: arguments, exists: { FileManager.default.fileExists(atPath: $0) })
+                             arguments: arguments, patchRoot: defaultPatchRoot,
+                             exists: { FileManager.default.fileExists(atPath: $0) })
     }
 
     public init() {}
@@ -250,7 +259,7 @@ public final class BrainProcess {
             cmd = try BrainLaunch.command(
                 install: install ?? Self.readInstall(), bundlePath: bundlePath, uvCandidates: Self.uvCandidates,
                 host: host, port: port, providerSpec: providerSpec, extraArguments: arguments,
-                exists: { FileManager.default.fileExists(atPath: $0) })
+                patchRoot: patchRoot, exists: { FileManager.default.fileExists(atPath: $0) })
         } catch {
             return .failed(BrainLaunch.notInstalledMessage)
         }

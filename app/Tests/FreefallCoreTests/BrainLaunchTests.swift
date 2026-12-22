@@ -171,6 +171,23 @@ import Testing
         #expect(venv.executable == "/x/.venv/bin/python" && !venv.bundled && venv.arguments.first == "-m")
     }
 
+    @Test func usesBundledBootBootstrapperWhenPresentAndSkipsWhenDisabled() throws {
+        let bundled = BrainLaunch.bundledPython(bundlePath: app)
+        let boot = BrainLaunch.bundledBoot(bundlePath: app)
+        #expect(boot == "/src/freefall/app/build/StarDive.app/Contents/Resources/brain/boot.py")
+        let files: Set<String> = [bundled, boot]
+        let cmd = try BrainLaunch.command(
+            install: nil, bundlePath: app, uvCandidates: [], host: "127.0.0.1", port: 8765,
+            providerSpec: "fake:demo", patchRoot: "/tmp/patches", exists: { files.contains($0) })
+        #expect(cmd.executable == bundled && cmd.bundled)
+        #expect(Array(cmd.arguments.prefix(7)) == ["-I", "-B", "-u", boot, "--patch-root", "/tmp/patches", "-m"])
+        // Updater runs with useBoot: false so a broken hotfix can never break the updater.
+        let raw = try BrainLaunch.pythonCommand(
+            UpdateCheck.module, install: nil, bundlePath: app, uvCandidates: [], useBoot: false,
+            exists: { files.contains($0) })
+        #expect(raw.arguments == ["-I", "-B", "-u", "-m", "freefall.cli", "update"])
+    }
+
     @Test func aDamagedBundledBrainAsksForAFreshDownload() {
         let tail = "ModuleNotFoundError: No module named 'websockets'"
         #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("Download StarDive again"))

@@ -22,7 +22,9 @@ from freefall.raixis_auth import _windows_session_bytes
 from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
-CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
+BOOT = ROOT / "brain" / "boot.py"
+RAW_CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", "-m", "freefall.cli"]
+CLI = [sys.executable, "-I", "-B", "-X", "utf8", "-u", str(BOOT), "-m", "freefall.cli"] if BOOT.is_file() else RAW_CLI
 CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
@@ -38,6 +40,20 @@ send_lock = threading.Lock()
 
 class Failure(Exception):
     pass
+
+
+def _open_service_log():
+    try:
+        log_dir = Path.home() / ".stardive" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "desktop-service.log"
+        if log_path.is_file() and log_path.stat().st_size > 262_144:
+            backup = log_dir / "desktop-service.1.log"
+            backup.unlink(missing_ok=True)
+            log_path.replace(backup)
+        return log_path.open("ab")
+    except OSError:
+        return None
 
 
 def emit(event, **fields):
@@ -1096,25 +1112,31 @@ class Task:
             previous = req.get("_previous")
             if previous:
                 env["STARDIVE_CONTEXT_PIPE"] = "1"
-        self.service = sp.Popen(
-            [
-                *CLI,
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                port,
-                "--only-named-hosted",
-                "--config",
-                "desktop.toml",
-                "--stt",
-                "off",
-                "--provider",
-                spec,
-            ],
-            env={**env, **service_keys},
-            **options,
-        )
+        service_log = _open_service_log()
+        service_options = {**options, "stderr": service_log if service_log is not None else sp.DEVNULL}
+        try:
+            self.service = sp.Popen(
+                [
+                    *CLI,
+                    "serve",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    port,
+                    "--only-named-hosted",
+                    "--config",
+                    "desktop.toml",
+                    "--stt",
+                    "off",
+                    "--provider",
+                    spec,
+                ],
+                env={**env, **service_keys},
+                **service_options,
+            )
+        finally:
+            if service_log is not None:
+                service_log.close()
         if previous:
             with self.pipe:
                 self.service.stdin.write((json.dumps(previous, ensure_ascii=False) + "\n").encode())
@@ -1285,6 +1307,65 @@ def run(req, extra=b""):
             return Memory("raixis").update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
+    if op == "version_info":
+        from freefall import __version__, hotfix
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        return dict(
+            version=st["effective_version"] or __version__,
+            bundled_version=st["bundled_version"] or __version__,
+            patch_version=st["patch_version"],
+            patch_healthy=st["patch_healthy"],
+        )
+    if op == "update_check":
+        from freefall import __version__, hotfix, update
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        current = st["effective_version"] or __version__
+        shell = st["bundled_version"] or __version__
+        try:
+            out = update._pick_combined_update(
+                current,
+                "windows-x64",
+                shell_version=shell,
+                deps_sha256=st["deps_sha256"],
+                patch_root=None,
+            )
+        except update.UpdateError as exc:
+            raise Failure(f"检查更新失败：{exc}") from None
+        asset = out.get("asset") or {}
+        return dict(
+            status=out.get("status", "error"),
+            kind=out.get("kind", "installer"),
+            current=out.get("current", current),
+            version=out.get("version"),
+            size=asset.get("size"),
+            source=out.get("source"),
+            notes_url=out.get("notes_url"),
+            releases_url=out.get("releases_url"),
+            message=out.get("message") or "",
+        )
+    if op == "update_apply":
+        from freefall import __version__, hotfix, update
+
+        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        current = st["effective_version"] or __version__
+        shell = st["bundled_version"] or __version__
+        try:
+            out = hotfix.download_and_apply(
+                current,
+                shell_version=shell,
+                deps_sha256=st["deps_sha256"],
+                platform="windows-x64",
+            )
+        except update.UpdateError as exc:
+            raise Failure(f"热更新失败：{exc}") from None
+        return dict(
+            status=out.get("status", "applied"),
+            version=out.get("version"),
+            current=current,
+            files=out.get("files", 0),
+        )
     if op == "screens":
         return screens()
     if op == "apps":

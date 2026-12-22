@@ -1,6 +1,6 @@
 [package]
 name = "stardive-desktop"
-version = "0.0.7"
+version = "0.0.12"
 edition = "2024"
 publish = false
 

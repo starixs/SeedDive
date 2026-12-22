@@ -29,6 +29,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 CONFIG="${FREEFALL_CONFIG:-release}"
+APP_ONLY="${FREEFALL_BUNDLE_APP_ONLY:-0}"
 SIGN_ID="${FREEFALL_SIGN_ID:-}"
 OUT="build"
 # A secure timestamp needs a certificate Apple's timestamp server accepts; a local one has none.
@@ -100,10 +101,15 @@ sign() {
   if [ -n "$SIGN_KC" ]; then codesign --keychain "$SIGN_KC" "$@"; else codesign "$@"; fi
 }
 
-echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
-swift build -c "$CONFIG" --product FreefallApp
-swift build -c "$CONFIG" --product FixtureApp
-swift build -c "$CONFIG" --product stardive-client
+if [ "$APP_ONLY" = 1 ]; then
+  echo "==> swift build -c $CONFIG (FreefallApp only)"
+  swift build -c "$CONFIG" --product FreefallApp
+else
+  echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, stardive-client)"
+  swift build -c "$CONFIG" --product FreefallApp
+  swift build -c "$CONFIG" --product FixtureApp
+  swift build -c "$CONFIG" --product stardive-client
+fi
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 
 make_app() {
@@ -143,17 +149,22 @@ make_app() {
 mkdir -p "$OUT"
 : > "$OUT/.metadata_never_index"
 make_app "StarDive" FreefallApp Resources/StarDive-Info.plist Resources/StarDive.entitlements Resources/AppIcon.icns
-make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements
-# Headless client next to the apps, same signature.
-cp "$BIN/stardive-client" "$OUT/stardive-client"
-if [ -n "$SIGN_ID" ]; then
-  sign --force --options runtime "$TIMESTAMP" --sign "$SIGN_ID" "$OUT/stardive-client"
+if [ "$APP_ONLY" = 1 ]; then
+  plutil -lint "$OUT/StarDive.app/Contents/Info.plist" >/dev/null
+  echo "==> done: $OUT/StarDive.app"
 else
-  codesign --force --options runtime --sign - "$OUT/stardive-client"
-fi
+  make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements
+  # Headless client next to the apps, same signature.
+  cp "$BIN/stardive-client" "$OUT/stardive-client"
+  if [ -n "$SIGN_ID" ]; then
+    sign --force --options runtime "$TIMESTAMP" --sign "$SIGN_ID" "$OUT/stardive-client"
+  else
+    codesign --force --options runtime --sign - "$OUT/stardive-client"
+  fi
 
-plutil -lint "$OUT/StarDive.app/Contents/Info.plist" "$OUT/FixtureApp.app/Contents/Info.plist" >/dev/null
-echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client"
+  plutil -lint "$OUT/StarDive.app/Contents/Info.plist" "$OUT/FixtureApp.app/Contents/Info.plist" >/dev/null
+  echo "==> done: $OUT/StarDive.app $OUT/FixtureApp.app $OUT/stardive-client"
+fi
 if [ -z "$SIGN_ID" ]; then
   echo "    signing: ad hoc. Each rebuild drops macOS permissions (Screen Recording, Accessibility, Microphone)."
   echo "    make app signs with a stable identity so they stay; FREEFALL_SIGN_ID signs with a Developer ID (docs/app.md)."

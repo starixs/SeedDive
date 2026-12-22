@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain login doctor dmg dmg-cn dmg-signed dmg-signed-cn dmg-check publish-oss release-cn test test-python test-swift clean help
+.PHONY: app app-cn app-debug app-stable app-adhoc app-signed forget-signing brain-only open brain login doctor dmg dmg-fast dmg-cn dmg-signed dmg-signed-cn dmg-check hotfix-pack publish-oss release-cn test test-python test-swift clean help
 
 STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
@@ -20,10 +20,12 @@ help:
 	@echo "make login       sign in to your Raixis account in the browser"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/StarDive.dmg with the brain inside (scripts/build_dmg.sh)"
+	@echo "make dmg-fast    fast local ad-hoc DMG using warm cache + UDZO + check_dmg.sh"
 	@echo "make dmg-cn      same as make dmg, using China mirrors (npmmirror/Aliyun PyPI/hf-mirror, SHA-256 verified)"
 	@echo "make dmg-signed  Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
 	@echo "make dmg-signed-cn  same as make dmg-signed, using China mirrors for build dependencies"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make hotfix-pack build pure-Python brain hotfix tarball into dist-hotfix/ (no signing key required for dry pack)"
 	@echo "make publish-oss upload verified dist/ installers & signed manifest to China OSS mirror and verify public URLs"
 	@echo "make release-cn  build signed/notarized DMG via China mirrors and publish to China OSS mirror"
 	@echo "make bench-click   check first clicks on paired synthetic screens, offline (scripts/bench_click.py)"
@@ -88,6 +90,9 @@ doctor: $(PY)
 dmg:
 	scripts/build_dmg.sh
 
+dmg-fast:
+	FREEFALL_DMG_FORMAT=UDZO scripts/build_dmg.sh && scripts/check_dmg.sh
+
 dmg-cn:
 	FREEFALL_CN_MIRROR=1 scripts/build_dmg.sh
 
@@ -99,6 +104,9 @@ dmg-signed-cn:
 
 dmg-check:
 	scripts/check_dmg.sh
+
+hotfix-pack: $(PY)
+	$(PY) scripts/sign_update_manifest.py pack-brain --out-dir dist-hotfix
 
 publish-oss:
 	scripts/publish_oss.sh
@@ -280,6 +288,7 @@ ci-types: tools-python venv
 # and the brain's frames match it (tests/test_protocol_spec.py).
 ci-schema: venv
 	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
+	$(PY) scripts/ci/gate.py package-data
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
 
 ci-python: venv

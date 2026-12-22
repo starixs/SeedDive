@@ -88,10 +88,15 @@ final class UpdateController: NSObject {
             || !state.pendingText.isEmpty || state.session?.inputUnfinished == true
     }
 
+    var patchRoot: String {
+        installer.profile.appendingPathComponent("brain-patches").path
+    }
+
     func runner() -> UpdateCheck.Runner? {
         guard let cmd = try? BrainLaunch.pythonCommand(
             UpdateCheck.module, install: BrainProcess.readInstall(), bundlePath: appURL.path,
-            uvCandidates: BrainProcess.uvCandidates, exists: { FileManager.default.fileExists(atPath: $0) })
+            uvCandidates: BrainProcess.uvCandidates, useBoot: false,
+            exists: { FileManager.default.fileExists(atPath: $0) })
         else { return nil }
         return UpdateCheck.Runner(command: cmd)
     }
@@ -102,7 +107,11 @@ final class UpdateController: NSObject {
         switch phase {
         case .idle: return tr("检查更新…", "Check for Updates…")
         case .checking: return tr("正在检查更新…", "Checking for Updates…")
-        case .available(let o): return tr("下载 StarDive \(o.version)…", "Download StarDive \(o.version)…")
+        case .available(let o):
+            if o.isHotfix {
+                return tr("快速更新到 StarDive \(o.version)…", "Quick Update to StarDive \(o.version)…")
+            }
+            return tr("下载 StarDive \(o.version)…", "Download StarDive \(o.version)…")
         case .downloading(let o, let pct): return tr("正在下载 StarDive \(o.version)… \(pct)%", "Downloading StarDive \(o.version)… \(pct)%")
         case .staging(let o): return tr("正在验证 StarDive \(o.version)…", "Verifying StarDive \(o.version)…")
         case .ready(let o, _): return tr("重启并安装 StarDive \(o.version)…", "Restart to Install StarDive \(o.version)…")
@@ -148,9 +157,17 @@ final class UpdateController: NSObject {
             return
         }
         phase = .checking
-        let current = self.current
+        let shellVersion = self.current
+        let patchRoot = self.patchRoot
         work.async { [weak self] in
-            let outcome = r.check(current: current)
+            let status = r.hotfixStatus(patchRoot: patchRoot)
+            let effectiveCurrent: String
+            if let v = status?.effective_version, !v.isEmpty, UpdateCheck.PatchVersion(v) != nil {
+                effectiveCurrent = v
+            } else {
+                effectiveCurrent = shellVersion
+            }
+            let outcome = r.checkWithHotfix(current: effectiveCurrent, shellVersion: shellVersion, patchRoot: patchRoot)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.state.defaults.set(Date(), forKey: "updateLastCheck")
@@ -195,6 +212,25 @@ final class UpdateController: NSObject {
         default:
             sourceText = tr("将下载 \(sizeText)。", "\(sizeText) download. ")
         }
+        if o.isHotfix {
+            presentAlert(tr("快速更新到 StarDive \(o.version)？当前版本为 \(o.current)。", "Quick update to StarDive \(o.version)? (You have \(o.current).)"),
+                         sourceText
+                         + tr("仅更新本机核心服务，无需重装应用或重新授权，几秒即可生效。", "Updates the local service only — no reinstall or permission re-prompt needed."),
+                         buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
+                guard let self else { return }
+                switch a {
+                case .alertFirstButtonReturn:
+                    if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) {
+                        self.tell(why, releases: nil)
+                        return
+                    }
+                    self.applyHotfix(o)
+                case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
+                default: break
+                }
+            }
+            return
+        }
         presentAlert(tr("下载 StarDive \(o.version)？当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)). Download?"),
                      sourceText
                      + tr("支持断点续传，安装前会验证更新签名。", "Supports resuming; StarDive checks its signature before anything is installed."),
@@ -203,6 +239,50 @@ final class UpdateController: NSObject {
             case .alertFirstButtonReturn: self?.download(o)
             case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
             default: break  // Later: stays in the menu as "Download StarDive X…"
+            }
+        }
+    }
+
+    func applyHotfix(_ o: UpdateCheck.Offer) {
+        guard let r = runner() else { return fail(BrainLaunch.notInstalledMessage, releases: nil) }
+        phase = .downloading(o, percent: 0)
+        let shellVersion = self.current
+        let patchRoot = self.patchRoot
+        work.async { [weak self] in
+            let outcome = r.applyHotfix(current: o.current, shellVersion: shellVersion, patchRoot: patchRoot) { done, total in
+                let pct = Int(done * 100 / max(total, 1))
+                DispatchQueue.main.async {
+                    guard let self, case .downloading(let o2, let old) = self.phase, old != pct else { return }
+                    self.phase = .downloading(o2, percent: pct)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard case .applied(let got) = outcome else {
+                    self.phase = .idle
+                    if case .failed(let why, let u) = outcome { self.fail(why, releases: u ?? o.releasesURL) }
+                    else { self.fail(UpdateCheck.unreadable, releases: o.releasesURL) }
+                    return
+                }
+                if case .waitForTask = UpdateCheck.installGate(taskRunning: self.taskRunning) {
+                    self.phase = .idle
+                    self.state.updateNote = tr("StarDive \(got.version) 核心更新已验证，将在当前任务结束后生效。",
+                                               "StarDive \(got.version) quick update is verified and will activate after the current task.")
+                    self.tell(self.state.updateNote ?? "", releases: nil)
+                    return
+                }
+                self.phase = .installing
+                self.detachSessionForRestart()
+                let brain = self.state.brain
+                self.work.async { [weak self] in
+                    brain.stop()
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.phase = .idle
+                        self.state.updateNote = tr("已更新到 StarDive \(got.version)。", "Updated to StarDive \(got.version).")
+                        self.state.connect()
+                    }
+                }
             }
         }
     }
@@ -323,6 +403,26 @@ final class UpdateController: NSObject {
         if case .offerRollback = installer.recordBrain(ok: ok, version: current) {
             changed()
             DispatchQueue.main.async { self.askToRollback() }
+        }
+        guard let r = runner() else { return }
+        let patchRoot = self.patchRoot
+        let bundled = self.current
+        work.async { [weak self] in
+            guard let health = r.recordHotfixHealth(ok: ok, patchRoot: patchRoot),
+                  health.status == "rolled_back" else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.state.updateNote = tr("小版本更新未能正常启动，已自动回退到内置版本 \(bundled)。",
+                                           "The quick update could not start and was reverted to \(bundled).")
+                if !self.taskRunning {
+                    self.detachSessionForRestart()
+                    let brain = self.state.brain
+                    self.work.async { [weak self] in
+                        brain.stop()
+                        DispatchQueue.main.async { self?.state.connect() }
+                    }
+                }
+            }
         }
     }
 

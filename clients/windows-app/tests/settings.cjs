@@ -63,6 +63,12 @@ const assets=path.resolve(__dirname,"../ui");
       if(req.op==="logout")return window.account={signed:false};
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
       if(req.op==="screens"||req.op==="apps")return [{key:"one",label:"样例"}];
+      if(req.op==="version_info")return window.versionInfo||{version:"0.0.12",bundled_version:"0.0.12",patch_version:null,patch_healthy:false};
+      if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.12",version:"0.0.12.1",size:1048576};
+      if(req.op==="update_apply"){
+        window.versionInfo={version:"0.0.12.1",bundled_version:"0.0.12",patch_version:"0.0.12.1",patch_healthy:false};
+        return {status:"applied",version:"0.0.12.1",current:"0.0.12",files:42};
+      }
       throw new Error("unexpected command: "+req.op);
     }}};
   });
@@ -225,6 +231,12 @@ const assets=path.resolve(__dirname,"../ui");
   await page.fill("#memoryText","尚未添加");
   await page.click('[data-page="0"]');
   assert.equal(await page.inputValue("#memoryText"),"");
+  await page.click('[data-page="3"]');
+  assert.equal(await page.textContent("#appVersion"),"0.0.12");
+  await page.click("#checkUpdate");
+  assert.equal(await page.isVisible("#applyUpdate"),true);
+  await page.click("#applyUpdate");
+  assert.equal(await page.textContent("#appVersion"),"0.0.12.1（热更新）");
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");

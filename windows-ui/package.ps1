@@ -1,7 +1,8 @@
-param(
+﻿param(
  [string]$MakeNSIS=(Get-Command makensis.exe -ErrorAction Stop).Source,
  [string]$CaptionStage,
- [string]$CaptionOutput
+ [string]$CaptionOutput,
+ [string]$CaptionVersion=''
 )
 $ErrorActionPreference='Stop'
 $options=@()
@@ -16,6 +17,10 @@ if($CaptionStage){
  $manifestDir=Join-Path $env:TEMP ("caption-nsis-"+[guid]::NewGuid().ToString('N'))
  New-Item -ItemType Directory -Path $manifestDir | Out-Null
  $options=@("/DCAPTION_STAGE=$stage","/DCAPTION_MANIFESTS=$manifestDir","/DCAPTION_OUTPUT=$outputPath")
+ if($CaptionVersion){
+  $v4 = if($CaptionVersion -match '^\d+\.\d+\.\d+$'){"$CaptionVersion.0"}else{$CaptionVersion}
+  $options += "/DCAPTION_VERSION=$v4"
+ }
  $specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt','brain\python\Lib\site-packages\freefall\server\windows_caption.py')
 }else{
  if($CaptionOutput){throw 'Specify -CaptionStage for the Tauri installer'}
@@ -33,7 +38,7 @@ $files=@($items | Where-Object {-not $_.PSIsContainer})
 if($CaptionStage){
  foreach($file in $files){
   $relative=$file.FullName.Substring($stage.Length+1)
-  if($relative -notmatch '^(brain\\(python|models)\\.+|bin\\stardive-windows\.exe|StarDiveDesktop\.exe|bridge\.py|native\.py|desktop\.toml|LICENSE|LICENSES\\Freefall-MIT\.txt|NOTICE\.md)$' -or
+  if($relative -notmatch '^(brain\\(python|models)\\.+|brain\\boot\.py|brain\\manifest\.json|bin\\stardive-windows\.exe|StarDiveDesktop\.exe|bridge\.py|native\.py|desktop\.toml|LICENSE|LICENSES\\(Freefall-MIT|SILERO-LICENSE)\.txt|NOTICE\.md)$' -or
      $relative -match '(^|\\)(\.stardive|\.env|\.git|__pycache__)(\\|$)|\.(log|jsonl|db|sqlite|key|pyc|bin|wav)$'){
     throw "Unexpected file in Caption stage: $relative"
   }

@@ -1,10 +1,12 @@
-# On a v* tag: build the downloads whose build scripts are in the tree, then
-# a DRAFT release with them, SHA256SUMS, an SBOM and build provenance
-# attestations. Never publishes: a maintainer reads the draft and publishes it.
-#   StarDive-macOS.dmg              scripts/build_dmg.sh, checked by scripts/check_dmg.sh
-#   StarDive-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
-#   StarDive-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
-#                                   pinned python.org embeddable Python, signed by the PSF)
+# On a v* tag:
+#   - vX.Y.Z   (full release): builds StarDive-macOS.dmg, StarDive-linux-x86_64.AppImage,
+#     StarDive-windows-x64.msi, StarDive-windows-x64.exe, and the signed pure-Python
+#     brain hotfix bundle; publishes verified installers & hotfix to Starixs OSS and
+#     creates a DRAFT GitHub release with SHA256SUMS, SBOM and build provenance.
+#   - vX.Y.Z.P (fast Python hotfix): skips native installers and publishes the ~1 MB
+#     Ed25519-signed pure-Python brain update (`stardive-hotfix.json` + `.sig` +
+#     `stardive-brain-X.Y.Z.P.tar.gz`) directly to Starixs OSS and a DRAFT GitHub release.
+#
 # The DMG is ad-hoc signed and not notarized until five secrets exist in the
 # `release` environment: MACOS_CERT_P12 (or CSC_LINK, base64 of the Developer ID
 # Application .p12), MACOS_CERT_PASSWORD (or CSC_KEY_PASSWORD), NOTARY_KEY (or
@@ -18,8 +20,18 @@ name: Release
 
 on:
   push:
-    tags: ["v*", "!vwindows-*"]  # Dedicated Windows GUI channel, separate from the MSI and DMG.
+    tags: ["v*", "!vwindows-*"]  # Dedicated Windows GUI signing channel uses vwindows-*.
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Release mode: auto (from tag), full (installers + hotfix), or hotfix (fast ~1 MB Python brain update)"
+        type: choice
+        options: [auto, full, hotfix]
+        default: auto
+      hotfix_version:
+        description: "4-part hotfix version (e.g. 0.0.12.1) when manually triggering hotfix mode"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,28 +45,186 @@ env:
 
 jobs:
   # A tag must name the version the tree says (pyproject.toml, which
-  # tests/test_version.py ties to every other copy). Otherwise the MSI takes
-  # the tag's version while the app and the brain report the old one, and the
-  # Mac updater keeps offering the release it is already running.
+  # tests/test_version.py ties to every other copy). A 4-part tag vX.Y.Z.P
+  # (where X.Y.Z matches pyproject.toml) runs the fast ~1 MB brain hotfix path.
   version:
     name: version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.ver.outputs.mode }}
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      base_version: ${{ steps.ver.outputs.base_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag is v<pyproject.toml version>
+      - name: Validate release tag against pyproject.toml and classify mode
+        id: ver
+        env:
+          INPUT_MODE: ${{ inputs.mode || 'auto' }}
+          INPUT_HOTFIX_VERSION: ${{ inputs.hotfix_version || '' }}
         run: |
-          want="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$GITHUB_REF_NAME" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml ($want): bump the version files before tagging"
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          base = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          input_mode = (os.environ.get("INPUT_MODE") or "auto").strip()
+          input_hotfix = (os.environ.get("INPUT_HOTFIX_VERSION") or "").strip()
+
+          semver3 = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$")
+          semver4 = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.([1-9]\d{0,5})$")
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              raise SystemExit(1)
+
+          if event == "push":
+              if ref_name == f"v{base}":
+                  mode, version, tag = "full", base, ref_name
+              else:
+                  m4 = semver4.fullmatch(ref_name[1:]) if ref_name.startswith("v") else None
+                  if m4 and f"{m4.group(1)}.{m4.group(2)}.{m4.group(3)}" == base:
+                      mode, version, tag = "hotfix", ref_name[1:], ref_name
+                  else:
+                      fail(f"tag {ref_name} does not match pyproject.toml (v{base} or v{base}.N): bump the version files before tagging")
+          else:
+              # workflow_dispatch
+              if input_mode == "hotfix" or (input_mode == "auto" and (input_hotfix or (ref_name.startswith("v") and semver4.fullmatch(ref_name[1:])))):
+                  cand = input_hotfix or (ref_name[1:] if ref_name.startswith("v") else "")
+                  m4 = semver4.fullmatch(cand)
+                  if not m4 or f"{m4.group(1)}.{m4.group(2)}.{m4.group(3)}" != base:
+                      fail(f"hotfix_version {cand!r} must be {base}.N (matching pyproject.toml {base})")
+                  mode, version, tag = "hotfix", cand, f"v{cand}"
+              else:
+                  if ref_name.startswith("v") and ref_name != f"v{base}":
+                      fail(f"tag {ref_name} does not match pyproject.toml (v{base}): bump the version files before tagging")
+                  if not semver3.fullmatch(base):
+                      fail(f"pyproject.toml version {base!r} is not X.Y.Z")
+                  mode, version, tag = "full", base, f"v{base}"
+
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"mode={mode}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"base_version={base}\n")
+          print(f"release mode={mode} version={version} tag={tag} base={base}")
+          PY
+      - name: Check package-data completeness and version parity
+        run: |
+          python3 scripts/ci/gate.py package-data
+          python3 scripts/bump_version.py --check
+
+  hotfix:
+    name: hotfix
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    outputs:
+      published: ${{ steps.ready.outputs.publish }}
+    steps:
+      - name: Check hotfix signing & OSS secrets
+        id: ready
+        env:
+          SET_RELEASE_KEY: ${{ secrets.STARDIVE_RELEASE_KEY != '' || secrets.SEEDDIVE_RELEASE_KEY != '' }}
+          SET_OSS_ID: ${{ secrets.OSS_ACCESS_KEY_ID != '' }}
+          SET_OSS_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET != '' }}
+          MODE: ${{ needs.version.outputs.mode }}
+        run: |
+          set=""; missing=""
+          for name in RELEASE_KEY OSS_ID OSS_SECRET; do
+            if [ "$(printenv "SET_$name")" = true ]; then set="$set $name"; else missing="$missing $name"; fi
+          done
+          if [ -z "$set" ]; then
+            if [ "$MODE" = "hotfix" ]; then
+              echo "::error::hotfix mode requires STARDIVE_RELEASE_KEY, OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET in the release environment."
+              exit 1
+            fi
+            echo "::notice::no OSS publish secrets in the release environment: skipping hotfix publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::OSS hotfix secrets are only partly set. Missing:$missing. Set STARDIVE_RELEASE_KEY (or legacy SEEDDIVE_RELEASE_KEY), OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET together."
             exit 1
           fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.ready.outputs.publish == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: steps.ready.outputs.publish == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install StarDive hotfix packager
+        if: steps.ready.outputs.publish == 'true'
+        run: python -m pip install --disable-pip-version-check --no-deps -e . && python -m pip install --disable-pip-version-check cryptography==47.0.1
+      - name: Pack, sign and verify pure-Python brain hotfix
+        if: steps.ready.outputs.publish == 'true'
+        env:
+          RELEASE_KEY_DATA: ${{ secrets.STARDIVE_RELEASE_KEY || secrets.SEEDDIVE_RELEASE_KEY }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          BASE_VERSION: ${{ needs.version.outputs.base_version }}
+        run: |
+          umask 077
+          KEY_PATH="$RUNNER_TEMP/release-ed25519.pk8.pem"
+          if printf '%s' "$RELEASE_KEY_DATA" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$RELEASE_KEY_DATA" > "$KEY_PATH"
+          else
+            printf '%s' "$RELEASE_KEY_DATA" | base64 --decode > "$KEY_PATH"
+          fi
+          chmod 600 "$KEY_PATH"
+          python scripts/sign_update_manifest.py pack-brain \
+            --version "$RELEASE_VERSION" \
+            --out-dir dist-hotfix
+          python scripts/sign_update_manifest.py sign-hotfix \
+            --version "$RELEASE_VERSION" \
+            --min-shell-version "$BASE_VERSION" \
+            --brain-archive "dist-hotfix/stardive-brain-${RELEASE_VERSION}.tar.gz" \
+            --key "$KEY_PATH" \
+            --out-dir dist-hotfix
+          python scripts/sign_update_manifest.py verify-hotfix --dir dist-hotfix
+      - name: Upload verified brain hotfix to Starixs OSS
+        if: steps.ready.outputs.publish == 'true'
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          python scripts/upload_oss.py --dir dist-hotfix --hotfix --public-read --verify-public
+          {
+            echo "### Brain Hotfix Published (${RELEASE_TAG})"
+            echo "- Hotfix archive: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/stardive-brain-${RELEASE_VERSION}.tar.gz"
+            echo "- Hotfix manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-hotfix.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.ready.outputs.publish == 'true'
+        with:
+          name: release-hotfix
+          path: |
+            dist-hotfix/stardive-brain-*.tar.gz
+            dist-hotfix/stardive-hotfix.json
+            dist-hotfix/stardive-hotfix.json.sig
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove temporary update signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-ed25519.pk8.pem"
 
   dmg:
     name: dmg
     needs: version
+    if: needs.version.outputs.mode == 'full'
     runs-on: macos-latest
     timeout-minutes: 90
     # The signing and notary secrets live in this environment only (Settings,
@@ -99,6 +269,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache SHA-256 verified DMG brain runtime, wheels and speech model
+        # zizmor: ignore[cache-poisoning] -- every file in build/dmg/cache (CPython, pip --require-hashes wheels, SenseVoice) is SHA-256 verified before use
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build/dmg/cache
+          key: dmg-brain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/brain-lock.txt', 'scripts/dmg_brain.py') }}
+          restore-keys: |
+            dmg-brain-${{ runner.os }}-${{ runner.arch }}-
       - name: Is the DMG build in this tree?
         id: has
         run: |
@@ -203,6 +381,7 @@ jobs:
   appimage:
     name: appimage
     needs: version
+    if: needs.version.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -214,6 +393,19 @@ jobs:
         run: |
           if [ -x clients/linux/packaging/build-appimage.sh ]; then echo "appimage=true" >> "$GITHUB_OUTPUT"
           else echo "appimage=false" >> "$GITHUB_OUTPUT"; echo "::notice::no AppImage build script: no AppImage in this release"; fi
+      - name: Cache Cargo registry and AppImage cache
+        if: steps.has.outputs.appimage == 'true'
+        # zizmor: ignore[cache-poisoning] -- cargo --locked verifies crate checksums and build-appimage.sh sha256sum-checks every file in .scratch/appimage/cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            .scratch/appimage/cache
+          key: release-appimage-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock', 'pyproject.toml') }}
+          restore-keys: |
+            release-appimage-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: System packages (PipeWire headers, clang)
         if: steps.has.outputs.appimage == 'true'
         run: |
@@ -244,6 +436,7 @@ jobs:
   msi:
     name: msi
     needs: version
+    if: needs.version.outputs.mode == 'full'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -253,6 +446,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - name: Cache Cargo registry and SHA-256 verified MSI downloads
+        # zizmor: ignore[cache-poisoning] -- cargo --locked verifies crate checksums; build-msi.ps1 SHA-256 verifies python-embed.zip, --require-hashes wheels, and SenseVoice
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/windows/packaging/out/cache
+          key: release-msi-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock', 'scripts/brain-lock-windows.txt', 'clients/windows/packaging/build-msi.ps1') }}
+          restore-keys: |
+            release-msi-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Rust toolchain (pinned)
         shell: bash
         run: |
@@ -261,10 +466,10 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
-          $version = $Matches[1]
+          $version = $env:RELEASE_VERSION
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version $version is not MAJOR.MINOR.PATCH" }
           clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
           # What the package ships: launchers, Start menu entry, PATH, setup
           # pages (the v0.2.0 MSI had none of the first or the last two).
@@ -281,10 +486,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows-desktop:
+    name: windows-desktop
+    needs: version
+    if: needs.version.outputs.mode == 'full'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Cache Cargo registry and Windows desktop build cache
+        # zizmor: ignore[cache-poisoning] -- cargo --locked verifies crate checksums; build.ps1/build-msi.ps1 SHA-256 verify python-embed, --require-hashes wheels, and all ONNX models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/windows-app/cache
+          key: release-win-desktop-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock', 'clients/windows-app/src-tauri/Cargo.lock', 'scripts/brain-lock-windows.txt', 'clients/windows-app/build.ps1') }}
+          restore-keys: |
+            release-win-desktop-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            $nsisDir = "C:\Program Files (x86)\NSIS"
+            if (Test-Path -LiteralPath (Join-Path $nsisDir "makensis.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+            } else {
+              choco install nsis --no-progress -y
+              if ($LASTEXITCODE -ne 0) { throw "failed to install NSIS" }
+              Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+            }
+          }
+      - name: Build and verify Windows Tauri Desktop installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version $version is not MAJOR.MINOR.PATCH" }
+          clients/windows-app/build.ps1 -Output clients/windows-app/out -Profile release -Version $version -HostPython python -CacheDir clients/windows-app/cache
+          & "clients/windows-app/out/brain/python/python.exe" -I -B -X utf8 -u "clients/windows-app/tests/offline.py"
+          if ($LASTEXITCODE -ne 0) { throw "Windows desktop offline verification failed" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          windows-ui/package.ps1 -CaptionStage clients/windows-app/out -CaptionOutput out/StarDive-windows-x64.exe -CaptionVersion $version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-windows-desktop
+          path: out/StarDive-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
   publish-oss:
     name: publish-oss
     needs: [version, dmg, msi]
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ !cancelled() && !failure() && needs.version.outputs.mode == 'full' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
@@ -363,13 +630,14 @@ jobs:
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           python scripts/upload_oss.py --dir dist --public-read --verify-public
           {
-            echo "### China OSS Direct Downloads (${GITHUB_REF_NAME})"
-            echo "- macOS DMG: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${GITHUB_REF_NAME}/StarDive-macOS.dmg"
+            echo "### China OSS Direct Downloads (${RELEASE_TAG})"
+            echo "- macOS DMG: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/StarDive-macOS.dmg"
             echo "- macOS Latest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg"
-            echo "- Windows MSI: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${GITHUB_REF_NAME}/StarDive-windows-x64.msi"
+            echo "- Windows MSI: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/StarDive-windows-x64.msi"
             echo "- Manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-update.json"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -387,8 +655,8 @@ jobs:
 
   release:
     name: draft-release
-    needs: [version, dmg, appimage, msi]
-    if: ${{ !cancelled() && !failure() }}
+    needs: [version, dmg, appimage, msi, windows-desktop, hotfix]
+    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.hotfix.outputs.published == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -408,7 +676,7 @@ jobs:
           merge-multiple: true
       - name: Homebrew cask with this version and the DMG's SHA-256 (when the cask is in the tree)
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           mkdir -p dist
           if [ -f packaging/homebrew/stardive.rb ] && [ -f dist/StarDive-macOS.dmg ]; then
@@ -432,17 +700,18 @@ jobs:
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
-      # Fails on any file that is not an installer, the cask, the SBOM or
-      # SHA256SUMS, and when SHA256SUMS does not match the files exactly.
+      # Fails on any file that is not an installer, the cask, the SBOM, signed
+      # update/hotfix assets or SHA256SUMS, and when SHA256SUMS does not match.
       - name: Only release files in dist/
         run: python3 scripts/ci/release_files.py dist
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*
       - name: Draft release (never published here)
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         # Uploads only into a draft: a release that is already published is never changed.
         # The notes are docs/release-notes/<tag>.md when the tree has it (written
         # for the release), else GitHub's generated list of merged pull requests.

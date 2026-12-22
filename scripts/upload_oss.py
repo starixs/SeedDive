@@ -44,6 +44,7 @@ CONTENT_TYPES = {
     ".msi": "application/x-msi",
     ".exe": "application/vnd.microsoft.portable-executable",
     ".appimage": "application/octet-stream",
+    ".gz": "application/gzip",
     ".json": "application/json; charset=utf-8",
     ".sig": "text/plain; charset=utf-8",
 }
@@ -295,6 +296,145 @@ def verify_public_mirror(
     return {"ok": True, "version": verified["version"], "tag": tag, "verified_urls": checked_urls}
 
 
+def hotfix_upload_plan(dist_dir: Path, prefix: str = DEFAULT_PREFIX) -> tuple[str, list[tuple[Path, str, str, str]]]:
+    """Return `(tag, [(local_path, object_key, content_type, cache_control), ...])` for a brain hotfix."""
+    manifest_path = dist_dir / "stardive-hotfix.json"
+    sig_path = dist_dir / "stardive-hotfix.json.sig"
+    for req in (manifest_path, sig_path):
+        if not req.is_file():
+            raise SystemExit(f"error: missing required hotfix release file: {req}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tag = manifest["tag"]
+    clean_prefix = prefix.strip("/")
+    name = manifest["asset"]["name"]
+    art = dist_dir / name
+    ct = content_type_for(name)
+    sig_ct = content_type_for(sig_path.name)
+    man_ct = content_type_for(manifest_path.name)
+    no_stale = "no-cache, must-revalidate"
+    plan = [
+        (art, f"{clean_prefix}/{tag}/{name}", ct, "public, max-age=31536000, immutable"),
+        (art, f"{clean_prefix}/{name}", ct, "no-cache"),
+        (sig_path, f"{clean_prefix}/{tag}/{sig_path.name}", sig_ct, no_stale),
+        (manifest_path, f"{clean_prefix}/{tag}/{manifest_path.name}", man_ct, no_stale),
+        (sig_path, f"{clean_prefix}/{sig_path.name}", sig_ct, no_stale),
+        (manifest_path, f"{clean_prefix}/{manifest_path.name}", man_ct, no_stale),
+    ]
+    return tag, plan
+
+
+def verify_public_hotfix(
+    dist_dir: Path,
+    *,
+    bucket: str = DEFAULT_BUCKET,
+    endpoint: str = DEFAULT_ENDPOINT,
+    prefix: str = DEFAULT_PREFIX,
+    keys_file: Path | None = None,
+    host_override: str | None = None,
+    scheme: str = "https",
+    port: int | None = None,
+    timeout: float = VERIFY_TIMEOUT_S,
+) -> dict:
+    signer = _load_signer()
+    verified = signer.verify_hotfix_dir(dist_dir, keys_file=keys_file)
+    host = host_override or f"{bucket}.{endpoint}"
+    clean_prefix = prefix.strip("/")
+    local_manifest = json.loads((dist_dir / "stardive-hotfix.json").read_text(encoding="utf-8"))
+    tag = local_manifest["tag"]
+    checked_urls: list[str] = []
+    for base_key in (f"{clean_prefix}/{tag}", clean_prefix):
+        m_key = f"{base_key}/stardive-hotfix.json"
+        s_key = f"{base_key}/stardive-hotfix.json.sig"
+        m_status, _, m_raw = _http_get(host=host, path=m_key, scheme=scheme, port=port, timeout=timeout)
+        if m_status != 200:
+            raise SystemExit(f"error: public verification failed for /{m_key}: HTTP {m_status}")
+        s_status, _, s_raw = _http_get(host=host, path=s_key, scheme=scheme, port=port, timeout=timeout)
+        if s_status != 200:
+            raise SystemExit(f"error: public verification failed for /{s_key}: HTTP {s_status}")
+        signer.update.verify_signature(m_raw, s_raw, signer.update.load_keys(keys_file))
+        remote_manifest = signer.hotfix.parse_hotfix_manifest(m_raw)
+        if remote_manifest.version != verified["version"] or remote_manifest.tag != tag:
+            raise SystemExit(f"error: public hotfix manifest at /{m_key} reports {remote_manifest.tag}, expected {tag}")
+        checked_urls.append(f"{scheme}://{host}/{m_key}")
+    name = local_manifest["asset"]["name"]
+    size = int(local_manifest["asset"]["size"])
+    for key in (f"{clean_prefix}/{tag}/{name}", f"{clean_prefix}/{name}"):
+        status, headers, body = _http_get(
+            host=host, path=key, scheme=scheme, port=port, timeout=timeout, headers={"Range": "bytes=0-0"}
+        )
+        if status == 206:
+            cr = headers.get("content-range", "")
+            m = CONTENT_RANGE_RE.fullmatch(cr.strip())
+            if not m or int(m.group(1)) != 0 or int(m.group(2)) != 0 or int(m.group(3)) != size or len(body) != 1:
+                raise SystemExit(f"error: public Range check failed for /{key}: Content-Range={cr!r}")
+        elif status == 200:
+            cl = headers.get("content-length")
+            if cl is not None and int(cl) != size:
+                raise SystemExit(f"error: public size mismatch for /{key}: Content-Length={cl}, expected {size}")
+        else:
+            raise SystemExit(f"error: public verification failed for /{key}: HTTP {status}")
+        checked_urls.append(f"{scheme}://{host}/{key}")
+    return {"ok": True, "version": verified["version"], "tag": tag, "verified_urls": checked_urls}
+
+
+def publish_hotfix_dir(
+    dist_dir: Path,
+    *,
+    bucket: str = DEFAULT_BUCKET,
+    endpoint: str = DEFAULT_ENDPOINT,
+    prefix: str = DEFAULT_PREFIX,
+    access_key_id: str,
+    access_key_secret: str,
+    keys_file: Path | None = None,
+    host_override: str | None = None,
+    scheme: str = "https",
+    port: int | None = None,
+    dry_run: bool = False,
+    public_read: bool = False,
+    verify_public: bool = False,
+) -> dict:
+    signer = _load_signer()
+    verified = signer.verify_hotfix_dir(dist_dir, keys_file=keys_file)
+    tag, plan = hotfix_upload_plan(dist_dir, prefix=prefix)
+    host = host_override or f"{bucket}.{endpoint}"
+    uploaded: list[str] = []
+    for local_path, key, ct, cc in plan:
+        if dry_run:
+            acl_note = ", public-read" if public_read else ""
+            print(f"[dry-run] PUT {scheme}://{host}/{key} ({local_path.stat().st_size} B, {ct}, {cc}{acl_note})")
+        else:
+            print(f"==> Uploading {key} ({local_path.stat().st_size} B)")
+            put_object(
+                host=host,
+                bucket=bucket,
+                key=key,
+                path=local_path,
+                content_type=ct,
+                cache_control=cc,
+                access_key_id=access_key_id,
+                access_key_secret=access_key_secret,
+                scheme=scheme,
+                port=port,
+                public_read=public_read,
+            )
+        uploaded.append(key)
+    result: dict = {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
+    if verify_public and not dry_run:
+        print(f"==> Verifying public hotfix mirror ({scheme}://{host}/{prefix.strip('/')}/)")
+        checked = verify_public_hotfix(
+            dist_dir,
+            bucket=bucket,
+            endpoint=endpoint,
+            prefix=prefix,
+            keys_file=keys_file,
+            host_override=host_override,
+            scheme=scheme,
+            port=port,
+        )
+        result["verified_urls"] = checked["verified_urls"]
+    return result
+
+
 def publish_dir(
     dist_dir: Path,
     *,
@@ -394,10 +534,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--verify-only", action="store_true", help="Skip uploading; only verify the live public OSS mirror matches dist"
     )
+    ap.add_argument(
+        "--hotfix",
+        action="store_true",
+        help="Publish or verify a signed brain hotfix manifest + archive instead of full installers",
+    )
     args = ap.parse_args(argv)
 
     if args.verify_only:
-        res = verify_public_mirror(
+        fn = verify_public_hotfix if args.hotfix else verify_public_mirror
+        res = fn(
             args.dir,
             bucket=args.bucket,
             endpoint=args.endpoint,
@@ -412,19 +558,33 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and (not ak_id or not ak_secret):
         raise SystemExit("error: OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET must be set in the environment")
 
-    res = publish_dir(
-        args.dir,
-        bucket=args.bucket,
-        endpoint=args.endpoint,
-        prefix=args.prefix,
-        access_key_id=ak_id,
-        access_key_secret=ak_secret,
-        keys_file=args.keys_file,
-        dry_run=args.dry_run,
-        public_windows=args.public_windows,
-        public_read=args.public_read,
-        verify_public=args.verify_public,
-    )
+    if args.hotfix:
+        res = publish_hotfix_dir(
+            args.dir,
+            bucket=args.bucket,
+            endpoint=args.endpoint,
+            prefix=args.prefix,
+            access_key_id=ak_id,
+            access_key_secret=ak_secret,
+            keys_file=args.keys_file,
+            dry_run=args.dry_run,
+            public_read=args.public_read,
+            verify_public=args.verify_public,
+        )
+    else:
+        res = publish_dir(
+            args.dir,
+            bucket=args.bucket,
+            endpoint=args.endpoint,
+            prefix=args.prefix,
+            access_key_id=ak_id,
+            access_key_secret=ak_secret,
+            keys_file=args.keys_file,
+            dry_run=args.dry_run,
+            public_windows=args.public_windows,
+            public_read=args.public_read,
+            verify_public=args.verify_public,
+        )
     print(json.dumps(res, ensure_ascii=False))
     return 0
 

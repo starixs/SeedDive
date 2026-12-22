@@ -142,7 +142,26 @@ fn project(app: &AppHandle, event: &Value) -> Option<()> {
     app.emit_to("ink", "draw", event).ok()
 }
 
-fn launch(root: &std::path::Path) -> Result<Command, String> {
+fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
+    let dir = home.join(".stardive").join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Stdio::null();
+    }
+    let log = dir.join("desktop-bridge.log");
+    if let Ok(meta) = std::fs::metadata(&log)
+        && meta.len() > 262_144
+    {
+        let backup = dir.join("desktop-bridge.1.log");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log, &backup);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    }
+}
+
+fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
         .join("StarDiveIslandTest007")
         .join("Service");
@@ -160,15 +179,20 @@ fn launch(root: &std::path::Path) -> Result<Command, String> {
             cmd.env_remove(key);
         }
     }
+    let mut args = vec!["-I", "-B", "-X", "utf8", "-u"];
+    if use_boot && root.join("brain/boot.py").is_file() {
+        args.push("brain/boot.py");
+    }
+    args.push("bridge.py");
     cmd.current_dir(root)
-        .args(["-I", "-B", "-X", "utf8", "-u", "bridge.py"])
+        .args(args)
         .env("STARDIVE_DESKTOP_UI", "1")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(open_bridge_stderr(&home));
     Ok(cmd)
 }
 
@@ -192,6 +216,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "live"
             | "voice"
             | "voice_profile"
+            | "version_info"
+            | "update_check"
+            | "update_apply"
     ) {
         return Err("未知操作".into());
     }
@@ -200,10 +227,11 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
         && !(op == "voice_profile" && req["action"] == "status")
-        && !matches!(op, "screens" | "apps" | "whoami");
+        && !matches!(op, "screens" | "apps" | "whoami" | "version_info" | "update_check");
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
-    let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?)?;
+    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply");
+    let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     if matches!(op, "task" | "live") {
         cmd.env("STARDIVE_ISLAND_INPUT", "1");
     }
@@ -363,7 +391,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2000)))
         || (matches!(
             req["op"].as_str(),
-            Some("memory" | "voice_profile" | "notes" | "speaker")
+            Some("memory" | "voice_profile" | "notes" | "speaker" | "version_info" | "update_check" | "update_apply")
         ) && window.label() != "main")
     {
         return Err("拒绝请求".into());

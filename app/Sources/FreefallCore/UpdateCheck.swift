@@ -38,6 +38,37 @@ public enum UpdateCheck {
         return c > cur
     }
 
+    /// 3-part (`X.Y.Z`) or 4-part (`X.Y.Z.P`) version used for pure-Python brain hotfixes.
+    public struct PatchVersion: Comparable, Equatable, Sendable, CustomStringConvertible {
+        public let major: Int, minor: Int, patch: Int, hotfix: Int
+
+        public init?(_ text: String) {
+            let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3 || parts.count == 4 else { return nil }
+            var nums: [Int] = []
+            for p in parts {
+                guard !p.isEmpty, p.count <= 6, p.allSatisfy(\.isASCII), p.allSatisfy(\.isNumber),
+                      p == "0" || !p.hasPrefix("0"), let n = Int(p) else { return nil }
+                nums.append(n)
+            }
+            (major, minor, patch, hotfix) = (nums[0], nums[1], nums[2], nums.count == 4 ? nums[3] : 0)
+        }
+
+        public static func < (a: PatchVersion, b: PatchVersion) -> Bool {
+            (a.major, a.minor, a.patch, a.hotfix) < (b.major, b.minor, b.patch, b.hotfix)
+        }
+
+        public var description: String {
+            hotfix == 0 ? "\(major).\(minor).\(patch)" : "\(major).\(minor).\(patch).\(hotfix)"
+        }
+    }
+
+    /// True only for a strictly newer 3-part or 4-part version.
+    public static func isNewerPatch(_ candidate: String, than current: String) -> Bool {
+        guard let c = PatchVersion(candidate), let cur = PatchVersion(current) else { return false }
+        return c > cur
+    }
+
     // MARK: - The brain's answer
 
     public struct Asset: Codable, Equatable, Sendable {
@@ -48,7 +79,8 @@ public enum UpdateCheck {
         enum CodingKeys: String, CodingKey { case name, size, sha256, teamID = "team_id" }
     }
 
-    /// A verified newer release (from `check`), or a verified file on disk (from `download`).
+    /// A verified newer release (from `check`), a verified file on disk (from `download`),
+    /// or an extracted brain hotfix overlay (from `apply-hotfix`).
     public struct Offer: Equatable, Sendable {
         public var current: String
         public var version: String
@@ -56,16 +88,19 @@ public enum UpdateCheck {
         public var notesURL: URL?
         public var releasesURL: URL?
         public var source: String?
+        public var kind: String
         public var asset: Asset
         public var path: String?
+        public var isHotfix: Bool { kind == "brain_patch" }
         public init(current: String, version: String, tag: String, notesURL: URL?, releasesURL: URL?,
-                    asset: Asset, path: String?, source: String? = nil) {
+                    asset: Asset, path: String?, source: String? = nil, kind: String = "installer") {
             self.current = current
             self.version = version
             self.tag = tag
             self.notesURL = notesURL
             self.releasesURL = releasesURL
             self.source = source
+            self.kind = kind
             self.asset = asset
             self.path = path
         }
@@ -74,6 +109,7 @@ public enum UpdateCheck {
     public enum Outcome: Equatable, Sendable {
         case available(Offer)
         case downloaded(Offer)
+        case applied(Offer)
         case upToDate(String)
         /// This build ships no update key: nothing can be verified, nothing was asked.
         case noKey(String, releasesURL: URL?)
@@ -81,8 +117,26 @@ public enum UpdateCheck {
         case failed(String, releases: URL?)
     }
 
+    public struct HotfixStatus: Decodable, Equatable, Sendable {
+        public var bundled_version: String
+        public var deps_sha256: String
+        public var patch_version: String?
+        public var effective_version: String
+        public var patch_healthy: Bool
+        public var patch_failures: Int
+    }
+
+    public struct HotfixHealth: Decodable, Equatable, Sendable {
+        public var status: String
+        public var version: String?
+        public var from_version: String?
+        public var to_version: String?
+        public var failures: Int?
+    }
+
     struct Raw: Decodable {
         var status: String
+        var kind: String?
         var current: String?
         var version: String?
         var tag: String?
@@ -91,6 +145,7 @@ public enum UpdateCheck {
         var source: String?
         var asset: Asset?
         var path: String?
+        var patch_dir: String?
         var message: String?
         var error: String?
     }
@@ -111,15 +166,29 @@ public enum UpdateCheck {
         case "no_key": return .noKey(raw.message ?? "This build cannot verify updates.", releasesURL: releases)
         case "no_build": return .noBuild(raw.message ?? "There is no build for this Mac.")
         case "error": return .failed(raw.error ?? unreadable, releases: releases)
-        case "available", "downloaded":
-            guard let v = raw.version, let tag = raw.tag, let asset = raw.asset, tag == "v" + v,
+        case "available", "downloaded", "applied":
+            let kind = raw.kind ?? "installer"
+            guard kind == "installer" || kind == "brain_patch",
+                  let v = raw.version, let tag = raw.tag, let asset = raw.asset, tag == "v" + v,
                   asset.size > 0, asset.sha256.count == 64 else { return .failed(unreadable, releases: releases) }
-            guard isNewer(v, than: current) else {
+            if kind == "installer" {
+                guard Version(v) != nil else { return .failed(unreadable, releases: releases) }
+            } else {
+                guard PatchVersion(v) != nil else { return .failed(unreadable, releases: releases) }
+            }
+            guard isNewerPatch(v, than: current) else {
                 return .failed("The update would not be newer than \(current), so it was refused.", releases: releases)
             }
+            let fileOrDir = raw.status == "applied" ? raw.patch_dir : raw.path
             let offer = Offer(current: current, version: v, tag: tag, notesURL: raw.notes_url.flatMap(URL.init(string:)),
-                              releasesURL: releases, asset: asset, path: raw.path, source: raw.source)
+                              releasesURL: releases, asset: asset, path: fileOrDir, source: raw.source, kind: kind)
             if raw.status == "available" { return .available(offer) }
+            if raw.status == "applied" {
+                guard kind == "brain_patch", let p = fileOrDir, p.hasPrefix("/") else {
+                    return .failed(unreadable, releases: releases)
+                }
+                return .applied(offer)
+            }
             guard let p = raw.path, p.hasPrefix("/") else { return .failed(unreadable, releases: releases) }
             return .downloaded(offer)
         default:
@@ -142,8 +211,45 @@ public enum UpdateCheck {
         module + ["check", "--json", "--current", current, "--platform", "macos-arm64"]
     }
 
+    public static func checkWithHotfixArguments(current: String, shellVersion: String, patchRoot: String? = nil) -> [String] {
+        var args = checkArguments(current: current) + ["--include-hotfix", "--shell-version", shellVersion]
+        if let patchRoot, !patchRoot.isEmpty { args += ["--patch-root", patchRoot] }
+        return args
+    }
+
     public static func downloadArguments(current: String, to dir: String) -> [String] {
         module + ["download", "--json", "--progress", "--current", current, "--platform", "macos-arm64", "--to", dir]
+    }
+
+    public static func applyHotfixArguments(current: String, shellVersion: String, patchRoot: String? = nil) -> [String] {
+        var args = module + ["apply-hotfix", "--json", "--progress", "--current", current,
+                             "--platform", "macos-arm64", "--shell-version", shellVersion]
+        if let patchRoot, !patchRoot.isEmpty { args += ["--patch-root", patchRoot] }
+        return args
+    }
+
+    public static func hotfixStatusArguments(patchRoot: String? = nil) -> [String] {
+        var args = module + ["hotfix-status", "--json"]
+        if let patchRoot, !patchRoot.isEmpty { args += ["--patch-root", patchRoot] }
+        return args
+    }
+
+    public static func hotfixHealthArguments(ok: Bool, patchRoot: String? = nil) -> [String] {
+        var args = module + ["hotfix-health", "--json", ok ? "--ok" : "--failed"]
+        if let patchRoot, !patchRoot.isEmpty { args += ["--patch-root", patchRoot] }
+        return args
+    }
+
+    public static func parseHotfixStatus(_ data: Data) -> HotfixStatus? {
+        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").last(where: { $0.hasPrefix("{") })
+        else { return nil }
+        return try? JSONDecoder().decode(HotfixStatus.self, from: Data(line.utf8))
+    }
+
+    public static func parseHotfixHealth(_ data: Data) -> HotfixHealth? {
+        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").last(where: { $0.hasPrefix("{") })
+        else { return nil }
+        return try? JSONDecoder().decode(HotfixHealth.self, from: Data(line.utf8))
     }
 
     // MARK: - When to check and when to install
@@ -272,6 +378,15 @@ public enum UpdateCheck {
             return UpdateCheck.parse(d, current: current)
         }
 
+        public func checkWithHotfix(current: String, shellVersion: String, patchRoot: String? = nil,
+                                    timeout: TimeInterval = 60) -> Outcome {
+            let args = UpdateCheck.checkWithHotfixArguments(current: current, shellVersion: shellVersion, patchRoot: patchRoot)
+            guard let d = run(args, timeout: timeout) else {
+                return .failed("The update check did not finish. Try again later.", releases: nil)
+            }
+            return UpdateCheck.parse(d, current: current)
+        }
+
         public func download(current: String, to dir: String, timeout: TimeInterval = 1800,
                              progress: @escaping (Int64, Int64) -> Void = { _, _ in }) -> Outcome {
             guard let d = run(UpdateCheck.downloadArguments(current: current, to: dir), timeout: timeout,
@@ -279,6 +394,26 @@ public enum UpdateCheck {
                 return .failed("The download did not finish. Try again later.", releases: nil)
             }
             return UpdateCheck.parse(d, current: current)
+        }
+
+        public func applyHotfix(current: String, shellVersion: String, patchRoot: String? = nil,
+                                timeout: TimeInterval = 300,
+                                progress: @escaping (Int64, Int64) -> Void = { _, _ in }) -> Outcome {
+            let args = UpdateCheck.applyHotfixArguments(current: current, shellVersion: shellVersion, patchRoot: patchRoot)
+            guard let d = run(args, timeout: timeout, progress: progress) else {
+                return .failed("The quick update did not finish. Try again later.", releases: nil)
+            }
+            return UpdateCheck.parse(d, current: current)
+        }
+
+        public func hotfixStatus(patchRoot: String? = nil, timeout: TimeInterval = 15) -> HotfixStatus? {
+            guard let d = run(UpdateCheck.hotfixStatusArguments(patchRoot: patchRoot), timeout: timeout) else { return nil }
+            return UpdateCheck.parseHotfixStatus(d)
+        }
+
+        public func recordHotfixHealth(ok: Bool, patchRoot: String? = nil, timeout: TimeInterval = 15) -> HotfixHealth? {
+            guard let d = run(UpdateCheck.hotfixHealthArguments(ok: ok, patchRoot: patchRoot), timeout: timeout) else { return nil }
+            return UpdateCheck.parseHotfixHealth(d)
         }
     }
 }

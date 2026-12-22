@@ -23,7 +23,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from freefall import update
+from freefall import hotfix, update
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_KEY_PATH = Path.home() / ".stardive-release-keys" / "release-ed25519.pk8.pem"
@@ -192,6 +192,91 @@ def verify_dir(dist_dir: Path, *, keys_file: Path | None = None) -> dict:
     return {"ok": True, "version": parsed.version, "tag": parsed.tag, "assets": checked}
 
 
+def build_hotfix_manifest(
+    *,
+    version: str,
+    min_shell_version: str,
+    brain_archive: Path,
+    deps_sha256: dict[str, str] | None = None,
+    notes_url: str = DEFAULT_NOTES_URL,
+    published: str | None = None,
+    root: Path = ROOT,
+) -> dict:
+    hotfix.parse_version4(version)
+    update.parse_version(min_shell_version)
+    if not brain_archive.is_file():
+        raise SystemExit(f"error: brain archive not found: {brain_archive}")
+    if deps_sha256 is None:
+        deps_sha256 = {}
+        mac_lock = root / "scripts" / "brain-lock.txt"
+        win_lock = root / "scripts" / "brain-lock-windows.txt"
+        if mac_lock.is_file():
+            deps_sha256["macos-arm64"] = _sha256(mac_lock)
+        if win_lock.is_file():
+            deps_sha256["windows-x64"] = _sha256(win_lock)
+    if not deps_sha256:
+        raise SystemExit("error: could not determine deps_sha256 from lock files")
+    return {
+        "schema": 1,
+        "version": version,
+        "tag": f"v{version}",
+        "published": published or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "notes_url": notes_url,
+        "min_shell_version": min_shell_version,
+        "deps_sha256": deps_sha256,
+        "asset": {
+            "name": brain_archive.name,
+            "sha256": _sha256(brain_archive),
+            "size": brain_archive.stat().st_size,
+        },
+    }
+
+
+def sign_hotfix_manifest(
+    manifest: dict,
+    key_path: Path,
+    out_dir: Path,
+    *,
+    keys_file: Path | None = None,
+) -> tuple[Path, Path]:
+    priv = load_private_key(key_path, keys_file=keys_file)
+    raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    hotfix.parse_hotfix_manifest(raw)
+    sig_b64 = (base64.b64encode(priv.sign(raw)).decode("ascii") + "\n").encode("ascii")
+    update.verify_signature(raw, sig_b64, update.load_keys(keys_file))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    m_path = out_dir / hotfix.HOTFIX_MANIFEST_NAME
+    s_path = out_dir / hotfix.HOTFIX_SIGNATURE_NAME
+    m_path.write_bytes(raw)
+    s_path.write_bytes(sig_b64)
+    return m_path, s_path
+
+
+def verify_hotfix_dir(dist_dir: Path, *, keys_file: Path | None = None) -> dict:
+    m_path = dist_dir / hotfix.HOTFIX_MANIFEST_NAME
+    s_path = dist_dir / hotfix.HOTFIX_SIGNATURE_NAME
+    if not m_path.is_file() or not s_path.is_file():
+        raise SystemExit(
+            f"error: missing {hotfix.HOTFIX_MANIFEST_NAME} or {hotfix.HOTFIX_SIGNATURE_NAME} in {dist_dir}"
+        )
+    raw = m_path.read_bytes()
+    sig = s_path.read_bytes()
+    update.verify_signature(raw, sig, update.load_keys(keys_file))
+    parsed = hotfix.parse_hotfix_manifest(raw)
+    art = dist_dir / parsed.asset.name
+    if not art.is_file():
+        raise SystemExit(f"error: brain hotfix archive listed in manifest is missing: {art}")
+    if art.stat().st_size != parsed.asset.size:
+        raise SystemExit(
+            f"error: size mismatch for {parsed.asset.name}: got {art.stat().st_size}, expected {parsed.asset.size}"
+        )
+    got = _sha256(art)
+    if got != parsed.asset.sha256:
+        raise SystemExit(f"error: SHA-256 mismatch for {parsed.asset.name}: got {got}, expected {parsed.asset.sha256}")
+    return {"ok": True, "version": parsed.version, "tag": parsed.tag, "asset": parsed.asset.name}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -212,6 +297,25 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--dir", type=Path, default=ROOT / "dist")
     v.add_argument("--keys-file", type=Path, default=None)
 
+    pb = sub.add_parser("pack-brain", help="package src/freefall into a deterministic pure-Python hotfix tarball")
+    pb.add_argument("--version", default="", help="X.Y.Z or X.Y.Z.P (default: pyproject.toml)")
+    pb.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+
+    sh = sub.add_parser("sign-hotfix", help="build, sign, and self-verify stardive-hotfix.json + .sig")
+    sh.add_argument("--version", default="", help="X.Y.Z or X.Y.Z.P (default: pyproject.toml)")
+    sh.add_argument(
+        "--min-shell-version", default="", help="minimum native shell version X.Y.Z (default: pyproject.toml)"
+    )
+    sh.add_argument("--brain-archive", type=Path, required=True)
+    sh.add_argument("--notes-url", default=DEFAULT_NOTES_URL)
+    sh.add_argument("--key", type=Path, default=None)
+    sh.add_argument("--keys-file", type=Path, default=None)
+    sh.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+
+    vh = sub.add_parser("verify-hotfix", help="verify stardive-hotfix.json, .sig and local archive SHA-256")
+    vh.add_argument("--dir", type=Path, default=ROOT / "dist")
+    vh.add_argument("--keys-file", type=Path, default=None)
+
     args = ap.parse_args(argv)
     if args.cmd == "sign":
         version = args.version or _project_version()
@@ -229,6 +333,30 @@ def main(argv: list[str] | None = None) -> int:
         m_path, s_path = sign_manifest(manifest, key_path, args.out_dir, keys_file=args.keys_file)
         print(f"Wrote verified manifest: {m_path}")
         print(f"Wrote Ed25519 signature: {s_path}")
+        return 0
+    if args.cmd == "pack-brain":
+        version = args.version or _project_version()
+        archive = args.out_dir / f"stardive-brain-{version}.tar.gz"
+        info = hotfix.build_brain_archive(ROOT, archive, version)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    if args.cmd == "sign-hotfix":
+        version = args.version or _project_version()
+        min_shell = args.min_shell_version or _project_version()
+        manifest = build_hotfix_manifest(
+            version=version,
+            min_shell_version=min_shell,
+            brain_archive=args.brain_archive,
+            notes_url=args.notes_url,
+        )
+        key_path = args.key or resolve_default_key_path()
+        m_path, s_path = sign_hotfix_manifest(manifest, key_path, args.out_dir, keys_file=args.keys_file)
+        print(f"Wrote verified hotfix manifest: {m_path}")
+        print(f"Wrote Ed25519 signature: {s_path}")
+        return 0
+    if args.cmd == "verify-hotfix":
+        res = verify_hotfix_dir(args.dir, keys_file=args.keys_file)
+        print(json.dumps(res, ensure_ascii=False))
         return 0
     res = verify_dir(args.dir, keys_file=args.keys_file)
     print(json.dumps(res, ensure_ascii=False))

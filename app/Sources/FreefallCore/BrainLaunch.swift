@@ -406,6 +406,12 @@ public enum BrainLaunch {
     public static func bundledPython(bundlePath: String) -> String {
         bundlePath + "/" + bundledBrainDir + "/python/bin/python3"
     }
+    /// Stdlib-only bootstrapper shipped next to the bundled Python so verified
+    /// brain hotfixes load from the user's private folder without mutating the
+    /// signed `.app` bundle.
+    public static func bundledBoot(bundlePath: String) -> String {
+        bundlePath + "/" + bundledBrainDir + "/boot.py"
+    }
 
     /// Flags for the bundled interpreter: -I isolates it from the user's
     /// Python (no PYTHON* variables, user site-packages or current folder on
@@ -480,28 +486,38 @@ public enum BrainLaunch {
     /// service wins over the app's default (public #1276).
     public static func command(install: Install?, bundlePath: String, uvCandidates: [String],
                                host: String, port: Int, providerSpec: String, extraArguments: [String] = [],
-                               exists: (String) -> Bool) throws -> Command {
+                               patchRoot: String? = nil, exists: (String) -> Bool) throws -> Command {
         let serve = ["-m", "freefall.cli", "serve", "--host", host, "--port", String(port), "--app-provider", providerSpec]
             + extraArguments
         return try pythonCommand(serve, install: install, bundlePath: bundlePath, uvCandidates: uvCandidates,
-                                 exists: exists)
+                                 useBoot: true, patchRoot: patchRoot, exists: exists)
     }
 
     /// Any `stardive-client` subcommand (Settings > Voice runs `speech-model`), with the
     /// same Python as the brain: the one bundled in the app first.
     public static func tool(install: Install?, bundlePath: String, uvCandidates: [String], arguments: [String],
-                            exists: (String) -> Bool) throws -> Command {
+                            patchRoot: String? = nil, exists: (String) -> Bool) throws -> Command {
         try pythonCommand(["-m", "freefall.cli"] + arguments, install: install, bundlePath: bundlePath,
-                          uvCandidates: uvCandidates, exists: exists)
+                          uvCandidates: uvCandidates, useBoot: true, patchRoot: patchRoot, exists: exists)
     }
 
     /// The same interpreter search for any `python ARGS` (the updater runs
-    /// `-m freefall.cli update ...` with it).
+    /// `-m freefall.cli update ...` with `useBoot: false` so it always uses the
+    /// immutable bundled interpreter).
     public static func pythonCommand(_ pythonArguments: [String], install: Install?, bundlePath: String,
-                                     uvCandidates: [String], exists: (String) -> Bool) throws -> Command {
+                                     uvCandidates: [String], useBoot: Bool = true, patchRoot: String? = nil,
+                                     exists: (String) -> Bool) throws -> Command {
         let cli = pythonArguments
         let bundled = bundledPython(bundlePath: bundlePath)
         if exists(bundled) {
+            let boot = bundledBoot(bundlePath: bundlePath)
+            if useBoot && exists(boot) {
+                var bootArgs = [boot]
+                if let patchRoot, !patchRoot.isEmpty {
+                    bootArgs += ["--patch-root", patchRoot]
+                }
+                return Command(executable: bundled, arguments: bundledFlags + bootArgs + cli, bundled: true)
+            }
             return Command(executable: bundled, arguments: bundledFlags + cli, bundled: true)
         }
         let nearRoot = rootNextTo(bundlePath: bundlePath)

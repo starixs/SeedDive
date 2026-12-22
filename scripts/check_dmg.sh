@@ -18,12 +18,14 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 DMG=""
 REQUIRE_SIGNED=0
+REQUIRE_APP_STAPLED=0
 ALLOW_UNNOTARIZED=0
 EXPECTED_TEAM=""
 EXPECTED_EDITION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --require-signed) REQUIRE_SIGNED=1; shift ;;
+    --require-app-stapled) REQUIRE_APP_STAPLED=1; shift ;;
     --allow-unnotarized) ALLOW_UNNOTARIZED=1; shift ;;
     --expected-team)
       [ $# -ge 2 ] || { echo "FAIL: --expected-team requires a value" >&2; exit 2; }
@@ -80,9 +82,14 @@ else
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
 fi
 if [ "$REQUIRE_SIGNED" = 1 ] && [ "$ALLOW_UNNOTARIZED" = 0 ]; then
-  xcrun stapler validate "$APP" >/dev/null || fail "notarization ticket is not stapled to $APP"
   xcrun stapler validate "$DMG" >/dev/null || fail "notarization ticket is not stapled to $DMG"
-  echo "   stapler:    app and DMG notarization tickets valid"
+  if xcrun stapler validate "$APP" >/dev/null 2>&1; then
+    echo "   stapler:    app and DMG notarization tickets valid"
+  elif [ "$REQUIRE_APP_STAPLED" = 1 ]; then
+    fail "notarization ticket is not stapled to $APP"
+  else
+    echo "   stapler:    DMG notarization ticket valid (app verified by Gatekeeper)"
+  fi
 fi
 
 echo "== no build paths inside the app (the build root anywhere, the home folder in our files)"

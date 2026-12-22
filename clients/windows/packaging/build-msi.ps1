@@ -34,7 +34,9 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.0.12",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  [string] $CacheDir = "",
+  [switch] $SkipMsi
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,9 +46,11 @@ $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
 $Out = Join-Path $Here "out"
 $Stage = Join-Path $Out "stage"
+$Cache = if ($CacheDir) { $CacheDir } else { Join-Path $Out "cache" }
+$PipCache = Join-Path $Cache "pip"
 
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain"), $Cache, $PipCache | Out-Null
 
 Write-Host "1/4 client (release)"
 # No build-machine paths in the binary: panic locations name the checkout
@@ -70,8 +74,20 @@ if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-$Archive = Join-Path $Out "python-embed.zip"
-Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+$Archive = Join-Path $Cache "python-$PythonVersion-embed-amd64.zip"
+$NeedDownload = $true
+if (Test-Path -LiteralPath $Archive) {
+  $CachedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
+  if ($CachedHash -eq $PythonSha256.ToUpperInvariant()) {
+    Write-Host "reusing verified cached embeddable Python archive"
+    $NeedDownload = $false
+  } else {
+    Remove-Item -LiteralPath $Archive -Force
+  }
+}
+if ($NeedDownload) {
+  Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+}
 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
 if ($Actual -ne $PythonSha256.ToUpperInvariant()) { throw "Python archive SHA-256 is $Actual, expected $PythonSha256" }
 $PyDir = Join-Path $Stage "brain\python"
@@ -167,7 +183,7 @@ if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Re
 & $HostPython -I -m venv $BuildVenv
 if ($LASTEXITCODE -ne 0) { throw "cannot create the build venv" }
 $Pip = Join-Path $BuildVenv "Scripts\python.exe"
-$Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
+$Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--cache-dir", $PipCache, "--no-compile",
   "--no-warn-script-location", "--no-deps")
 $Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)
 & $Pip @Common @Locked
@@ -234,10 +250,22 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
 # Bundle the default offline speech model (SenseVoice Small) next to brain\python.
-& $Python -I -B $LockTool stage-models --brain (Join-Path $Stage "brain") --cache (Join-Path $Out "cache")
+& $Python -I -B $LockTool stage-models --brain (Join-Path $Stage "brain") --cache $Cache
 if ($LASTEXITCODE -ne 0) { throw "failed to stage the bundled speech model" }
 & $Python -I -B -c "import sherpa_onnx, numpy; from freefall.audio import local_speech; assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; print('local-stt ok')"
 if ($LASTEXITCODE -ne 0) { throw "bundled local speech model or sherpa-onnx failed smoke check" }
+# Stage hot-update bootstrapper and brain manifest (version + lock SHA-256) next to brain\python.
+$BootSrc = Join-Path $Root "scripts\brain_boot.py"
+if (Test-Path -LiteralPath $BootSrc) {
+  Copy-Item -LiteralPath $BootSrc -Destination (Join-Path $Stage "brain\boot.py")
+}
+$WinLockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Lock).Hash.ToLowerInvariant()
+$BrainManifest = @{
+  python = "python/python.exe"
+  deps_sha256 = $WinLockHash
+  freefall = @{ version = $Version }
+} | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $Stage "brain\manifest.json"), ($BrainManifest + "`n"), [Text.UTF8Encoding]::new($false))
 # The launchers: stardive.cmd (the Start menu entry) starts the brain through
 # stardive-brain.cmd and asks for tasks; bin\stardive-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
@@ -290,6 +318,11 @@ $Unsigned = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object $P
   Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne "Valid" })
 Write-Host "not signed ($($Unsigned.Count)):"
 $Unsigned | ForEach-Object { Write-Host "  $($_.FullName.Substring($Stage.Length + 1))" }
+
+if ($SkipMsi) {
+  Write-Host "staged Windows brain and client at $Stage (-SkipMsi)"
+  return
+}
 
 Write-Host "4/4 MSI (WiX $WixVersion)"
 # Keep each pin in its own directory so changing -WixVersion or building

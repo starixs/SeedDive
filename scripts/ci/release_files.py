@@ -11,11 +11,35 @@ images, logs, build leftovers) can reach a release.
 from __future__ import annotations
 
 import hashlib
+import re
 import sys
 from pathlib import Path
 
-INSTALLERS = ("StarDive-macOS.dmg", "StarDive-linux-x86_64.AppImage", "StarDive-windows-x64.msi")
-ALLOWED = frozenset(INSTALLERS + ("stardive.rb", "stardive-sbom.spdx.json", "SHA256SUMS"))
+INSTALLERS = (
+    "StarDive-macOS.dmg",
+    "StarDive-linux-x86_64.AppImage",
+    "StarDive-windows-x64.msi",
+    "StarDive-windows-x64.exe",
+)
+ALLOWED = frozenset(
+    INSTALLERS
+    + (
+        "stardive.rb",
+        "stardive-sbom.spdx.json",
+        "SHA256SUMS",
+        "stardive-update.json",
+        "stardive-update.json.sig",
+        "stardive-hotfix.json",
+        "stardive-hotfix.json.sig",
+    )
+)
+HOTFIX_ARCHIVE = re.compile(
+    r"^stardive-brain-(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?\.tar\.gz$"
+)
+
+
+def is_allowed(name: str) -> bool:
+    return name in ALLOWED or bool(HOTFIX_ARCHIVE.fullmatch(name))
 
 
 def sha256(path: Path) -> str:
@@ -30,9 +54,10 @@ def problems(dist: Path) -> list[str]:
     if not dist.is_dir():
         return [f"{dist} is not a folder"]
     found = sorted(dist.iterdir())
-    out = [f"not a release file: {p.name}" for p in found if p.name not in ALLOWED or not p.is_file()]
+    out = [f"not a release file: {p.name}" for p in found if not is_allowed(p.name) or not p.is_file()]
     names = {p.name for p in found if p.is_file()}
-    if not names & set(INSTALLERS):
+    has_payload = bool(names & set(INSTALLERS)) or any(HOTFIX_ARCHIVE.fullmatch(n) for n in names)
+    if not has_payload:
         out.append("no installer in the release")
     if "SHA256SUMS" not in names:
         return out + ["SHA256SUMS is missing"]

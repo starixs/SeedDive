@@ -101,7 +101,8 @@ enum UpdateCommand {
             return UpdateCheck.Runner(executable: py, prefix: ["-I"])
         }
         guard let cmd = try? BrainLaunch.pythonCommand(UpdateCheck.module, install: nil, bundlePath: app.path,
-                                                       uvCandidates: [], exists: { FileManager.default.fileExists(atPath: $0) })
+                                                       uvCandidates: [], useBoot: false,
+                                                       exists: { FileManager.default.fileExists(atPath: $0) })
         else { fail(BrainLaunch.notInstalledMessage) }
         return UpdateCheck.Runner(command: cmd)
     }
@@ -111,6 +112,7 @@ enum UpdateCommand {
         switch o {
         case .available(let x): out["status"] = "available"; out["version"] = x.version
         case .downloaded(let x): out["status"] = "downloaded"; out["version"] = x.version
+        case .applied(let x): out["status"] = "applied"; out["version"] = x.version
         case .upToDate(let m): out["status"] = "up_to_date"; out["message"] = m
         case .noKey(let m, _): out["status"] = "no_key"; out["message"] = m
         case .noBuild(let m): out["status"] = "no_build"; out["message"] = m

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import ssl
 import threading
 from collections import deque
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.request import urlopen
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 import numpy as np
 import sherpa_onnx as so
@@ -17,6 +19,7 @@ from ..raixis_auth import _windows_session_bytes
 
 RATE = 24_000
 PACKET = 2048
+OSS_VOICE_MODEL_BASE = "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-voice"
 MODELS = {
     "silero_vad.onnx": (
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
@@ -32,8 +35,41 @@ MODELS = {
         "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
     ),
 }
+MODEL_FALLBACKS = {
+    "silero_vad.onnx": (f"{OSS_VOICE_MODEL_BASE}/silero_vad.onnx",),
+    "cam.onnx": (f"{OSS_VOICE_MODEL_BASE}/cam.onnx",),
+    "turns.onnx": (
+        f"{OSS_VOICE_MODEL_BASE}/turns.onnx",
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.int8.onnx",
+    ),
+}
 HOME = Path.home() / ".stardive" / "voice-filter-v1"
 BUNDLED = Path(__file__).parent / "voice_assets"
+
+
+def _tls_context() -> ssl.SSLContext:
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def model_urls(name: str, environ: dict[str, str] | None = None) -> list[str]:
+    """Ordered download URLs for `name`: China/official mirror fallbacks plus upstream (always SHA-256 verified)."""
+    env = os.environ if environ is None else environ
+    upstream = MODELS[name][0]
+    urls: list[str] = []
+    override_base = (env.get("FREEFALL_VOICE_MODEL_BASE") or "").strip().rstrip("/")
+    if override_base:
+        urls.append(f"{override_base}/{name}")
+    hf_override = (env.get("FREEFALL_HF_ENDPOINT") or env.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if hf_override and upstream.startswith("https://huggingface.co/"):
+        urls.append(hf_override + upstream[len("https://huggingface.co") :])
+    urls.extend(MODEL_FALLBACKS.get(name, ()))
+    urls.append(upstream)
+    return list(dict.fromkeys(urls))
 
 
 class AudioError(Exception):
@@ -52,18 +88,31 @@ def atomic_write(path, content):
 
 
 def model(folder, name, *, download=False):
-    url, digest = MODELS[name]
+    _, digest = MODELS[name]
     path = folder / name
     if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
         return str(path)
     if not download:
         raise AudioError("本地音频模型缺失或校验失败，请重新安装或重新准备声纹模型。")
-    with urlopen(url, timeout=40) as response:
-        data = response.read(32_000_001)
-    if hashlib.sha256(data).hexdigest() != digest:
+    ctx = _tls_context()
+    last_err: Exception | None = None
+    saw_mismatch = False
+    for url in model_urls(name):
+        try:
+            req = Request(url, headers={"User-Agent": "StarDive-model-fetch"})
+            with urlopen(req, timeout=40, context=ctx) as response:
+                data = response.read(32_000_001)
+        except (OSError, URLError) as exc:
+            last_err = exc
+            continue
+        if hashlib.sha256(data).hexdigest() != digest:
+            saw_mismatch = True
+            continue
+        atomic_write(path, data)
+        return str(path)
+    if saw_mismatch and last_err is None:
         raise AudioError("音频模型校验失败，未使用下载内容。")
-    atomic_write(path, data)
-    return str(path)
+    raise AudioError("无法下载本地音频模型，请检查网络连接后重试。") from last_err
 
 
 def profile(action, pcm=None, enabled=None):

@@ -15,6 +15,7 @@ Exit code 0 when the check passes, 1 with one line per problem otherwise.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import re
 import subprocess
 import sys
@@ -212,6 +213,31 @@ def workflows() -> list[str]:
     return problems
 
 
+# ---------------------------------------------------------------- package-data
+def package_data() -> list[str]:
+    """Every tracked non-Python file under src/freefall/ must be declared in
+    pyproject.toml [tool.setuptools.package-data] so wheels and hotfixes ship
+    the exact same data files as editable dev installs.
+    """
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = data.get("tool", {}).get("setuptools", {}).get("package-data", {}).get("freefall", [])
+    patterns = [str(p) for p in declared if isinstance(p, str)]
+    pkg_dir = ROOT / "src" / "freefall"
+    problems: list[str] = []
+    for p in tracked_text_files(skip=()):
+        if pkg_dir not in p.parents:
+            continue
+        rel = p.relative_to(pkg_dir)
+        if "__pycache__" in rel.parts or p.suffix in (".py", ".pyc", ".pyo"):
+            continue
+        rel_posix = rel.as_posix()
+        if not any(fnmatch.fnmatch(rel_posix, pat) for pat in patterns):
+            problems.append(
+                f"src/freefall/{rel_posix}: non-Python file is missing from pyproject.toml [tool.setuptools.package-data]"
+            )
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -220,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("leaks")
     sub.add_parser("conflicts")
     sub.add_parser("workflows")
+    sub.add_parser("package-data")
     args = ap.parse_args(argv)
     if args.cmd == "pins":
         problems = pins(args.out)
@@ -227,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
         problems = leaks()
     elif args.cmd == "conflicts":
         problems = conflicts()
+    elif args.cmd == "package-data":
+        problems = package_data()
     else:
         problems = workflows()
     for line in problems:

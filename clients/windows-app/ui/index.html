@@ -107,7 +107,9 @@
 <h3>紧急停止</h3><p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
 </section>
 <section hidden>
-<h3>关于 StarDive</h3><label>Windows 本地测试版<span>0.0.7</span></label><label>图形界面<span>Tauri 2 · WebView2</span></label>
+<h3>关于 StarDive</h3><label>当前版本<span id="appVersion">—</span></label><label>图形界面<span>Tauri 2 · WebView2</span></label>
 <label>桌面服务<span>Python · 仅本机回环</span></label><p>提交指令后，任务、画面和控件信息会发送给所选服务。</p>
+<div class="actions"><button id="checkUpdate">检查更新</button><button id="applyUpdate" hidden>立即热更新</button></div>
+<p id="updateNote" role="status"></p>
 <button class="regular" id="quit">退出 StarDive</button>
 </section></article></main></body></html>
