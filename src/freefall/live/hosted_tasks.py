@@ -33,6 +33,25 @@ def explicit_switch(text: str) -> bool:
     )
 
 
+def _window_correction(text: str) -> bool:
+    """A bare change of target does not authorize replacing a running task."""
+    match = re.fullmatch(
+        r"(?:请|帮我|麻烦|先|现在|你|[，,\s])*(?:改为|改成|换成)\s*"
+        r"([左右上下](?:边|面|侧|方)(?:(?:的|那个|这个)[\w -]{0,100})?窗口)"
+        r"((?:里面|里|中|内)的[\w -]{1,250}(?:文件夹|目录))?[。.!！?？]?",
+        text.strip(),
+    )
+    if not match or text.count("窗口") != 1:
+        return False
+    from ..brain.completion import navigation_target, spoken_folder
+
+    # Use the single-step parsers for classification only. Submit only the original speech.
+    window = "打开" + match[1]
+    if not match[2]:
+        return navigation_target(window) is not None
+    return spoken_folder(window + match[2]) is not None
+
+
 def standalone_request(text: str) -> bool:
     """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
     words = text.strip().rstrip("。.!！").strip()
@@ -157,9 +176,11 @@ class HostedTasks:
             if not self.current(turn):
                 return {"ok": False, "error": "task_changed" if turn.serial == self.serial else "no_current_request"}
             if s.turn_busy():
+                correction = op == "replace" and _window_correction(turn.text)
                 if (
                     op == "start"
                     or (op == "replace" and not explicit_switch(turn.text))
+                    or (correction and s.sent_cmd_id not in s.pending)
                     or turn.task_id is None
                     or turn.task_id != s.current
                 ):
@@ -177,6 +198,9 @@ class HostedTasks:
                 await s.stop(notify=unconfirmed)
                 if unconfirmed:
                     return {"ok": False, "error": "unconfirmed_input"}
+                if correction:
+                    # The receipt arrived while cancelling. It cannot authorize a new task.
+                    return {"ok": False, "error": "needs_clarification"}
             elif op != "start":
                 if not standalone_request(turn.text) or s.sent_cmd_id in s.pending:
                     return {"ok": False, "error": "needs_clarification"}

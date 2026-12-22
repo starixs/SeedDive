@@ -10,6 +10,11 @@ from test_hosted_tasks import hosted, request, result
     "words,op,expected",
     [
         ("帮我打开另一个项目", "replace", "busy"),
+        ("改为右边那个访达窗口", "replace", "busy"),
+        ("换成右侧的那个窗口？", "replace", "busy"),
+        ("改成右边的访达窗口", "replace", "busy"),
+        ("请帮我改成左侧的那个窗口。", "replace", "busy"),
+        ("换成右边那个访达窗口里的夏季文件夹", "replace", "busy"),
         ("现在做到哪了？", "start", "progress"),
         ("不是这个，是旁边那个。", "start", "clarify_target"),
         ("打开刚才那个文件夹。", "start", "clarify_target"),
@@ -82,5 +87,61 @@ def test_500_interleavings_do_not_transfer_authority(monkeypatch):
                 assert start.await_count == before + int(i % 5 == 4)
                 if i % 5 == 3:
                     assert reply["error"] == "task_changed"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_window_correction_does_not_replace_outstanding_input(monkeypatch, receipt):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.current = s.tasks.add("查看本地项目", activate=True).id
+            old = s.job = asyncio.create_task(asyncio.Event().wait())
+            s.sent_cmd_id = "fixture"
+            pending = s.pending[s.sent_cmd_id] = asyncio.get_running_loop().create_future()
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 7}))
+            emit = s.emit
+
+            async def send(kind, **data):
+                await emit(kind, **data)
+                if receipt and kind == "live.activity" and data.get("cancel_actions"):
+                    s.resolve("fixture", {"ok": True})
+                    s.pending.pop("fixture", None)
+
+            monkeypatch.setattr(s, "emit", send)
+            try:
+                request(peer, "改为右边那个访达窗口", op="replace")
+                reply = await result(peer)
+                assert reply.get("error") == ("needs_clarification" if receipt else "unconfirmed_input")
+                assert old.cancelled()
+                s.start.assert_not_called()
+            finally:
+                pending.cancel()
+                s.pending.pop("fixture", None)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "停下当前任务，改为打开右边窗口",
+        "改为打开右边那个访达窗口",
+        "换成右边那个窗口里的项目然后打开夏季文件夹",
+        "改成右侧关闭窗口",
+        "改为右边的文件然后打开新窗口",
+    ],
+)
+def test_explicit_window_actions_still_replace(monkeypatch, words):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, _):
+            s.current = s.tasks.add("查看本地项目", activate=True).id
+            old = s.job = asyncio.create_task(asyncio.Event().wait())
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 7}))
+            request(peer, words, op="replace")
+            assert (await result(peer))["ok"]
+            assert old.cancelled()
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args[0] == words and s.start.await_args.kwargs["key"] is None
 
     asyncio.run(run())
