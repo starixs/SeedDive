@@ -33,7 +33,7 @@ struct SeedSelectDisplay: Equatable {
 }
 
 enum SeedSelectModel {
-    static let defaultSearchThreshold = 10
+    static let defaultSearchThreshold = 12
 
     static func resolveDisplay<V: Hashable>(
         options: [SeedSelectOption<V>],
@@ -154,13 +154,19 @@ enum SeedDropdownPlacement {
         anchor: NSRect,
         preferredSize: NSSize,
         visibleScreen: NSRect,
+        parentFrame: NSRect? = nil,
         alignment: HorizontalAlignment = .leading,
         gap: CGFloat = 4,
         margin: CGFloat = 8
     ) -> Result {
         let maxWidth = max(120, visibleScreen.width - margin * 2)
         let width = min(maxWidth, max(preferredSize.width, anchor.width))
-        let desiredX = alignment == .trailing ? anchor.maxX - width : anchor.minX
+        var desiredX = alignment == .trailing ? anchor.maxX - width : anchor.minX
+        if alignment == .leading, let parentFrame,
+           desiredX + width > parentFrame.maxX - margin,
+           anchor.maxX - width >= parentFrame.minX + margin {
+            desiredX = anchor.maxX - width
+        }
         let minX = visibleScreen.minX + margin
         let maxX = max(minX, visibleScreen.maxX - margin - width)
         let x = min(max(desiredX, minX), maxX).rounded()
@@ -203,6 +209,10 @@ private final class SeedDropdownPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class SeedDropdownHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class SeedDropdownCoordinator {
     static let shared = SeedDropdownCoordinator()
@@ -231,7 +241,9 @@ final class SeedDropdownCoordinator {
         from anchorView: NSView,
         preferredSize: NSSize,
         alignment: SeedDropdownPlacement.HorizontalAlignment = .leading,
+        gap: CGFloat = 4,
         allowsKeyFocus: Bool = false,
+        colorScheme: ColorScheme? = nil,
         content: Content,
         onKeyDown: @escaping (NSEvent) -> Bool,
         onClose: @escaping () -> Void
@@ -249,7 +261,9 @@ final class SeedDropdownCoordinator {
             anchor: anchorRect,
             preferredSize: preferredSize,
             visibleScreen: visible,
-            alignment: alignment
+            parentFrame: parent.frame,
+            alignment: alignment,
+            gap: gap
         )
 
         let panel = SeedDropdownPanel(
@@ -267,16 +281,22 @@ final class SeedDropdownCoordinator {
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.level = parent.level
-        panel.appearance = parent.effectiveAppearance
         panel.sharingType = parent.sharingType
         panel.collectionBehavior = parent.collectionBehavior
 
-        let appearance = parent.effectiveAppearance
-        let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua]) != nil
+        let isDark: Bool
+        if let colorScheme {
+            isDark = (colorScheme == .dark)
+            panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        } else {
+            let appearance = parent.effectiveAppearance
+            isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua]) != nil
+            panel.appearance = appearance
+        }
         let root = content
             .environment(\.colorScheme, isDark ? .dark : .light)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        let host = NSHostingView(rootView: root)
+        let host = SeedDropdownHostingView(rootView: root)
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(origin: .zero, size: placement.frame.size)
@@ -352,7 +372,6 @@ final class SeedDropdownCoordinator {
 
         parentWindow?.removeChildWindow(panel)
         panel.orderOut(nil)
-        panel.contentView = nil
 
         activePanel = nil
         parentWindow = nil
@@ -364,6 +383,13 @@ final class SeedDropdownCoordinator {
 
         restoreParent?.makeKey()
         closeCallback?()
+
+        // Keep panel and its NSHostingView alive until the active mouseUp/keyDown
+        // event finishes unwinding, avoiding a use-after-free when closing from a row click.
+        DispatchQueue.main.async {
+            panel.contentView = nil
+            withExtendedLifetime(panel) {}
+        }
     }
 
     private func installMonitors(parent: NSWindow, panel: NSPanel) {
@@ -424,11 +450,15 @@ private final class SeedDropdownAnchorRef {
     weak var view: NSView?
 }
 
+final class SeedDropdownAnchorView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private struct SeedDropdownAnchor: NSViewRepresentable {
     let ref: SeedDropdownAnchorRef
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
+        let view = SeedDropdownAnchorView(frame: .zero)
         ref.view = view
         return view
     }
@@ -561,7 +591,7 @@ enum SeedSelectMetrics {
     static let panelPadding: CGFloat = 4
     static let searchHeaderHeight: CGFloat = 35
     static let emptyHeight: CGFloat = 44
-    static let maxListHeight: CGFloat = 264
+    static let maxListHeight: CGFloat = 296
 
     static func listHeight<V: Hashable>(for options: [SeedSelectOption<V>]) -> CGFloat {
         guard !options.isEmpty else { return emptyHeight }
@@ -613,6 +643,7 @@ struct SeedSelect<Value: Hashable>: View {
 
     @Environment(\.isEnabled) private var enabled
     @Environment(\.onboardingStatic) private var isStatic
+    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var id = UUID()
     @ViewState private var anchorRef = SeedDropdownAnchorRef()
     @ViewState private var isOpen = false
@@ -774,6 +805,7 @@ struct SeedSelect<Value: Hashable>: View {
             preferredSize: NSSize(width: width, height: height),
             alignment: .leading,
             allowsKeyFocus: model.isSearchable,
+            colorScheme: colorScheme,
             content: SeedSelectPanelContent(model: model),
             onKeyDown: { event in
                 model.handleKeyDown(event) { SeedDropdownCoordinator.shared.close() }
@@ -990,10 +1022,12 @@ struct SeedMenu<Label: View>: View {
     let alignment: SeedDropdownPlacement.HorizontalAlignment
     let minWidth: CGFloat
     let maxWidth: CGFloat
+    let verticalGap: CGFloat
     let sections: () -> [SeedMenuSection]
     let label: () -> Label
 
     @Environment(\.onboardingStatic) private var isStatic
+    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var id = UUID()
     @ViewState private var anchorRef = SeedDropdownAnchorRef()
 
@@ -1001,12 +1035,14 @@ struct SeedMenu<Label: View>: View {
         alignment: SeedDropdownPlacement.HorizontalAlignment = .trailing,
         minWidth: CGFloat = 220,
         maxWidth: CGFloat = 310,
+        verticalGap: CGFloat = 4,
         sections: @escaping () -> [SeedMenuSection],
         @ViewBuilder label: @escaping () -> Label
     ) {
         self.alignment = alignment
         self.minWidth = minWidth
         self.maxWidth = maxWidth
+        self.verticalGap = verticalGap
         self.sections = sections
         self.label = label
     }
@@ -1048,7 +1084,9 @@ struct SeedMenu<Label: View>: View {
             from: anchorView,
             preferredSize: size,
             alignment: alignment,
+            gap: verticalGap,
             allowsKeyFocus: false,
+            colorScheme: colorScheme,
             content: SeedMenuPanelContent(model: model) { action in
                 SeedDropdownCoordinator.shared.close()
                 action()

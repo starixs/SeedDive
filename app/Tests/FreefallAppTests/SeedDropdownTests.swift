@@ -1,5 +1,6 @@
 import AppKit
 import FreefallClient
+import FreefallCore
 import SwiftUI
 import Testing
 @testable import FreefallApp
@@ -87,6 +88,31 @@ import Testing
         #expect(above.frame.minY == bottomAnchor.maxY + 4)
         #expect(above.frame.height == 220)
 
+        // Leading panel wider than trigger right-aligns to stay inside parent window margin.
+        let parent = NSRect(x: 200, y: 200, width: 862, height: 622)
+        let rightEdgeTrigger = NSRect(x: 840, y: 480, width: 196, height: 32)
+        let aligned = SeedDropdownPlacement.frame(
+            anchor: rightEdgeTrigger,
+            preferredSize: NSSize(width: 220, height: 180),
+            visibleScreen: screen,
+            parentFrame: parent,
+            alignment: .leading
+        )
+        #expect(aligned.frame.maxX == rightEdgeTrigger.maxX)
+
+        // Custom vertical gap (e.g. compact floating pill) clears below the trigger cleanly.
+        let pillAnchor = NSRect(x: 600, y: 830, width: 36, height: 28)
+        let pillMenu = SeedDropdownPlacement.frame(
+            anchor: pillAnchor,
+            preferredSize: NSSize(width: 256, height: 320),
+            visibleScreen: screen,
+            alignment: .trailing,
+            gap: 21
+        )
+        #expect(!pillMenu.opensAbove)
+        #expect(pillMenu.frame.maxY == pillAnchor.minY - 21)
+        #expect(pillMenu.frame.maxX == pillAnchor.maxX)
+
         // Trailing alignment near right edge clamps cleanly inside screen margin
         let rightAnchor = NSRect(x: 1380, y: 700, width: 48, height: 28)
         let trailing = SeedDropdownPlacement.frame(
@@ -154,7 +180,27 @@ import Testing
         #expect(coordinator.isOpen(for: firstID))
         #expect(coordinator.activePanel?.sharingType == NSWindow.SharingType.none)
         #expect(coordinator.activePanel?.appearance?.name == .darkAqua)
+        #expect(coordinator.activePanel?.contentView?.acceptsFirstMouse(for: nil) == true)
         #expect(parent.childWindows?.contains(where: { $0 === coordinator.activePanel }) == true)
+
+        // Explicit SwiftUI colorScheme overrides parent NSWindow appearance (e.g. dark pill in light mode).
+        parent.appearance = NSAppearance(named: .aqua)
+        let darkOverrideID = UUID()
+        coordinator.present(
+            id: darkOverrideID,
+            from: anchor,
+            preferredSize: NSSize(width: 240, height: 120),
+            colorScheme: .dark,
+            content: Text("DarkOverride"),
+            onKeyDown: { _ in false },
+            onClose: {}
+        )
+        #expect(coordinator.activePanel?.appearance?.name == .darkAqua)
+        coordinator.close()
+
+        // Background anchor view never intercepts pointer hit-testing.
+        let passThrough = SeedDropdownAnchorView(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
+        #expect(passThrough.hitTest(NSPoint(x: 60, y: 16)) == nil)
 
         // Opening a second dropdown replaces the first cleanly.
         let secondID = UUID()
@@ -278,5 +324,119 @@ import Testing
         #expect(menu.highlightedFlatIndex == 2)
         #expect(menu.handleKeyDown(try key(36)) { closed += 1 })
         #expect(closed == 1 && fired == ["settings"])
+    }
+
+    @MainActor
+    private static func pump(_ seconds: TimeInterval = 0.06) {
+        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    @MainActor
+    private static func firstAnchor(in root: NSView) -> SeedDropdownAnchorView? {
+        if let anchor = root as? SeedDropdownAnchorView { return anchor }
+        for child in root.subviews {
+            if let hit = firstAnchor(in: child) { return hit }
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func sendClick(in window: NSWindow, at point: NSPoint) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: now,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ) {
+            window.sendEvent(down)
+        }
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: point, modifierFlags: [], timestamp: now + 0.02,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0
+        ) {
+            window.sendEvent(up)
+        }
+        pump(0.10)
+    }
+
+    @MainActor
+    @Test func selectInsideSettingsStylesOpensAndCommitsRunningApp() throws {
+        _ = NSApplication.shared
+        let coordinator = SeedDropdownCoordinator.shared
+        coordinator.close()
+        defer { coordinator.close() }
+
+        let apps = ["备忘录", "访达", "Safari"]
+        var selection = ""
+        let binding = Binding(get: { selection }, set: { selection = $0 })
+        let view = SeedSelect(
+            "应用",
+            selection: binding,
+            options: apps.map { SeedSelectOption($0, title: $0) },
+            placeholder: "选择正在运行的应用"
+        )
+        .frame(width: 240)
+        .padding(16)
+        .buttonStyle(SeedSecondaryButton())
+        .toggleStyle(SeedSwitch())
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 280, height: 80)
+        let window = NSWindow(
+            contentRect: NSRect(x: -18_000, y: -18_000, width: 280, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+
+        Self.pump(0.15)
+        let anchor = try #require(Self.firstAnchor(in: host))
+        let triggerRect = anchor.convert(anchor.bounds, to: nil)
+        Self.sendClick(in: window, at: NSPoint(x: triggerRect.midX, y: triggerRect.midY))
+
+        let panel = try #require(coordinator.activePanel)
+        // Row 1 ("访达"): top padding (4) + row 0 (30) + spacing (2) + half of row 1 (15) = 51pt from top.
+        Self.sendClick(in: panel, at: NSPoint(x: panel.frame.width / 2, y: panel.frame.height - 51))
+        #expect(!coordinator.isOpen)
+        #expect(selection == "访达")
+    }
+
+    @MainActor
+    @Test func islandPanelMoreMenuOpensAndCommitsOnFirstClick() throws {
+        _ = NSApplication.shared
+        let coordinator = SeedDropdownCoordinator.shared
+        coordinator.close()
+        defer { coordinator.close() }
+
+        let state = onboardingState()
+        state.mode = .background
+
+        let session = IslandSession(state: state, preview: .ready)
+        let panel = IslandPanel(session: session)
+        panel.appearance = NSAppearance(named: .aqua)
+        panel.setContentSize(session.size)
+        panel.setFrameOrigin(NSPoint(x: -18_000, y: -18_000))
+        panel.orderFront(nil)
+        defer { panel.orderOut(nil); panel.close() }
+
+        Self.pump(0.15)
+        #expect(panel.contentView?.acceptsFirstMouse(for: nil) == true)
+
+        let content = try #require(panel.contentView)
+        let anchor = try #require(Self.firstAnchor(in: content))
+        let triggerRect = anchor.convert(anchor.bounds, to: nil)
+        Self.sendClick(in: panel, at: NSPoint(x: triggerRect.midX, y: triggerRect.midY))
+
+        let menuPanel = try #require(coordinator.activePanel)
+        #expect(menuPanel.appearance?.name == .darkAqua)
+        #expect(menuPanel.contentView?.acceptsFirstMouse(for: nil) == true)
+
+        // Click the top row ("预演" / Dry run) inside the non-activating menu panel.
+        Self.sendClick(in: menuPanel, at: NSPoint(x: menuPanel.frame.width / 2, y: menuPanel.frame.height - 24))
+        #expect(!coordinator.isOpen)
+        #expect(state.mode == .dryRun)
     }
 }

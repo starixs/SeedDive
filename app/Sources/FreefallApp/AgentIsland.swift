@@ -96,7 +96,8 @@ struct AgentIsland: View {
         .frame(width: session.size.width, height: session.size.height)
         .background(isCompactPill ? P.midnight : P.surface, in: shape)
         .overlay(shape.strokeBorder(phase == .approval ? P.hold.opacity(0.75) : phase == .invitation ? P.signal.opacity(0.66) : isCompactPill ? Color.white.opacity(0.19) : P.hairlineStrong,
-                                    lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75))
+                                    lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
+            .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
             if phase != .hidden && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
                 IslandMark(signal: session.signal, level: state.micBars,
@@ -488,7 +489,8 @@ struct AgentIsland: View {
     }
 
     private var more: some View {
-        SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312, sections: { moreMenuSections }) {
+        SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
+                 verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
             if phase == .ready || phase == .typing {
                 HStack(spacing: 3) {
                     Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
@@ -497,7 +499,7 @@ struct AgentIsland: View {
                     .frame(minHeight: 28)
             } else {
                 Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(P.ink2).frame(width: 26, height: 22)
+                    .foregroundStyle(P.ink2).frame(width: 26, height: 28)
             }
         }
         .fixedSize()
