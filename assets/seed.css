@@ -222,6 +222,7 @@ tr>:last-child{padding-right:0}
  .table-wrap td:nth-child(3)::before{content:"收到转写  "}.table-wrap td:nth-child(4)::before{content:"任务结束  "}
 }
 @media(max-width:560px){
+ .guide .intro .actions .btn{flex:1 0 100%}
  .modelist{display:block;padding-top:0}.mode{border:0;padding:20px 0 0}.mode+.mode{margin-top:20px;border-top:1px solid var(--line)}
  .mode blockquote{margin:9px 0 6px}.hero .actions .btn{flex-grow:1}
  .hero .copy .btn{white-space:nowrap;font-size:14px;padding:10px 11px;gap:6px}
