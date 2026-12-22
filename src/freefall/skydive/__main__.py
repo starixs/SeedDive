@@ -1,0 +1,73 @@
+"""CLI entry point for the independent Skydive mode & orthogonal benchmark runner."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+
+
+def load_env_file(path: str | Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    p = Path(path).expanduser()
+    if not p.exists():
+        return out
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m freefall.skydive", description="Skydive independent mode & orthogonal eval")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    g = sub.add_parser("grounding", help="Run pure-vision grounding & bias calibration bench across models")
+    g.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    g.add_argument("--models", default="all", help="Comma list or 'all'")
+    g.add_argument("--out", default="", help="Optional JSON report path")
+
+    e = sub.add_parser("eval", help="Run real-audio E2E bench (skydive-beta-test + Feishu P0 regressions)")
+    e.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    e.add_argument("--models", default="all", help="Comma list or 'all'")
+    e.add_argument("--suite", default="all", choices=["all", "feishu", "betatest"])
+    e.add_argument("--calibrate", action="store_true", help="Apply measured per-model click calibration + local snap")
+    e.add_argument("--out", default="", help="Optional JSON report path")
+
+    c = sub.add_parser("chrome-eval", help="Run real headless Chrome CDP E2E on official Feishu 06模拟台.html")
+    c.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    c.add_argument("--models", default="all", help="Comma list or 'all'")
+    c.add_argument("--html", required=True, help="Path to 06模拟台.html")
+    c.add_argument("--calibrate", action="store_true", help="Enable local DOM hitbox snapping")
+    c.add_argument("--out", default="", help="Optional JSON report path")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    env = load_env_file(args.env_file)
+    for k, v in env.items():
+        os.environ.setdefault(k, v)
+
+    if args.cmd == "grounding":
+        from .eval.grounding_bench import run_grounding_cli
+
+        return asyncio.run(run_grounding_cli(args))
+    if args.cmd == "eval":
+        from .eval.runner import run_eval_cli
+
+        return asyncio.run(run_eval_cli(args))
+    if args.cmd == "chrome-eval":
+        from .eval.chrome_e2e import run_chrome_eval_cli
+
+        return asyncio.run(run_chrome_eval_cli(args))
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
