@@ -47,12 +47,13 @@ MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|for
 # A request to the assistant, not a sentence that merely mentions one of these
 # words: "Open the report" is addressed to it, "We were discussing Search
 # yesterday" is not. Allow an optional call name or polite lead-in in front of
-# the verb ("StarDive, ...", "please ...", "can you ...").
+# the verb ("StarDive, ...", "please ...", "can you ..."). A polite lead-in is
+# itself a request whatever verb follows ("Please explain this chart").
 IMPERATIVE = re.compile(
     r"^(?:(?:hey|ok(?:ay)?)[\s,]+)?"
     r"(?:(?:star\s*dive|seed\s*dive|freefall)\b"
-    r"|(?:(?:please|can you|could you|would you|will you|let'?s)[\s,]+)*"
-    r"(?:open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|help me)\b)",
+    r"|(?:please|can you|could you|would you|will you|let'?s)\b"
+    r"|(?:open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|help me)\b)",
     re.I,
 )
 
@@ -257,9 +258,14 @@ def risk_level(text: str, levels: int = 5) -> float:
 _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
 _CHOICE_TOKEN = re.compile(rf"[{_CJK}]+|[^\W_]+")
 _CJK_CHARS = re.compile(rf"[{_CJK}]")
-# An option that declines to guess between candidates.
+# An option that declines to guess between candidates. Matched against the
+# whole label so a real control that merely starts with "Ask" ("Ask Copilot")
+# is not promoted as the tie-breaker.
 _CLARIFY = re.compile(
-    r"\b(?:ask|clarif\w*|specify|which one|not sure|unsure|unclear)\b|请问|询问|澄清|请说明|哪一个|不确定|哪个",
+    r"^(?:ask(?:\s+(?:for\s+clarification|the\s+user|a\s+question|which(?:\s+one)?))?"
+    r"|clarif(?:y|ication|ying)|specify(?:\s+which(?:\s+one)?)?|which(?:\s+one)?"
+    r"|not\s+sure|unsure|unclear"
+    r"|请问|询问|澄清|请说明|哪一个|不确定|哪个)[\s?.!。？！]*$",
     re.I,
 )
 
@@ -272,6 +278,15 @@ def _choice_tokens(text: str) -> set[str]:
         else:
             out.add(run)
     return out
+
+
+def _whole_label(text: str, label: str) -> bool:
+    """`label` appears in `text` as a whole word after `normalize`: a CJK
+    bigram can also match inside a longer phrase, an exact label cannot."""
+    label = normalize(label).strip()
+    if not label:
+        return False
+    return re.search(rf"(?<!\w){re.escape(label)}(?!\w)", normalize(text)) is not None
 
 
 class LocalDecider:
@@ -294,12 +309,18 @@ class LocalDecider:
             elif q.kind == "choice":
                 opts = q.options or []
                 words = _choice_tokens(text)
-                scores = [len(words & _choice_tokens(o)) + 0.01 for o in opts]
+                scores = []
+                for o in opts:
+                    overlap = len(words & _choice_tokens(o))
+                    # A whole-label match outweighs any partial bigram overlap:
+                    # with ["项目记录2", "项目2"] the text "项目2" must not tie.
+                    bonus = len(words) if overlap and _whole_label(text, o) else 0
+                    scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of
                 # taking whichever option happened to be listed first.
                 if top > 0.01 and scores.count(top) > 1:
-                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.search(o)), None)
+                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(o)), None)
                     if ask is not None:
                         scores[ask] = top * 2
                 total = sum(scores) or 1.0

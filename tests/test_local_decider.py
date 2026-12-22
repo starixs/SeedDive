@@ -80,6 +80,8 @@ def test_addressed_to_agent_follows_imperative_words():
         "Could you please close this tab",
         "Hey StarDive, scroll down",
         "help me with this page",
+        "Can you summarize this report?",
+        "Please explain this chart.",
     ],
 )
 def test_addressed_to_agent_accepts_a_request_that_opens_with_the_verb(text):
@@ -129,6 +131,14 @@ def test_choice_matches_cjk_labels_inside_a_longer_phrase():
     assert a.probabilities["保存"] > a.probabilities["取消"]
 
 
+@pytest.mark.parametrize("options", [["项目记录2", "项目2"], ["项目2", "项目记录2"]])
+def test_choice_prefers_a_whole_cjk_label_over_a_shared_bigram(options):
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text="Show this 项目2")
+    assert a.choice == "项目2"
+    assert a.probabilities["项目2"] > a.probabilities["项目记录2"]
+
+
 def test_choice_asks_when_two_options_fit_equally():
     q = Question("target", "choice", "Which?", options=["Left Search", "Right Search", "Ask for clarification"])
     (a,) = decide(q, text="Two panels both show Search. Select Search.")
@@ -137,6 +147,19 @@ def test_choice_asks_when_two_options_fit_equally():
     assert sum(a.probabilities.values()) == pytest.approx(1.0)
     (b,) = decide(q, text="Two panels both show Search. Select left Search.")
     assert b.choice == "Left Search"
+
+
+def test_choice_does_not_treat_a_real_ask_control_as_clarification():
+    q = Question(
+        "target",
+        "choice",
+        "Which?",
+        options=["Left Search", "Right Search", "Ask Copilot", "Ask for clarification"],
+    )
+    (a,) = decide(q, text="Select Search")
+    assert a.choice == "Ask for clarification"
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Left Search"]
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Ask Copilot"]
 
 
 def test_choice_without_options_has_no_answer():
