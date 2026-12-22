@@ -27,6 +27,8 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.completion import FolderGoal, result_only_navigation
+from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import PIXELS
@@ -1564,6 +1566,36 @@ class Session:
         else:
             self.require_key(spec)
 
+    async def _needs_screen_open(self, text, intent):
+        """An app-name suffix can be part of a visible filename. Route only,
+        never authorize an action using this early snapshot."""
+        if (
+            intent is None
+            or intent.kind != "open"
+            or not self.private_capture
+            or resolve_platform(self.platform) != "macos"
+            or SCHEME.match(intent.text)
+            or not result_only_navigation(text)
+        ):
+            return False
+        frame = self.ring.newest()
+        if frame is None or not self._frame_ready(frame, self._fresh_cutoff):
+            return False
+        # A new screenshot can arrive just before its element table.
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+        latest = self.ring.newest()
+        if (
+            not table
+            or not latest
+            or table.frame_seq != latest.seq
+            or not self._frame_ready(latest, self._fresh_cutoff)
+        ):
+            return False
+        goal, issue = FolderGoal.resolve(text, table)
+        # Conflicting or non-directory rows are not evidence to open the
+        # shortened app name either. Preserve the request for disambiguation.
+        return goal is not None or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
+
     async def start(
         self, text, mode=None, provider=None, decider=None, key=None, user=False, *, selection=None, display_hint=None
     ):
@@ -1601,6 +1633,9 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
+            if await self._needs_screen_open(text, intent):
+                intent = None
+            self.idle()  # another task may have started during the table read
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
             # press #N instead; `open` keeps its instant path.

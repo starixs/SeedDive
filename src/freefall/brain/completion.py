@@ -40,6 +40,25 @@ def result_only_navigation(task: str) -> bool:
     )
 
 
+def folder_shortcut(task: str) -> bool:
+    """For an already parsed navigation request, keep an explicit shortcut in every mode."""
+    return bool(re.match(r"(?:选中|选择|select\s+)", task.strip(), re.I))
+
+
+def folder_demo(row: int, point: tuple[int, int], *, guide: bool, shortcut: bool, chinese: bool) -> list[str]:
+    """Display a proven row without interpolating an untrusted filename into commands."""
+    if guide:
+        if shortcut:
+            label = "选中后按 ⌘O" if chinese else "Select, then press ⌘O"
+        else:
+            label = "双击此文件夹" if chinese else "Double-click this folder"
+        check = "打开后核对窗口标题。" if chinese else "Check the window title after opening."
+        return [f'point #{row} "{label}"', f'say "{label}。{check}"' if chinese else f'say "{label}. {check}"']
+    steps = [f"press #{row}", "press cmd+o"] if shortcut else [f"double {point[0]} {point[1]}"]
+    summary = "已预演打开步骤，未操作文件夹。" if chinese else "Preview only. The folder was not opened."
+    return [*steps, f'done "{summary}"']
+
+
 def _listing(table: ElementTable) -> tuple[list[dict], str]:
     elements = list(table.elements.values())
     # macOS reports the permanent window-sharing titlebar control in
@@ -86,82 +105,22 @@ def _header(elements: list[dict]) -> dict | None:
 
 
 @dataclass(frozen=True)
-class FolderGoal:
+class ListRow:
     name: str
     title_y: int
     width: int
     height: int
     parent: str
 
-    @classmethod
-    def from_table(cls, task: str, table: ElementTable) -> FolderGoal | None:
-        return cls.resolve(task, table)[0]
-
-    @classmethod
-    def resolve(cls, task: str, table: ElementTable | None) -> tuple[FolderGoal | None, str]:
-        """Return only fixed diagnostic labels alongside the private goal."""
-        if table is None:
-            return None, "table_missing"
-        raw = navigation_target(task)
-        if not raw:
-            return None, "not_navigation"
-        name = raw
-        if name.endswith("文件夹"):
-            name = name.removesuffix("文件夹").removesuffix("的").strip()
-        name = name.removeprefix("名为")
-        name = re.sub(r"^folder\s+(?:named\s+)?", "", name, flags=re.I)
-        quoted = False
-        for left, right in (("「", "」"), ("“", "”"), ('"', '"')):
-            if name.startswith(left) and name.endswith(right):
-                quoted = True
-                name = name[1:-1]
-                break
-        elements, issue = _listing(table)
-        if issue:
-            return None, issue
-        header = _header(elements)
-        if not header:
-            return None, "header_ambiguous"
-        if not name or header["value"] == name or (raw != name and _row(elements, raw)):
-            return None, "target_ambiguous"
-        rows = _row(elements, name)
-        if not rows and not quoted:
-            key = _spoken_name(name)
-            rows = [
-                el
-                for el in elements
-                if element_role(el) == "textfield"
-                and isinstance(el.get("value"), str)
-                and _spoken_name(el["value"]) == key
-            ]
-        if len(rows) != 1:
-            return None, "target_ambiguous" if rows else "target_missing"
-        row = rows[0]
-        # All later checks use the exact spelling from the current list.
-        name = row["value"]
-        if name == header["value"]:
-            return None, "target_ambiguous"
-        if row.get("enabled") is False:
-            return None, "target_disabled"
-        if not any(
-            element_role(el) == "statictext"
-            and el.get("value") in ("文件夹", "Folder", "檔案夾")
-            and el["x"] > row["x"]
-            and abs(el["y"] - row["y"]) < row["h"] / 2
-            for el in elements
-        ):
-            return None, "folder_kind_missing"
-        return cls(name, header["y"], table.width, table.height, header["value"]), ""
-
     def row_id(self, table: ElementTable) -> int:
-        # Call only after from_table has established uniqueness.
+        # Call only after resolution has established uniqueness.
         return next(
             n for n, el in table.elements.items() if element_role(el) == "textfield" and el.get("value") == self.name
         )
 
     def same_row(self, source: ElementTable, latest: ElementTable) -> bool:
         # The list's status text and element numbers can refresh while a
-        # decision is pending. Match the unique directory in each snapshot.
+        # decision is pending. Match the unique item in each snapshot.
         original = source.elements[self.row_id(source)]
         current = latest.elements[self.row_id(latest)]
         return all(original.get(k) == current.get(k) for k in ("x", "y", "w", "h", "role", "id", "enabled"))
@@ -173,6 +132,18 @@ class FolderGoal:
         row = table.elements[n]
         return row["x"] <= args["x"] < row["x"] + row["w"] and row["y"] <= args["y"] < row["y"] + row["h"]
 
+
+@dataclass(frozen=True)
+class FolderGoal(ListRow):
+    @classmethod
+    def from_table(cls, task: str, table: ElementTable) -> FolderGoal | None:
+        return cls.resolve(task, table)[0]
+
+    @classmethod
+    def resolve(cls, task: str, table: ElementTable | None) -> tuple[FolderGoal | None, str]:
+        goal, issue = selection_target(task, table, allow_file=False)
+        return goal if isinstance(goal, FolderGoal) else None, issue
+
     def matches(self, table: ElementTable) -> bool:
         elements, _ = _listing(table)
         header = _header(elements)
@@ -183,3 +154,64 @@ class FolderGoal:
             and abs(header["y"] - self.title_y) <= 2
             and not _row(elements, self.name)
         )
+
+
+def selection_target(task: str, table: ElementTable | None, *, allow_file: bool) -> tuple[ListRow | None, str]:
+    """Return only fixed diagnostic labels alongside the private goal."""
+    if table is None:
+        return None, "table_missing"
+    raw = navigation_target(task)
+    if not raw:
+        return None, "not_navigation"
+    name = raw
+    folder_required = name.endswith("文件夹") or bool(re.match(r"folder\s+", name.removeprefix("名为"), re.I))
+    if name.endswith("文件夹"):
+        name = name.removesuffix("文件夹").removesuffix("的").strip()
+    name = name.removeprefix("名为")
+    name = re.sub(r"^folder\s+(?:named\s+)?", "", name, flags=re.I)
+    quoted = False
+    for left, right in (("「", "」"), ("“", "”"), ('"', '"')):
+        if name.startswith(left) and name.endswith(right):
+            quoted = True
+            name = name[1:-1]
+            break
+    elements, issue = _listing(table)
+    if issue:
+        return None, issue
+    header = _header(elements)
+    if not header:
+        return None, "header_ambiguous"
+    if not name or header["value"] == name or (raw != name and _row(elements, raw)):
+        return None, "target_ambiguous"
+    rows = _row(elements, name)
+    exact = bool(rows)
+    if not rows and not quoted:
+        key = _spoken_name(name)
+        rows = [
+            el
+            for el in elements
+            if element_role(el) == "textfield" and isinstance(el.get("value"), str) and _spoken_name(el["value"]) == key
+        ]
+    if len(rows) != 1:
+        return None, "target_ambiguous" if rows else "target_missing"
+    row = rows[0]
+    # All later checks use the exact spelling from the current list.
+    name = row["value"]
+    if name == header["value"]:
+        return None, "target_ambiguous"
+    if row.get("enabled") is False:
+        return None, "target_disabled"
+    if not any(
+        element_role(el) == "statictext"
+        and el.get("value") in ("文件夹", "Folder", "檔案夾")
+        and el["x"] > row["x"]
+        and abs(el["y"] - row["y"]) < row["h"] / 2
+        for el in elements
+    ):
+        # A verified file selection can authorize ⌘O, never a folder
+        # transition. Do not infer a file from a fuzzy match or drop an
+        # explicit folder qualifier.
+        if allow_file and exact and not folder_required:
+            return ListRow(name, header["y"], table.width, table.height, header["value"]), ""
+        return None, "folder_kind_missing"
+    return FolderGoal(name, header["y"], table.width, table.height, header["value"]), ""

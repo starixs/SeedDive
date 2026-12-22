@@ -333,7 +333,8 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none")
             }
         }
-        if folder != nil && !(mode == .background && preferAX && held.isEmpty && !directPixels &&
+        if folder != nil && !((mode == .background || (mode == .drive && restrictClicksToTarget)) &&
+            preferAX && held.isEmpty && !directPixels &&
             commandID == nil && afterClick == nil && targetApp != nil && linkedDisplay == nil && Self.isFolderGesture(cmd)) {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
@@ -378,8 +379,34 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            // Drive retains the physical gesture. Never use the first click
+            // of a bound directory request to activate another application.
+            var beforeDown: (() -> Bool)?
+            if let folder {
+                func refuseFolder(_ reason: String) -> ExecOutcome {
+                    ExecOutcome(ok: false, error: "off_target_window", via: "none",
+                                observed: ["ax_result": reason], cursor: cursor)
+                }
+                guard let capture = boundTarget(), let cursor, capture.pid != ownPID,
+                      frontmostPID() == capture.pid, targetAlive(capture) else {
+                    return refuseFolder("target_not_front")
+                }
+                guard let hit = Self.boundFolderHit(folder, pid: capture.pid, point: cursor),
+                      hit.listFocused(), hit.stillMatches(), FolderMenu.modifiersClear() else {
+                    return refuseFolder("row_changed")
+                }
+                guard let window = Self.folderReceiver(cursor, target: capture.pid) else {
+                    return refuseFolder("receiver_blocked")
+                }
+                beforeDown = { [unowned self] in
+                    !self.cancelled && self.boundTarget() == capture && self.targetAlive(capture)
+                        && hit.stillMatches() && hit.listFocused() && FolderMenu.modifiersClear()
+                        && Self.folderReceiver(cursor, target: capture.pid) == window
+                        && self.frontmostPID() == capture.pid && !self.cancelled
+                }
+            }
             // A release without a point (`release_mouse`) always goes through.
-            if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
+            if beforeDown == nil, targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
                 guard let stack = windowStack() else {
@@ -415,16 +442,30 @@ public final class Executor {
                         releaseAll()
                         return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
                     }
-                    keyGuard = { [unowned self] in self.frontmostPID() == target.pid && self.targetAlive(target) }
+                    let proof: FileRowSelection?
+                    if case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
+                        proof = directory
+                    } else { proof = nil }
+                    keyGuard = { [unowned self] in
+                        self.frontmostPID() == target.pid && self.targetAlive(target)
+                            && (proof?.valid(target) ?? true)
+                    }
                     keyPID = target.pid
                 }
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            let sentBefore = postedCount
             let t = clock.now()
             do {
-                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforeDown: beforeDown)
             } catch is TargetLeftFront {
+                if beforeDown != nil {
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "hid-events",
+                                       postedAt: t, observed: ["ax_result": "receiver_changed",
+                                                               "posted": String(postedCount - sentBefore)],
+                                       planned: planned, cursor: cursor)
+                }
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
@@ -437,6 +478,7 @@ public final class Executor {
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             var observed: [String: String] = [:]
+            if beforeDown != nil { observed = ["front": "1", "posted": String(postedCount - sentBefore)] }
             if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
                let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
                 observed = ["screen_x": String(x), "screen_y": String(y)]
@@ -453,7 +495,8 @@ public final class Executor {
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
-    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
+                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
                 // Let the receiver process the first up before the second
@@ -470,6 +513,7 @@ public final class Executor {
                     }
                     guard acceptsLinkedKey(pid) else { throw TargetLeftFront() }
                 }
+                if let beforeDown, e.kind == .mouseDown, !beforeDown() { throw TargetLeftFront() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -583,10 +627,7 @@ public final class Executor {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         if let folder {
-            guard let capture, let cursor, folder.snapshot.pid == pid,
-                  let name = folder.info.value, !name.isEmpty, folder.ref.value == name,
-                  ElementCheck.changed(folder.snapshot, ElementReader.snapshot(folder.ref)) == nil,
-                  let hit = Self.fileRowHit(pid: pid, point: cursor, expected: folder.ref, folderName: name)
+            guard let capture, let cursor, let hit = Self.boundFolderHit(folder, pid: pid, point: cursor)
             else { return fail("stale_target") }
             return openFolder(hit, at: cursor, target: capture) { FolderMenu.lookup(pid) }
         }
@@ -1297,7 +1338,8 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
-            if mode == .background, preferAX, held.isEmpty, node.isText, let center,
+            if mode == .background || (mode == .drive && restrictClicksToTarget && linkedDisplay == nil),
+               preferAX, held.isEmpty, node.isText, let center,
                let capture = boundTarget(), capture.pid == pid,
                let hit = Self.fileRowHit(pid: pid, point: center, expected: node) {
                 if axOnly { return Self.axFocusFailed }

@@ -27,14 +27,16 @@ For `task.activate`, `task.dismiss` and `task.finish`, send the `task_id` from
 The brain treats malformed or out-of-range IDs as unknown tasks and leaves
 the current task unchanged.
 
-On macOS, an ordinary background task that asks to open a folder may
+On macOS, a single-app Background or Drive task asking to open a folder may
 attach an optional `open_folder` row reference to a double-click line.
 The reference carries a table ID and row number. The client checks the
-hit against the named directory row and selects it alone before invoking
-the application's Open menu item once. The title and the plain Command-O
-binding must agree. An explicit gesture, live action
-or linked-display command must omit this field. A client that recognizes
-the field must reject an unsupported or stale binding. Older clients can
+hit against the named directory row. Drive requires the shared app to be
+already in front and dispatches a physical double-click. Background
+selects the row alone before invoking the application's Open menu item
+once. The title and the plain Command-O binding must agree. Drive also
+binds an explicitly requested double-click without changing the gesture.
+Explicit gestures in Background, live actions and linked-display commands
+must omit this field. A client that recognizes the field must reject an unsupported or stale binding. Older clients can
 ignore the field and execute the original gesture. Deploy the updated
 client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.

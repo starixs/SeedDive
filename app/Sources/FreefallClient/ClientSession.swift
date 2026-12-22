@@ -1893,12 +1893,13 @@ public final class ClientSession {
         }
         let liveID = seedLive ? cmd.cmd_id : nil
         let directPixels = (seedLive || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
-        // A result-only directory open is bound to a table entry and a
+        // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.
         let folder: ElementEntry<AXNode>?
         if let ref = cmd.open_folder {
-            guard backend.mode == .background, !seedLive, !directPixels, linkedSelection == nil,
-                  cmd.mode == "background", cmd.element == nil, cmd.after_click == nil,
+            guard backend.mode == .background || (backend.mode == .drive && config.isPrivate),
+                  !seedLive, !directPixels, linkedSelection == nil,
+                  cmd.mode == backend.mode.rawValue, cmd.element == nil, cmd.after_click == nil,
                   cmd.ax_only != true, framesHeld == nil, let original, original == latest,
                   Executor.isFolderGesture(command), ref.n > 0,
                   let entry = tables.lookup(table: ref.table, n: ref.n) else {

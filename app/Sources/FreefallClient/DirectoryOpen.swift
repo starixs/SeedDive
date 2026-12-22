@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 import FreefallCore
@@ -28,6 +29,34 @@ extension Executor {
 
     static func isFileRow(_ url: URL, actions: [String]) -> Bool {
         url.isFileURL && actions.contains { $0 == "AXOpen" || $0 == "AXOpenFinderItem" }
+    }
+
+    // A window's bounding rectangle can cover an entire display while it
+    // ignores clicks. Ask the window server which window would take the down.
+    // Do not exclude any window, including our own stop and approval controls.
+    static func receivesFolderClick(_ point: CGPoint, window: Int, target: pid_t,
+                                    windows: [[String: Any]], interactive: [CGRect]) -> Bool {
+        guard window > 0, !interactive.contains(where: { $0.contains(point) }),
+              let row = windows.first(where: { ($0[kCGWindowNumber as String] as? Int) == window }),
+              (row[kCGWindowLayer as String] as? Int) == 0,
+              (row[kCGWindowOwnerPID as String] as? Int) == Int(target) else { return false }
+        return true
+    }
+
+    static func folderReceiver(_ point: CGPoint, target: pid_t) -> Int? {
+        let number = NSWindow.windowNumber(at: Displays.toAppKit(point), belowWindowWithWindowNumber: 0)
+        guard number > 0, let id = CGWindowID(exactly: number),
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              receivesFolderClick(point, window: number, target: target, windows: info,
+                                  interactive: OwnWindows.snapshot().takingClicks) else { return nil }
+        return number
+    }
+
+    static func boundFolderHit(_ folder: ElementEntry<AXNode>, pid: pid_t, point: CGPoint) -> FileRowHit? {
+        guard folder.snapshot.pid == pid, let name = folder.info.value, !name.isEmpty,
+              folder.ref.value == name,
+              ElementCheck.changed(folder.snapshot, ElementReader.snapshot(folder.ref)) == nil else { return nil }
+        return fileRowHit(pid: pid, point: point, expected: folder.ref, folderName: name)
     }
 
     // Only the exact list item can supply the action. Never open its URL
@@ -146,7 +175,8 @@ extension Executor {
     func selectFileRow(_ hit: FileRowHit, at point: CGPoint, target: ProcessIdentity,
                          planned: [OSEvent]) -> ExecOutcome {
         func matches(_ executor: Executor) -> Bool {
-            !executor.cancelled && hit.stillMatches() && executor.boundTarget() == target
+            !executor.cancelled && (executor.mode != .drive || executor.frontmostPID() == target.pid)
+                && hit.stillMatches() && executor.boundTarget() == target
                 && executor.targetAlive(target) && !executor.cancelled
         }
         guard hit.pid == target.pid, hit.frame.contains(point), hit.enabled, matches(self) else {

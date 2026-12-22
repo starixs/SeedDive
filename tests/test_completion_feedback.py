@@ -303,3 +303,65 @@ def test_mac_element_guidance_allows_list_gestures_without_changing_other_client
         other = system_prompt(platform=platform, app_client=app_client, elements=True)
         assert "Use coordinates only for things the list does not have" in other
         assert "press #N selects" not in other
+
+
+@pytest.mark.parametrize("mode", ["background", "private_drive", "guide", "dry_run"])
+@pytest.mark.parametrize("task", ["打开百度云盘 PDF", "打开蚯蚓 APP"])
+def test_named_folder_context_across_mac_modes(mode, task):
+    from freefall.elements import ElementStore
+
+    target = "百度云盘pdf" if "PDF" in task else "蚯蚓APP"
+    brain, provider, *_ = make(
+        ['say "ok"\n'],
+        platform="macos",
+        app_client=True,
+        dry_run=mode == "dry_run",
+        guide=mode == "guide",
+        private_drive=mode == "private_drive",
+        background=mode == "background",
+        max_turns=1,
+    )
+    brain.elements = ElementStore()
+    brain.elements.put(listing(brain.ring.seq, "Home", [target + ".txt", target]))
+    log = []
+    brain.completion_trace = log.append
+    result = asyncio.run(brain.run(task))
+    assert any("hint=folder row=6" in entry for entry in log)
+    assert target not in "\n".join(log)
+    if mode in ("dry_run", "guide"):
+        assert not provider.calls
+        assert result.status == "done"
+        commands = [t.command for t in result.timings]
+        if mode == "guide":
+            assert len(commands) == 2 and commands[0].startswith("point #6 ") and commands[1].startswith("say ")
+        else:
+            assert len(commands) == 2 and commands[0] == "double 185 150" and "预演" in result.summary
+    else:
+        assert "double 185 150" in provider.calls[0]["messages"][1].content
+
+
+@pytest.mark.parametrize("mode", ["private_drive", "guide", "dry_run"])
+@pytest.mark.parametrize("case", ["ambiguous", "stale", "multistep", "other_platform", "missing_kind"])
+def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatch):
+    from freefall.elements import ElementStore
+
+    if case == "other_platform":
+        as_brain_host(monkeypatch, "windows")
+    brain, provider, *_ = make(
+        ['say "ok"\n'],
+        platform="windows" if case == "other_platform" else "macos",
+        app_client=True,
+        dry_run=mode == "dry_run",
+        guide=mode == "guide",
+        private_drive=mode == "private_drive",
+        max_turns=1,
+    )
+    brain.elements = ElementStore()
+    table = listing(brain.ring.seq - int(case == "stale"), "Home", ["Archive"] * (2 if case == "ambiguous" else 1))
+    if case == "missing_kind":
+        table.elements[5]["value"] = "Text"
+    brain.elements.put(table)
+    log = []
+    brain.completion_trace = log.append
+    asyncio.run(brain.run("打开Archive然后找合同" if case == "multistep" else "打开Archive"))
+    assert not any("hint=folder" in entry for entry in log)

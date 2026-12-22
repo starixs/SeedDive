@@ -100,6 +100,16 @@ def test_uncertain_folder_receipt_stops_queue_and_checks_only_new_evidence(monke
     asyncio.run(run())
 
 
+async def folder_session(mode):
+    # Offline only. Each test supplies both a fake model and a mock transport.
+    s = await session()
+    s.mode = mode
+    s.modes = {mode}
+    s.consent = True
+    s.cfg.provider = "raixis:offline"
+    return s
+
+
 @pytest.mark.parametrize(
     "script,channel,expected",
     [
@@ -113,7 +123,8 @@ def test_uncertain_folder_receipt_stops_queue_and_checks_only_new_evidence(monke
         ("click 170 118\npress cmd+o", "ax-value", ["click 170 118", "press cmd+o"]),
     ],
 )
-def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel, expected):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_folder_shortcut_requires_confirmed_target(monkeypatch, mode, script, channel, expected):
     from brain_host import as_brain_host
     from freefall.types import Frame
     from test_completion_feedback import listing
@@ -121,7 +132,7 @@ def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel,
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        s = await session()
+        s = await folder_session(mode)
         try:
             s.platform = "macos"
             first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
@@ -152,7 +163,8 @@ def test_folder_shortcut_requires_confirmed_target(monkeypatch, script, channel,
 
 
 @pytest.mark.parametrize("change", ["parent", "row", "missing", "dialog", "moved_after_selection"])
-def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_shortcut_does_not_use_a_replaced_list(monkeypatch, mode, change):
     from brain_host import as_brain_host
     from freefall.types import Frame
     from test_completion_feedback import listing
@@ -160,7 +172,7 @@ def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        s = await session()
+        s = await folder_session(mode)
         try:
             s.platform = "macos"
             f = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
@@ -209,7 +221,8 @@ def test_shortcut_does_not_use_a_replaced_list(monkeypatch, change):
 
 
 @pytest.mark.parametrize("moved", [False, True])
-def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, moved):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, mode, moved):
     from brain_host import as_brain_host
     from freefall.types import Frame
     from test_completion_feedback import listing
@@ -217,7 +230,7 @@ def test_numbered_folder_survives_unrelated_table_refresh_only(monkeypatch, move
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        s = await session()
+        s = await folder_session(mode)
         try:
             s.platform = "macos"
             f = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
@@ -265,6 +278,8 @@ def test_native_diagnostics_only_include_allowed_fields():
     for value in ("secret", -1, "300000", True, [], None, {}):
         assert input_diagnostics({"front": value, "posted": value, "ax_result": value}) == {}
     assert input_diagnostics(None) == {}
+    for reason in ("receiver_blocked", "receiver_changed", "target_not_front", "row_changed"):
+        assert input_diagnostics({"ax_result": reason, "owner": "private"}) == {"ax_result": reason}
     assert input_diagnostics(
         {"ax_action": "AXOpenFinderItem", "ax_code": "-25208", "ax_result": "not_implemented"}
     ) == {
@@ -333,7 +348,8 @@ def test_requested_folder_shortcut_requires_a_unique_source_row(monkeypatch, cas
 
 @pytest.mark.parametrize("gesture", ["double 170 118", "click 170 118 x2"])
 @pytest.mark.parametrize("effect", ["selected", "opened", "uncertain"])
-def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, gesture, effect):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, mode, gesture, effect):
     from brain_host import as_brain_host
     from freefall.decide.fake import FakeDecider
     from freefall.types import Frame
@@ -342,7 +358,7 @@ def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, g
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        s = await session()
+        s = await folder_session(mode)
         try:
             s.platform = "macos"
             first = s.ring.push(Frame(b"home", 1280, 831, s.clock.now()))
@@ -387,7 +403,8 @@ def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, g
         ("打开Archive", "click 170 118", False),
     ],
 )
-def test_only_result_navigation_binds_folder_row(monkeypatch, task, gesture, bind):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_drive_binds_physical_double_but_background_requires_result_intent(monkeypatch, mode, task, gesture, bind):
     from brain_host import as_brain_host
     from freefall.types import Frame
     from test_completion_feedback import listing
@@ -395,7 +412,7 @@ def test_only_result_navigation_binds_folder_row(monkeypatch, task, gesture, bin
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        s = await session()
+        s = await folder_session(mode)
         try:
             # The native Mac client omits platform in session.create.
             if task != "打开Archive":
@@ -409,7 +426,200 @@ def test_only_result_navigation_binds_folder_row(monkeypatch, task, gesture, bin
             assert s.request.await_count == 1
             sent = s.request.await_args.kwargs["cmds"][0]
             assert sent["line"] == gesture
-            assert sent.get("open_folder") == (dict(table=str(first.seq), n=4) if bind else None)
+            if mode == "drive" and task.startswith(("双击", "double-click")):
+                bind_row = True
+            else:
+                bind_row = bind
+            assert sent.get("open_folder") == (dict(table=str(first.seq), n=4) if bind_row else None)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize("line", ["", "click 170 118\n", "press #4\n"])
+def test_visible_folder_requires_transition_even_when_model_approves_selection(monkeypatch, mode, line):
+    from brain_host import as_brain_host
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            f = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
+            s.elements.put(listing(f.seq, "Home", ["Archive"]))
+            brain = s.brain(model=FakeProvider(script=[line + 'done "opened"\n']), planning=True)
+            brain.cfg.max_turns = 1
+            brain.decider = FakeDecider({"step_done": 1.0})
+
+            async def request(*args, cmds):
+                changed = s.ring.push(Frame(b"selected", 1280, 831, s.clock.now()))
+                s.elements.put(listing(changed.seq, "Home", ["Archive"]))
+                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
+
+            s.request = request
+            result = await brain.run("打开Archive文件夹")
+            assert result.status == "unverified"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["guide", "dry-run"])
+@pytest.mark.parametrize("task", ["打开Archive", "选中Archive文件夹，然后按 Command+O"])
+def test_folder_demo_rechecks_row_after_planning(monkeypatch, mode, task):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            f = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
+            s.elements.put(listing(f.seq, "Home", ["Archive"]))
+            original = s.label
+
+            async def change(label, *args, **kwargs):
+                if label == "Working":
+                    other = listing(f.seq, "Home", ["Other", "Archive"])
+                    other.table = "moved"
+                    s.elements.put(other)
+                await original(label, *args, **kwargs)
+
+            s.label = change
+            s.request = AsyncMock(return_value=dict(ok=True))
+            brain = s.brain(model=FakeProvider(script=[]), planning=True)
+            result = await brain.run(task)
+            assert result.status != "done"
+            assert not any(
+                c.kwargs["cmds"][0]["line"].startswith(("point ", "double ", "press "))
+                for c in s.request.await_args_list
+            )
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["guide", "dry-run"])
+@pytest.mark.parametrize("task", ["打开蚯蚓 APP", "选中蚯蚓APP文件夹，然后按 Command+O"])
+@pytest.mark.parametrize("receipt", ["ok", "refused", "missing"])
+def test_folder_demo_only_confirms_acknowledged_steps(monkeypatch, mode, task, receipt):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session(mode)
+        try:
+            frame = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
+            s.elements.put(listing(frame.seq, "Home", ["蚯蚓APP.txt", "蚯蚓APP"]))
+            sent = []
+
+            async def request(*args, cmds):
+                cmd = cmds[0]
+                assert cmd["mode"] == mode and "open_folder" not in cmd
+                sent.append(cmd["line"])
+                if receipt == "missing":
+                    return None
+                if receipt == "refused":
+                    return dict(ok=False, error="stale_target")
+                return dict(ok=True, observed={"via": "overlay" if mode == "guide" else "dry-run"})
+
+            s.request = request
+            brain = s.brain(model=FakeProvider(script=[]), planning=True)
+            result = await brain.run(task)
+            assert (result.status == "done") == (receipt == "ok")
+            if mode == "guide":
+                assert sent[0].startswith("point #6 ")
+                assert all(line.startswith(("point ", "say ")) for line in sent)
+            elif task.startswith("选中"):
+                assert sent[0] == "press #6"
+                assert ("press cmd+o" in sent) == (receipt == "ok")
+            else:
+                assert sent[0] == "double 185 150"
+            assert s.ring.newest() is frame
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "file",
+        "quoted",
+        "plain_open",
+        "wrong_row",
+        "no_receipt",
+        "ambiguous",
+        "moved",
+        "became_folder",
+        "explicit_folder",
+    ],
+)
+def test_drive_file_open_requires_matching_selected_row(monkeypatch, case):
+    from brain_host import as_brain_host
+    from freefall.types import Frame
+    from test_completion_feedback import listing
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await folder_session("drive")
+        try:
+            s.platform = "macos"
+            names = ["Archive.txt", "Archive.txt" if case == "ambiguous" else "Archive old.txt"]
+
+            def refresh(change=False):
+                f = s.ring.push(Frame(b"new" if change else b"home", 1280, 831, s.clock.now()))
+                table = listing(f.seq, "Home", names)
+                table.elements[5]["value"] = "Folder" if change and case == "became_folder" else "Text"
+                table.elements[7]["value"] = "Text"
+                if change and case == "moved":
+                    table.elements[4]["y"] += 5
+                s.elements.put(table)
+
+            refresh()
+            select = "press #6" if case == "wrong_row" else "press #4"
+            brain = s.brain(model=FakeProvider(script=[select + "\npress cmd+o\n"]), planning=True)
+            brain.cfg.max_turns = 1
+            brain.cfg.app_response_timeout_s = 0.05
+            actions = []
+
+            async def request(*args, cmds):
+                assert "open_folder" not in cmds[0]
+                actions.append(cmds[0]["line"])
+                if case in ("moved", "became_folder"):
+                    refresh(True)
+                if case == "no_receipt":
+                    return dict(ok=True, observed={"via": "ax-focus"})
+                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
+
+            s.request = request
+            task = {
+                "explicit_folder": "选中Archive.txt文件夹，然后按 Command+O",
+                "quoted": "选中「Archive.txt」，然后按 Command+O",
+                "plain_open": "打开Archive.txt",
+            }.get(case, "选中Archive.txt，然后按 Command+O")
+            result = await brain.run(task)
+            if case in ("file", "quoted", "plain_open"):
+                assert actions == ["press #4", "press cmd+o"]
+            else:
+                assert "press cmd+o" not in actions
+                if case == "wrong_row":
+                    assert not actions
+            assert result.status != "done"  # a selection receipt alone cannot prove the file opened
         finally:
             await s.close()
 
