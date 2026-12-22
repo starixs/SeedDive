@@ -33,7 +33,7 @@ class Done(Exception):
     pass
 
 
-def run_frames(monkeypatch, *, act_t, until, held=()):
+def run_frames(monkeypatch, *, act_t, until, held=(), send_delay=0.0):
     """Run LiveAgent._frames on a simulated clock. The client pushes a changed
     frame every 0.25 s (its 4 fps cap). Returns the send times and frames."""
     now = [0.0]
@@ -63,6 +63,8 @@ def run_frames(monkeypatch, *, act_t, until, held=()):
     async def send_frame(frame, note=""):
         backend.frames_sent += 1
         sent.append((now[0], frame))
+        if send_delay:
+            await sleep(send_delay)
         return True
 
     backend.send_frame = send_frame
@@ -99,6 +101,13 @@ def test_at_rest_no_burst(monkeypatch):
     sent, _ = run_frames(monkeypatch, act_t=None, until=10.0)
     assert 1 <= len(sent) <= 10  # at most 1 per second
     assert all(b - a >= 1.0 - 1e-9 for (a, _), (b, _) in zip(sent, sent[1:]))
+
+
+def test_slow_sends_do_not_stretch_the_frame_cadence(monkeypatch):
+    sent, _ = run_frames(monkeypatch, act_t=0.0, until=4.0, send_delay=0.3)
+    times = [t for t, _ in sent if t <= 4.0]
+    assert len(times) >= 6
+    assert all(b - a <= 1.0 + 1e-9 for a, b in zip(times, times[1:]))
 
 
 def test_a_held_frame_is_never_sent_even_in_the_burst(monkeypatch):

@@ -798,10 +798,11 @@ class SeedRealtimeAgent(LiveAgent):
             if not valid or not view.matches(frame):
                 self.metrics.frames_skipped += 1
                 continue
+            started = time.monotonic()
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
                 timeline_mark("seed_view_sent")
-            next_send = time.monotonic() + 1 / self.backend.max_fps
+            next_send = started + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
             if inbox and context_only:
