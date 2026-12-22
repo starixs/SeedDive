@@ -1252,6 +1252,9 @@ class Session:
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
+                if "directory_status" in d:
+                    # Use the local receipt time, even if the requester resumes later.
+                    d["_directory_received_at"] = self.clock.now()
                 self.resolve(d["query_id"], d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold

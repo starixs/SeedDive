@@ -1757,8 +1757,13 @@ class SessionBrain(Brain):
                 if route.token:
                     self._navigation = not self.cfg.guide and not self.cfg.dry_run
                     self.executor.screen_directory = route
-            elif spoken_folder(self.task):
-                self._directory_lines = ['say "无法在当前共享范围内核对目标，请显示目标窗口和目录列表。"']
+            elif spoken := spoken_folder(self.task):
+                if not spoken.name:
+                    self._directory_lines = [
+                        'say "暂时无法核对这个名称。请保留窗口位置和应用，直接说目录名，不加“名为”。"'
+                    ]
+                else:
+                    self._directory_lines = ['say "无法在当前共享范围内核对目标，请显示目标窗口和目录列表。"']
         marker = self._observe_seq
         if marker is not None:
             # One observation plus one correction for a non-compliant response.

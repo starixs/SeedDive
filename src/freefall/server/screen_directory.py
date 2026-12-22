@@ -12,7 +12,13 @@ from ..elements import parse_table
 
 def names_for(task):
     if spoken := spoken_folder(task):
-        return list(dict.fromkeys([spoken.name, spoken.literal]))
+        if not spoken.name:
+            return []
+        names = [spoken.name, spoken.literal]
+        if spoken.demonstrative:
+            # Both the demonstrative and the folder suffix can be literal.
+            names += [spoken.demonstrative + n for n in (spoken.name, spoken.literal)]
+        return list(dict.fromkeys(names))
     raw = navigation_target(task)
     if not raw:
         return []
@@ -71,6 +77,10 @@ class ScreenDirectory:
         gesture = "open" if result_only_navigation(b.task) and not b.cfg.background else "double"
         if folder_shortcut(b.task):
             gesture = "shortcut"
+        # AXQuery can carry at most three names. A partial set cannot prove uniqueness.
+        if len(names) > 3:
+            self.lines = ['say "请重新说完整指令，用“名为…的文件夹”说出全名。指定了窗口时，请带上应用和位置。"']
+            return
         fields = {}
         spoken = spoken_folder(b.task)
         if spoken and spoken.side:
@@ -129,6 +139,8 @@ class ScreenDirectory:
             if b._seq_at_mutation is not None and frame.seq > b._seq_at_mutation and b._navigation_changed():
                 reply, status = await self.query(frame, remaining, directory_token=self.token)
                 if reply.get("directory_token") != self.token or status not in ("opened", "pending", "missing"):
+                    return False
+                if reply.get("_directory_received_at", b.clock.now()) >= deadline:
                     return False
                 if status == "opened" and self.valid():
                     return True
