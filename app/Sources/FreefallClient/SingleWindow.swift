@@ -23,6 +23,18 @@ struct SingleWindow {
         }
     }
 
+    /// Private background tasks may overlap an unrelated keyboard shortcut.
+    /// Do not press through a held modifier. The original frame deadline and
+    /// takeover token still apply, and all focus checks run after this wait.
+    static func waitForPlainKey(modifiersClear: () -> Bool = FolderMenu.modifiersClear,
+                                allowed: () -> Bool, yield: () -> Void = { Thread.sleep(forTimeInterval: 0.02) }) -> Bool {
+        while allowed() {
+            if modifiersClear() { return true }
+            yield()
+        }
+        return false
+    }
+
     struct Window {
         let subrole: String
         let minimized: Bool?

@@ -1871,8 +1871,11 @@ public final class ClientSession {
             }
             let deadline = frame.ts + history.staleMs / 1000
             windowCheck = { [weak self] target in
-                guard let self, target == proof.target, self.clock.now() <= deadline, proof.stillFocused(),
-                      self.windowPermission(), self.displayStillShared(original.display) else { return .denied }
+                guard let self, target == proof.target,
+                      SingleWindow.waitForPlainKey(allowed: {
+                          self.generation == ticket && self.surfaceEpoch == surface && self.clock.now() <= deadline
+                      }), proof.stillFocused(), self.windowPermission(),
+                      self.displayStillShared(original.display) else { return .denied }
                 return self.generationLock.withLock {
                     guard self._generation == ticket, self._surfaceEpoch == surface,
                           let latest = self._history.latest, latest.seq >= seq,

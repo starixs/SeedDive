@@ -84,6 +84,16 @@ import FreefallCore
         #expect(ex.held.isEmpty)
     }
 
+    @Test func modifiersMustClearWithinTheOriginalAuthority() {
+        var checks = 0
+        let released = SingleWindow.waitForPlainKey(modifiersClear: { checks >= 1 },
+                                                   allowed: { checks < 2 }, yield: { checks += 1 })
+        #expect(released && checks == 1)
+        let interrupted = SingleWindow.waitForPlainKey(modifiersClear: { checks >= 2 },
+                                                       allowed: { checks < 2 }, yield: { checks += 1 })
+        #expect(!interrupted && checks == 2)
+    }
+
     @Test func invalidGesturesNeverPost() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, targetApp: "Fixture", poster: poster)
