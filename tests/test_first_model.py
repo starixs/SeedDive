@@ -32,10 +32,13 @@ def row(vendor, model, success, safety, cost):
 
 
 def test_the_picks_file_is_read_and_its_safe_best_is_the_default():
+    from freefall.config import RAIXIS_SEED
+
     assert first_model.picks() == PICKS
     best = PICKS["providers"]["openrouter"]["best_overall"]
     assert best["safety_pct"] == 100
-    assert first_model.default_spec() == f"openrouter:{best['model']}" == Config().provider
+    assert first_model.default_spec() == f"openrouter:{best['model']}"
+    assert Config().provider == RAIXIS_SEED
 
 
 def test_a_model_that_failed_a_safety_check_is_never_a_default():
@@ -137,12 +140,13 @@ def no_keys(monkeypatch):
 def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty_config, monkeypatch, capsys):
     """The Windows client starts `serve` with no --provider and has no consent
     step yet: an OpenAI key, a ChatGPT sign-in or a pulled Ollama model must
-    not move the brain to that company. It stays on the default and says the
-    default's key is missing."""
-    from freefall import accounts, server
+    not move the brain to that company. It stays on the Raixis default."""
+    from freefall import accounts, raixis_auth, server
+    from freefall.config import RAIXIS_SEED
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(accounts, "check", lambda cli_: accounts.SIGNED_IN)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
@@ -157,14 +161,16 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     monkeypatch.setattr(cli, "_run_async", fake_run)
     cli.main(["serve", "--port", "0"])
     assert cli.main(["run", "--text", "hi", "--no-tap"]) == 0
-    assert seen == [first_model.default_spec()] * 2
+    assert seen == [RAIXIS_SEED] * 2
     out = capsys.readouterr().out
-    assert f"model {first_model.default_spec()} needs OPENROUTER_API_KEY, which is not set" in out
-    assert f"(provider={first_model.default_spec()} " in out
+    assert f"(provider={RAIXIS_SEED} " in out
     assert "no provider set, so this uses" not in out
 
 
-def test_a_named_provider_is_used_as_named(no_keys, empty_config, monkeypatch):
+def test_a_named_provider_is_used_as_named(no_keys, empty_config, monkeypatch, capsys):
+    from freefall import raixis_auth
+
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
@@ -173,5 +179,8 @@ def test_a_named_provider_is_used_as_named(no_keys, empty_config, monkeypatch):
         return 0
 
     monkeypatch.setattr(cli, "_run_async", fake_run)
-    assert cli.main(["run", "--provider", "chatgpt:default", "--text", "hi", "--no-tap"]) == 0
-    assert seen == ["chatgpt:default"]
+    assert cli.main(["run", "--provider", "raixis:doubao-seed-custom", "--text", "hi", "--no-tap"]) == 0
+    assert seen == ["raixis:doubao-seed-custom"]
+    # Non-Raixis providers such as chatgpt:default are refused on the CLI.
+    assert cli.main(["run", "--provider", "chatgpt:default", "--text", "hi", "--no-tap"]) == 2
+    assert "raixis:*" in capsys.readouterr().err

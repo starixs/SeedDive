@@ -90,7 +90,8 @@ public enum BrainLaunch {
 
     /// Keychain accounts exposed in Settings > Models > API keys for `edition`.
     public static func keyAccounts(for edition: AppEdition) -> [String] {
-        providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
+        if RaixisAccount.isRaixisOnly(edition: edition) { return [] }
+        return providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
     }
 
     /// The accounts handed to the brain the app starts: the selected

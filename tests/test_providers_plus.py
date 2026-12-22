@@ -213,22 +213,10 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 
 
 def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monkeypatch, tmp_path, capsys):
-    """Done check: `stardive run --provider vercel:<model>` plans in dry run
-    through the fake gateway (tool call turn, then a text turn)."""
-    from test_voice_local import _fake_capture
-
-    turns = iter(
-        [
-            tool_call_events(args='{"x": 40, "y": 50}'),
-            ({"choices": [{"delta": {"content": 'done "clicked Apply"\n'}}]},),
-        ]
-    )
-    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse(*next(turns))
+    """CLI refuses third-party providers like vercel:* while VercelProvider remains in code."""
     vercel_cfg(monkeypatch, server)
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: pytest.fail("unexpected live input"))
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
-    _fake_capture(monkeypatch)
     code = main(
         [
             "run",
@@ -243,12 +231,10 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
             "click Apply",
         ]
     )
-    out = capsys.readouterr().out
-    assert code == 0, out
-    assert "dry-run" in out and "cmd 1.1  click 40 50" in out and "would post: mouse_move(40.5,50.5)" in out
-    assert "result: done after 2 turn(s)" in out and "clicked Apply" in out
-    assert len(server.requests) == 2 and KEY not in out
-    assert offline == []
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "raixis:*" in err and KEY not in err
+    assert server.requests == [] and offline == []
 
 
 # ---------------------------------------------------------------- catalogs
@@ -369,19 +355,15 @@ def test_catalog_with_no_network_and_no_cache_is_a_plain_error(offline, monkeypa
 
 
 def test_models_command_lists_only_qualifying_models(offline, server, monkeypatch, tmp_path, capsys):
-    """Done check: `stardive models --provider openrouter --vision --tools`."""
+    """The third-party `stardive models` catalog CLI is retired in favor of Raixis-only login."""
     catalog_cfg(monkeypatch, server, tmp_path)
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\n')
-    assert main(["models", "--config", str(conf), "--provider", "openrouter", "--vision", "--tools"]) == 0
-    out = capsys.readouterr().out
-    assert "openrouter:google/gemini-3.1-flash-lite" in out
-    assert "text/only" not in out and "vision/no-tools" not in out and "image/maker" not in out
-    assert "1 of 3" in out
-    assert main(["models", "--config", str(conf), "--provider", "vercel", "--vision", "--tools", "--json"]) == 0
-    data = json.loads(capsys.readouterr().out)
-    assert data["vendor"] == "vercel" and [m["id"] for m in data["models"]] == ["openai/gpt-6-luna", "xai/grok-vision"]
-    assert all(m["vision"] and m["tools"] for m in data["models"]) and data["source"] == "network"
+    assert main(["models", "--config", str(conf), "--provider", "openrouter", "--vision", "--tools"]) == 2
+    assert "raixis:*" in capsys.readouterr().err
+    assert main(["models", "--config", str(conf), "--provider", "vercel", "--vision", "--tools", "--json"]) == 2
+    assert "raixis:*" in capsys.readouterr().err
+    assert server.requests == []
 
 
 def test_committed_tested_list_is_valid():
@@ -449,22 +431,14 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
     monkeypatch.setenv("AI_GATEWAY_API_KEY", KEY)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda *a, **k: (None, None))
-
-    async def no_local(cfg):
-        return []
-
-    monkeypatch.setattr(cli, "_local_servers", no_local)
     monkeypatch.setattr(cli, "_port_open", lambda *a: False)
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("off", None))
     monkeypatch.setattr(cli, "voice_check", lambda cfg: ("fake", None))
-    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("none", None))
-    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])  # no real CLI runs
     monkeypatch.setattr(cli, "load_config", lambda *a, **k: Config(provider="vercel:openai/gpt-6-luna"))
     assert main(["doctor"]) == 0
     out = capsys.readouterr().out
-    assert "vercel" in out and "found in $AI_GATEWAY_API_KEY" in out and KEY not in out
-    # doctor wraps its free text to the terminal (80 columns under pytest).
-    assert "Its key AI_GATEWAY_API_KEY is available here" in " ".join(out.split())
+    assert "vercel:openai/gpt-6-luna" in out and KEY not in out
+    assert "no longer supported" in " ".join(out.split())
 
 
 def test_vercel_key_shape_is_redacted():

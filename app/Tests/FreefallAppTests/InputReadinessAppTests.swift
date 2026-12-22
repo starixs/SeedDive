@@ -23,7 +23,7 @@ private func readinessState(_ p: InputReadiness.Permissions, mic: CountingMic = 
     let suite = "com.starixs.StarDive.input-readiness-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store, mic: mic)
+    let s = AppState(store: store, mic: mic, edition: .openSource)
     s.keyIsSaved = { _ in false }
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"

@@ -16,7 +16,7 @@ The **0.7.0** server exposes 11 tools. The executable is `stardive`. Existing to
 | `freefall_stop` | Request a stop. Already executed actions cannot be undone. |
 | `freefall_set_mode` | Choose a supported mode. Real foreground input still requires app consent. |
 
-Start with `freefall_status`. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
+Start with `freefall_status`. **Sign in to your Raixis account first** (`stardive login`, or via the StarDive desktop app): while signed out, only `freefall_status` is callable (reporting `raixis_logged_in: false`), and all operational tools require a signed-in Raixis account and use Raixis credits only. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
 ## Local transports
 

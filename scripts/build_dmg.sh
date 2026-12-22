@@ -14,8 +14,8 @@
 #   FREEFALL_NOTARY_PROFILE   notarytool keychain profile (xcrun notarytool store-credentials NAME)
 #     or FREEFALL_NOTARY_KEY + FREEFALL_NOTARY_KEY_ID + FREEFALL_NOTARY_ISSUER (App Store Connect API key)
 #
-# All builds are unified (supporting both Raixis accounts and all open-source
-# providers). Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
+# All packaged builds use Raixis account sign-in and Raixis credits only.
+# Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
 # notarization is skipped (said clearly at the end). With FREEFALL_SIGN_ID and
 # only part of the notary key set, the build stops. Output: dist/StarDive.dmg,
 # dist/SHA256SUMS.

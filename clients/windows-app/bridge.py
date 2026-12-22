@@ -874,19 +874,20 @@ class Task:
         threading.Thread(target=self.commands, daemon=True).start()
         island = os.environ.pop("STARDIVE_ISLAND_INPUT", "") == "1" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         if req.get("op") == "live":
-            route = (req.get("provider"), req.get("speech"))
+            route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
-                or route not in (("ark", "seed"), ("raixis", "raixis-live"))
+                or route != ("raixis", "raixis-live")
                 or req.get("mode") not in ("drive", "guide", "dry-run")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
-                raise Failure("请核对任务与语音服务是否匹配，并从小岛使用前台、指导或预演模式。")
+                raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台、指导或预演模式。")
             self.live_id = req["stream"]
-            self.reply_voice = route[0] == "raixis" and req.get("gatewaySpeak") is True
-            if route[0] == "raixis":
-                self.record("voice_enabled" if self.reply_voice else "voice_disabled")
-            req = dict(req, text="Raixis-Live" if route[0] == "raixis" else "Seed-Realtime")
+            self.reply_voice = False
+            self.record("voice_disabled")
+            req = dict(req, provider="raixis", text="Raixis-Live")
+        if req.get("provider", "raixis") != "raixis":
+            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
         selected = scope(req)
         self.binding = None
         for attempt in range(2):
@@ -928,26 +929,13 @@ class Task:
             raise Failure("请先在安全设置中开启前台控制。")
         args = task_args(mode, app, text, island=island)
         self.provider = req.get("provider", "raixis")
-        if self.provider == "raixis":
-            emit("status", text="正在验证锐识账号")
-            allowed_account()
-            spec, label, cost = RAIXIS_SEED, "锐识 · 豆包 Seed", "可能消耗锐识积分"
-            service_keys = {}
-        elif self.provider in DIRECT:
-            label, spec, key_env = DIRECT[self.provider]
-            key = saved_key(self.provider)
-            if not key:
-                raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
-            cost = "由方舟账号计费" if self.provider == "ark" else "由 DeepSeek 账号计费"
-            service_keys = {key_env: check_key_format(key)}
-        else:
-            raise Failure("请重新选择模型服务。")
+        if self.provider != "raixis":
+            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
+        emit("status", text="正在验证锐识账号")
+        allowed_account()
+        spec, label, cost = RAIXIS_SEED, "锐识 · 豆包 Seed", "可能消耗锐识积分"
+        service_keys = {}
         self.record(self.provider)
-        if self.live_id and self.provider == "ark":
-            voice_key = saved_key("seed")
-            if not voice_key:
-                raise Failure("请在「模型与语音」保存豆包实时音视频密钥。")
-            service_keys["SEED_REALTIME_API_KEY"] = check_key_format(voice_key)
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
@@ -1109,7 +1097,7 @@ def run(req):
         "deepseek_remove",
         "deepseek_verify",
     ):
-        return key_settings(req)
+        raise Failure("StarDive 仅支持锐识账号登录，不支持自定义 API 密钥。")
     if op == "notes":
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
@@ -1129,8 +1117,10 @@ def run(req):
     if op == "memory":
         from freefall.server.windows_memory import Memory
 
+        if req.get("provider", "raixis") != "raixis":
+            raise Failure("StarDive 仅支持锐识账号服务。")
         try:
-            return Memory(req.get("provider")).update(req)
+            return Memory("raixis").update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
     if op == "screens":

@@ -466,17 +466,23 @@ final class Hotkey {
 // MARK: - Entry
 
 let argv = CommandLine.arguments
-if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) }) {
-    let saved = ArkKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
-                                read: { readLine() })
-    print(saved ? "方舟密钥已保存到钥匙串。" : "未导入方舟密钥。")
-    exit(saved ? 0 : 1)
-}
-if argv.dropFirst().contains(where: { $0.hasPrefix(BailianKeyImport.flag) }) {
-    let saved = BailianKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
-                                     read: { readLine() })
-    print(saved ? "千问密钥已保存到钥匙串。" : "未导入千问密钥。")
-    exit(saved ? 0 : 1)
+if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) || $0.hasPrefix(BailianKeyImport.flag) }) {
+    if RaixisAccount.isRaixisOnly(edition: .current) {
+        fputs("StarDive 仅支持锐识账号登录，不再支持导入第三方 API 密钥。请在应用内登录锐识账号或运行 stardive login。\n", stderr)
+        exit(2)
+    }
+    if argv.dropFirst().contains(where: { $0.hasPrefix(ArkKeyImport.flag) }) {
+        let saved = ArkKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
+                                    read: { readLine() })
+        print(saved ? "方舟密钥已保存到钥匙串。" : "未导入方舟密钥。")
+        exit(saved ? 0 : 1)
+    }
+    if argv.dropFirst().contains(where: { $0.hasPrefix(BailianKeyImport.flag) }) {
+        let saved = BailianKeyImport.run(arguments: Array(argv.dropFirst()), interactive: isatty(STDIN_FILENO) != 0,
+                                         read: { readLine() })
+        print(saved ? "千问密钥已保存到钥匙串。" : "未导入千问密钥。")
+        exit(saved ? 0 : 1)
+    }
 }
 let app = NSApplication.shared
 if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {

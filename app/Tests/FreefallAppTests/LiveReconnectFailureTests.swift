@@ -50,7 +50,7 @@ import Testing
     defer { store.removePersistentDomain(forName: suite) }
     store.set("Doubao", forKey: "provider")
     store.set(BrainLaunch.provider(named: "Doubao").defaultModel, forKey: "model")
-    let state = AppState(store: store)
+    let state = AppState(store: store, edition: .openSource)
     #expect(!state.doubaoLive && !state.live)
     #expect(state.selectedLiveProvider == LiveProviders.appDefault)
     state.liveProvider = "openai-realtime:gpt-realtime-2.1"
@@ -58,7 +58,7 @@ import Testing
     #expect(!state.live && state.selectedLiveProvider == LiveProviders.doubao)
     #expect(state.keyAccountsForBrain.contains("ARK_API_KEY"))
     #expect(!state.keyAccountsForBrain.contains("GEMINI_API_KEY"))
-    let saved = AppState(store: store)
+    let saved = AppState(store: store, edition: .openSource)
     #expect(!saved.live && saved.usesDoubaoLive)
     saved.live = true
     saved.model = "ep-other"

@@ -38,10 +38,12 @@ import Testing
     }
 
     /// `ensure` calls back on the main queue; wait for it from any thread.
-    func ensure(_ b: BrainProcess, url: String, spec: String, keys: @escaping () -> [String: String]) -> BrainProcess.Outcome {
+    func ensure(_ b: BrainProcess, url: String, spec: String, arguments: [String]? = nil,
+                keys: @escaping () -> [String: String]) -> BrainProcess.Outcome {
+        let extra = arguments ?? (spec == "fake:demo" ? ["--self-test"] : [])
         let lock = NSLock()
         var out: BrainProcess.Outcome?
-        b.ensure(brainURL: url, providerSpec: spec, keys: keys) { o in lock.withLock { out = o } }
+        b.ensure(brainURL: url, providerSpec: spec, arguments: extra, keys: keys) { o in lock.withLock { out = o } }
         let deadline = Date().addingTimeInterval(30)
         while lock.withLock({ out }) == nil, Date() < deadline {
             if Thread.isMainThread { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } else { Thread.sleep(forTimeInterval: 0.02) }
@@ -49,8 +51,9 @@ import Testing
         return lock.withLock { out } ?? .failed("timeout")
     }
 
-    func ensure(_ b: BrainProcess, port: Int, spec: String, keys: @escaping () -> [String: String]) -> BrainProcess.Outcome {
-        ensure(b, url: "ws://127.0.0.1:\(port)/v1/session", spec: spec, keys: keys)
+    func ensure(_ b: BrainProcess, port: Int, spec: String, arguments: [String]? = nil,
+                keys: @escaping () -> [String: String]) -> BrainProcess.Outcome {
+        ensure(b, url: "ws://127.0.0.1:\(port)/v1/session", spec: spec, arguments: arguments, keys: keys)
     }
 
     /// argv of a running process (KERN_PROCARGS2), what `ps` shows.
@@ -222,7 +225,7 @@ import Testing
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func aFreefallBrainSomeoneElseStartedIsRecognisedAndGetsNoKeys() {
         let theirs = repoBrain("theirs")
         let port = freePort()
-        #expect(theirs.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: [:]) == .started)
+        #expect(theirs.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", arguments: ["--self-test"], keys: [:]) == .started)
         defer { theirs.stop() }
         #expect(BrainProcess.probe(host: "127.0.0.1", port: port))
         let b = repoBrain("ours")
@@ -234,7 +237,7 @@ import Testing
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func startsTheRepoBrainAndStopsIt() {
         let b = repoBrain("live")
         let port = freePort()
-        let out = b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: ["OPENAI_API_KEY": ""])
+        let out = b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", arguments: ["--self-test"], keys: ["OPENAI_API_KEY": ""])
         #expect(out == .started, "log: \(b.logTail())")
         #expect(b.running && b.spec == "fake:demo")
         #expect(BrainProcess.listening(host: "127.0.0.1", port: port))
@@ -245,20 +248,29 @@ import Testing
         #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
     }
 
-    @Test(.enabled(if: BrainProcessTests.hasVenv)) func keychainKeyReachesTheChildOnly() throws {
-        let b = repoBrain("key")
-        let port = freePort()
-        // The injected reader stands in for the Keychain.
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func nonRaixisProviderIsRefusedAndNeverLeaksKey() throws {
+        let refused = repoBrain("key-refused")
+        let refusedPort = freePort()
         let reader: (String) -> String? = { $0 == "OPENROUTER_API_KEY" ? Self.syntheticKey : nil }
         let accounts = BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: LiveProviders.appDefault)
-        let out = ensure(b, port: port, spec: "openrouter:google/gemini-3.1-flash-lite",
+        let denied = ensure(refused, port: refusedPort, spec: "openrouter:google/gemini-3.1-flash-lite",
+                            keys: { KeychainStore.keys(for: accounts, read: reader) })
+        if case .failed = denied {
+            // expected: CLI enforces Raixis-only for non-self-test launches
+        } else {
+            Issue.record("expected non-Raixis brain launch to be refused, got \(denied)")
+        }
+        let refusedLog = refused.logTail()
+        #expect(refusedLog.contains("Raixis") || refusedLog.contains("锐识"), "log: \(refusedLog)")
+        #expect(!refusedLog.contains(Self.syntheticKey))
+
+        let b = repoBrain("key")
+        let port = freePort()
+        let out = ensure(b, port: port, spec: "fake:demo", arguments: ["--self-test"],
                          keys: { KeychainStore.keys(for: accounts, read: reader) })
         #expect(out == .started, "log: \(b.logTail())")
         let pid = try #require(b.process?.processIdentifier)
-        // The brain found the key in its environment and says so by name.
         let log = b.logTail()
-        #expect(log.contains("uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"), "log: \(log)")
-        // Never in the log, never in ps-visible arguments.
         #expect(!log.contains(Self.syntheticKey))
         let argv = arguments(of: pid)
         #expect(argv.contains("serve") && !argv.joined(separator: " ").contains(Self.syntheticKey), "argv: \(argv)")
@@ -270,7 +282,7 @@ import Testing
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func ownerTokenGoesOnlyToTheBrainWeStarted() throws {
         let b = repoBrain("owner")
         let port = freePort()
-        #expect(b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: [:]) == .started,
+        #expect(b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", arguments: ["--self-test"], keys: [:]) == .started,
                 "log: \(b.logTail())")
         let ours = try #require(URL(string: "ws://127.0.0.1:\(port)/v1/session"))
         let token = try #require(b.ownerToken(for: ours))
@@ -314,7 +326,7 @@ import Testing
         func go(_ v: BrainLaunch.Voice) -> BrainProcess.Outcome {
             let lock = NSLock()
             var out: BrainProcess.Outcome?
-            b.ensure(brainURL: url, providerSpec: "fake:demo", arguments: v.serveArguments, keys: { [:] }) { o in
+            b.ensure(brainURL: url, providerSpec: "fake:demo", arguments: ["--self-test"] + v.serveArguments, keys: { [:] }) { o in
                 lock.withLock { out = o }
             }
             let deadline = Date().addingTimeInterval(30)
@@ -333,14 +345,14 @@ import Testing
         #expect(b.process?.processIdentifier == first, "same settings, same brain")
         #expect(go(BrainLaunch.Voice(local: false, language: "es")) == .started)
         #expect(b.process?.processIdentifier != first, "a voice change restarts the brain")
-        #expect(b.args == ["--stt-language", "es"])
+        #expect(b.args == ["--self-test", "--stt-language", "es"])
         b.stop()
     }
 
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func brainExitsWhenTheAppGoesAway() throws {
         let b = repoBrain("orphan")
         let port = freePort()
-        #expect(b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: [:]) == .started)
+        #expect(b.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", arguments: ["--self-test"], keys: [:]) == .started)
         let p = try #require(b.process)
         b.simulateAppExit()  // what a crash or force quit does to the pipe
         let deadline = Date().addingTimeInterval(5)

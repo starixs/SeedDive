@@ -48,7 +48,7 @@ def start_brain(home, port, *, like_the_app=False):
     if like_the_app:
         env["FREEFALL_EXIT_WITH_APP"] = "1"
     proc = subprocess.Popen(
-        [sys.executable, "-m", "freefall", "serve", "--port", str(port), "--provider", "fake", "--decider", "fake"],
+        [sys.executable, "-m", "freefall", "serve", "--self-test", "--port", str(port), "--provider", "fake:demo"],
         env=env,
         stdin=subprocess.PIPE if like_the_app else subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

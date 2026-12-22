@@ -84,8 +84,10 @@ def pcm(n, value=1000):
 
 
 def test_default_live_model_is_gemini_live_1():
+    from freefall.config import RAIXIS_SEED
+
     assert DEFAULT_LIVE == "gemini-live:gemini-live-1"
-    assert Config().live_provider == "gemini-live:gemini-live-1"
+    assert Config().live_provider == RAIXIS_SEED
 
 
 def test_fallbacks_stay_with_the_same_company():

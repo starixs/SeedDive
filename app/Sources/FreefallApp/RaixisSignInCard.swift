@@ -39,8 +39,8 @@ struct RaixisSignInCard: View {
                 Text(tr("锐识账号 · 豆包 Seed", "Raixis · Doubao Seed"))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(P.ink)
-                Text(tr("登录即可使用看屏理解、中文语音与桌面操作，无需配置 API 密钥。",
-                        "Sign in for screen understanding, Chinese voice and desktop actions — no API keys needed."))
+                Text(tr("注册并登录锐识账号即可使用看屏理解、中文语音与桌面操作，按积分计费，无需配置 API 密钥。",
+                        "Sign up or sign in with Raixis for screen understanding, Chinese voice and desktop actions using credits — no API keys needed."))
                     .font(T.callout)
                     .foregroundStyle(P.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -60,12 +60,12 @@ struct RaixisSignInCard: View {
         switch state.raixisStatus {
         case .unchecked, .signedOut:
             HStack(spacing: 12) {
-                Button(tr("登录锐识账号", "Sign in with Raixis")) {
+                Button(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")) {
                     state.signInRaixis()
                 }
                 .buttonStyle(SeedPrimaryButton())
-                .obControl(tr("登录锐识账号", "Sign in with Raixis"),
-                           hint: tr("打开浏览器完成锐识账号登录授权。", "Open Raixis in your browser to sign in."))
+                .obControl(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis"),
+                           hint: tr("打开浏览器完成锐识账号注册或登录授权。", "Open Raixis in your browser to sign up or sign in."))
 
                 Button(tr("刷新", "Refresh")) {
                     state.refreshRaixisAccount(showError: true)

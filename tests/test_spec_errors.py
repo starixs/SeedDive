@@ -36,9 +36,16 @@ def test_a_usable_spec_still_builds():
 
 def test_the_run_command_reports_a_bad_provider_without_a_traceback(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
-    rc = main(["run", "--text", "hi", "--provider", "openrouter:"])
+    rc = main(["run", "--text", "hi", "--provider", "raixis:"])
     err = capsys.readouterr().err
     assert rc == 2
     assert "error:" in err
     assert "needs a model" in err
     assert "Traceback" not in err
+
+    rc2 = main(["run", "--text", "hi", "--provider", "openrouter:"])
+    err2 = capsys.readouterr().err
+    assert rc2 == 2
+    assert "error:" in err2
+    assert "raixis:*" in err2
+    assert "Traceback" not in err2

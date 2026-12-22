@@ -158,6 +158,10 @@ public enum LiveProviders {
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?, edition: AppEdition = .openSource) -> String {
+        if RaixisAccount.isRaixisOnly(edition: edition) {
+            if let s = spec, isDoubao(s), s.lowercased().hasPrefix("raixis:") { return s }
+            return BrainLaunch.spec(provider: RaixisAccount.providerName, model: RaixisAccount.defaultModel, edition: edition)
+        }
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init) else { return appDefault }
         let lower = vendor.lowercased()
         let allowed: Set<String> = edition.supportsOpenAI

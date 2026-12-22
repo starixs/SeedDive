@@ -90,8 +90,10 @@ def test_models_cli_can_list_models_without_a_writable_cache(tmp_path, monkeypat
     config.write_text("")
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(catalog, "fetch", lambda url, transport: {"data": [{"id": "available"}]})
-    assert main(["models", "--config", str(config), "--provider", vendor, "--json"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["models"][0]["id"] == "available"
-    assert result["source"] == "network (cache write failed)"
+    # The user-facing `models` CLI is retired (Raixis-only), while catalog.load still tolerates unwritable cache.
+    assert main(["models", "--config", str(config), "--provider", vendor, "--json"]) == 2
+    assert "raixis:*" in capsys.readouterr().err
+    result = catalog.load(vendor, Config(data_dir=str(tmp_path)), refresh=True)
+    assert result.models[0].id == "available"
+    assert result.source == "network (cache write failed)"
     assert (tmp_path / "catalog").read_text() == "occupied"

@@ -36,9 +36,11 @@ def env(monkeypatch, tmp_path):
 
 
 def test_defaults_are_hosted():
-    # The premise: without this fix, both jobs would go to OpenAI.
-    assert HOSTED_DECIDER.startswith("openai:")
-    assert HOSTED_STT.startswith("openai:")
+    from freefall.config import RAIXIS_SEED
+
+    # The premise: without this fix, both jobs default to hosted Raixis.
+    assert HOSTED_DECIDER == f"structured:{RAIXIS_SEED}"
+    assert HOSTED_STT == RAIXIS_SEED
 
 
 @pytest.mark.parametrize("provider", ["ollama:qwen3-vl:8b", "lmstudio:m", "vllm:m", "openai-compatible:m"])

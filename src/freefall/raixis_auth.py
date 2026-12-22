@@ -41,13 +41,19 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-from . import __version__
-from .config import RAIXIS_API, RAIXIS_TEST, _is_loopback
-from .redact import error_text, redact_provider_text
+from freefall import __version__
+from freefall.config import RAIXIS_API, RAIXIS_SEED, RAIXIS_TEST, Config, ConfigError, _is_loopback, split_spec
+from freefall.redact import error_text, redact_provider_text
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
 RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+
+RAIXIS_ONLY_ERROR = (
+    "StarDive 仅支持锐识账号接入（raixis:*），不再支持自定义 API 或其他第三方模型。"
+    "请运行 `stardive login` 注册或登录锐识账号。"
+)
+LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
 
 KEYCHAIN_SERVICE = "com.starixs.StarDive"
 KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
@@ -1061,3 +1067,111 @@ def login_via_browser(
         if enriched != latest:
             cred_store.save(enriched)
     return account
+
+
+# ------------------------------------------------------- Raixis-only surface
+
+
+_LOCAL_DECIDER_VENDORS = frozenset({"local", "heuristic", "none"})
+_LOCAL_STT_VENDORS = frozenset({"off", "whisper-local", "sensevoice", "qwen3-asr"})
+
+
+def is_raixis_provider(spec: object) -> bool:
+    if not isinstance(spec, str) or not spec.strip():
+        return False
+    vendor, model = split_spec(spec)
+    return vendor == "raixis" and bool(model)
+
+
+def is_raixis_decider(spec: object) -> bool:
+    if not isinstance(spec, str) or not spec.strip():
+        return False
+    vendor, rest = split_spec(spec)
+    if vendor in _LOCAL_DECIDER_VENDORS:
+        return True
+    if vendor == "raixis-jev":
+        return True
+    if vendor == "structured":
+        return is_raixis_provider(rest)
+    return False
+
+
+def is_raixis_stt(spec: object) -> bool:
+    if not isinstance(spec, str) or not spec.strip():
+        return False
+    vendor, rest = split_spec(spec)
+    if vendor in _LOCAL_STT_VENDORS:
+        return True
+    return vendor == "raixis" and bool(rest)
+
+
+def is_raixis_live_provider(spec: object) -> bool:
+    if not isinstance(spec, str):
+        return False
+    return not spec.strip() or is_raixis_provider(spec)
+
+
+def is_raixis_grounder(spec: object) -> bool:
+    if not isinstance(spec, str):
+        return False
+    if not spec.strip():
+        return True
+    vendor, _ = split_spec(spec)
+    return is_raixis_provider(spec) or vendor == "raixis-jev"
+
+
+def _is_raixis_allow_entry(kind: str, entry: object) -> bool:
+    if not isinstance(entry, str) or not entry.strip():
+        return False
+    raw = entry.strip()
+    if raw == "*":
+        return False
+    vendor, rest = split_spec(raw)
+    if kind == "provider":
+        return vendor == "raixis"
+    if vendor in _LOCAL_DECIDER_VENDORS or vendor == "raixis-jev":
+        return True
+    if vendor == "structured":
+        return bool(rest) and split_spec(rest)[0] == "raixis"
+    return False
+
+
+def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
+    """Enforce Raixis-only model/voice/safety surface for CLI, MCP, and packaged runs.
+
+    Retains underlying multi-provider implementations in source code while blocking
+    third-party providers, custom APIs, and user-facing Demo runs on public entrypoints.
+    """
+    if allow_self_test_demo and cfg.provider == "fake:demo":
+        cfg.decider = "local"
+        if split_spec(cfg.stt)[0] not in _LOCAL_STT_VENDORS:
+            cfg.stt = "off"
+        cfg.live_provider = ""
+        cfg.grounder = ""
+        cfg.allowed_providers = []
+        cfg.allowed_deciders = []
+        return cfg
+
+    if split_spec(cfg.provider)[0] == "raixis" and not split_spec(cfg.provider)[1]:
+        raise ConfigError(f"provider {cfg.provider!r} needs a model (e.g. {RAIXIS_SEED})")
+    if not is_raixis_provider(cfg.provider):
+        raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 provider={cfg.provider!r}；请使用默认 {RAIXIS_SEED}）")
+    if not is_raixis_decider(cfg.decider):
+        raise ConfigError(
+            f"{RAIXIS_ONLY_ERROR}（不支持 decider={cfg.decider!r}；请使用 structured:{RAIXIS_SEED} 或 local）"
+        )
+    if not is_raixis_stt(cfg.stt):
+        raise ConfigError(
+            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；请使用 {RAIXIS_SEED} 或本机离线语音 sensevoice:small / whisper-local / off）"
+        )
+    if not is_raixis_live_provider(cfg.live_provider):
+        raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 live_provider={cfg.live_provider!r}；请使用 {RAIXIS_SEED}）")
+    if not is_raixis_grounder(cfg.grounder):
+        raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 grounder={cfg.grounder!r}；请使用 {RAIXIS_SEED}）")
+    bad_providers = [p for p in cfg.allowed_providers if not _is_raixis_allow_entry("provider", p)]
+    if bad_providers:
+        raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 allowed_providers={bad_providers!r}）")
+    bad_deciders = [d for d in cfg.allowed_deciders if not _is_raixis_allow_entry("decider", d)]
+    if bad_deciders:
+        raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 allowed_deciders={bad_deciders!r}）")
+    return cfg

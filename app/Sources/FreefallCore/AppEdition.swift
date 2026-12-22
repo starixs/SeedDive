@@ -2,9 +2,10 @@ import Foundation
 
 /// Build edition metadata for `StarDive.app`.
 ///
-/// Official release packages and open-source source builds are unified: every
-/// build supports Raixis account sign-in as well as all open-source providers
-/// (BYOK API keys, ChatGPT plan / Codex CLI, OpenAI, local Ollama, and Demo).
+/// User-facing StarDive builds default to `.official` (Raixis-only): users
+/// register/sign in with a Raixis account and consume Raixis credits without
+/// third-party API keys or other providers. Underlying multi-provider code is
+/// retained in the repository for internal/library tests under `.openSource`.
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
@@ -13,34 +14,40 @@ public enum AppEdition: String, Equatable, Sendable {
     public static let infoPlistKey = "StarDiveEdition"
 
     /// Resolves the edition marker from a bundle's `Info.plist` dictionary.
-    /// Defaults to `.openSource` when absent or unrecognised.
+    /// Defaults to `.official` (Raixis-only) when absent or unrecognised.
     public static func from(infoDictionary: [String: Any]?) -> AppEdition {
         guard let raw = (infoDictionary?[infoPlistKey] as? String)
-                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .openSource }
+                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .official }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "official", "starixs", "packaged": return .official
-        default: return .openSource
+        case "opensource", "open-source", "oss": return .openSource
+        default: return .official
         }
     }
 
     /// Edition of the currently running process bundle.
     public static let current: AppEdition = from(infoDictionary: Bundle.main.infoDictionary)
 
-    /// Unified builds always expose the ChatGPT subscription ("订阅账号" / Codex CLI).
-    public var supportsChatGPTPlan: Bool { true }
+    /// Official (default) builds are Raixis-only and hide third-party subscriptions.
+    public var supportsChatGPTPlan: Bool { self == .openSource }
 
-    /// Unified builds always expose OpenAI (GPT) planner, `OPENAI_API_KEY`, OpenAI cloud TTS, and OpenAI Realtime.
-    public var supportsOpenAI: Bool { true }
+    /// Official (default) builds are Raixis-only and hide OpenAI planner/TTS/Realtime.
+    public var supportsOpenAI: Bool { self == .openSource }
 
-    /// Unified builds always allow onboarding to detect local agent CLIs (Codex / Claude / Antigravity).
-    public var supportsLocalAgentAccounts: Bool { true }
+    /// Official (default) builds are Raixis-only and do not probe local agent CLIs.
+    public var supportsLocalAgentAccounts: Bool { self == .openSource }
 
-    /// All providers in `BrainLaunch.providers` are enabled in unified builds.
-    public func allows(provider: BrainLaunch.Provider) -> Bool { true }
+    /// Official (default) builds expose only the Raixis provider.
+    public func allows(provider: BrainLaunch.Provider) -> Bool {
+        self == .openSource || provider.vendor == "raixis"
+    }
 
-    /// All provider names are enabled in unified builds.
-    public func allows(providerName: String) -> Bool { true }
+    /// Official (default) builds expose only the Raixis provider.
+    public func allows(providerName: String) -> Bool {
+        self == .openSource || providerName.lowercased() == RaixisAccount.providerName.lowercased()
+    }
 
-    /// Fallback provider when a previous provider is unavailable.
-    public var fallbackProvider: String { ModelChoice.defaultProvider }
+    /// Fallback provider when a saved provider is unavailable or retired.
+    public var fallbackProvider: String {
+        self == .official ? RaixisAccount.providerName : ModelChoice.defaultProvider
+    }
 }

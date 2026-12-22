@@ -31,7 +31,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     let suite = "com.starixs.StarDive.listening-watch-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store, mic: mic)
+    let s = AppState(store: store, mic: mic, edition: .openSource)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt
     s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]

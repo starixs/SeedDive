@@ -75,7 +75,26 @@ def fake_http(port, provider):
                 )
             return httpx.Response(401, text="private-fixture", request=request)
         assert request.url.host == "api.raixis.com" and request.url.path.endswith("/responses")
+        payload = json.loads(request.content)
+        if os.environ.get("FIXTURE_MEMORY"):
+            prompt = str(payload)
+            assert "sample-pref" in prompt
+            assert ("sample-vision-ok" in prompt) == (os.environ["FIXTURE_MEMORY"] == "followup")
+            print("fixture-memory-ok", flush=True)
         print("fixture-request", flush=True)
+        if os.environ.get("FIXTURE_SUCCESS") == "1":
+            answer = 'say "sample-vision-ok"\ndone "sample-vision-ok"\n'
+            events = [
+                {"type": "response.output_text.delta", "delta": answer},
+                {"type": "response.output_text.done", "text": answer},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ]
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content="".join("data: " + json.dumps(e) + "\n\n" for e in events).encode(),
+                request=request,
+            )
         return httpx.Response(
             502,
             headers={"x-trace-id": TRACE},
@@ -156,7 +175,7 @@ def test_denial():
     print("PASS changed recipient and stale instance denied")
 
 
-def test_ark():
+def test_raixis_only_surface():
     req = dict(
         op="task",
         provider="ark",
@@ -173,165 +192,48 @@ def test_ark():
         patch.object(bridge, "allowed_account") as account,
         patch.object(bridge, "confirm", return_value=False) as deny,
     ):
-        for provider in ("ark", "not-a-provider"):
+        for provider in ("ark", "deepseek", "not-a-provider"):
             task = bridge.Task()
             try:
                 task.run(dict(req, provider=provider))
-            except bridge.Failure:
+            except bridge.Failure as exc:
+                assert "锐识账号" in str(exc)
                 assert task.service is None and not deny.called
             else:
-                raise AssertionError("missing or unknown provider accepted")
-        assert bridge.run(dict(op="ark_save", key=FAKE_KEY)) == {"saved": True}
-        assert FAKE_KEY.encode() not in bridge.key_path("ark").read_bytes()
-        assert bridge.saved_key("ark") == FAKE_KEY
-        for key in (
-            "",
-            "Bearer abc",
-            "abc\ndef",
-            "key****masked",
-            "key...hidden",
-            '"quoted"',
-            "ARK_API_KEY=abc",
-            "https://example.invalid",
+                raise AssertionError(f"non-raixis provider accepted: {provider}")
+        for op in (
+            "ark_status",
+            "ark_save",
+            "ark_verify",
+            "ark_remove",
+            "deepseek_status",
+            "deepseek_save",
+            "deepseek_verify",
+            "deepseek_remove",
+            "seed_status",
+            "seed_save",
+            "seed_remove",
         ):
             try:
-                bridge.run(dict(op="ark_save", key=key))
-            except bridge.Failure:
-                assert bridge.saved_key("ark") == FAKE_KEY
-            else:
-                raise AssertionError("bad key accepted")
-        assert "401" not in bridge.problem("frame 4010", "ark")
-        test_catalog()
-        test_deepseek(req)
-        real_popen = sp.Popen
-
-        def observe(args, **kwargs):
-            assert FAKE_KEY not in str(args)
-            if "serve" in args:
-                assert kwargs["env"]["ARK_API_KEY"] == FAKE_KEY and bridge.ARK_SEED in args
-            else:
-                assert "ARK_API_KEY" not in kwargs["env"]
-            return real_popen(args, **kwargs)
-
-        with patch.object(sp, "Popen", side_effect=observe):
-            task = bridge.Task()
-            try:
-                task.run(req)
+                bridge.run(dict(op=op, key=FAKE_KEY))
             except bridge.Failure as exc:
-                assert "未共享" in str(exc), exc
+                assert "不支持" in str(exc)
             else:
-                raise AssertionError("denial ignored")
-        note = deny.call_args.args[1]
-        assert "方舟账号计费" in note and "coze-2-2-turbo-261215" in note and FAKE_KEY not in note
-        assert task.client is None and not account.called
-        probe = "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
-        assert not bridge.verified(probe + bridge.RECIPIENT, "ark")
-        assert not bridge.verified(probe + bridge.ARK_RECIPIENT, "raixis")
+                raise AssertionError(f"removed key op accepted: {op}")
         try:
-            bridge.run(dict(op="ark_remove"))
-        except bridge.Failure:
-            assert bridge.saved_key("ark") == FAKE_KEY
-        else:
-            raise AssertionError("removal without confirmation")
-        deny.return_value = True
-        assert bridge.run(dict(op="ark_remove")) == {"saved": False}
-        assert not bridge.key_path("ark").exists()
-        print("PASS Ark DPAPI, real handshake, isolated key, scope denial, no Raixis account, confirmed removal")
-
-
-def test_deepseek(req):
-    import httpx
-
-    req = dict(req, provider="deepseek")
-    assert not bridge.run(dict(op="deepseek_status"))["saved"]
-    try:
-        bridge.Task().run(req)
-    except bridge.Failure as exc:
-        assert "DeepSeek API Key" in str(exc)
-    else:
-        raise AssertionError("Fell back to Ark")
-    bridge.key_path("deepseek").write_bytes(bridge.key_path("ark").read_bytes())
-    assert not bridge.saved_key("deepseek")
-    assert bridge.run(dict(op="deepseek_save", key=DS_KEY)) == {"saved": True}
-    assert bridge.saved_key("deepseek") == DS_KEY and bridge.saved_key("ark") == FAKE_KEY
-
-    def catalog(client, request, **options):
-        assert str(request.url) == "https://api.deepseek.com/models" and request.method == "GET"
-        assert request.headers["Authorization"] == "Bearer " + DS_KEY and not request.content
-        return httpx.Response(200, json={"data": [{"id": "deepseek-flash"}]}, request=request)
-
-    with (
-        patch.object(bridge, "confirm", return_value=True),
-        patch.object(httpx.Client, "send", autospec=True, side_effect=catalog) as send,
-    ):
-        assert bridge.run(dict(op="deepseek_verify")) == dict(saved=True, status=200, visible=True)
-        assert send.call_count == 1
-    popen = sp.Popen
-
-    def launch(args, **kw):
-        assert DS_KEY not in str(args) and "ARK_API_KEY" not in kw["env"]
-        if "serve" in args:
-            assert kw["env"]["DEEPSEEK_API_KEY"] == DS_KEY and bridge.DEEPSEEK_FLASH in args
-        else:
-            assert "DEEPSEEK_API_KEY" not in kw["env"]
-        return popen(args, **kw)
-
-    with patch.object(bridge, "confirm", return_value=False) as deny, patch.object(sp, "Popen", side_effect=launch):
-        task = bridge.Task()
-        try:
-            task.run(req)
+            bridge.run(dict(op="memory", provider="ark", action="read"))
         except bridge.Failure as exc:
-            assert "未共享" in str(exc), exc
+            assert "锐识账号" in str(exc)
         else:
-            raise AssertionError("denial ignored")
-        note = deny.call_args.args[1]
-        assert "DeepSeek 账号计费" in note and "deepseek-flash" in note and DS_KEY not in note
-        assert task.client is None
-    with patch.object(bridge, "confirm", return_value=True):
-        assert bridge.run(dict(op="deepseek_remove")) == dict(saved=False)
-    assert bridge.saved_key("ark") == FAKE_KEY
-    print("PASS DeepSeek isolated DPAPI, catalog, credential separation, real probe, denial and removal")
-
-
-def test_catalog():
-    import httpx
-
-    with patch.object(httpx.Client, "send") as send:
+            raise AssertionError("non-raixis memory accepted")
         try:
-            bridge.run(dict(op="ark_verify"))
+            bridge.Task().run(dict(req, op="live", provider="raixis", route="ark"))
         except bridge.Failure as exc:
-            assert "取消" in str(exc)
+            assert "锐识" in str(exc)
         else:
-            raise AssertionError("catalog verification without consent")
-        assert not send.called
-    for status, data, expected in [
-        (401, {"error": {"code": "AuthenticationError", "message": FAKE_KEY}}, {"code": "AuthenticationError"}),
-        (401, {"error": {"code": FAKE_KEY}}, {"code": ""}),
-        (302, {}, {"code": ""}),
-        (200, {"data": [{"id": "coze-2-2-turbo-261215"}]}, {"visible": True}),
-        (200, {"data": []}, {"visible": False}),
-        (200, {"data": "broken"}, None),
-    ]:
-
-        def respond(client, request, *, status=status, data=data, **options):
-            assert request.method == "GET" and not request.content
-            assert str(request.url) == "https://ark.cn-beijing.volces.com/api/v3/models"
-            assert request.headers["Authorization"] == "Bearer " + FAKE_KEY
-            assert not client.follow_redirects
-            return httpx.Response(status, json=data, request=request)
-
-        with (
-            patch.object(httpx.Client, "send", autospec=True, side_effect=respond) as send,
-            patch.object(bridge, "confirm", return_value=True),
-        ):
-            try:
-                result = bridge.run(dict(op="ark_verify"))
-            except bridge.Failure as exc:
-                assert expected is None and FAKE_KEY not in str(exc)
-            else:
-                assert expected is not None and result == dict(saved=True, status=status, **expected)
-            assert send.call_count == 1 and bridge.saved_key("ark") == FAKE_KEY
-    print("PASS catalog opt-in, fixed URL, no body, redaction, redirects, model visibility and malformed data")
+            raise AssertionError("non-raixis live route accepted")
+        assert not account.called
+        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops and non-Raixis providers")
 
 
 def test_terminal():
@@ -493,18 +395,14 @@ if __name__ == "__main__":
         test_terminal()
         test_denial()
         test_transport("raixis")
-        del os.environ["RAIXIS_ACCESS_TOKEN"]
-        test_transport("ark")
-        test_transport("ark", success=True)
-        test_transport("deepseek")
-        test_transport("deepseek", success=True)
-        test_ark()
-        memory = dict(op="memory", provider="ark")
+        test_transport("raixis", success=True)
+        test_raixis_only_surface()
+        memory = dict(op="memory", provider="raixis")
         bridge.run(dict(memory, action="toggle", enabled=True))
         bridge.run(dict(memory, action="add", text="sample-pref"))
-        carried = test_transport("ark", success=True, memory=True)
+        carried = test_transport("raixis", success=True, memory=True)
         assert "sample-vision-ok" in str(carried)
-        test_transport("ark", success=True, memory=True, previous=carried)
+        test_transport("raixis", success=True, memory=True, previous=carried)
         assert bridge.run(dict(memory, action="read"))["tasks"] == ["describe the test image"]
         assert not bridge.run(dict(memory, action="clear"))["tasks"]
         print("PASS packaged memory and follow-up across two fresh services, synthetic screen only")

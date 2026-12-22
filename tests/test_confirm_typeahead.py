@@ -165,21 +165,27 @@ def test_windows_console_that_never_empties_does_not_approve(monkeypatch):
 
 @posix_only
 def test_the_live_prompt_ignores_live_typed_before_it(tty, monkeypatch):
+    from freefall import raixis_auth
+
     start = AsyncMock(return_value=0)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "_run_async", start)
     master = tty()
     os.write(master, b"live\n")
     reader = answer_when_prompted(master, b"to continue: ", b"\n")
-    assert cli.main(["run", "--provider", "ollama:test", "--live", "--text", "hi"]) == 2
+    assert cli.main(["run", "--live", "--text", "hi"]) == 2
     reader.join(5)
     start.assert_not_awaited()
 
 
 @posix_only
 def test_the_live_prompt_still_takes_live_typed_after_it(tty, monkeypatch):
+    from freefall import raixis_auth
+
     start = AsyncMock(return_value=0)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "_run_async", start)
     reader = answer_when_prompted(tty(), b"to continue: ", b"live\n")
-    assert cli.main(["run", "--provider", "ollama:test", "--live", "--text", "hi"]) == 0
+    assert cli.main(["run", "--live", "--text", "hi"]) == 0
     reader.join(5)
     start.assert_awaited_once()
