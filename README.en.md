@@ -18,9 +18,11 @@ StarDive uses ByteDance’s Doubao Seed 2.2 Turbo to interpret the screen you sh
 | macOS 14 or later, Apple silicon | [Download for Mac (DMG)](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | Sign in with a Raixis account. Usage is billed in credits. Allow screen recording, Accessibility and microphone access as needed. |
 | Windows 10 or 11, x64 | [Windows desktop app (EXE)](https://www.starixs.com/downloads/stardive/en) | The [desktop build from main](clients/windows-app/README.md) supports Raixis. Check the version before downloading. The older 0.0.6 installer lacks Raixis sign-in. |
 
+On Mac, open the DMG, drag **StarDive** to Applications and open it there. Starting with StarDive 0.0.15, you can bring the running app back from the Dock or the menu bar.
+
 Share one app without sensitive content. In Guide, ask **“搜索框在哪儿？指给我看。”** (“Where’s the search box? Point it out.”) Switch to Dry run and ask it to type “apple” and search. Both modes can send real screen data to the model. Neither clicks or types.
 
-**Click Stop or press Esc twice to end the task and turn off the mic.** Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
+**Press Esc twice to end the task and turn off the mic.** In hands-free mode on Mac, Stop Task keeps the mic on. Choose Stop Listening to mute it. Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
 
 ## Work by voice or text
 
@@ -33,7 +35,7 @@ Share one app without sensitive content. In Guide, ask **“搜索框在哪儿�
 
 ## Get started on Windows
 
-1. **Sign in with Raixis.** [Build StarDive 0.0.14 from main](clients/windows-app/README.md) and make sure WebView2 is installed. Open 模型与语音 → 模型与服务, click 登录 / 注册锐识账号 and finish signing in through your browser. The app uses Raixis credits with no third-party API key required.
+1. **Sign in with Raixis.** [Build StarDive from main](clients/windows-app/README.md) and make sure WebView2 is installed. Open 模型与语音 → 模型与服务, click 登录 / 注册锐识账号 and finish signing in through your browser. The app uses Raixis credits with no third-party API key required.
 2. **Choose what to share.** Select one visible app under 隐私与安全. Check the recipient and sharing scope, then try Guide or Dry run.
 3. **Speak a command.** Click the microphone to record, click again to finish, then review the transcript and press Enter. Continuous speech works in Guide, Dry run and Drive. Use a single recording or text for Background.
 

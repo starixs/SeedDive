@@ -18,9 +18,11 @@ StarDive 用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规�
 | macOS 14 及以上，Apple 芯片 | [下载 Mac 版（DMG）](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | [登录星图锐识账号](DOUBAO.zh-CN.md)，按积分计费。按需允许屏幕录制、辅助功能和麦克风。 |
 | Windows 10 / 11 x64 | [Windows 桌面版（EXE）](https://www.starixs.com/downloads/stardive) | [主分支桌面版](clients/windows-app/README.md)支持锐识账号。下载前请核对版本，旧版 0.0.6 不支持账号登录。 |
 
+在 Mac 上，打开 DMG，把 **StarDive** 拖入「应用程序」，再双击打开。从 0.0.15 起，运行时点击程序坞或菜单栏里的 StarDive 图标就能唤起应用。
+
 初次试用时，只共享一个不含敏感信息的应用。选「指导」，问 **「搜索框在哪儿？指给我看。」** 看清标注后，切到「预演」，说「在搜索框输入苹果并搜索」。这两种模式都不会点击或输入，但仍可能把共享画面发给模型。
 
-**点「停止」或连按两次 Esc 可停止任务并关麦。** 已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
+**连按两次 Esc 可停止任务并关麦。** 在 Mac 上使用连续语音时，「停止任务」后仍可收音，点「停止监听」可关麦。已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
 
 ## 选一种工作方式
 
@@ -109,7 +111,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.14。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.15。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 
