@@ -254,9 +254,13 @@ def synthesize_mandarin_pcm(
     key = hashlib.sha256(f"{voice}:{rate_wpm}:{pad_silence_ms}:{text}".encode("utf-8")).hexdigest()[:16]
     wav_path = cdir / f"zh_{key}.wav"
     if not wav_path.exists():
+        import uuid
+
+        tag = f"{os.getpid()}_{uuid.uuid4().hex[:6]}"
+        tmp_wav = cdir / f"zh_{key}_{tag}.wav"
         ffmpeg = _find_ffmpeg()
         if sys.platform == "win32":
-            raw_wav = cdir / f"zh_{key}_raw.wav"
+            raw_wav = cdir / f"zh_{key}_{tag}_raw.wav"
             escaped = text.replace("'", "''")
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
@@ -266,7 +270,7 @@ def synthesize_mandarin_pcm(
             )
             subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
             subprocess.run(
-                [ffmpeg, "-y", "-loglevel", "error", "-i", str(raw_wav), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "wav", str(wav_path)],
+                [ffmpeg, "-y", "-loglevel", "error", "-i", str(raw_wav), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "wav", str(tmp_wav)],
                 check=True,
             )
             try:
@@ -274,16 +278,17 @@ def synthesize_mandarin_pcm(
             except OSError:
                 pass
         else:
-            aiff_path = cdir / f"zh_{key}.aiff"
+            aiff_path = cdir / f"zh_{key}_{tag}.aiff"
             subprocess.run(["say", "-v", voice, "-r", str(rate_wpm), "-o", str(aiff_path), text], check=True)
             subprocess.run(
-                [ffmpeg, "-y", "-loglevel", "error", "-i", str(aiff_path), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "wav", str(wav_path)],
+                [ffmpeg, "-y", "-loglevel", "error", "-i", str(aiff_path), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "wav", str(tmp_wav)],
                 check=True,
             )
             try:
                 aiff_path.unlink()
             except OSError:
                 pass
+        os.replace(tmp_wav, wav_path)
 
     with wave.open(str(wav_path), "rb") as wf:
         pcm = wf.readframes(wf.getnframes())

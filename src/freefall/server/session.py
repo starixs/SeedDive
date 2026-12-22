@@ -671,7 +671,7 @@ class Session:
                 prev = self.ring.newest()
                 frame.changed = prev is None or frame.jpeg != prev.jpeg
                 self.ring.push(frame, seq=seq)
-                if isinstance(self.live, SeedRealtimeAgent):
+                if hasattr(self.live, "record_frame"):
                     self.live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
@@ -757,7 +757,7 @@ class Session:
             ),
             seq=seq,
         )
-        if isinstance(self.live, SeedRealtimeAgent):
+        if hasattr(self.live, "record_frame"):
             self.live.record_frame(pushed)
 
     def guard_tripped(self):
@@ -2225,6 +2225,12 @@ class Session:
             backend = None
             try:
                 cand_vendor = split_spec(candidate)[0]
+                if cand_vendor == "qwen-direct":
+                    from ..live.qwen_direct import QwenDirectLiveAgent
+
+                    agent = QwenDirectLiveAgent(self, candidate, speak=speak)
+                    await agent.start()
+                    break
                 if cand_vendor in ("ark", "raixis"):
                     verified = False
                     if cand_vendor == "raixis" and is_ark_live_spec(candidate) and candidate == self.cfg.provider:

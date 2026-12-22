@@ -56,6 +56,7 @@ class ChromeCDPEnv(DesktopEnvironment):
         self._user_data_dir = tempfile.mkdtemp(prefix="skydive_chrome_")
         self._proc: subprocess.Popen[bytes] | None = None
         self._ws = None
+        self._cdp_lock = asyncio.Lock()
         self._msg_id = 0
         self.seq = 0
         self.cursor: tuple[int, int] = (500, 500)
@@ -125,17 +126,18 @@ class ChromeCDPEnv(DesktopEnvironment):
         shutil.rmtree(self._user_data_dir, ignore_errors=True)
 
     async def _cdp(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        assert self._ws is not None
-        self._msg_id += 1
-        mid = self._msg_id
-        await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        while True:
-            raw = await asyncio.wait_for(self._ws.recv(), timeout=10.0)
-            ev = json.loads(raw)
-            if ev.get("id") == mid:
-                if "error" in ev:
-                    raise RuntimeError(f"CDP {method} error: {ev['error']}")
-                return ev.get("result") or {}
+        async with self._cdp_lock:
+            assert self._ws is not None
+            self._msg_id += 1
+            mid = self._msg_id
+            await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            while True:
+                raw = await asyncio.wait_for(self._ws.recv(), timeout=10.0)
+                ev = json.loads(raw)
+                if ev.get("id") == mid:
+                    if "error" in ev:
+                        raise RuntimeError(f"CDP {method} error: {ev['error']}")
+                    return ev.get("result") or {}
 
     async def eval_js(self, expr: str) -> Any:
         res = await self._cdp("Runtime.evaluate", {"expression": expr, "returnByValue": True})

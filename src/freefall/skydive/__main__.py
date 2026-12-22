@@ -52,6 +52,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--html", default="", help="Optional path to 06模拟台.html for real Chrome overlay drawing")
     a.add_argument("--calibrate", action="store_true", help="Enable per-model calibration")
     a.add_argument("--out", default="", help="Optional JSON report path")
+
+    g2048 = sub.add_parser("play-2048", help="Run real StarDive Session + Chrome 2048 benchmark ('帮我玩到2048')")
+    g2048.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    g2048.add_argument("--provider", default="qwen_realtime", choices=["qwen_realtime", "deepseek_flash"])
+    g2048.add_argument("--max-seconds", type=float, default=120.0)
+    g2048.add_argument("--max-keys", type=int, default=1200)
+    g2048.add_argument("--out", default="", help="Optional JSON result path")
+    g2048.add_argument("--screenshot", default="", help="Optional end-game PNG path")
     return p
 
 
@@ -77,6 +85,10 @@ def main(argv: list[str] | None = None) -> int:
         from .eval.advanced_e2e import run_advanced_eval_cli
 
         return asyncio.run(run_advanced_eval_cli(args))
+    if args.cmd == "play-2048":
+        from .eval.game_2048 import run_2048_cli
+
+        return asyncio.run(run_2048_cli(args))
     return 1
 
 

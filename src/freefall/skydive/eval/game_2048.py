@@ -1,0 +1,487 @@
+"""Real StarDive 2048 Benchmark (`"帮我玩到 2048"`).
+
+Drives a genuine 4x4 Gabrielecirulli-rules 2048 web app in real Chrome/Edge
+via CDP through StarDive's real `Session` + `QwenDirectLiveAgent` (or optional
+DeepSeek VLM comparison), sending real binary StarDive audio/video packets and
+real StarDive `computer.commands` (`press up/down/left/right`).
+
+Strict anti-cheat: the model ONLY observes rendered screenshots of the 2048
+board (`Page.captureScreenshot`) and hears the real Mandarin voice instruction
+`"帮我玩到2048"`. DOM score/max_tile/moves/won are read solely for ground-truth
+metrics (用时、按键数、分数、最大方块、每秒按键数).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import statistics
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from ...config import Config
+from ...live.base import resample_pcm16
+from ...live.qwen_direct import QwenDirectLiveAgent
+from ...server.session import HEADER, Session
+from ..adapters import DeepSeekVLMAdapter, QwenRealtimeAdapter
+from ..audio import QwenRealtimeASR, synthesize_mandarin_pcm
+from ..vision import TileDiffDetector
+from .chrome_cdp_env import ChromeCDPEnv
+
+GAME_2048_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>2048 · StarDive 实测</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  body {
+    margin: 0; padding: 18px; background: #0b1622; color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .banner {
+    width: 500px; display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 10px; font-size: 14px; color: #94a3b8;
+  }
+  .banner strong { color: #f8fafc; font-size: 16px; }
+  .card {
+    width: 500px; background: #faf8ef; color: #776e65; border-radius: 14px; padding: 18px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .title { font-size: 52px; font-weight: 800; line-height: 1; color: #776e65; }
+  .scores { display: flex; gap: 8px; }
+  .sbox {
+    background: #bbada0; color: #fff; border-radius: 6px; padding: 6px 16px; text-align: center; min-width: 86px;
+  }
+  .sbox small { display: block; font-size: 11px; color: #eee4da; letter-spacing: 1px; }
+  .sbox b { font-size: 22px; }
+  .sub { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; font-size: 14px; }
+  .btn { background: #8f7a66; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font-weight: 700; cursor: pointer; }
+  .board-wrap { position: relative; background: #bbada0; border-radius: 8px; padding: 10px; width: 464px; height: 464px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; width: 100%; height: 100%; }
+  .cell {
+    border-radius: 6px; display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 40px; background: rgba(238,228,218,0.35); color: #776e65;
+  }
+  .v2 { background:#eee4da; color:#776e65; }
+  .v4 { background:#ede0c8; color:#776e65; }
+  .v8 { background:#f2b179; color:#f9f6f2; }
+  .v16 { background:#f59563; color:#f9f6f2; }
+  .v32 { background:#f67c5f; color:#f9f6f2; }
+  .v64 { background:#f65e3b; color:#f9f6f2; }
+  .v128 { background:#edcf72; color:#f9f6f2; font-size:34px; }
+  .v256 { background:#edcc61; color:#f9f6f2; font-size:34px; }
+  .v512 { background:#edc850; color:#f9f6f2; font-size:34px; }
+  .v1024 { background:#edc53f; color:#f9f6f2; font-size:28px; }
+  .v2048 { background:#edc22e; color:#f9f6f2; font-size:28px; box-shadow:0 0 24px rgba(243,215,116,0.9); }
+  .overlay {
+    position: absolute; inset: 0; border-radius: 8px; display: none;
+    align-items: center; justify-content: center; flex-direction: column;
+    font-size: 46px; font-weight: 800;
+  }
+  .overlay.win { display: flex; background: rgba(237,194,46,0.72); color: #fff; }
+  .overlay.over { display: flex; background: rgba(238,228,218,0.78); color: #776e65; }
+  .hud {
+    width: 500px; margin-top: 14px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 16px;
+  }
+  .keys { display: flex; gap: 6px; }
+  .kbadge {
+    width: 34px; height: 34px; border-radius: 6px; background: #1e293b; color: #cbd5e1;
+    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px;
+  }
+  .kbadge.last { background: #38bdf8; color: #0b1622; }
+</style>
+</head>
+<body>
+  <div class="banner"><strong>StarDive · Qwen-Direct</strong><span id="elapsed">实测用时 00:00</span></div>
+  <div class="card">
+    <div class="top">
+      <div class="title">2048</div>
+      <div class="scores">
+        <div class="sbox"><small>SCORE</small><b id="score">0</b></div>
+        <div class="sbox"><small>MAX</small><b id="maxtile">2</b></div>
+      </div>
+    </div>
+    <div class="sub">
+      <span>Join the tiles, get to <b>2048!</b></span>
+      <button class="btn" onclick="initGame()">New Game</button>
+    </div>
+    <div class="board-wrap">
+      <div class="grid" id="grid"></div>
+      <div class="overlay" id="overlay"></div>
+    </div>
+  </div>
+  <div class="hud">
+    <div>按键 <b id="moves">0</b></div>
+    <div class="keys" id="keys"></div>
+  </div>
+<script>
+let board, score, moves, validMoves, won, over, recentKeys, startedAt;
+const SYM = { ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→' };
+
+function emptyCells() {
+  const res = [];
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (board[r][c] === 0) res.push([r, c]);
+  return res;
+}
+function spawn() {
+  const e = emptyCells();
+  if (!e.length) return;
+  const [r, c] = e[Math.floor(Math.random() * e.length)];
+  board[r][c] = Math.random() < 0.9 ? 2 : 4;
+}
+function slideRow(row) {
+  const nz = row.filter(v => v !== 0);
+  const out = [];
+  let gain = 0;
+  for (let i = 0; i < nz.length; i++) {
+    if (i + 1 < nz.length && nz[i] === nz[i + 1]) {
+      const m = nz[i] * 2;
+      out.push(m);
+      gain += m;
+      i++;
+    } else {
+      out.push(nz[i]);
+    }
+  }
+  while (out.length < 4) out.push(0);
+  return { out, gain };
+}
+function canMove() {
+  if (emptyCells().length > 0) return true;
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      if (c + 1 < 4 && board[r][c] === board[r][c + 1]) return true;
+      if (r + 1 < 4 && board[r][c] === board[r + 1][c]) return true;
+    }
+  }
+  return false;
+}
+function move(dir) {
+  if (won || over) return false;
+  if (!startedAt) startedAt = performance.now();
+  moves++;
+  recentKeys.push(SYM[dir] || '?');
+  if (recentKeys.length > 7) recentKeys.shift();
+  let changed = false;
+  const applyLine = (get, set) => {
+    const line = [0,1,2,3].map(get);
+    const { out, gain } = slideRow(line);
+    score += gain;
+    for (let i = 0; i < 4; i++) {
+      if (line[i] !== out[i]) changed = true;
+      set(i, out[i]);
+    }
+  };
+  if (dir === 'ArrowLeft') for (let r = 0; r < 4; r++) applyLine(c => board[r][c], (c, v) => board[r][c] = v);
+  else if (dir === 'ArrowRight') for (let r = 0; r < 4; r++) applyLine(c => board[r][3 - c], (c, v) => board[r][3 - c] = v);
+  else if (dir === 'ArrowUp') for (let c = 0; c < 4; c++) applyLine(r => board[r][c], (r, v) => board[r][c] = v);
+  else if (dir === 'ArrowDown') for (let c = 0; c < 4; c++) applyLine(r => board[3 - r][c], (r, v) => board[3 - r][c] = v);
+
+  if (changed) {
+    validMoves++;
+    spawn();
+    let mx = 0;
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) mx = Math.max(mx, board[r][c]);
+    if (mx >= 2048) won = true;
+    else if (!canMove()) over = true;
+  }
+  render();
+  return changed;
+}
+function render() {
+  const g = document.getElementById('grid');
+  g.innerHTML = '';
+  let mx = 0;
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      const v = board[r][c];
+      mx = Math.max(mx, v);
+      const d = document.createElement('div');
+      d.className = 'cell' + (v ? ' v' + Math.min(2048, v) : '');
+      d.textContent = v ? String(v) : '';
+      g.appendChild(d);
+    }
+  }
+  document.getElementById('score').textContent = String(score);
+  document.getElementById('maxtile').textContent = String(mx);
+  document.getElementById('moves').textContent = String(moves);
+  const ks = document.getElementById('keys');
+  ks.innerHTML = '';
+  recentKeys.forEach((k, i) => {
+    const b = document.createElement('div');
+    b.className = 'kbadge' + (i === recentKeys.length - 1 ? ' last' : '');
+    b.textContent = k;
+    ks.appendChild(b);
+  });
+  if (startedAt) {
+    const sec = Math.floor((performance.now() - startedAt) / 1000);
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    document.getElementById('elapsed').textContent = '实测用时 ' + mm + ':' + ss;
+  }
+  const ov = document.getElementById('overlay');
+  ov.className = 'overlay' + (won ? ' win' : (over ? ' over' : ''));
+  ov.textContent = won ? 'You win!' : (over ? 'Game over!' : '');
+}
+function initGame() {
+  board = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+  score = 0; moves = 0; validMoves = 0; won = false; over = false; recentKeys = []; startedAt = 0;
+  spawn(); spawn(); render();
+}
+document.addEventListener('keydown', e => {
+  if (SYM[e.key]) { e.preventDefault(); move(e.key); }
+});
+window.__gameState = () => {
+  let mx = 0;
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) mx = Math.max(mx, board[r][c]);
+  return { score, max_tile: mx, moves, valid_moves: validMoves, won, over };
+};
+initGame();
+</script>
+</body>
+</html>
+"""
+
+PROMPT_2048 = """\
+You are StarDive playing 2048 on the user's screen.
+Reply ONLY with ONE plain-text DSL command per turn (no markdown, no prose):
+- key right
+- key up
+- key down
+- key left
+- done 2048
+
+Strategy for highest score and reaching 2048:
+1. Keep the highest tile pinned strictly in the TOP-RIGHT corner.
+2. Keep the top row monotonic decreasing from right to left (e.g. [16, 64, 256, 1024]).
+3. Strongly prefer `key right` and `key up` to merge tiles into the top-right corner.
+4. NEVER press `key left` unless `key right` and `key up` cannot move anything (or top row is completely full of 4 tiles).
+5. Only press `key down` as a last resort when right, up, and left do not change the board.
+6. If the previous receipt says `board_unchanged`, immediately pick a DIFFERENT direction from the previous move.
+7. Output `done 2048` ONLY when you visually see a `2048` tile, `You win!`, or `Game over!` on the board.
+"""
+
+
+def _find_browser_bin() -> str:
+    candidates = (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    )
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    raise FileNotFoundError("Chrome/Edge binary not found")
+
+
+class _ChromeSessionBridgeWS:
+    """Bridges real StarDive `Session` outgoing `computer.commands` directly into Chrome CDP."""
+
+    def __init__(self, env: ChromeCDPEnv) -> None:
+        self.env = env
+        self.session: Session | None = None
+        self.dispatched_keys: list[str] = []
+        self.key_timestamps: list[float] = []
+        self.last_board_changed: bool = True
+        self._diff = TileDiffDetector(pixel_threshold=10, changed_tile_ratio=0.004, settle_ms=20.0)
+        self._frame_seq = 0
+
+    async def push_frame(self) -> tuple[bytes, bool]:
+        """Capture real Chrome JPEG frame and feed it into StarDive `Session.media`."""
+        assert self.session is not None
+        res = await self.env._cdp("Page.captureScreenshot", {"format": "jpeg", "quality": 82})
+        import base64
+
+        jpeg = base64.b64decode(res["data"])
+        changed, _, _ = self._diff.feed(jpeg, time.monotonic())
+        self._frame_seq += 1
+        self.session.media(HEADER.pack(1, time.monotonic(), self._frame_seq) + jpeg)
+        return jpeg, changed
+
+    async def send(self, raw) -> None:
+        if not isinstance(raw, str):
+            return
+        msg = json.loads(raw)
+        if msg.get("type") != "computer.commands":
+            return
+        assert self.session is not None
+        for item in (msg.get("data") or {}).get("cmds") or []:
+            line = str(item.get("line", "")).strip()
+            parts = line.split()
+            ok = True
+            err = ""
+            if len(parts) >= 2 and parts[0] == "press":
+                key_name = parts[1].lower()
+                cdp_key = {
+                    "up": "ArrowUp",
+                    "down": "ArrowDown",
+                    "left": "ArrowLeft",
+                    "right": "ArrowRight",
+                }.get(key_name, parts[1])
+                await self.env._cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": cdp_key})
+                await self.env._cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": cdp_key})
+                self.dispatched_keys.append(key_name)
+                self.key_timestamps.append(time.monotonic())
+                await asyncio.sleep(0.02)
+                _, changed = await self.push_frame()
+                self.last_board_changed = changed
+                if not changed:
+                    ok = False
+                    err = "board_unchanged"
+            self.session.resolve(item["cmd_id"], {"ok": ok, **({"error": err} if err else {})})
+
+
+async def run_2048_benchmark(
+    *,
+    provider: str = "qwen_realtime",
+    max_seconds: float = 120.0,
+    max_keys: int = 1200,
+    out_path: str | Path = "",
+    screenshot_path: str | Path = "",
+) -> dict[str, Any]:
+    html_file = Path(tempfile.mkdtemp(prefix="stardive_2048_")) / "2048.html"
+    model_badge = "deepseek-flash" if provider == "deepseek_flash" else "qwen3.8-omni-flash-realtime"
+    html_file.write_text(
+        GAME_2048_HTML.replace("StarDive · Qwen-Direct", f"StarDive · {model_badge}"),
+        encoding="utf-8",
+    )
+
+    env = ChromeCDPEnv(html_file, width=560, height=700, chrome_bin=_find_browser_bin())
+    await env.start()
+    bridge = _ChromeSessionBridgeWS(env)
+
+    qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
+    ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
+
+    if provider == "deepseek_flash":
+        adapter = DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=QwenRealtimeASR(qwen_key) if qwen_key else None)
+    else:
+        adapter = QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")
+
+    cfg = Config(stt="none", live_silence_ms=650)
+    session = Session(cfg, bridge)
+    session.mode = "drive"
+    bridge.session = session
+
+    # Use compact 256-tile cruise budget (512x512) for fast 2048 board reading via real StarDive Session!
+    agent = QwenDirectLiveAgent(
+        session,
+        f"qwen-direct:{adapter.model}",
+        adapter=adapter,
+        bypass_gate=True,
+        max_steps=max_keys + 5,
+        cruise_budget=256,
+        system_prompt=PROMPT_2048,
+    )
+    # Compact & roll over WS every 20 moves so 2048 stays permanently fast without image accumulation.
+    agent.context.policy.max_turns_before_compact = 20
+    session.live = agent
+    await agent.start()
+
+    try:
+        # Push initial real Chrome 2048 frame into StarDive Session.
+        await bridge.push_frame()
+
+        # Feed real synthesized Mandarin voice `"帮我玩到2048"` over StarDive binary 24kHz PCM16 protocol!
+        pcm16 = synthesize_mandarin_pcm("帮我玩到2048", pad_silence_ms=800)
+        pcm24 = resample_pcm16(pcm16, 16_000, 24_000)
+        t_start = time.monotonic()
+        step = 960  # 20ms @ 24kHz
+        for i in range(0, len(pcm24), step):
+            session.media(HEADER.pack(2, t_start + i / 48000.0, i // step + 1) + pcm24[i : i + step])
+
+        last_report_k = 0
+        stop_reason = "timeout"
+        deadline = t_start + max_seconds
+        while time.monotonic() < deadline:
+            st = await env.eval_js("window.__gameState()") or {}
+            k = len(bridge.dispatched_keys)
+            elapsed = time.monotonic() - t_start
+            if k >= last_report_k + 25:
+                last_report_k = k
+                ttfts = agent.stats["ttfts_ms"]
+                med_t = round(statistics.median(ttfts), 1) if ttfts else 0.0
+                print(
+                    f"  [2048 {provider}] t={elapsed:5.1f}s keys={k:4d} (valid={st.get('valid_moves',0):4d}) "
+                    f"score={st.get('score',0):6d} max_tile={st.get('max_tile',0):4d} med_ttft={med_t}ms",
+                    flush=True,
+                )
+            if st.get("won"):
+                stop_reason = "won_2048"
+                break
+            if st.get("over"):
+                stop_reason = "game_over"
+                break
+            if k >= max_keys:
+                stop_reason = "max_keys"
+                break
+            if agent.stats["turns"] >= 1 and not agent._busy and (k > 0 or agent.stats["last_error"]):
+                stop_reason = f"error:{agent.stats['last_error']}" if agent.stats["last_error"] else "agent_stopped"
+                break
+            await asyncio.sleep(0.25)
+
+        elapsed_s = round(time.monotonic() - t_start, 2)
+        final_st = await env.eval_js("window.__gameState()") or {}
+        if screenshot_path:
+            await env.save_screenshot(screenshot_path)
+    finally:
+        await agent.close()
+        await env.close()
+
+    ttfts = agent.stats["ttfts_ms"]
+    total_keys = int(final_st.get("moves", len(bridge.dispatched_keys)))
+    valid_keys = int(final_st.get("valid_moves", 0))
+    result = {
+        "provider": provider,
+        "model": adapter.model,
+        "platform": sys.platform,
+        "elapsed_s": elapsed_s,
+        "key_presses": total_keys,
+        "valid_moves": valid_keys,
+        "invalid_moves": max(0, total_keys - valid_keys),
+        "keys_per_sec": round(total_keys / max(0.1, elapsed_s), 2),
+        "ms_per_key": round((elapsed_s * 1000.0) / max(1, total_keys), 1),
+        "score": int(final_st.get("score", 0)),
+        "max_tile": int(final_st.get("max_tile", 0)),
+        "won_2048": bool(final_st.get("won", False)),
+        "game_over": bool(final_st.get("over", False)),
+        "median_ttft_ms": round(statistics.median(ttfts), 1) if ttfts else 0.0,
+        "steps": agent.stats["steps"],
+        "ws_rollovers": agent.stats.get("ws_rollovers", 0),
+        "stop_reason": stop_reason,
+        "last_error": agent.stats.get("last_error", ""),
+        "screenshot": str(screenshot_path) if screenshot_path else "",
+    }
+    print(
+        f"\n=== 2048 RESULT ({provider} / {adapter.model} on {sys.platform}) ===\n"
+        f"  用时={result['elapsed_s']}s | 按键数={result['key_presses']} (有效={result['valid_moves']}, 无效={result['invalid_moves']}) | "
+        f"分数={result['score']} | 最大方块={result['max_tile']} | 达成2048={result['won_2048']} | "
+        f"GameOver={result['game_over']} | stop={stop_reason} | 速度={result['keys_per_sec']} keys/s ({result['ms_per_key']} ms/key) | med_ttft={result['median_ttft_ms']}ms"
+    )
+    if out_path:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+async def run_2048_cli(args) -> int:
+    await run_2048_benchmark(
+        provider=args.provider,
+        max_seconds=float(args.max_seconds),
+        max_keys=int(args.max_keys),
+        out_path=args.out,
+        screenshot_path=args.screenshot,
+    )
+    return 0
