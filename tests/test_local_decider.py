@@ -131,12 +131,21 @@ def test_choice_matches_cjk_labels_inside_a_longer_phrase():
     assert a.probabilities["保存"] > a.probabilities["取消"]
 
 
-@pytest.mark.parametrize("options", [["项目记录2", "项目2"], ["项目2", "项目记录2"]])
-def test_choice_prefers_a_whole_cjk_label_over_a_shared_bigram(options):
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (["项目记录2", "项目2"], "项目2"),
+        (["项目2", "项目记录2"], "项目2"),
+        (["Button '项目记录2'", "Group '项目2'"], "Group '项目2'"),
+        (["Group '项目2'", "Button '项目记录2'"], "Group '项目2'"),
+    ],
+)
+def test_choice_prefers_a_whole_cjk_label_over_a_shared_bigram(options, expected):
     q = Question("target", "choice", "Which?", options=options)
-    (a,) = decide(q, text="Show this 项目2")
-    assert a.choice == "项目2"
-    assert a.probabilities["项目2"] > a.probabilities["项目记录2"]
+    (a,) = decide(q, text="User said: Show this 项目2")
+    other = next(o for o in options if o != expected)
+    assert a.choice == expected
+    assert a.probabilities[expected] > a.probabilities[other]
 
 
 def test_choice_asks_when_two_options_fit_equally():
@@ -160,6 +169,14 @@ def test_choice_does_not_treat_a_real_ask_control_as_clarification():
     assert a.choice == "Ask for clarification"
     assert a.probabilities["Ask for clarification"] > a.probabilities["Left Search"]
     assert a.probabilities["Ask for clarification"] > a.probabilities["Ask Copilot"]
+
+
+def test_choice_uses_ax_element_names_for_role_prefixed_options():
+    options = ["Button 'Left Search'", "Button 'Right Search'", "Button 'Ask Copilot'", "Group 'Ask for clarification'"]
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text="User said: Select Search")
+    assert a.choice == "Group 'Ask for clarification'"
+    assert a.probabilities["Group 'Ask for clarification'"] > a.probabilities["Button 'Left Search'"]
 
 
 def test_choice_without_options_has_no_answer():

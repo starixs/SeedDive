@@ -6,6 +6,7 @@ gate when a remote decider times out.
 
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 import time
@@ -289,6 +290,22 @@ def _whole_label(text: str, label: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(label)}(?!\w)", normalize(text)) is not None
 
 
+# AXElement.label() names an option as "<role> <repr(name)>", e.g.
+# "Group '项目2'". Score the visible name but keep the full option as the key.
+_AX_LABEL = re.compile(r"^(?:element|[A-Z][A-Za-z0-9]*) (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+
+
+def _choice_name(option: str) -> str:
+    match = _AX_LABEL.match(option.strip())
+    if not match:
+        return option
+    try:
+        name = ast.literal_eval(option.strip().split(" ", 1)[1])
+    except (ValueError, SyntaxError):
+        return option
+    return name if isinstance(name, str) and name else option
+
+
 class LocalDecider:
     name = "local"
 
@@ -314,13 +331,14 @@ class LocalDecider:
                     overlap = len(words & _choice_tokens(o))
                     # A whole-label match outweighs any partial bigram overlap:
                     # with ["项目记录2", "项目2"] the text "项目2" must not tie.
-                    bonus = len(words) if overlap and _whole_label(text, o) else 0
+                    name = _choice_name(o)
+                    bonus = len(words) if overlap and _whole_label(text, name) else 0
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of
                 # taking whichever option happened to be listed first.
                 if top > 0.01 and scores.count(top) > 1:
-                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(o)), None)
+                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(_choice_name(o))), None)
                     if ask is not None:
                         scores[ask] = top * 2
                 total = sum(scores) or 1.0
