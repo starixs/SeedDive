@@ -197,7 +197,7 @@ def _is_raixis_spec(spec: str) -> bool:
     vendor, rest = split_spec(spec)
     if vendor == "structured":
         return _is_raixis_spec(rest)
-    return vendor == "raixis"
+    return vendor in {"raixis", "raixis-realtime"}
 
 
 def _key_vendor(spec: str) -> str | None:
@@ -218,6 +218,7 @@ def _key_vendor(spec: str) -> str | None:
         "chatgpt",
         "codex",
         "raixis",
+        "raixis-realtime",
         "sensevoice",
         "qwen3-asr",
     }:
