@@ -66,6 +66,10 @@ _VERB_ALIASES = {
     "等待": "wait",
     "询问": "ask",
     "完成": "done",
+    "画框": "draw_box",
+    "标注": "draw_label",
+    "清除": "clear",
+    "记录": "note",
 }
 
 _DEEPSEEK_POINT_RE = re.compile(
@@ -232,15 +236,20 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         nums = _extract_nums(rest, 4)
         if nums is None:
             return None
+        x, y, w, h = _clamp_norm(nums[0]), _clamp_norm(nums[1]), _clamp_norm(nums[2]), _clamp_norm(nums[3])
+        # Some VLMs (e.g. doubao-seed-2-1-lite) emit (x1, y1, x2, y2) instead of (x, y, w, h).
+        # If x + w > 1000 or y + h > 1000 while w > x and h > y, normalize from corners to size.
+        if (x + w > 1000 or y + h > 1000) and w > x and h > y:
+            w, h = w - x, h - y
         # Optional trailing label after the 4 numbers
         label = re.sub(r"^(?:\s*-?\d+(?:\.\d+)?[\s,]*){4}", "", rest).strip()
         return ActionCommand(
             "draw_box",
             {
-                "x": _clamp_norm(nums[0]),
-                "y": _clamp_norm(nums[1]),
-                "w": _clamp_norm(nums[2]),
-                "h": _clamp_norm(nums[3]),
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
                 "label": _strip_quotes(label) if label else "",
             },
             raw=raw,

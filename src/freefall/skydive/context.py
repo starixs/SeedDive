@@ -54,6 +54,7 @@ Operating rules:
 5. In file-list views, "open" ("打开") requires `double_click X Y` (or `key cmd+o` / `key enter` on a selected row); a single `click` only selects the row. Before `type`, always `click` the target input box first unless it is visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
 7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text is unreadable in a cruise frame, output `inspect` for a high-resolution frame.
+8. For teaching/annotation requests ("框出来", "标一下", "别点任何按钮", "高亮提示"), NEVER click any UI control; use `draw_box X Y W H LABEL` (top-left X Y, width W, height H on 0-1000 grid), `draw_label X Y TEXT`, and `clear` to annotate the screen visually, then confirm via `done`.
 """
 
 

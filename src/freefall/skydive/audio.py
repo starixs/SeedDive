@@ -153,6 +153,78 @@ class EnergyVAD:
         self.preroll.clear()
 
 
+class SpeechOnsetGate:
+    """100 ms anti-tap speech onset gate for safe live audio barge-in.
+
+    While the agent is streaming or executing actions (`protected=True`), short
+    impulsive noises (< 100 ms: keyboard taps, mouse clicks, desk bumps) are
+    suppressed so they never falsely preempt in-flight work. Sustained speech
+    (>= `onset_chunks` consecutive 20 ms frames above `rms_threshold`) fires
+    `onset_triggered=True` immediately to trigger `voice_barge_in` preemption.
+    """
+
+    def __init__(
+        self,
+        *,
+        rms_threshold: float = 300.0,
+        onset_chunks: int = 5,  # 5 * 20 ms = 100 ms sustained speech required
+        hangover_chunks: int = 9,  # 180 ms hangover before returning to idle
+    ) -> None:
+        self.rms_threshold = rms_threshold
+        self.onset_chunks = onset_chunks
+        self.hangover_chunks = hangover_chunks
+        self._voiced_run = 0
+        self._silence_run = 0
+        self.speaking = False
+        self.suppressed_packets = 0
+
+    def feed(self, chunk: bytes, *, protected: bool) -> tuple[bool, bool]:
+        """Feed one 20 ms PCM16 chunk.
+
+        Returns `(onset_triggered, is_speaking)`.
+        `onset_triggered` is True only on the rising edge when sustained speech
+        crosses `onset_chunks`.
+        """
+        voiced = pcm_rms(chunk) >= self.rms_threshold
+        if not self.speaking:
+            if voiced:
+                self._voiced_run += 1
+                if self._voiced_run >= self.onset_chunks:
+                    self.speaking = True
+                    self._silence_run = 0
+                    return True, True
+                if protected:
+                    self.suppressed_packets += 1
+            else:
+                if protected and self._voiced_run > 0:
+                    self.suppressed_packets += 1
+                self._voiced_run = 0
+            return False, False
+
+        if voiced:
+            self._silence_run = 0
+            return False, True
+        self._silence_run += 1
+        if self._silence_run >= self.hangover_chunks:
+            self.speaking = False
+            self._voiced_run = 0
+            self._silence_run = 0
+        return False, self.speaking
+
+    def reset(self) -> None:
+        self._voiced_run = 0
+        self._silence_run = 0
+        self.speaking = False
+
+
+def is_filler_transcript(text: str) -> bool:
+    """Return True if a barge-in transcript contains only backchannel noise."""
+    cleaned = "".join(ch for ch in text.strip() if ch not in " ，。！？、,.!?…~\n\t")
+    if not cleaned:
+        return True
+    return all(ch in "嗯呃啊哦唔哈哎" for ch in cleaned) and len(cleaned) <= 2
+
+
 def _find_ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if found:

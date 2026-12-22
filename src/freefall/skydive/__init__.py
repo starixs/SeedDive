@@ -6,7 +6,7 @@ Simulated Video Stream VLM + Streaming ASR) with zero server-side safety
 interception for raw accuracy and latency benchmarking.
 """
 
-from .audio import EnergyVAD, QwenRealtimeASR, pcm16_to_wav, synthesize_mandarin_pcm
+from .audio import EnergyVAD, QwenRealtimeASR, SpeechOnsetGate, is_filler_transcript, pcm16_to_wav, synthesize_mandarin_pcm
 from .context import CompactionPolicy, ContextManager, ColdMemoryStore
 from .dsl import (
     ActionCommand,
@@ -15,6 +15,7 @@ from .dsl import (
     parse_dsl_line,
     parse_dsl_text,
 )
+from .runtime import RuntimeEvent, SkydiveEventLoop, SkydiveRuntime
 from .vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
@@ -38,10 +39,15 @@ __all__ = [
     "EnergyVAD",
     "INSPECT_TOKEN_BUDGET",
     "QwenRealtimeASR",
+    "RuntimeEvent",
     "ScaledFrame",
+    "SkydiveEventLoop",
+    "SkydiveRuntime",
+    "SpeechOnsetGate",
     "StreamActionEvent",
     "TileDiffDetector",
     "check_roi_mutation",
+    "is_filler_transcript",
     "logical_to_norm",
     "norm_to_logical",
     "parse_dsl_line",

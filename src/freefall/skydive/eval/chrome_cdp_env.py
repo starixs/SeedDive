@@ -230,7 +230,87 @@ class ChromeCDPEnv(DesktopEnvironment):
             await asyncio.sleep(0.05)
             return ExecReceipt(ok=True, status="ok", detail=f"cdp_key:{k}")
 
+        if cmd.verb == "draw_box":
+            x, y = int(cmd.args["x"]), int(cmd.args["y"])
+            w, h = int(cmd.args["w"]), int(cmd.args["h"])
+            lbl = str(cmd.args.get("label", ""))
+            js = f"""
+            (() => {{
+              let root = document.getElementById('__skydive_overlay');
+              if (!root) {{
+                root = document.createElement('div');
+                root.id = '__skydive_overlay';
+                root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:999999;';
+                document.body.appendChild(root);
+              }}
+              const box = document.createElement('div');
+              box.className = 'sd-box';
+              box.dataset.norm = '{x},{y},{w},{h}';
+              box.dataset.label = {json.dumps(lbl)};
+              box.style.cssText = 'position:fixed;left:{x/10:.2f}vw;top:{y/10:.2f}vh;width:{w/10:.2f}vw;height:{h/10:.2f}vh;border:3px solid #ef4444;border-radius:8px;background:rgba(239,68,68,0.10);box-sizing:border-box;';
+              if ({json.dumps(lbl)}) {{
+                const tag = document.createElement('span');
+                tag.textContent = {json.dumps(lbl)};
+                tag.style.cssText = 'position:absolute;top:-24px;left:0;background:#ef4444;color:#fff;font:600 13px system-ui;padding:2px 8px;border-radius:4px;white-space:nowrap;';
+                box.appendChild(tag);
+              }}
+              root.appendChild(box);
+              return root.children.length;
+            }})()
+            """
+            cnt = await self.eval_js(js)
+            return ExecReceipt(ok=True, status="ok", detail=f"cdp_draw_box({x},{y},{w},{h}) count={cnt}")
+
+        if cmd.verb == "draw_label":
+            x, y = int(cmd.args["x"]), int(cmd.args["y"])
+            txt = str(cmd.args.get("text", ""))
+            js = f"""
+            (() => {{
+              let root = document.getElementById('__skydive_overlay');
+              if (!root) {{
+                root = document.createElement('div');
+                root.id = '__skydive_overlay';
+                root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:999999;';
+                document.body.appendChild(root);
+              }}
+              const el = document.createElement('div');
+              el.className = 'sd-label';
+              el.dataset.norm = '{x},{y}';
+              el.textContent = {json.dumps(txt)};
+              el.style.cssText = 'position:fixed;left:{x/10:.2f}vw;top:{y/10:.2f}vh;background:#2563eb;color:#fff;font:600 14px system-ui;padding:4px 10px;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,0.2);';
+              root.appendChild(el);
+              return root.children.length;
+            }})()
+            """
+            cnt = await self.eval_js(js)
+            return ExecReceipt(ok=True, status="ok", detail=f"cdp_draw_label({x},{y}) count={cnt}")
+
+        if cmd.verb == "clear":
+            await self.eval_js("(() => { const r = document.getElementById('__skydive_overlay'); if (r) r.innerHTML = ''; })()")
+            return ExecReceipt(ok=True, status="ok", detail="cdp_overlay_cleared")
+
         return ExecReceipt(ok=True, status="ok")
+
+    async def read_overlays(self) -> list[dict[str, Any]]:
+        js = """
+        (() => {
+          const root = document.getElementById('__skydive_overlay');
+          if (!root) return [];
+          return Array.from(root.children).map(el => ({
+            kind: el.className,
+            norm: el.dataset.norm || '',
+            label: el.dataset.label || el.textContent || '',
+          }));
+        })()
+        """
+        return await self.eval_js(js) or []
+
+    async def save_screenshot(self, out_path: str | Path) -> Path:
+        res = await self._cdp("Page.captureScreenshot", {"format": "png"})
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(base64.b64decode(res["data"]))
+        return p
 
     def on_stream_event(self, event: StreamActionEvent) -> None:
         self.stream_events.append(event)

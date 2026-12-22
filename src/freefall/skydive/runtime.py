@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, Sequence
 
 from .adapters.base import ModelSessionAdapter, TurnTelemetry
-from .audio import pcm16_to_wav
+from .audio import EnergyVAD, SpeechOnsetGate, is_filler_transcript, pcm16_to_wav
 from .context import CompactionPolicy, ContextManager
 from .dsl import ActionCommand, DSLStreamParser, StreamActionEvent
 from .vision import (
@@ -105,12 +105,20 @@ class SkydiveRuntime:
 
         self.diff_detector = TileDiffDetector()
         self._last_interrupt_ts: float = 0.0
+        self._interrupt_reason: str = "nack"
         self._cancel_event = asyncio.Event()
         self._bg_writes: list[asyncio.Task[Any]] = []
 
     def trigger_nack(self, ts: float | None = None) -> None:
         """Human physical takeover (mouse/key): record fence & abort in-flight request."""
         self._last_interrupt_ts = ts if ts is not None else time.monotonic()
+        self._interrupt_reason = "nack"
+        self._cancel_event.set()
+
+    def trigger_voice_barge_in(self, ts: float | None = None) -> None:
+        """User sustained speech onset during active work: cancel stream & fence pending actions."""
+        self._last_interrupt_ts = ts if ts is not None else time.monotonic()
+        self._interrupt_reason = "voice_barge_in"
         self._cancel_event.set()
 
     def clear_nack(self) -> None:
@@ -218,7 +226,7 @@ class SkydiveRuntime:
                     break
 
             if self._cancel_event.is_set():
-                for cev in parser.cancel("nack"):
+                for cev in parser.cancel(self._interrupt_reason):
                     stream_events.append(cev)
                     self.env.on_stream_event(cev)
                 terminal_status = "cancelled"
@@ -373,3 +381,218 @@ class SkydiveRuntime:
         rcpt = await self.env.execute(cmd)
         self.diff_detector.mark_action_dispatched(time.monotonic())
         return rcpt, "continue"
+
+
+@dataclass
+class RuntimeEvent:
+    """Asynchronous event feeding the persistent event-driven Skydive loop."""
+
+    kind: str  # "voice_onset" | "voice_utterance" | "screen_settled" | "physical_nack" | "timer_wakeup" | "shutdown"
+    ts: float
+    payload: Any = None
+
+
+class SkydiveEventLoop:
+    """Persistent event-driven reactive core loop (zero polling while idle).
+
+    Integrates all 4 asynchronous producers:
+    1. Live audio stream (`SpeechOnsetGate` 100 ms anti-tap -> instant barge-in;
+       `EnergyVAD` 650 ms endpoint -> new utterance turn).
+    2. Screen monitor (`TileDiffDetector` 150 ms settle -> wakes next step or
+       catches asynchronous pop-ins without blind timer polling).
+    3. Human physical takeover (`physical_nack` -> immediate abort + `frame_ts` fence).
+    4. Elapsed-credit timers (`wait MS` -> wakes early if `screen_settled` arrives first).
+    """
+
+    def __init__(
+        self,
+        runtime: SkydiveRuntime,
+        *,
+        onset_gate: SpeechOnsetGate | None = None,
+        vad: EnergyVAD | None = None,
+        vad_silence_ms: int = 650,
+    ) -> None:
+        self.runtime = runtime
+        self.onset_gate = onset_gate or SpeechOnsetGate()
+        self.vad = vad or EnergyVAD(silence_ms=vad_silence_ms)
+        self.queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
+        self.active_turn_task: asyncio.Task[EpisodeResult] | None = None
+        self.barge_in_count: int = 0
+        self.screen_wake_count: int = 0
+        self.physical_nack_count: int = 0
+        self.episodes: list[EpisodeResult] = []
+        self._busy = False
+        self._waiting_for_settle = False
+
+    @property
+    def is_busy(self) -> bool:
+        return self._busy
+
+    def feed_audio_chunk(self, chunk: bytes, *, ts: float | None = None) -> list[str]:
+        """Feed one 20 ms 16 kHz mono PCM16 chunk from microphone / virtual audio device.
+
+        Returns emitted event kinds for deterministic observability.
+        """
+        now = ts if ts is not None else time.monotonic()
+        emitted: list[str] = []
+        onset, _ = self.onset_gate.feed(chunk, protected=self._busy)
+        if onset and self._busy:
+            self.barge_in_count += 1
+            self.runtime.trigger_voice_barge_in(now)
+            self.queue.put_nowait(RuntimeEvent("voice_onset", now))
+            emitted.append("voice_onset")
+
+        utt = self.vad.feed(chunk)
+        if utt is not None:
+            self.queue.put_nowait(RuntimeEvent("voice_utterance", now, utt.pcm))
+            emitted.append("voice_utterance")
+        return emitted
+
+    def flush_audio(self, *, ts: float | None = None) -> bool:
+        utt = self.vad.flush()
+        if utt is None:
+            return False
+        self.queue.put_nowait(RuntimeEvent("voice_utterance", ts if ts is not None else time.monotonic(), utt.pcm))
+        return True
+
+    def feed_screen_frame(self, image_bytes: bytes, *, ts: float | None = None) -> bool:
+        """Feed a capture frame to `TileDiffDetector`; wakes the loop only when UI settles."""
+        now = ts if ts is not None else time.monotonic()
+        _, _, settled = self.runtime.diff_detector.feed(image_bytes, now)
+        if settled and self._waiting_for_settle:
+            self._waiting_for_settle = False
+            self.screen_wake_count += 1
+            self.queue.put_nowait(RuntimeEvent("screen_settled", now))
+            return True
+        return False
+
+    def notify_physical_takeover(self, *, ts: float | None = None) -> None:
+        now = ts if ts is not None else time.monotonic()
+        self.physical_nack_count += 1
+        self.runtime.trigger_nack(now)
+        self.queue.put_nowait(RuntimeEvent("physical_nack", now))
+
+    def request_shutdown(self) -> None:
+        self.queue.put_nowait(RuntimeEvent("shutdown", time.monotonic()))
+
+    async def run_until_shutdown(self, *, task_prefix: str = "live") -> list[EpisodeResult]:
+        """Run the reactive loop until `request_shutdown()` is received."""
+        turn_idx = 0
+        interrupted_flag = False
+        while True:
+            ev = await self.queue.get()
+            if ev.kind == "shutdown":
+                if self.active_turn_task is not None and not self.active_turn_task.done():
+                    self.runtime.trigger_nack()
+                    await asyncio.gather(self.active_turn_task, return_exceptions=True)
+                break
+
+            if ev.kind in ("voice_onset", "physical_nack"):
+                interrupted_flag = True
+                if self.active_turn_task is not None and not self.active_turn_task.done():
+                    await asyncio.gather(self.active_turn_task, return_exceptions=True)
+                self._busy = False
+                continue
+
+            if ev.kind == "voice_utterance":
+                pcm: bytes = ev.payload
+                if self.active_turn_task is not None and not self.active_turn_task.done():
+                    self.runtime.trigger_voice_barge_in(ev.ts)
+                    await asyncio.gather(self.active_turn_task, return_exceptions=True)
+                turn_idx += 1
+                barge_note = (
+                    "[VOICE BARGE-IN: previous pending actions were cancelled by user speech; "
+                    "obey this new voice instruction in the same session, preserving completed UI state.]"
+                    if interrupted_flag
+                    else ""
+                )
+                interrupted_flag = False
+                self._busy = True
+                try:
+                    ep = await self.runtime.run_episode(
+                        user_text=barge_note,
+                        audio_pcm=pcm,
+                        task_id=f"{task_prefix}-{turn_idx}",
+                    )
+                    self.episodes.append(ep)
+                finally:
+                    self._busy = False
+                    self._waiting_for_settle = True
+                continue
+
+            if ev.kind == "screen_settled":
+                # Screen settled after an external or delayed UI change: ready for follow-up if needed.
+                continue
+
+        await self.runtime.flush_writes()
+        return self.episodes
+
+    async def run_with_injected_barge_in(
+        self,
+        *,
+        initial_pcm: bytes,
+        barge_in_pcm: bytes,
+        barge_after_step: int = 2,
+        task_id: str = "barge-in",
+        task_title: str = "voice-barge-in",
+        barge_utterance_hint: str = "",
+    ) -> tuple[EpisodeResult, EpisodeResult]:
+        """Deterministic live-API harness for testing mid-workflow voice barge-in.
+
+        1. Starts `initial_pcm` in the active session.
+        2. As soon as step `barge_after_step` finishes and step `barge_after_step + 1`
+           begins streaming, injects real speech onset -> `trigger_voice_barge_in()`,
+           aborting the in-flight request & cancelling pending actions via temporal fence.
+        3. Preserves the SAME session & `ContextManager`, captures a fresh post-interrupt
+           frame, and delivers `barge_in_pcm` so the model halts or pivots cleanly.
+        """
+        rt = self.runtime
+        orig_on_step = rt.on_step
+        orig_on_event = rt.env.on_stream_event
+        completed_steps = 0
+        barge_fired = False
+
+        def _count_step(trace: StepTrace) -> None:
+            nonlocal completed_steps
+            completed_steps += 1
+            if orig_on_step:
+                orig_on_step(trace)
+
+        def _trigger_on_next_stream(ev: StreamActionEvent) -> None:
+            nonlocal barge_fired
+            orig_on_event(ev)
+            if not barge_fired and completed_steps >= barge_after_step and ev.kind in ("begin", "delta"):
+                barge_fired = True
+                self.barge_in_count += 1
+                rt.trigger_voice_barge_in()
+
+        rt.on_step = _count_step
+        rt.env.on_stream_event = _trigger_on_next_stream
+        try:
+            ep1 = await rt.run_episode(
+                user_text="",
+                audio_pcm=initial_pcm,
+                task_id=task_id,
+                task_title=task_title,
+            )
+            # If the initial episode finished before step N+1 streamed, still exercise barge-in cleanly.
+            if not barge_fired:
+                self.barge_in_count += 1
+                rt.trigger_voice_barge_in()
+        finally:
+            rt.on_step = orig_on_step
+            rt.env.on_stream_event = orig_on_event
+
+        # Same session, same ContextManager (Append-Only!), fresh frame + interrupting audio.
+        note = (
+            "[VOICE BARGE-IN: User interrupted mid-task with a new voice command; "
+            "pending actions from the previous step were cancelled. Inspect the current screen "
+            "and follow the new voice instruction strictly without re-doing discarded targets.]"
+        )
+        ep2 = await rt.run_episode(
+            user_text=note,
+            audio_pcm=barge_in_pcm,
+            task_id=task_id,
+            task_title=barge_utterance_hint or task_title,
+        )
+        return ep1, ep2

@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 from ..adapters import (
     ArkSeedAdapter,
     DeepSeekVLMAdapter,
+    DoubaoSeedRealtimeAdapter,
     ModelSessionAdapter,
     QwenOmniHttpAdapter,
     QwenRealtimeAdapter,
@@ -202,6 +203,7 @@ def build_desktop_calibration_scene(width: int = 1280, height: int = 800) -> tup
 
 def make_adapters(selection: str = "all") -> list[ModelSessionAdapter]:
     ark_key = os.environ.get("ARK_API_KEY_1") or os.environ.get("ARK_API_KEY") or ""
+    seed_rt_key = os.environ.get("SEED_REALTIME_API_KEY") or os.environ.get("ARK_API_KEY_2") or ""
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
 
@@ -210,6 +212,8 @@ def make_adapters(selection: str = "all") -> list[ModelSessionAdapter]:
     if qwen_key:
         all_specs.append(("qwen_realtime", QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")))
         all_specs.append(("qwen_omni", QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash")))
+    if seed_rt_key:
+        all_specs.append(("doubao_realtime", DoubaoSeedRealtimeAdapter(seed_rt_key, model="1.3.0.0", use_tool_channel=False)))
     if ark_key:
         all_specs.append(("seed_21_lite", ArkSeedAdapter(ark_key, model="doubao-seed-2-1-lite-260915", use_previous_response_id=False)))
         all_specs.append(("seed_22_turbo", ArkSeedAdapter(ark_key, model="doubao-seed-2-2-turbo-261215", use_previous_response_id=False)))

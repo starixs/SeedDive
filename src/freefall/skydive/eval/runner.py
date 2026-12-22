@@ -12,6 +12,7 @@ from typing import Any
 from ..adapters import (
     ArkSeedAdapter,
     DeepSeekVLMAdapter,
+    DoubaoSeedRealtimeAdapter,
     ModelSessionAdapter,
     QwenOmniHttpAdapter,
     QwenRealtimeAdapter,
@@ -25,6 +26,7 @@ from .audio_e2e import E2ECase, InteractiveMockDesktop, build_eval_cases
 
 def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSessionAdapter]]:
     ark_key = os.environ.get("ARK_API_KEY_1") or os.environ.get("ARK_API_KEY") or ""
+    seed_rt_key = os.environ.get("SEED_REALTIME_API_KEY") or os.environ.get("ARK_API_KEY_2") or ""
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
 
@@ -34,6 +36,9 @@ def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSe
     specs: list[tuple[str, ModelSessionAdapter]] = []
     if qwen_key:
         specs.append(("A_qwen_realtime", QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")))
+    if seed_rt_key:
+        specs.append(("A2_doubao_realtime", DoubaoSeedRealtimeAdapter(seed_rt_key, model="1.3.0.0", use_tool_channel=True)))
+    if qwen_key:
         specs.append(("B_qwen_omni_http", QwenOmniHttpAdapter(qwen_key, model="qwen3.8-omni-flash")))
     if ark_key:
         specs.append(("B_seed_21_lite", ArkSeedAdapter(ark_key, model="doubao-seed-2-1-lite-260915", use_previous_response_id=True)))

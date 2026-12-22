@@ -45,6 +45,13 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--html", required=True, help="Path to 06模拟台.html")
     c.add_argument("--calibrate", action="store_true", help="Enable local DOM hitbox snapping")
     c.add_argument("--out", default="", help="Optional JSON report path")
+
+    a = sub.add_parser("advanced-eval", help="Run long-horizon multi-tab, voice barge-in, and Chrome overlay drawing evals")
+    a.add_argument("--env-file", default="~/.config/seeddive/skydive_eval.env")
+    a.add_argument("--models", default="all", help="Comma list or 'all'")
+    a.add_argument("--html", default="", help="Optional path to 06模拟台.html for real Chrome overlay drawing")
+    a.add_argument("--calibrate", action="store_true", help="Enable per-model calibration")
+    a.add_argument("--out", default="", help="Optional JSON report path")
     return p
 
 
@@ -66,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
         from .eval.chrome_e2e import run_chrome_eval_cli
 
         return asyncio.run(run_chrome_eval_cli(args))
+    if args.cmd == "advanced-eval":
+        from .eval.advanced_e2e import run_advanced_eval_cli
+
+        return asyncio.run(run_advanced_eval_cli(args))
     return 1
 
 

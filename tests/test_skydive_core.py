@@ -14,10 +14,10 @@ import pytest
 from PIL import Image, ImageDraw
 
 from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.audio import CHUNK_BYTES, EnergyVAD, pcm16_to_wav
+from freefall.skydive.audio import CHUNK_BYTES, EnergyVAD, SpeechOnsetGate, is_filler_transcript, pcm16_to_wav
 from freefall.skydive.context import ColdMemoryStore, CompactionPolicy, ContextManager
 from freefall.skydive.dsl import ActionCommand, DSLStreamParser, parse_dsl_line, parse_dsl_text
-from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
+from freefall.skydive.runtime import ExecReceipt, SkydiveEventLoop, SkydiveRuntime
 from freefall.skydive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
@@ -57,6 +57,14 @@ def test_dsl_parsing_variants_and_deepseek_point():
         "w": 300,
         "h": 40,
         "label": "按钮",
+    }
+    # Corner-format fallback observed on doubao-seed-2-1-lite: (x1, y1, x2, y2) where x1+x2 > 1000
+    assert parse_dsl_line("draw_box 584 195 681 280 真正的PDF").args == {
+        "x": 584,
+        "y": 195,
+        "w": 97,
+        "h": 85,
+        "label": "真正的PDF",
     }
     cmds = parse_dsl_text("```text\n# comment\nmove 500,500\nclick 500 500\ndone ok\n```")
     assert [c.verb for c in cmds] == ["move", "click", "done"]
@@ -216,6 +224,45 @@ def test_audio_wav_wrap_and_energy_vad():
             clause_utts.append(u)
     assert len(clause_utts) == 1
     assert clause_utts[0].duration_ms > 1300.0
+
+
+def test_speech_onset_anti_tap_and_event_driven_barge_in():
+    sr = 16000
+    chunk_tone = struct.pack(f"<{CHUNK_BYTES // 2}h", *[int(4500 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(CHUNK_BYTES // 2)])
+    chunk_quiet = b"\x00" * CHUNK_BYTES
+
+    # 1. Anti-tap gate suppresses short 40ms keyboard tap during protected playback/execution
+    gate = SpeechOnsetGate(rms_threshold=300.0, onset_chunks=5)
+    for _ in range(2):
+        onset, speaking = gate.feed(chunk_tone, protected=True)
+        assert not onset and not speaking
+    onset, speaking = gate.feed(chunk_quiet, protected=True)
+    assert not onset and not speaking and gate.suppressed_packets >= 2
+
+    # 2. Sustained 100ms (5x20ms) speech triggers immediate voice barge-in onset
+    fired = False
+    for _ in range(5):
+        onset, speaking = gate.feed(chunk_tone, protected=True)
+        if onset:
+            fired = True
+    assert fired and speaking
+    assert is_filler_transcript("嗯，") and not is_filler_transcript("请停一下")
+
+    # 3. Event-driven loop wakes on screen settle and cancels mid-stream on voice barge-in
+    async def _run():
+        env = _FakeEnv()
+        rt = SkydiveRuntime(_FakeAdapter(["type 正在输入一段长文本\n", "done 已暂停\n"], delay_s=0.002), env, enable_roi_guard=False, settle_delay_s=0)
+        loop = SkydiveEventLoop(rt)
+        ep1, ep2 = await loop.run_with_injected_barge_in(
+            initial_pcm=chunk_tone * 10,
+            barge_in_pcm=chunk_tone * 10,
+            barge_after_step=0,
+        )
+        assert ep1.final_status == "cancelled"
+        assert any(e.kind == "cancelled" and e.reason == "voice_barge_in" for e in env.stream_events)
+        assert ep2.final_status == "done" and loop.barge_in_count == 1
+
+    asyncio.run(_run())
 
 
 class _FakeAdapter(ModelSessionAdapter):
