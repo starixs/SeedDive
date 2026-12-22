@@ -688,6 +688,12 @@ class Task:
                     self.live_error = "本机人声模型加载失败，请检查声纹设置和模型文件。"
                 elif event == "mic_loading":
                     emit("status", text="正在加载本机人声模型")
+            elif event == "speech_stage" and self.live_id and self.provider == "raixis":
+                stage = msg.get("stage")
+                if stage in ("onset", "checking", "recognizing", "preview", "preview_error", "understood", "ignored"):
+                    self.record("speech_" + stage)
+                    if stage != "preview_error":
+                        emit("live", stream=self.live_id, kind="speech", stage=stage, text=text[:400])
             elif event == "private_context":
                 emit("private_context", value=msg["value"])
             elif event == "live" and self.live_id:
@@ -867,7 +873,8 @@ class Task:
                 self.answer(text)
             elif event == "step":
                 verb = msg.get("verb")
-                self.record(verb if verb in ("click", "type", "press", "scroll", "move", "inspect", "drag") else "step")
+                known = ("click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
+                self.record(verb if verb in known else "step")
                 emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
                 if msg.get("shape") == "answer":

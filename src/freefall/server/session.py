@@ -2254,6 +2254,12 @@ class Session:
                         agent.vad.min_db = -58.0
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
+                        if microphone is not None:
+                            from ..audio.local_speech import LocalTranscription, preload
+
+                            # Only a local caption. Never change the gateway's task or approval input.
+                            agent.captioner = LocalTranscription("sensevoice:small")
+                            preload(agent.captioner.name)
                     break
                 if split_spec(candidate)[0] == "seed-realtime":
                     if candidate != SEED_REALTIME or not is_ark_live_spec(cfg.provider):

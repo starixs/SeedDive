@@ -115,6 +115,11 @@ class ArkConversation:
         self._listening.set()
         self._checking = 0
         self._check_lock = asyncio.Lock()
+        self.captioner = None
+        self._preview = None
+        self._caption_seq = 0
+        self._preview_samples = 0
+        self._pause_preview = False
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -174,6 +179,10 @@ class ArkConversation:
                     if self.microphone is not None and self.confirmation is None:
                         self._candidate = (self._scope(), self.s.job)
                         self._listening.clear()
+                        self._caption_seq += 1
+                        self._preview_samples = 0
+                        self._pause_preview = False
+                        self._stage("onset")
                     else:
                         self._begin()
                 elif event.kind == "end":
@@ -193,9 +202,12 @@ class ArkConversation:
                     elif self._candidate is not None:
                         origin, self._candidate = self._candidate, None
                         self._checking += 1
-                        self._spawn(self._check_phrase(origin, None if too_long else event.pcm))
+                        self._stage("checking")
+                        self._spawn(self._check_phrase(origin, None if too_long else event.pcm, self._caption_seq))
                     # A forced cutoff is not a sentence boundary. Never run the tail alone.
                     self.discard = too_long and self._pause_left > 0
+            if self._candidate is not None and self.captioner is not None:
+                self._maybe_preview(count)
 
         if self.confirmation is not None and not self._pause_left and self.partial:
             # A correction can start inside an unfinished VAD block. Use the
@@ -322,6 +334,49 @@ class ArkConversation:
             return
         await self.s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
 
+    def _stage(self, stage, text=""):
+        if self.captioner is not None and self.s.desktop and not self.closed:
+            self.s.desktop.send("speech_stage", stage=stage, text=text[:400])
+
+    def _maybe_preview(self, samples):
+        # Show a short phrase during the existing end-of-speech silence.
+        # Longer dictation gets periodic updates, with at most one inference in flight.
+        self._preview_samples += samples
+        if self._preview and not self._preview.done():
+            return
+        pause = self._pause_samples - self._pause_left
+        if pause < self.rate // 10:
+            self._pause_preview = False
+        if self._preview_samples < self.rate * 3 // 2:
+            if self._pause_preview or pause < self.rate // 5 or self._preview_samples < self.rate // 3:
+                return
+        self._pause_preview = pause >= self.rate // 5
+        self._preview_samples = 0
+        pcm = self.vad.utterance()
+        # Never send an unverified prefix to the gateway or dispatch it as a task.
+        self._preview = self._spawn(self._local_preview(pcm, self._caption_seq, self._scope()))
+
+    async def _local_preview(self, pcm, seq, scope):
+        try:
+            audio = await asyncio.to_thread(self.microphone.process, pcm)
+            if not audio or seq != self._caption_seq:
+                return
+            text = clean_transcript(await self.captioner.transcribe(audio, self.rate))
+            if (
+                text
+                and seq == self._caption_seq
+                and self.s.live is self
+                and self._scope() == scope
+                and self.confirmation is None
+                and not self.s.stopping
+                and not self.s.guard_tripped()
+            ):
+                self._stage("preview", text)
+        except Exception:
+            # Captions are optional. Never retry or replace recognition on the gateway.
+            if seq == self._caption_seq:
+                self._stage("preview_error")
+
     async def wait_for_speech(self):
         if self.microphone is not None and self.job is self.s.job:
             await self._listening.wait()
@@ -330,7 +385,7 @@ class ArkConversation:
         if self._candidate is None and not self._checking:
             self._listening.set()
 
-    async def _check_phrase(self, origin, pcm):
+    async def _check_phrase(self, origin, pcm, seq):
         # The microphone can fire on noise or the assistant's own playback.
         # Hold new dispatches, leaving any in-flight receipt and Stop alone.
         def current():
@@ -344,6 +399,7 @@ class ArkConversation:
                 and self.s.job in (None, origin[1])
             )
 
+        accepted = False
         try:
             async with self._check_lock:
                 if not current():
@@ -355,6 +411,8 @@ class ArkConversation:
                     pcm = await asyncio.to_thread(self.microphone.process, pcm)
                     if not pcm or not current():
                         return
+                    if seq == self._caption_seq:
+                        self._stage("recognizing")
                     text = clean_transcript(await recognize(self.backend, pcm, self.rate))
                 if (
                     not current()
@@ -367,11 +425,18 @@ class ArkConversation:
                 before = self.generation
                 self._begin()
                 if self.generation != before:
+                    accepted = True
+                    if seq == self._caption_seq:
+                        self._stage("understood", text)
                     self.turn = self._spawn(self._finish(self.generation, self.ready, pcm, verified=text))
         except Exception:
             if current():
                 await self.s.emit("error", code="audio", message="语音核对失败，未提交此句。")
         finally:
+            if seq == self._caption_seq:
+                self._caption_seq += 1
+                if not accepted and self.s.live is self:
+                    self._stage("ignored")
             self._checking -= 1
             self._resume()
 
@@ -488,6 +553,7 @@ class ArkConversation:
                 await s.label("Listening")
 
     def _discard_audio(self, *, gap: bool = False) -> None:
+        self._caption_seq += 1
         self._candidate = None
         self._resume()
         if gap:

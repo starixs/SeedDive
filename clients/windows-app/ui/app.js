@@ -594,26 +594,48 @@ function island(){
       if(!current()||m.stream!==id)return;
       if(m.kind==="state"){
         connected=m.on;
+        live.connected=connected;
         if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",gateway&&p.speaker==="session"?"请先独自说一句完整指令":destination(p));
         else flush();
       }else if(m.kind==="speaker"&&gateway){
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
         if(hint[m.state])say(hint[m.state],destination(p));
+      }else if(m.kind==="speech"&&gateway&&connected){
+        if(m.stage==="onset"){
+          if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
+          live.partial="";live.hearing=true;live.recognizing=false;
+          say("正在听你说","停顿后自动识别");
+        }else if(m.stage==="preview"&&live.hearing){
+          live.partial=m.text;
+          say(live.recognizing?"正在理解 · 本机预览":"本机预览 · 待确认",m.text);
+        }else if(m.stage==="checking"||m.stage==="recognizing"){
+          live.recognizing=m.stage==="recognizing";
+          say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
+        }else if(m.stage==="understood"){
+          live.hearing=false;live.before=null;live.partial="";
+          say("已识别 · 可继续说",m.text);
+        }else if(m.stage==="ignored"){
+          live.hearing=false;live.partial="";
+          if(live.before)say(...live.before);
+          live.before=null;
+        }
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
+        live.hearing=false;live.before=null;
         say("本句未完成",m.text);
       }else if(m.kind==="turn"&&gateway){
-        say(m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句");
+        const result=[m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句"];
+        if(live.hearing)live.before=result;else say(...result);
       }else if(m.kind==="view"){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
         else if(m.status==="ready"&&live.stale){live.stale=false;say("画面已更新","正在重新核对目标");}
       }else if(m.kind==="interrupted"){
-        flush();say("已打断","正在听");
+        flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.final){live.stale=false;live.lastAnswer="";}
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
-        say(m.role==="user"?"听到":"豆包",m.text);
+        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":"听到"):"豆包",m.text);
       }else if(m.kind==="audio"&&connected){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
         const buffer=ctx.createBuffer(1,pcm.length,24000);
@@ -627,7 +649,7 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
-    live={close};state(true);panel("clear");speechSynthesis.cancel();
+    live={close,gateway};state(true);panel("clear");speechSynthesis.cancel();
     say(gateway?"准备连续语音":"准备实时音视频",gateway?destination(p):"豆包语音 · "+destination(p));
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
@@ -706,7 +728,13 @@ function island(){
   }
   listen("progress",({payload:m})=>{
     if(!busy)return;
-    const verbs={click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动"};
+    const verbs={click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
+    if(live?.gateway&&live.connected&&m.event==="step"){
+      const verb=String(m.verb||"").toLowerCase();
+      const status=[verb==="wait"?"等待中 · 可插话":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
+      if(live.hearing)live.before=status;else say(...status);
+      return;
+    }
     say(m.event==="answer"?"回复":"正在处理",m.text||verbs[m.verb]||m.verb||"正在观察");
   });
   listen("input",openInput);

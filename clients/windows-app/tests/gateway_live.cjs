@@ -45,6 +45,26 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
     assert.match(await page.innerText("#caption"),provider==="ark"?/实时聆听/:/自动断句/);
     if(provider==="raixis"){
+     const speech=(stage,text="")=>page.evaluate(([stage,text])=>handlers.live({payload:{
+       stream:req.stream,kind:"speech",stage,text
+     }}),[stage,text]);
+     for(const verb of ["wait","do"]){
+       await page.evaluate(verb=>handlers.progress({payload:{event:"step",verb}}),verb);
+       const prior=await page.innerText("#caption");
+       assert.match(prior,/可插话/);
+       await speech("onset");
+       assert.match(await page.innerText("#caption"),/正在听你说/);
+       await speech("preview","预览文字");
+       assert.match(await page.innerText("#caption"),/预览文字/);
+       await speech("recognizing");
+       await speech("preview","较晚返回的预览");
+       assert.match(await page.innerText("#caption"),/正在理解/);
+       await speech("ignored");
+       assert.equal(await page.innerText("#caption"),prior);
+     }
+     await speech("understood","正式结果");
+     await speech("preview","过期预览");
+     assert.match(await page.innerText("#caption"),/正式结果/);
      await page.evaluate(()=>{
       for(const m of [{kind:"transcript",role:"agent",final:true,text:"蓝色"},{kind:"turn",state:"done"}])
        handlers.live({payload:{stream:req.stream,...m}});

@@ -883,6 +883,51 @@ def test_live_start_retry_and_stop_over_the_v1_wire(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("matched", [True, False])
+def test_windows_preview_cannot_act_or_overwrite_final(session, monkeypatch, matched):
+    async def run():
+        s = session
+        await s.live_start(ARK_SEED)
+        live = s.live
+        stages = []
+        s.desktop = SimpleNamespace(send=lambda event, **m: stages.append(m.get("stage")))
+        waiting, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def draft(pcm, rate):
+            waiting.set()
+            await release.wait()
+            return "草稿不要执行"
+
+        async def recognize(*_):
+            calls.append(True)
+            return ""
+
+        monkeypatch.setattr(ark, "recognize", recognize)
+        live.captioner = SimpleNamespace(transcribe=draft)
+        live.microphone = SimpleNamespace(process=lambda pcm: pcm if matched else b"")
+        try:
+            microphone(s, WORD + SILENCE[: 960 * 2 * 8])
+            assert stages == ["onset"]
+            if matched:
+                await asyncio.wait_for(waiting.wait(), 2)
+            else:
+                await asyncio.wait_for(live._preview, 2)
+                assert not waiting.is_set()
+            microphone(s, SILENCE)
+            await asyncio.wait_for(live._listening.wait(), 3)
+            release.set()
+            await asyncio.wait_for(live._preview, 2)
+            assert len(calls) == int(matched)
+            assert stages[-1] == "ignored" and "preview" not in stages
+            assert not events(s, "live.transcript") and not events(s, "computer.commands")
+        finally:
+            s.desktop = None
+            await s.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("heard", ["", "嗯。", "打开日历", "停止"])
 def test_windows_candidate_pauses_before_cancelling(session, monkeypatch, heard):
     async def run():
