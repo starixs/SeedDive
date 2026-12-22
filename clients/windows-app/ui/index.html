@@ -40,6 +40,12 @@
 <h3>语音输入</h3><label>语音服务<select id="speech"><option value="local">本机转写 · SenseVoice</option><option value="raixis">锐识网关 · 豆包转写</option><option value="raixis-live">连续语音 · 锐识网关</option></select></label>
 <p id="speechHint"></p>
 <div id="gatewayVoice" hidden>
+<label>说话人校验<select id="speaker"><option value="session">仅本次通话 · 自动识别</option><option value="saved">使用本机声纹</option><option value="off">关闭校验</option></select></label>
+<p id="speakerHint"></p>
+<div id="speakerSetup" hidden>
+<p id="speakerStatus" role="status"></p>
+<button id="speakerEnroll">录入 6 秒</button> <button id="speakerRemove" hidden>删除本机声纹</button>
+</div>
 <p>点小岛麦克风开始。停顿后，每段语音、指令、所选画面和控件会交给锐识网关的豆包 Seed，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。</p>
 </div>
 <h3>语音输出</h3><label>朗读文字任务的回复<input id="read" type="checkbox"></label>

@@ -2208,7 +2208,17 @@ class Session:
                                 vendor="raixis",
                             )
                         verified = True
-                    agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                    speaker_mode = os.environ.get("STARDIVE_SPEAKER", "off")
+                    if speaker_mode != "off" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
+                        if cand_vendor != "raixis" or speaker_mode not in ("session", "saved"):
+                            raise ValueError("Invalid speaker mode")
+                        from ..live.windows_speaker import SpeakerConversation
+
+                        agent = SpeakerConversation(
+                            self, candidate, saved=speaker_mode == "saved", speak=speak, verified_logged_in=verified
+                        )
+                    else:
+                        agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
                     if cand_vendor == "raixis" and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
                         agent.vad.guard_quiet_onsets = True
                     break

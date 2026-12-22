@@ -51,6 +51,7 @@ with (
     account.assert_called_once_with()
     assert spawn.call_args_list[0].args[0][-2:] == ["--provider", bridge.RAIXIS_SEED]
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
+    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
     client.stdin.write.assert_called_once_with(b"dry-run\tRaixis-Live\n")
     service.stdout = [b'SDUI {"event":"say","text":"blue"}\n', b'SDUI {"event":"live","kind":"turn","state":"done"}\n']
     task.events()

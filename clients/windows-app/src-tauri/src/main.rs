@@ -174,13 +174,13 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let op = operation.as_str().ok_or("缺少操作")?;
     if !matches!(
         op,
-        "screens" | "apps" | "memory" | "notes" | "login" | "logout" | "whoami" | "task" | "live" | "voice"
+        "screens" | "apps" | "memory" | "notes" | "speaker" | "login" | "logout" | "whoami" | "task" | "live" | "voice"
     ) {
         return Err("未知操作".into());
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
-    let read_memory = memory_op && req["action"] == "read";
+    let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory && !matches!(op, "screens" | "apps" | "whoami");
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
@@ -340,7 +340,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                 || req["text"]
                     .as_str()
                     .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2000)))
-        || (matches!(req["op"].as_str(), Some("memory" | "notes")) && window.label() != "main")
+        || (matches!(req["op"].as_str(), Some("memory" | "notes" | "speaker")) && window.label() != "main")
     {
         return Err("拒绝请求".into());
     }

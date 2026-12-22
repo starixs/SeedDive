@@ -1545,8 +1545,8 @@ class _ExactArgs(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = _ExactArgs(
         prog="stardive",
-        description="StarDive | 基于锐识账号的桌面语音与看屏助手（仅支持锐识登录与积分计费）。",
-        epilog="请先运行 stardive login 注册或登录锐识账号，再使用 stardive run / serve / mcp / doctor。",
+        description="StarDive | Desktop assistance with voice and screen context (Raixis account and credits).",
+        epilog="Sign in with stardive login, then run stardive run / serve / mcp / doctor.",
     )
     p.add_argument("--version", action="version", version=f"stardive {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
