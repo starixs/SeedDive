@@ -4,8 +4,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
  const browser=await chromium.launch({channel:"msedge",headless:true});
  try{
-  for(const [provider,speech,ok] of [["raixis","seed",false],["ark","raixis-live",false],
-      ["raixis","raixis-live",true],["ark","seed",true]]){
+  for(const [provider,speech] of [["raixis","raixis-live"],["ark","raixis-live"],["raixis","seed"],["ark","seed"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
@@ -37,33 +36,27 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await pill.hover();
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await page.click("#mic",{timeout:4000});
-   if(!ok){
-    assert.equal(await page.evaluate(()=>panels.includes("voice-settings")&&!window.req&&!captures),true);
-   }else{
-    await page.waitForFunction(()=>window.req,null,{timeout:4000});
-    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),[provider,speech,1]);
-    await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
-    assert.match(await page.innerText("#caption"),provider==="ark"?/实时聆听/:/自动断句/);
-    if(provider==="raixis"){
-     await page.evaluate(()=>{
-      for(const m of [{kind:"transcript",role:"agent",final:true,text:"蓝色"},{kind:"turn",state:"done"}])
-       handlers.live({payload:{stream:req.stream,...m}});
-     });
-     assert.match(await page.innerText("#caption"),/蓝色/);
-     await page.evaluate(()=>{
-      for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
-       handlers.live({payload:{stream:req.stream,...m}});
-     });
-     assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
-    }
-   }
+   await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
+   await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+   assert.match(await page.innerText("#caption"),/自动断句/);
+   await page.evaluate(()=>{
+    for(const m of [{kind:"transcript",role:"agent",final:true,text:"蓝色"},{kind:"turn",state:"done"}])
+     handlers.live({payload:{stream:req.stream,...m}});
+   });
+   assert.match(await page.innerText("#caption"),/蓝色/);
+   await page.evaluate(()=>{
+    for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
+     handlers.live({payload:{stream:req.stream,...m}});
+   });
+   assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
    await page.mouse.move(0,0);
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
    assert.equal(await page.locator("#caption strong").isVisible(),true);
    assert.equal(await page.locator("#caption small").isVisible(),false);
    assert.equal(await page.locator("#stop").isVisible(),false);
    assert.deepEqual(errors,[]);
-   console.log("PASS",provider,speech,ok?"live":"blocked before capture");
+   console.log("PASS",provider,speech,"-> normalized to raixis/raixis-live");
    await page.close();
   }
  }finally{await browser.close();}

@@ -54,7 +54,7 @@ function settings(){
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
   document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
   function render(){
-    $("modelSummary").textContent="锐识网关 · 豆包 Seed　〉";
+    $("modelSummary").textContent="星图锐识　〉";
     $("speechSummary").textContent=$("speech").selectedOptions[0].text+"　〉";
     $("gatewayVoice").hidden=p.speech!=="raixis-live";
     $("speakerSetup").hidden=p.speaker!=="saved";
@@ -422,7 +422,7 @@ function island(){
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.final){live.stale=false;live.lastAnswer="";}
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
-        say(m.role==="user"?"听到":"豆包",m.text);
+        say(m.role==="user"?"听到":"星图锐识",m.text);
       }else if(m.kind==="audio"&&connected){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
         const buffer=ctx.createBuffer(1,pcm.length,24000);

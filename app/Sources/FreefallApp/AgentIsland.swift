@@ -517,6 +517,8 @@ struct AgentIsland: View {
             Divider()
             Button(tr("任务记录", "History"), action: state.showHistory)
             Button(tr("设置…", "Settings…")) { state.showSettings(.general) }
+            Divider()
+            Button(tr("退出 StarDive", "Quit StarDive"), action: state.quitApp)
         } label: {
             if phase == .ready || phase == .typing {
                 HStack(spacing: 3) {

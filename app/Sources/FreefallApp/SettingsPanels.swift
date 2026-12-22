@@ -75,8 +75,8 @@ extension SettingsView {
         }
         if state.usesDoubaoLive {
             return state.usesRaixis
-                ? tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
-                     "A frame can show all visible windows. Doubao Live sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
+                ? tr("画面可能包括当前显示器上所有可见窗口。连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame can show all visible windows. Hands-free voice sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
                 : tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
                      "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
         }

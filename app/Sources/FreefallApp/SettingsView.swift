@@ -174,8 +174,17 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(tr("桌面服务", "Desktop service")).font(T.label).foregroundStyle(P.ink2)
                 statusDot
+                Button {
+                    state.quitApp()
+                } label: {
+                    Label(tr("退出 StarDive", "Quit StarDive"), systemImage: "power")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .padding(.top, 6)
             }
-            .padding(.horizontal, 12).padding(.bottom, 24)
+            .padding(.horizontal, 12).padding(.bottom, 20)
         }.padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(P.surfaceSunken)
     }
 
@@ -208,14 +217,14 @@ struct SettingsView: View {
     }
 
     private var currentProviderLabel: String {
-        if state.usesRaixis { return tr("锐识 · 豆包 Seed", "Raixis · Doubao Seed") }
+        if state.usesRaixis { return tr("星图锐识", "Raixis") }
         if state.usesArk { return tr("锐识 Dive 模型", "Raixis Dive") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
-        if item.vendor == "raixis" { return tr("锐识 · 豆包 Seed", "Raixis · Doubao Seed") }
+        if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
         if item.vendor == "ark" { return tr("锐识 Dive 模型", "Raixis Dive") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
@@ -396,8 +405,8 @@ struct SettingsView: View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
             PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                 RaixisSignInCard(state: state)
-                PreferenceHint(tr("StarDive 统一通过锐识账号提供豆包 Seed 视觉规划与中文语音，按锐识积分计费，无需配置 API 密钥。",
-                                  "StarDive uses your Raixis account and credits for Doubao Seed vision planning and Chinese voice — no API keys needed."))
+                PreferenceHint(tr("StarDive 统一通过星图锐识账号提供视觉规划、中文语音与桌面操作，按锐识积分计费，无需配置 API 密钥。",
+                                  "StarDive uses your Raixis account and credits for vision planning, Chinese voice and desktop actions — no API keys needed."))
             }
         } else {
             PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
@@ -424,8 +433,8 @@ struct SettingsView: View {
             if state.usesRaixis {
                 PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                     RaixisSignInCard(state: state)
-                    PreferenceHint(tr("通过锐识账号提供豆包 Seed 视觉规划与中文语音，无需单独配置 API 密钥。",
-                                      "Uses your Raixis account for Doubao Seed vision planning and Chinese voice — no API key needed."))
+                    PreferenceHint(tr("通过星图锐识账号提供视觉规划、中文语音与桌面操作，无需单独配置 API 密钥。",
+                                      "Uses your Raixis account for vision planning, Chinese voice and desktop actions — no API key needed."))
                 }
             } else {
                 PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {

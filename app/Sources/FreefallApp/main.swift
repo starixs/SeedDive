@@ -108,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.quitApp = { NSApp.terminate(nil) }
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()

@@ -50,8 +50,9 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(state.selectedLiveProvider == "raixis:doubao-seed-2-2-turbo")
     #expect(state.keyAccountsForBrain == [])
     #expect(state.brainBaseURL(vendor: "raixis") == nil)
-    #expect(state.recipients(includeLive: true) == ["Raixis (Doubao Seed)"])
-    #expect(AppState.recipientLabel("Raixis (Doubao Seed)") == (SeedLanguage.chinese ? "星图锐识（豆包 Seed）" : "Raixis (Doubao Seed)"))
+    #expect(state.recipients(includeLive: true) == ["Raixis"])
+    #expect(AppState.recipientLabel("Raixis") == (SeedLanguage.chinese ? "星图锐识" : "Raixis"))
+    #expect(AppState.recipientLabel("Raixis (Doubao Seed)") == (SeedLanguage.chinese ? "星图锐识" : "Raixis"))
     #expect(applied == 1)
 }
 
@@ -196,14 +197,14 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
         "on": true, "provider": .string("raixis:doubao-seed-2-2-turbo")
     ]))
     #expect(state.liveReady)
-    #expect(state.liveDetail == tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause"))
+    #expect(state.liveDetail == tr("星图锐识正在按句听写", "Raixis: speak, then pause"))
 
-    let refusal = "Local speech is on. Doubao Live would send a voice clip to Raixis after you pause."
+    let refusal = "Local speech is on. Hands-free voice sends a voice clip to Raixis after you pause."
     session.handle(Envelope(type: EventType.liveState, ts: 2, data: [
         "on": false, "provider": .string("raixis:doubao-seed-2-2-turbo"), "error": .string(refusal)
     ]))
     #expect(!state.live)
-    #expect(state.overlay.model.state == .error && state.overlay.model.labelText == "Doubao Live is off")
+    #expect(state.overlay.model.state == .error && state.overlay.model.labelText == tr("连续语音已关闭", "Hands-free voice is off"))
     #expect(state.answer == refusal && state.answerIsProblem)
 
     // Planner mismatch refusal under Raixis must not expose internal config.toml / FREEFALL_PROVIDER / Ark jargon.
@@ -235,7 +236,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     island.send(.invoke)
     #expect(island.phase == .problem)
     #expect(!state.live && !state.listening)
-    #expect(island.content == .text(tr("请先登录锐识账号后再使用豆包 Seed。", "Sign in with your Raixis account to use Doubao Seed.")))
+    #expect(island.content == .text(tr("请先登录锐识账号后再使用 StarDive。", "Sign in with your Raixis account to use StarDive.")))
 
     // Rendering the signed-out, signing-in, and failed island views must succeed cleanly.
     for status in [RaixisAccount.Status.signedOut, .signingIn, .failed("sign-in error")] {
@@ -366,15 +367,18 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(state.usesDoubaoLive)
     #expect(state.selectedLiveProvider == "raixis:doubao-seed-2-2-turbo")
     let liveRecipients = state.recipients(includeLive: true)
-    #expect(liveRecipients == ["Raixis (Doubao Seed)"])
+    #expect(liveRecipients == ["Raixis"])
     #expect(!liveRecipients.contains("Google"))
 
-    // Privacy captureNote must also name Raixis, never Volcengine Ark.
+    // Privacy captureNote and voice speech note must name Raixis, never Volcengine Ark or Doubao Seed.
     state.captureMode = .screen
     let settings = SettingsView(state: state)
     #expect(settings.captureNote.contains(tr("星图锐识", "Raixis")))
     #expect(!settings.captureNote.contains("Volcengine Ark"))
     #expect(!settings.captureNote.contains("火山方舟"))
+    #expect(!settings.captureNote.contains("豆包"))
+    #expect(!settings.cloudSpeechNote.contains("豆包"))
+    #expect(!settings.cloudSpeechNote.contains("Doubao"))
 }
 
 @MainActor

@@ -346,9 +346,11 @@ final class AppState: ObservableObject {
         return shownRecipients.map(Self.recipientLabel).joined(separator: "、")
     }
     static func recipientLabel(_ name: String) -> String {
+        if name == "Raixis" || name == "Raixis (Doubao Seed)" {
+            return SeedLanguage.chinese ? "星图锐识" : "Raixis"
+        }
         guard SeedLanguage.chinese else { return name }
         if name == "Raixis (Jev)" { return "锐识网关（Jev）" }
-        if name == "Raixis (Doubao Seed)" { return "星图锐识（豆包 Seed）" }
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
@@ -628,6 +630,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
@@ -1717,7 +1720,9 @@ final class AppState: ObservableObject {
             if matched && self.usesSeedRealtime {
                 self.liveDetail = tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
-                self.liveDetail = tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
+                self.liveDetail = self.usesRaixis
+                    ? tr("星图锐识正在按句听写", "Raixis: speak, then pause")
+                    : tr("锐识 Dive 正在按句听写", "Raixis Dive: speak, then pause")
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
@@ -1725,7 +1730,8 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 // endLive clears the overlay. Keep Doubao's refusal visible.
                 if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
-                    self.notify(CompanionNotice(short: "Doubao Live is off", full: reason), state: .error, pane: .voice)
+                    let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
+                    self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
                 }
             }
         }
@@ -2233,7 +2239,7 @@ final class AppState: ObservableObject {
         if usesSeedRealtime { return seedRealtimeNote }
         return usesDoubaoLive
             ? (usesRaixis
-               ? tr("豆包连续语音会在停顿后向星图锐识发送录音片段。", "Doubao Live would send a voice clip to Raixis after you pause.")
+               ? tr("连续语音会在停顿后向星图锐识发送录音片段。", "Hands-free voice sends a voice clip to Raixis after you pause.")
                : tr("豆包连续语音会在停顿后向火山方舟发送录音片段。", "Doubao Live would send a voice clip to Volcengine Ark after you pause."))
             : tr("连续语音会向模型实时传输音频。", "Live would stream your voice to its model.")
     }
@@ -2251,7 +2257,7 @@ final class AppState: ObservableObject {
         guard usesDoubaoLive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             if usesRaixis {
-                return CompanionNotice(short: tr("豆包连续语音已关闭", "Doubao Live is off"),
+                return CompanionNotice(short: tr("连续语音已关闭", "Hands-free voice is off"),
                                        full: tr("本机服务当前使用了其他模型，请重启服务或重新登录后再开启连续语音。",
                                                 "The local service is using a different model. Restart the service or sign in to Raixis again to use hands-free voice."))
             }

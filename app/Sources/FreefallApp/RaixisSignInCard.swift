@@ -36,7 +36,7 @@ struct RaixisSignInCard: View {
                 .background(P.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(tr("锐识账号 · 豆包 Seed", "Raixis · Doubao Seed"))
+                Text(tr("星图锐识账号", "Raixis Account"))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(P.ink)
                 Text(tr("注册并登录锐识账号即可使用看屏理解、中文语音与桌面操作，按积分计费，无需配置 API 密钥。",
@@ -146,7 +146,7 @@ struct RaixisSignInCard: View {
                         .buttonStyle(SeedPrimaryButton())
                         .disabled(state.raixisSigningOut)
                         .obControl(tr("使用锐识模型", "Use Raixis"),
-                                   hint: tr("切换到锐识账号提供的豆包 Seed 模型。", "Switch to Doubao Seed powered by your Raixis account."))
+                                   hint: tr("切换到星图锐识服务。", "Switch to Raixis."))
                     }
                     Button(tr("刷新", "Refresh")) {
                         state.refreshRaixisAccount(showError: true)
@@ -174,7 +174,7 @@ struct RaixisSignInCard: View {
                         .accessibilityElement(children: .ignore)
                         .obLabel(tr("正在退出锐识账号", "Signing out of Raixis"))
                     } else {
-                        Button(tr("退出", "Sign out")) {
+                        Button(tr("退出登录", "Sign out")) {
                             state.signOutRaixis()
                         }
                         .buttonStyle(SeedActionLink(color: P.ink2))

@@ -48,17 +48,21 @@ import Testing
     }
 
     @Test func disclosureNamesRaixisRecipient() {
-        #expect(Disclosure.company(vendor: "raixis") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.company(vendor: "RAIXIS") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.recipient(spec: "raixis:doubao-seed-2-2-turbo") == "Raixis (Doubao Seed)")
-        #expect(Disclosure.recipient(spec: "structured:raixis:doubao-seed-2-2-turbo") == "Raixis (Doubao Seed)")
+        #expect(Disclosure.company(vendor: "raixis") == "Raixis")
+        #expect(Disclosure.company(vendor: "RAIXIS") == "Raixis")
+        #expect(Disclosure.recipient(spec: "raixis:doubao-seed-2-2-turbo") == "Raixis")
+        #expect(Disclosure.recipient(spec: "structured:raixis:doubao-seed-2-2-turbo") == "Raixis")
         let recipients = Disclosure.recipients(
             provider: RaixisAccount.providerName,
             model: RaixisAccount.defaultModel,
             liveProvider: "raixis:doubao-seed-2-2-turbo",
             openAIKey: false
         )
-        #expect(recipients == ["Raixis (Doubao Seed)"])
+        #expect(recipients == ["Raixis"])
+
+        // Existing installs that accepted the previous recipient name stay accepted.
+        let migrated = Disclosure.Consent.load(stored: ["Raixis (Doubao Seed)"], legacyAccepted: false, legacyRecipients: { [] })
+        #expect(migrated.covers(["Raixis"]))
     }
 
     @Test func raixisHandsNoAPIKeysAndStripsChildEnvironment() {

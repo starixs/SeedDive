@@ -616,7 +616,7 @@ final class IslandSession: ObservableObject {
             case .failed(let why):
                 prompt = why
             case .signedOut, .unchecked, .signedIn:
-                prompt = tr("请先登录锐识账号后再使用豆包 Seed。", "Sign in with your Raixis account to use Doubao Seed.")
+                prompt = tr("请先登录锐识账号后再使用 StarDive。", "Sign in with your Raixis account to use StarDive.")
             }
             set(.problem, .text(prompt))
             return

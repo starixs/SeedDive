@@ -80,10 +80,10 @@ extension SettingsView {
             let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
-            PreferenceGroup(clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
+            PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
                     PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
-                        StatusTag(text: tr("星图锐识 · 豆包 Seed", "Raixis · Doubao Seed"), color: P.accent, symbol: "waveform")
+                        StatusTag(text: tr("星图锐识", "Raixis"), color: P.accent, symbol: "waveform")
                     }
                     PreferenceHint(tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点停止或连按两次 Esc 关麦，回复由本机朗读。",
                                       "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Stop or press Esc twice to mute. Replies use the system voice."))
@@ -139,6 +139,10 @@ extension SettingsView {
                       "Live sessions play audio from Doubao Voice. The settings below apply to other replies.")
         }
         if state.usesDoubaoLive {
+            if state.usesRaixis {
+                return tr("连续语音由本机系统语音朗读回复。",
+                          "Hands-free voice uses On this Mac for spoken replies.")
+            }
             return tr("豆包连续语音由本机朗读，不会把回复发给 OpenAI。",
                       "Doubao Live uses On this Mac for spoken replies and never sends them to OpenAI.")
         }
