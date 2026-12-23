@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Cheap change detection for screen frames: a dense 256 x 160 luma sample
+/// Cheap change detection for screen frames: a dense 256 x 160 sample
 /// grid per frame (one point every ~5 px of a 1280 px frame); a frame counts
 /// as changed when any point moves by more than `threshold`. Returns the
 /// changed region in frame pixels. Pure, unit tested.
@@ -19,7 +19,14 @@ public struct FrameGate {
 
     /// Sample a luma grid from 32-bit BGRA (or RGBA) pixels.
     public static func grid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt8] {
-        var out = [UInt8](repeating: 0, count: cols * rows)
+        grid(bytes: bytes, width: width, height: height, bytesPerRow: bytesPerRow, color: false)
+    }
+
+    // Color planes share cell centers. A status light can switch from red to
+    // green with no change in luma. The alpha byte carries no screen content.
+    static func grid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int, color: Bool) -> [UInt8] {
+        let cells = cols * rows
+        var out = [UInt8](repeating: 0, count: color ? 3 * cells : cells)
         let p = bytes.assumingMemoryBound(to: UInt8.self)
         // Sample at cell centers so a cell's point is not always its first pixel.
         let xs = (0..<cols).map { min(width - 1, ($0 * width + width / 2) / cols) * 4 }
@@ -27,7 +34,14 @@ public struct FrameGate {
             let row = p + min(height - 1, (r * height + height / 2) / rows) * bytesPerRow
             for c in 0..<cols {
                 let o = xs[c]
-                out[r * cols + c] = UInt8((Int(row[o]) * 29 + Int(row[o + 1]) * 150 + Int(row[o + 2]) * 77) >> 8)
+                let i = r * cols + c
+                if color {
+                    out[i] = row[o]
+                    out[i + cells] = row[o + 1]
+                    out[i + 2 * cells] = row[o + 2]
+                } else {
+                    out[i] = UInt8((Int(row[o]) * 29 + Int(row[o + 1]) * 150 + Int(row[o + 2]) * 77) >> 8)
+                }
             }
         }
         return out
@@ -42,7 +56,7 @@ public struct FrameGate {
         }
         var minC = Int.max, minR = Int.max, maxC = -1, maxR = -1
         for i in 0..<grid.count where abs(Int(grid[i]) - Int(prev[i])) > threshold {
-            let r = i / Self.cols, c = i % Self.cols
+            let r = (i / Self.cols) % Self.rows, c = i % Self.cols
             minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
         }
         guard maxC >= 0 else { return nil }

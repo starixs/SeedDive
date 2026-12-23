@@ -1,13 +1,15 @@
+import CoreMedia
 import CoreVideo
+import ScreenCaptureKit
 import Foundation
 import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
 /// Public #1307: on a quiet 1x external display ScreenCaptureKit sent no
-/// callbacks for 8.9 s, and the heartbeat ran only inside a callback. A
-/// watchdog now asks for one fresh screenshot when the stream is silent for
-/// a whole heartbeat, and handles it like a stream frame.
+/// callbacks for 8.9 s, and the heartbeat ran only inside a callback.
+/// The watchdog requests fresh pixels when no frame went out for a whole
+/// heartbeat, even if callbacks arrived without images.
 @Suite struct QuietStreamTests {
     final class Box: @unchecked Sendable {
         var frames: [CapturedFrame] = []
@@ -16,7 +18,7 @@ import Testing
     }
 
     /// A capturer on SecureFieldMaskTests' 80x60 pt area, nothing to mask,
-    /// whose stream and last frame are both `quiet` seconds old.
+    /// whose last frame was sent `quiet` seconds ago.
     func capturer(quiet: Double, answer: Bool = true) throws -> (ScreenCapturer, Box) {
         let box = Box()
         let c = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { box.frames.append($0) }
@@ -24,7 +26,6 @@ import Testing
         c.fullDisplay = SecureFieldMaskTests.area
         c.secureFields = { _ in .mask([]) }
         let now = c.clock.now()
-        c.lastCallback = now - quiet
         c.lastSent = now - quiet
         let pb = try SecureFieldMaskTests.white()
         c.snapshot = { cfg, done in
@@ -71,29 +72,68 @@ import Testing
         #expect(second.asked == 1 && second.frames.isEmpty)
     }
 
-    @Test func aStreamThatCallsBackOrJustSentNeedsNoSnapshot() throws {
-        let (c, box) = try capturer(quiet: 1.5)
-        c.lastCallback = c.clock.now()  // idle callbacks keep coming
+    /// A callback on a still app window can have a valid sample but no pixels.
+    /// No real display or stream start is needed to exercise that delegate path.
+    func emptyCallback(_ c: ScreenCapturer) throws {
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: true, makeDataReadyCallback: nil,
+            refcon: nil, formatDescription: nil, sampleCount: 0, sampleTimingEntryCount: 0,
+            sampleTimingArray: nil, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+        try #require(status == noErr)
+        let sb = try #require(sample)
+        try #require(sb.isValid && sb.imageBuffer == nil)
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        c.stream(stream, didOutputSampleBuffer: sb, of: .screen)
+    }
+
+    @Test func emptyCallbacksCannotSuppressOrDiscardAQuietStreamSnapshot() throws {
+        let (c, box) = try capturer(quiet: 1.5, answer: false)
+        try emptyCallback(c)
         c.quietTick()
+        #expect(box.asked == 1)
+
+        let (d, pending) = try capturer(quiet: 1.5, answer: false)
+        d.quietTick()
+        let answer = try #require(pending.pending)
+        try emptyCallback(d)
+        answer(try SecureFieldMaskTests.white())
+        drain(d)
+        #expect(pending.frames.count == 1 && !d.snapshotPending)
+    }
+
+    @Test func aRecentFrameNeedsNoSnapshot() throws {
         let (d, dbox) = try capturer(quiet: 1.5)
         d.lastSent = d.clock.now()  // a frame just went out
         d.quietTick()
         let (e, ebox) = try capturer(quiet: 0.2)  // under a heartbeat
         e.quietTick()
-        drain(c); drain(d); drain(e)
-        #expect(box.asked == 0 && dbox.asked == 0 && ebox.asked == 0)
+        drain(d); drain(e)
+        #expect(dbox.asked == 0 && ebox.asked == 0)
     }
 
-    @Test func oneRequestAtATimeAndACallbackMeanwhileWins() throws {
+    @Test func oneRequestAtATimeAndANewerFrameWins() throws {
         let (c, box) = try capturer(quiet: 1.5, answer: false)
         c.quietTick()
         c.quietTick()  // still waiting for the first
         #expect(box.asked == 1)
         let pb = try SecureFieldMaskTests.white()
-        c.lastCallback = c.clock.now()  // the stream spoke while the snapshot was taken
+        var description: CMVideoFormatDescription?
+        let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &description)
+        try #require(formatStatus == noErr)
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescription: try #require(description),
+            sampleTiming: &timing, sampleBufferOut: &sample)
+        try #require(status == noErr)
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        c.stream(stream, didOutputSampleBuffer: try #require(sample), of: .screen)
+        #expect(box.frames.count == 1)
         box.pending?(pb)
         drain(c)
-        #expect(box.frames.isEmpty && !c.snapshotPending)
+        #expect(box.frames.count == 1 && c.framesSeen == 1 && !c.snapshotPending)
     }
 
     /// The system stopped the stream: its silence is not a quiet screen.

@@ -122,7 +122,8 @@ import Testing
     @Test func webLinksOpenInTheBrowserTheTaskOpened() throws {
         let opens = Opens()
         let e = executor(.drive, opens: opens)
-        let safari = URL(fileURLWithPath: "/Applications/Safari.app", isDirectory: false)
+        // Foundation adds a trailing slash when the application bundle exists on this Mac.
+        let safari = URL(fileURLWithPath: "/Applications/Safari.app")
         e.taskOpens = .init()
         e.runningPID = { _ in nil }
         e.isBrowser = { app, _ in app.lastPathComponent == "Safari.app" }

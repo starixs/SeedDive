@@ -74,7 +74,6 @@ import Testing
         #expect(box.frames.count == 1)  // the old display's frame is dropped
         try frame(c)  // still switching: dropped, and no second request
         let before = c.filterGeneration
-        c.lastCallback = -10
         c.lastSent = -10
         c.snapshot = { _, _ in box.snapshots += 1 }
         c.quietTick()  // no snapshot while the filter is switching
@@ -119,7 +118,6 @@ import Testing
         let (c, box) = try capturer()
         var shot: ((CVPixelBuffer?) -> Void)?
         c.snapshot = { _, done in shot = done }
-        c.lastCallback = -10
         c.lastSent = -10
         c.quietTick()  // asked with the first display's filter
         box.windows = [Self.onSecond]
