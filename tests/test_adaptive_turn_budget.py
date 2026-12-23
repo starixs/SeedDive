@@ -508,3 +508,23 @@ def test_session_records_sanitized_continuation_context_on_max_turns():
     assert "12 turns" in outcome
     assert "type [redacted]" in outcome
     assert "do not repeat" in outcome.lower()
+
+
+def test_fixed_turn_budget_skips_extension_snapshots(monkeypatch):
+    brain, _, _, _ = make(["click 200 200\n", 'done "ok"\n'])
+    _push(brain, _jpeg(0, page=0))
+    front_calls = 0
+
+    def front():
+        nonlocal front_calls
+        front_calls += 1
+        return "Mail"
+
+    opened = []
+    original = Image.open
+    monkeypatch.setattr(Image, "open", lambda *a, **kw: (opened.append(True), original(*a, **kw))[1])
+    brain.frontmost_app = front
+    result = asyncio.run(brain.run("reply to Anna"))
+    assert result.status == "done"
+    assert front_calls == 0
+    assert not opened

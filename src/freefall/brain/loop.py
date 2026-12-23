@@ -3507,6 +3507,7 @@ class Brain:
             if self.cfg.guide or self.cfg.dry_run
             else max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
         )
+        can_auto_extend = hard_limit > self.cfg.max_turns
         self._turn_budget = self.cfg.max_turns
         result.base_max_turns = self.cfg.max_turns
         result.extensions = 0
@@ -3514,14 +3515,17 @@ class Brain:
         self._progress_actions = []
         self._task_done_count = 0
         self._last_early_checked_turn = 0
-        initial_frame = self.ring.newest() or first
-        self._state_history = [
-            (
-                self._thumb_bytes(initial_frame),
-                self._element_signature(initial_frame),
-                self._app_window_signature(initial_frame),
-            )
-        ]
+        if can_auto_extend:
+            initial_frame = self.ring.newest() or first
+            self._state_history = [
+                (
+                    self._thumb_bytes(initial_frame),
+                    self._element_signature(initial_frame),
+                    self._app_window_signature(initial_frame),
+                )
+            ]
+        else:
+            self._state_history = []
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
@@ -3577,8 +3581,8 @@ class Brain:
             self._turn_verbs = set()
             self._turn_actions, self._turn_points, self._repeat_blocked = [], [], []
             first = self.ring.newest()
-            elem_before = self._element_signature(first)
-            app_before = self._app_window_signature(first)
+            elem_before = self._element_signature(first) if can_auto_extend else None
+            app_before = self._app_window_signature(first) if can_auto_extend else None
             actions_before = self._actions_run
             task_done_before = self._task_done_count
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
@@ -3841,16 +3845,20 @@ class Brain:
                     break
             if self._after_repeat(changes0, result):
                 break
-            frame_after = self.ring.newest()
-            wait_for = getattr(self.elements, "wait_for", None)
-            table_after = (
-                await wait_for(frame_after.seq, frame_after.width, frame_after.height, timeout=0.2)
-                if callable(wait_for) and frame_after is not None and turn >= self._turn_budget
-                else None
-            )
-            elem_after = self._element_signature(frame_after, table=table_after)
-            app_after = self._app_window_signature(frame_after)
-            thumb_after = self._thumb_bytes(frame_after)
+            frame_after = self.ring.newest() if can_auto_extend else None
+            elem_after = None
+            app_after = None
+            thumb_after = None
+            if can_auto_extend:
+                wait_for = getattr(self.elements, "wait_for", None)
+                table_after = (
+                    await wait_for(frame_after.seq, frame_after.width, frame_after.height, timeout=0.2)
+                    if callable(wait_for) and frame_after is not None and turn >= self._turn_budget
+                    else None
+                )
+                elem_after = self._element_signature(frame_after, table=table_after)
+                app_after = self._app_window_signature(frame_after)
+                thumb_after = self._thumb_bytes(frame_after)
             if turn >= self._turn_budget:
                 # Before terminating with max_turns (or spending an extra turn
                 # beyond the soft limit), run one read-only completion check on
@@ -3913,9 +3921,10 @@ class Brain:
                         self._progress(extend_denied=reason)
                 elif hard_limit > self.cfg.max_turns:
                     result.stop_detail = "hard_limit"
-            self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
-                -OSCILLATION_HISTORY_LIMIT:
-            ]
+            if can_auto_extend:
+                self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
+                    -OSCILLATION_HISTORY_LIMIT:
+                ]
         return result
 
 
