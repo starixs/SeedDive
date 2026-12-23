@@ -257,22 +257,40 @@ struct HistoryView: View {
                         Text(task.title).font(T.display).tracking(-0.3)
                             .lineSpacing(Theme.Leading.compact).textSelection(.enabled).accessibilityAddTraits(.isHeader)
                         Spacer(minLength: 8)
-                        if !result.isEmpty {
-                            let copied = copyFeedback == tr("已复制", "Copied")
-                            Button {
-                                let ok = state.pasteboard.write(result)
-                                copyFeedback = ok ? tr("已复制", "Copied") : tr("复制失败", "Copy failed")
-                                if ok {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                        if copyFeedback == tr("已复制", "Copied") { copyFeedback = nil }
+                        HStack(spacing: 8) {
+                            if !result.isEmpty {
+                                let copied = copyFeedback == tr("已复制", "Copied")
+                                Button {
+                                    let ok = state.pasteboard.write(result)
+                                    copyFeedback = ok ? tr("已复制", "Copied") : tr("复制失败", "Copy failed")
+                                    if ok {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                            if copyFeedback == tr("已复制", "Copied") { copyFeedback = nil }
+                                        }
                                     }
+                                } label: {
+                                    Label(copied ? tr("已复制", "Copied") : (copyFeedback ?? tr("复制结果", "Copy result")),
+                                          systemImage: copied ? "checkmark" : "doc.on.doc")
                                 }
-                            } label: {
-                                Label(copied ? tr("已复制", "Copied") : (copyFeedback ?? tr("复制结果", "Copy result")),
-                                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                                .buttonStyle(SeedSecondaryButton())
+                                .fixedSize()
                             }
-                            .buttonStyle(SeedSecondaryButton())
-                            .fixedSize()
+                            if task.state != "active" && task.state != "queued" {
+                                Button {
+                                    let summary = tr("任务反馈（\(task.modeTitle)，\(task.steps.count) 步）",
+                                                     "Task feedback (\(task.modeTitle), \(task.steps.count) steps)")
+                                    state.showFeedback(UserFeedback.Context(
+                                        source: .history,
+                                        prefilledTitle: summary,
+                                        prefilledMode: task.mode
+                                    ))
+                                } label: {
+                                    Label(tr("反馈", "Report"), systemImage: "exclamationmark.bubble")
+                                }
+                                .buttonStyle(SeedSecondaryButton())
+                                .fixedSize()
+                                .accessibilityLabel(tr("反馈此任务问题", "Report issue with this task"))
+                            }
                         }
                     }
                     if waiting {

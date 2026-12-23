@@ -211,6 +211,15 @@ struct SettingsView: View {
                     .foregroundStyle(P.ink3)
                 statusDot
                 Button {
+                    state.showFeedback(UserFeedback.Context(source: .settings))
+                } label: {
+                    Label(tr("反馈与报障…", "Feedback…"), systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .padding(.top, 4)
+                Button {
                     state.quitApp()
                 } label: {
                     Label(tr("退出 StarDive", "Quit StarDive"), systemImage: "power")
@@ -218,7 +227,6 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(SeedSecondaryButton())
-                .padding(.top, 4)
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 16)

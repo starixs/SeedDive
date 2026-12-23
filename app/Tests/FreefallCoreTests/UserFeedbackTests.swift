@@ -1,0 +1,158 @@
+import Foundation
+import Testing
+@testable import FreefallCore
+
+@Test func raixisPayloadMapsCategoriesTagsSuggestionsAndCompactsDiagnostics() throws {
+    let longLog = (1...200).map { "ERROR line-\($0): failed to locate target field in \"…\"" }.joined(separator: "\n")
+    let report = """
+    StarDive report (no keys, no request text, no screen content)
+
+    App: 0.7.0
+    macOS: Version 15.4
+    Mode: background, capture: app
+    Model: Raixis / doubao-seed-2-2-turbo, key: not-needed
+
+    --- brain.log: 200 lines kept, 10 left out ---
+    \(longLog)
+    """
+
+    let bugDraft = UserFeedback.Draft(
+        kind: .bug,
+        area: .input,
+        title: "点击输入框未生效",
+        description: "在备忘录里点击没有聚焦",
+        email: "dev@example.com",
+        includeDiagnostics: true,
+        imagePaths: ["/tmp/repro.png"]
+    )
+    let ctx = UserFeedback.Context(source: .problem, prefilledTitle: "fallback")
+    let built = try UserFeedback.buildRaixisPayload(
+        draft: bugDraft,
+        context: ctx,
+        appVersion: "0.7.0",
+        macOS: "15.4",
+        diagnosticReport: report,
+        locale: "zh"
+    ).get()
+
+    #expect(built.category == "functional")
+    #expect(built.title == "点击输入框未生效")
+    #expect(built.description.contains("在备忘录里点击没有聚焦"))
+    #expect(built.email == "dev@example.com")
+    #expect(built.page_url == "stardive://macos/0.7.0/problem")
+    #expect(built.locale == "zh")
+    #expect(built.images == ["/tmp/repro.png"])
+    let actual = try #require(built.actual_result)
+    #expect(actual.count <= UserFeedback.maxActualResultLength)
+    #expect(actual.contains("App: 0.7.0"))
+    #expect(actual.contains("ERROR line-200"))
+
+    // Feature request maps to "other" and auto-prefixes [建议]
+    let featureDraft = UserFeedback.Draft(
+        kind: .feature,
+        title: "支持自定义快捷键",
+        description: "希望能绑定更多触发键",
+        email: "dev@example.com",
+        includeDiagnostics: false
+    )
+    let feature = try UserFeedback.buildRaixisPayload(
+        draft: featureDraft,
+        context: UserFeedback.Context(source: .menuBar),
+        appVersion: "0.7.0",
+        macOS: "15.4",
+        diagnosticReport: report,
+        locale: "zh"
+    ).get()
+    #expect(feature.category == "other")
+    #expect(feature.title == "[建议] 支持自定义快捷键")
+    #expect(feature.actual_result == nil)
+
+    // Billing maps to "billing"; experience/performance maps to "performance"
+    #expect(UserFeedback.Area.raixisCategory(kind: .billing, area: .other) == "billing")
+    #expect(UserFeedback.Area.raixisCategory(kind: .experience, area: .performance) == "performance")
+    #expect(UserFeedback.Area.raixisCategory(kind: .experience, area: .input) == "data")
+    #expect(UserFeedback.Area.raixisCategory(kind: .bug, area: .display) == "display")
+}
+
+@Test func raixisPayloadRejectsInvalidEmailEmptyFieldsAndUnsupportedImages() {
+    let ctx = UserFeedback.Context(source: .settings)
+
+    let badEmail = UserFeedback.buildRaixisPayload(
+        draft: .init(title: "标题", description: "说明", email: "not-an-email"),
+        context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
+    )
+    #expect(badEmail == .failure(.invalidEmail))
+
+    let emptyDesc = UserFeedback.buildRaixisPayload(
+        draft: .init(title: "标题", description: "   ", email: "a@b.com"),
+        context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
+    )
+    #expect(emptyDesc == .failure(.emptyDescription))
+
+    let badImg = UserFeedback.buildRaixisPayload(
+        draft: .init(title: "标题", description: "说明", email: "a@b.com", imagePaths: ["/tmp/archive.zip"]),
+        context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
+    )
+    #expect(badImg == .failure(.unsupportedImage("archive.zip")))
+
+    let tooMany = UserFeedback.buildRaixisPayload(
+        draft: .init(title: "标题", description: "说明", email: "a@b.com",
+                     imagePaths: (1...6).map { "/tmp/img\($0).png" }),
+        context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
+    )
+    #expect(tooMany == .failure(.tooManyImages))
+
+    #expect(UserFeedback.validateImage(path: "/tmp/huge.png", fileSize: Int64(UserFeedback.maxImageBytes) + 1)
+            == .imageTooLarge("huge.png"))
+}
+
+@Test func cliResponseParserHandlesSuccessAuthRequiredAndTimeout() {
+    let ok = UserFeedback.parseCLIResponse(
+        exitCode: 0,
+        stdout: Data(#"{"ok":true,"id":"msg-123","message":"已收到，我们会尽快处理"}"#.utf8),
+        stderr: Data(),
+        timedOut: false
+    )
+    #expect(ok == .submitted(id: "msg-123", message: "已收到，我们会尽快处理"))
+
+    let auth = UserFeedback.parseCLIResponse(
+        exitCode: 3,
+        stdout: Data(#"{"ok":false,"error":"not signed in to Raixis","status_code":401,"auth_required":true}"#.utf8),
+        stderr: Data(),
+        timedOut: false
+    )
+    #expect(auth == .authRequired("not signed in to Raixis"))
+
+    let timedOut = UserFeedback.parseCLIResponse(exitCode: nil, stdout: Data(), stderr: Data(), timedOut: true)
+    if case .failed = timedOut {
+        // expected
+    } else {
+        Issue.record("expected .failed on timeout, got \(timedOut)")
+    }
+}
+
+@Test func openSourceGitHubURLsMatchIssueTemplatesAndExcludeLogs() throws {
+    #expect(UserFeedback.prefersOfficialFlow(edition: .official))
+    #expect(!UserFeedback.prefersOfficialFlow(edition: .openSource))
+
+    let bugURL = UserFeedback.GitHub.bugReportURL(
+        appVersion: "0.7.0",
+        osVersion: "macOS 15.4",
+        mode: "background",
+        provider: "Local",
+        model: "qwen3-vl:4b"
+    )
+    let comps = try #require(URLComponents(url: bugURL, resolvingAgainstBaseURL: false))
+    #expect(comps.host == "github.com")
+    #expect(comps.path == "/starixs/StarDive/issues/new")
+    let query = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    #expect(query["template"] == "bug_report.yml")
+    #expect(query["platform"] == "macOS")
+    #expect(query["app_version"] == "0.7.0")
+    #expect(query["os_version"] == "macOS 15.4")
+    #expect(query["mode"] == "background / Local / qwen3-vl:4b")
+    #expect(query["diagnostic_report"] == nil)
+
+    #expect(UserFeedback.GitHub.featureRequestURL.absoluteString.contains("template=feature_request.yml"))
+    #expect(UserFeedback.GitHub.securityAdvisoryURL.absoluteString == "https://github.com/starixs/StarDive/security/advisories/new")
+}

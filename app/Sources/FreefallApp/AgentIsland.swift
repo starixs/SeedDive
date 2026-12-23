@@ -639,6 +639,16 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
                 if state.status == .connecting {
                     Text(statusLabel).font(T.caption).foregroundStyle(P.hold).fixedSize()
+                } else {
+                    Button(tr("反馈此问题", "Report issue")) {
+                        state.showFeedback(UserFeedback.Context(
+                            source: .problem,
+                            prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
+                            prefilledProblem: state.answerIsProblem ? state.answer : nil,
+                            prefilledMode: state.effectiveMode.rawValue
+                        ))
+                    }
+                    .buttonStyle(SeedActionLink())
                 }
             }
         }
@@ -713,6 +723,14 @@ struct AgentIsland: View {
             })
         }
         if phase == .problem && state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "feedback", title: tr("反馈此问题", "Report issue"), symbol: "exclamationmark.bubble") {
+                state.showFeedback(UserFeedback.Context(
+                    source: .problem,
+                    prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
+                    prefilledProblem: state.answer,
+                    prefilledMode: state.effectiveMode.rawValue
+                ))
+            })
             actionItems.append(SeedMenuItem(id: "report", title: tr("复制诊断报告", "Copy diagnostic report"), symbol: "doc.on.doc") {
                 state.copyReport()
             })

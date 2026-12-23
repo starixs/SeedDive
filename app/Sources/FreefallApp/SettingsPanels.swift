@@ -424,10 +424,17 @@ extension SettingsView {
             HStack(spacing: 20) {
                 Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
                 Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
             }.buttonStyle(SeedActionLink())
         }
-        PreferenceGroup(tr("故障诊断", "Troubleshooting"), icon: "waveform.path.ecg") {
+        PreferenceGroup(tr("反馈与故障诊断", "Feedback & troubleshooting"), icon: "waveform.path.ecg") {
             HStack(spacing: 12) {
+                Button(UserFeedback.prefersOfficialFlow(edition: state.edition)
+                       ? tr("提交反馈", "Send feedback")
+                       : tr("报告问题或提建议", "Report issue / idea")) {
+                    state.showFeedback(UserFeedback.Context(source: .settings))
+                }
+                .buttonStyle(SeedPrimaryButton())
                 Button(tr("复制诊断报告", "Copy diagnostic report")) {
                     reportNote = state.pasteboard.write(state.diagnosticReport()) ? tr("已复制", "Copied") : tr("复制失败", "Could not copy")
                 }

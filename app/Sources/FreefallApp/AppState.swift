@@ -762,6 +762,12 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showFeedback: (UserFeedback.Context) -> Void = { _ in }
+    @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
+    @Published var feedbackSubmitting = false
+    var feedbackOpToken = UUID()
+    var feedbackCancel: (() -> Void)?
+    var openExternalURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     var showPermissionGuide: @MainActor (PermissionKind?, Bool) -> Void = { _, _ in }
     var dismissPermissionGuide: @MainActor () -> Void = {}
     /// Set once on relaunch when recovering from macOS "Quit & Reopen" during permission setup.
@@ -944,6 +950,11 @@ final class AppState: ObservableObject {
     lazy var runRaixisCLI: ([String], TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
+    }
+    /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
+    lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
+        arguments, stdin, timeout, done in
+        AppState.runBrainTool(arguments: arguments, stdin: stdin, timeout: timeout, done: done)
     }
     /// Onboarding's "Signed in on this Mac": each agent CLI's own status check (category only).
     @Published var agentAccounts: [AgentCLI: AgentAccount] = [:]
@@ -3473,7 +3484,7 @@ final class AppState: ObservableObject {
 
     /// Runs a `stardive` CLI subcommand asynchronously using the bundled or installed brain Python.
     /// Returns a cancel closure that terminates the subprocess cleanly.
-    static func runBrainTool(arguments: [String], timeout: TimeInterval,
+    static func runBrainTool(arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
                              done: @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void {
         let cmd: BrainLaunch.Command
         do {
@@ -3486,6 +3497,7 @@ final class AppState: ObservableObject {
             executable: cmd.executable,
             arguments: cmd.arguments,
             environment: RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment),
+            stdin: stdin,
             timeout: timeout,
             done: done
         )
@@ -3496,13 +3508,14 @@ final class AppState: ObservableObject {
     /// keeping pipes drained, closes each `FileHandle` exactly once in its cancel handler,
     /// and delivers `(exitCode, stdout, stderr, timedOut)` on the main queue.
     static func runProcess(executable: String, arguments: [String], environment: [String: String]?,
-                           timeout: TimeInterval, byteLimit: Int = 64 * 1024,
+                           stdin: Data? = nil, timeout: TimeInterval, byteLimit: Int = 64 * 1024,
                            done: @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         if let environment { p.environment = environment }
-        p.standardInput = FileHandle.nullDevice
+        let inPipe: Pipe? = stdin == nil ? nil : Pipe()
+        p.standardInput = inPipe ?? FileHandle.nullDevice
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out
@@ -3590,6 +3603,8 @@ final class AppState: ObservableObject {
         do {
             try p.run()
         } catch {
+            try? inPipe?.fileHandleForReading.close()
+            try? inPipe?.fileHandleForWriting.close()
             try? out.fileHandleForWriting.close()
             try? err.fileHandleForWriting.close()
             ioQueue.async {
@@ -3601,6 +3616,13 @@ final class AppState: ObservableObject {
             return {}
         }
 
+        try? inPipe?.fileHandleForReading.close()
+        if let inPipe, let stdin {
+            ioQueue.async {
+                try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
+                try? inPipe.fileHandleForWriting.close()
+            }
+        }
         try? out.fileHandleForWriting.close()
         try? err.fileHandleForWriting.close()
 

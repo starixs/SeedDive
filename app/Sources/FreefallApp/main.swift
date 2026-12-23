@@ -111,6 +111,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.showFeedback = { [weak self] context in
+            guard let self else { return }
+            self.state.feedbackContext = context
+            self.windows["feedback"]?.close()
+            self.windows["feedback"] = nil
+            self.show("feedback")
+        }
         let guide = MainActor.assumeIsolated { PermissionGuideController(state: state) }
         permissionGuide = guide
         state.showPermissionGuide = { [weak guide] kind, fromSetup in
@@ -260,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.cancelRaixisSignIn()  // a `stardive login` still waiting stops with the app
         state.cancelRaixisRefresh()  // an in-flight `stardive whoami` stops with the app
+        state.cancelFeedbackSubmission()  // an in-flight `stardive feedback` stops with the app
         HistoryStore.shared.flush()
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
@@ -359,6 +367,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tuner = m.addItem(withTitle: tr("调试岛屿动效…", "Tune Island Motion…"), action: #selector(tuneMotion), keyEquivalent: "")
         tuner.target = self
         #endif
+        let feedback = NSMenuItem(title: tr("反馈与报障…", "Send Feedback…"), action: #selector(openFeedbackWindow), keyEquivalent: "")
+        feedback.image = NSImage(systemSymbolName: "bubble.left.and.exclamationmark.bubble.right", accessibilityDescription: nil)
+        feedback.target = self
+        m.addItem(feedback)
         let settings = NSMenuItem(title: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
         settings.target = self
@@ -380,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openHistoryWindow() { show("history") }
     @objc func openSettingsWindow() { show("settings") }
+    @objc func openFeedbackWindow() { state.showFeedback(UserFeedback.Context(source: .menuBar)) }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
     func refreshUpdateItem() {
@@ -439,6 +452,12 @@ enum AppWindows {
         case "history":
             view = AnyView(HistoryView(state: state))
             title = tr("任务记录", "History")
+            style.insert(.fullSizeContentView)
+        case "feedback":
+            view = AnyView(FeedbackView(state: state, context: state.feedbackContext, dismiss: onboardingDone))
+            title = UserFeedback.prefersOfficialFlow(edition: state.edition)
+                ? tr("提交反馈", "Send feedback")
+                : tr("反馈与报障", "Feedback & issues")
             style.insert(.fullSizeContentView)
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))
