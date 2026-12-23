@@ -491,8 +491,16 @@ def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, b
     asyncio.run(run())
 
 
+@pytest.fixture
+def without_local_asr(monkeypatch):
+    # Onset-only interruption must not depend on the host's installed speech models.
+    from freefall.audio import local_speech
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+
+
 @pytest.mark.parametrize("after_takeover", [False, True])
-def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeover):
+def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(without_local_asr, after_takeover):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -534,10 +542,21 @@ def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeo
 
 
 @pytest.mark.parametrize("voice", [True, False])
-def test_barge_in_and_recording_agree_after_background_noise(voice):
+@pytest.mark.parametrize("bundled", [False, True])
+def test_barge_in_and_recording_agree_after_background_noise(monkeypatch, voice, bundled):
     import struct
 
+    from freefall.audio import local_speech
     from test_qwen_direct_session import _pcm24k_tone
+
+    checked = []
+
+    async def transcribe(self, pcm, rate):
+        checked.append((pcm, rate))
+        return "改点这里"
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: bundled)
+    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", transcribe)
 
     async def run():
         client = Client("success")
@@ -552,6 +571,11 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
             else:
                 agent.feed_audio(struct.pack("<h", 1500) * (480 * 20))
             agent.flush_audio()
+            if bundled and voice:
+                assert agent.stats["barge_ins"] == 0
+                assert not agent._speech_ready.is_set()
+                (check,) = agent._speech_checks
+                await check
             assert agent.stats["barge_ins"] == int(voice)
             pending = []
             while not agent._queue.empty():
@@ -560,6 +584,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
                     pending.append(payload[0])
             assert len(pending) == 1
             (pcm,) = pending
+            assert checked == ([(pcm, 16000)] if bundled and voice else [])
             peak = max(struct.unpack(f"<{len(pcm) // 2}h", pcm))
             assert 400 < peak <= 480 if voice else peak > 4000
         finally:
@@ -568,7 +593,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
     asyncio.run(run())
 
 
-def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio():
+def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio(without_local_asr):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -653,7 +678,7 @@ def test_guide_keeps_marks_without_claiming_blocked_input(tmp_path, tail, capsys
 
 
 @pytest.mark.parametrize("case", ["ready", "late", "takeover", "stop", "reject", "hold", "stalled_hold"])
-def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
+def test_voice_correction_prepares_only_the_connection(without_local_asr, monkeypatch, case):
     import base64
 
     from freefall.live.base import resample_pcm16
@@ -767,7 +792,7 @@ def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
     asyncio.run(run())
 
 
-def test_voice_barge_in_stops_pending_client_input_before_model_socket_close():
+def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(without_local_asr):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -1628,12 +1653,9 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("transcript", ["嗯", "", "改点这里", None])
 @pytest.mark.parametrize("late", [False, True])
-def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, transcript, late):
-    from freefall.audio import local_speech
+def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending, transcript, late):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover" if pending else "missing")
@@ -1936,11 +1958,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
     asyncio.run(run())
 
 
-def test_correction_evidence_does_not_confirm_the_interrupted_click(monkeypatch):
-    from freefall.audio import local_speech
+def test_correction_evidence_does_not_confirm_the_interrupted_click(without_local_asr):
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover")
