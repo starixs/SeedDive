@@ -1544,10 +1544,10 @@ func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     #expect(replyView.fittingSize == island.size)
     state.answer = nil
 
-    // Pausing keeps identical island geometry (no jump) with frozen voiceprint and matching circular resume button.
+    // Pausing stays in-place on .listening (zero view/phase switch, no mode chip, no extra close button).
     island.toggleLive()
     island.refresh()
-    #expect(state.listeningPaused && !state.live && island.phase == .ready)
+    #expect(state.listeningPaused && !state.live && island.phase == .listening)
     #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
     #expect(island.size == listeningSize)
     let pausedView = NSHostingView(rootView: AgentIsland(session: island))

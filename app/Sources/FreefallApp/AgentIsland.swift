@@ -100,9 +100,11 @@ struct AgentIsland: View {
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
             if phase != .hidden && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
-                IslandMark(signal: session.signal, level: state.micBars,
+                let pausedMark = phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart
+                IslandMark(signal: session.signal, level: pausedMark ? nil : state.micBars,
                            background: isCompactPill ? P.midnight : P.surface,
-                           ink: isCompactPill ? .white : P.ink, still: still)
+                           ink: pausedMark ? Color.white.opacity(0.42) : (isCompactPill ? .white : P.ink),
+                           still: still || pausedMark)
                     .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
                     .allowsHitTesting(false)
             }
@@ -140,7 +142,9 @@ struct AgentIsland: View {
     private var signalDescription: String {
         switch session.signal {
         case .idle: return ""
-        case .listening, .waking: return listeningPrompt
+        case .listening, .waking:
+            return (phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart)
+                ? ListeningGuidance.pausedHeadline : listeningPrompt
         case .thinking: return tr("正在理解", "Thinking")
         case .working: return tr("正在执行", "Working")
         case .waiting:
@@ -164,6 +168,10 @@ struct AgentIsland: View {
 
     private var markSlot: some View {
         Color.clear.frame(width: 28, height: 28).accessibilityHidden(true)
+    }
+
+    private var isPausedListening: Bool {
+        !state.live && state.listeningPaused && state.automaticIslandVoice
     }
 
     @MainActor static func showsTaskStop(phase: IslandPhase, state: AppState) -> Bool {
@@ -312,16 +320,20 @@ struct AgentIsland: View {
                 typeButton
                 more
             case .listening:
+                let paused = isPausedListening && !state.listening && !state.awaitingLiveStart
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text(listeningPrompt)
+                        Text(paused ? ListeningGuidance.pausedHeadline : listeningPrompt)
                             .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
-                        if state.live {
-                            VoiceprintWave(active: state.liveReady && state.menuBarMicWarning == nil,
+                        if state.live || paused {
+                            VoiceprintWave(active: state.live && state.liveReady && state.menuBarMicWarning == nil,
                                            level: state.micBars, onDark: isCompactPill, still: still)
                         }
                     }
-                    if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
+                    if paused {
+                        Text(ListeningGuidance.pausedCaption)
+                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
+                    } else if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
                              ? signalDescription
                              : state.liveConfirmationNote ?? ListeningGuidance.listeningCaption)
@@ -336,7 +348,7 @@ struct AgentIsland: View {
                         pointKey(0)
                         if session.pointCount == 2 { pointKey(1) }
                     }
-                } else if state.live {
+                } else if state.live || paused {
                     typeButton
                     more
                 } else if state.listening && !session.heldToTalk {
@@ -415,13 +427,16 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
+            let pausedInPlace = phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart
             let showResume = !state.live && state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart
-                && !state.needsRaixisSignIn && (phase == .ready || phase == .reply)
+                && !state.needsRaixisSignIn && (phase == .listening || phase == .ready || phase == .reply)
             if taskStop {
                 if state.live { pauseListeningButton }
                 stopTaskButton
             } else if state.live {
                 pauseListeningButton
+            } else if pausedInPlace {
+                resumeListeningButton
             } else {
                 dismiss
                 if showResume { resumeListeningButton }
@@ -666,12 +681,18 @@ struct AgentIsland: View {
             })
         }
 
-        let navSection = SeedMenuSection([
+        var navItems = [
             SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
             SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
                 state.showSettings(.general)
             },
-        ])
+        ]
+        if !state.live && !state.canStop && phase != .hidden {
+            navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
+                session.send(.dismiss)
+            })
+        }
+        let navSection = SeedMenuSection(navItems)
         let quitSection = SeedMenuSection([
             SeedMenuItem(id: "quit", title: tr("退出 StarDive", "Quit StarDive"), symbol: "power",
                          isDestructive: true, action: state.quitApp),

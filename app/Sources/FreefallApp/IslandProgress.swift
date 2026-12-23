@@ -59,6 +59,7 @@ extension IslandSession {
     }
 
     private var microphoneSignal: IslandSignal {
+        if !state.live && state.listeningPaused && state.automaticIslandVoice { return .listening }
         if state.menuBarMicWarning != nil { return .error }
         if state.awaitingLiveStart || (state.live && !state.liveReady) { return .waking }
         return state.micBars == nil ? .waiting : .listening
