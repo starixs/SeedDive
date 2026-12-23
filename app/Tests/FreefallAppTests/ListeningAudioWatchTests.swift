@@ -1486,7 +1486,7 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
 }
 
 @MainActor @Test
-func hostedVoiceFreezeGuidanceAndIslandLayout() {
+func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     _ = NSApplication.shared
     let mic = FakeMic()
     let island = doubaoIsland(mic)
@@ -1499,7 +1499,8 @@ func hostedVoiceFreezeGuidanceAndIslandLayout() {
     let profile = RaixisAccount.Profile.parse(Data(#"{"ok":true,"authenticated":true,"realtime_available":true,"credits":2}"#.utf8))!
     state.raixisStatus = .signedIn(profile)
     #expect(state.hostedVoice)
-    #expect(state.seedRealtimeNote.contains(tr("冻结", "Freeze")))
+    #expect(state.seedRealtimeNote.contains(tr("暂停聆听", "pause listening")))
+    #expect(!state.seedRealtimeNote.contains("冻结"))
     #expect(state.seedRealtimeNote.contains(tr("不说话", "silent")))
     #expect(state.seedRealtimeNote.localizedCaseInsensitiveContains("token"))
     state.showDisclosure = {}
@@ -1516,14 +1517,37 @@ func hostedVoiceFreezeGuidanceAndIslandLayout() {
         "on": true, "provider": .string(LiveProviders.raixisRealtime)]))
     island.refresh()
     #expect(island.phase == .listening && state.live && state.hostedVoice)
-    #expect(island.size.width >= 448)
+    // Idle live listening hides the task-stop control so pause listening is the rightmost action.
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    #expect(island.size.width >= 412)
     let listeningView = NSHostingView(rootView: AgentIsland(session: island))
     #expect(listeningView.fittingSize == island.size)
 
+    // While a task is actually running, the compact task-stop icon appears alongside pause listening.
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 2, data: [
+        "task_id": 99, "state": "active", "title": "打开备忘录", "origin": "user"]))
+    island.refresh()
+    #expect(island.phase == .processing || island.phase == .working)
+    #expect(AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let workingView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(workingView.fittingSize == island.size)
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 3, data: [
+        "task_id": 99, "state": "done", "title": "打开备忘录", "origin": "user"]))
+
+    // Reply while still listening keeps task-stop hidden.
+    state.showAnswer("已完成")
+    island.refresh()
+    #expect(island.phase == .reply && state.live)
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let replyView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(replyView.fittingSize == island.size)
+    state.answer = nil
+
+    // Pausing switches to paused state with still voiceprint and clean layout.
     island.toggleLive()
     island.refresh()
     #expect(state.listeningPaused && !state.live && island.phase == .ready)
-    #expect(island.size.width >= 420)
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
     let pausedView = NSHostingView(rootView: AgentIsland(session: island))
     #expect(pausedView.fittingSize == island.size)
 }

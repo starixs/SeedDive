@@ -321,7 +321,7 @@ function settings(){
       (local?"仅将转写文字、所选画面和控件":"将语音、指令、所选画面和控件")+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。";
     if(hostedVoice&&p.speech==="raixis-live"){
-      $("liveDisclosure").textContent="本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。不说话时请点击「停止」或连按两次 Esc 暂停对话并关麦，避免持续消耗积分与 Token。";
+      $("liveDisclosure").textContent="本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。不说话时请暂停聆听（点停止或连按两次 Esc 关麦），避免持续消耗积分与 Token。";
     }
     $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
@@ -921,7 +921,7 @@ function island(){
         connected=m.on;
         live.connected=connected;
         signal?.update();
-        if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"不说话时点「停止」暂停对话，避免持续耗 Token");
+        if(connected)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"不说话时点停止暂停聆听，避免持续耗 Token");
         else {stopSpeech();reply="";flush();}
       }else if(m.kind==="review"&&!gateway&&connected){
         say("正在复查","已收到操作回执，正在核对新画面");

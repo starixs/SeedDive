@@ -138,13 +138,36 @@ import Testing
         #expect(fallback.short == tr("已达最大步数，任务停止", "Ran out of steps before finishing"))
     }
 
-    @Test func freezeGuidanceExplainsSilentFreezingToSaveTokens() {
-        #expect(FreezeGuidance.buttonTitle == tr("冻结", "Freeze"))
-        #expect(FreezeGuidance.listeningCaption.contains(tr("冻结", "Freeze")))
-        #expect(FreezeGuidance.listeningCaption.contains(tr("不说话", "silent")))
-        #expect(FreezeGuidance.buttonHelp.contains(tr("冻结", "Freeze")) && FreezeGuidance.buttonHelp.contains(tr("不说话", "silent")))
-        #expect(FreezeGuidance.pausedHeadline.contains(tr("冻结", "Frozen")))
-        #expect(FreezeGuidance.settingsHint.contains(tr("冻结", "Freeze"))
-                && FreezeGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
+    @Test func listeningGuidanceExplainsPausingWhileSilentWithoutFreezeJargon() {
+        #expect(ListeningGuidance.pauseAccessibility == tr("暂停聆听", "Pause listening"))
+        #expect(ListeningGuidance.resumeAccessibility == tr("继续聆听", "Resume listening"))
+        #expect(ListeningGuidance.listeningCaption.contains(tr("暂停", "pause"))
+                || ListeningGuidance.listeningCaption.localizedCaseInsensitiveContains("pause"))
+        #expect(ListeningGuidance.listeningCaption.contains(tr("不说话", "silent")))
+        #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening"))
+                && ListeningGuidance.pauseHelp.contains(tr("不说话", "silent")))
+        #expect(ListeningGuidance.pausedHeadline == tr("已暂停聆听", "Listening paused"))
+        #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening"))
+                && ListeningGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
+        #expect(!ListeningGuidance.listeningCaption.contains("冻结"))
+        #expect(!ListeningGuidance.pausedHeadline.contains("冻结"))
+        #expect(!ListeningGuidance.settingsHint.contains("冻结"))
+    }
+
+    @Test func voiceprintWaveMovesWhenListeningAndStaysStillWhenPaused() {
+        let pausedA = VoiceprintWaveMath.barHeights(active: false, level: nil, time: 0.0)
+        let pausedB = VoiceprintWaveMath.barHeights(active: false, level: 4, time: 1.7)
+        #expect(pausedA.count == 5)
+        #expect(pausedA == pausedB)
+        #expect(Set(pausedA).count == 1)
+
+        let liveT0 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.0)
+        let liveT1 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.45)
+        #expect(liveT0.count == 5 && liveT0 != liveT1)
+        #expect(liveT0.allSatisfy { $0 >= 0.18 && $0 <= 1.0 })
+
+        let quietPeak = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.2).max() ?? 0
+        let loudPeak = VoiceprintWaveMath.barHeights(active: true, level: 5, time: 0.2).max() ?? 0
+        #expect(loudPeak > quietPeak)
     }
 }

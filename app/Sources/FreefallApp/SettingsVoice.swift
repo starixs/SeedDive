@@ -98,7 +98,7 @@ extension SettingsView {
                                   color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
                     PreferenceHint(state.hostedVoice
-                                   ? FreezeGuidance.settingsHint
+                                   ? ListeningGuidance.settingsHint
                                    : tr("停顿后自动发送，连按两次 Esc 关麦。",
                                         "Sends on pause. Press Esc twice to mute."))
                 } else {

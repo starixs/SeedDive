@@ -297,45 +297,78 @@ public struct ReconnectPolicy: Equatable, Sendable {
     }
 }
 
-/// Shared copy for the "Freeze" listening control so the island, tooltips,
-/// settings, and menu bar consistently explain pausing while silent to save
-/// credits and tokens.
-public enum FreezeGuidance {
-    public static var buttonTitle: String {
-        tr("冻结", "Freeze")
+/// Shared copy for pausing and resuming continuous listening so the island,
+/// tooltips, settings, and menu bar consistently explain pausing while silent
+/// to save credits and tokens.
+public enum ListeningGuidance {
+    public static var pauseAccessibility: String {
+        tr("暂停聆听", "Pause listening")
     }
 
-    public static var buttonAccessibility: String {
-        tr("冻结对话", "Freeze conversation")
+    public static var resumeAccessibility: String {
+        tr("继续聆听", "Resume listening")
     }
 
-    public static var buttonHelp: String {
-        tr("点击「冻结」可冻结对话并关麦；不说话时建议点冻结，避免持续消耗积分与 Token（点麦克风即可恢复）",
-           "Click Freeze to pause conversation and mute while silent, avoiding ongoing credit and token usage (click the mic to resume)")
+    public static var pauseHelp: String {
+        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（点麦克风即可恢复）",
+           "Pause listening and mute while silent to avoid ongoing credit and token usage (click the mic to resume)")
+    }
+
+    public static var resumeHelp: String {
+        tr("继续聆听，开启麦克风",
+           "Resume listening and unmute microphone")
     }
 
     public static var listeningCaption: String {
-        tr("不说话时点「冻结」，避免持续耗 Token",
-           "Click Freeze when silent to save tokens")
+        tr("不说话时点暂停，避免持续耗 Token",
+           "Click pause when silent to save tokens")
     }
 
     public static var pausedHeadline: String {
-        tr("对话已冻结 · 点麦克风恢复",
-           "Frozen · Click mic to resume")
+        tr("已暂停聆听",
+           "Listening paused")
     }
 
     public static var settingsHint: String {
-        tr("点击小岛「冻结」（雪花键）即可冻结对话并关麦。不说话时建议点冻结，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可停止并关麦。",
-           "Click Freeze (snowflake) on the island to pause conversation and mute. Click Freeze when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
+        tr("点击小岛右侧暂停按钮即可暂停聆听并关麦。不说话时建议暂停，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可立即暂停并关麦。",
+           "Click Pause on the island to pause listening and mute. Pause when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
     }
 
     public static var menuBarLiveHint: String {
-        tr("实时对话已开启。不说话时点小岛「冻结」避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
-           "Live voice is on. Click Freeze on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
+        tr("实时聆听已开启。不说话时点小岛暂停避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
+           "Live listening is on. Click Pause on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
     }
 
     public static var menuBarPausedHint: String {
-        tr("对话已冻结。点小岛麦克风可随时恢复监听。",
-           "Conversation is frozen. Click the microphone on the island to resume.")
+        tr("已暂停聆听。点小岛麦克风可随时恢复。",
+           "Listening is paused. Click the microphone on the island to resume.")
+    }
+}
+
+/// Pure normalized bar-height calculator for the 5-bar island voiceprint.
+/// Active listening ripples gently even in silence and scales with mic level;
+/// paused listening stays completely still and uniform.
+public enum VoiceprintWaveMath {
+    public static let barCount = 5
+    public static let pausedHeight = 0.22
+    private static let envelope: [Double] = [0.58, 0.86, 1.0, 0.86, 0.58]
+    private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55, 4.75]
+    private static let stillActiveHeights: [Double] = [0.42, 0.78, 0.96, 0.72, 0.40]
+
+    public static func barHeights(active: Bool, level: Int?, time: Double, still: Bool = false) -> [Double] {
+        guard active else {
+            return Array(repeating: pausedHeight, count: barCount)
+        }
+        if still { return stillActiveHeights }
+        let clamped = Double(min(5, max(0, level ?? 0))) / 5.0
+        let floor = 0.28 + clamped * 0.20
+        let swing = 0.24 + clamped * 0.48
+        return (0..<barCount).map { i in
+            let primary = 0.5 + 0.5 * sin(time * 4.6 + phaseOffsets[i])
+            let harmonic = 0.5 + 0.5 * sin(time * 7.3 - phaseOffsets[i] * 0.7)
+            let wave = primary * 0.72 + harmonic * 0.28
+            let raw = floor + swing * wave * envelope[i]
+            return min(1.0, max(0.18, raw))
+        }
     }
 }
