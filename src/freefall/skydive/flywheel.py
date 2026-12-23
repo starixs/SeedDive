@@ -14,6 +14,7 @@ import asyncio
 import json
 import time
 import wave
+from contextlib import ExitStack
 from uuid import uuid4
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -50,22 +51,26 @@ class FlywheelRecorder:
             self.episode_id = f"{self.episode_id}-{uuid4().hex}"
             self.dir = Path(root_dir).expanduser() / self.episode_id
             self.dir.mkdir(mode=0o700, parents=True)
-        self.frames_dir = self.dir / "frames"
-        self.frames_dir.mkdir()
-        self.trajectory_path = self.dir / "trajectory.jsonl"
-        self.audio_path = self.dir / "audio.wav"
-        self.manifest_path = self.dir / "manifest.json"
         self._meta = dict(meta or {})
         self._started_at = time.time()
-        self._frame_count = 0
-        self._pinned_images = 0
-        self._view_seqs: dict[int, int] = {}
-        self._audio_bytes = 0
-        self._event_count = 0
-        self._wav: wave.Wave_write | None = None
         self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self._worker: asyncio.Task[dict[str, Any]] | None = None
         self._closed = False
+        self._view_seqs: dict[int, int] = {}
+        self._open_volume(self.dir)
+
+    def _open_volume(self, directory: Path) -> None:
+        self.frames_dir = directory / "frames"
+        self.frames_dir.mkdir()
+        self.trajectory_path = directory / "trajectory.jsonl"
+        self.audio_path = directory / "audio.wav"
+        self.manifest_path = directory / "manifest.json"
+        self._frame_count = 0
+        self._pinned_images = 0
+        self._audio_bytes = 0
+        self._event_count = 0
+        self._audio_files = ExitStack()
+        self._wav: wave.Wave_write | None = None
 
     def start(self) -> None:
         if self._worker is None:
@@ -126,8 +131,7 @@ class FlywheelRecorder:
         finally:
             self._closed = True
             self._view_seqs.clear()
-            if self._wav is not None:
-                await asyncio.to_thread(self._wav.close)
+            await asyncio.to_thread(self._audio_files.close)
 
         manifest = await asyncio.to_thread(self.manifest)
         await asyncio.to_thread(
@@ -169,7 +173,8 @@ class FlywheelRecorder:
             elif kind == "audio":
                 ts, pcm16, seq, client_ts = data
                 if self._wav is None:
-                    self._wav = wave.open(str(self.audio_path), "wb")
+                    self._audio_file = self._audio_files.enter_context(self.audio_path.open("wb"))
+                    self._wav = self._audio_files.enter_context(wave.open(self._audio_file, "wb"))
                     self._wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
                 self._wav.writeframesraw(pcm16)
                 self._audio_bytes += len(pcm16)

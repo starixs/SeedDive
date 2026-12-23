@@ -46,6 +46,7 @@ def _save_audio(path: Path, pcm: bytes | bytearray) -> None:
 class PrivateReplay(FlywheelRecorder):
     """One stream, one owner-only directory. The inherited writer owns all media and HTML."""
 
+    event_budget = 100_000
     byte_budget = 256 * 1024 * 1024
 
     def __init__(self, *, model: str, mode: str, capture: str):
@@ -71,9 +72,18 @@ class PrivateReplay(FlywheelRecorder):
         self._sound_id = 0
         self._last_save = self._origin
         self._damage = ""
-        self._written = 0
+        self._part = 1
+        self._published = 1
+        self._in_turn = False
+        self._written = self._entries = 0
         self._last_mic_sample = 0
         self._snapshot("recording")
+
+    def record_image(self, role, step, seq, jpeg):
+        super().record_image(role, step, seq, jpeg)
+        # Recall metadata belongs to the producer and can span volumes.
+        if len(self._view_seqs) > self.event_budget:
+            del self._view_seqs[next(iter(self._view_seqs))]
 
     def detail(self, kind: str, **data) -> None:
         if not self._closed and not self._damage:
@@ -169,6 +179,8 @@ class PrivateReplay(FlywheelRecorder):
             if self._audio_bytes >= self._last_mic_sample + 16000 or not self._last_mic_sample:
                 self._append(obj["ts"], "mic", **_select(obj, "audio_seq", "client_ts", "total_bytes", "bytes"))
                 self._last_mic_sample = self._audio_bytes
+        elif kind == "frame":
+            self._append(obj["ts"], kind, **_select(obj, "seq", "file", "w", "h", "tier", "bytes"))
         elif kind != "sei":
             self._append(obj["ts"], kind, **obj.get("payload", {}))
 
@@ -178,7 +190,7 @@ class PrivateReplay(FlywheelRecorder):
             return {}
         self._sound_id += 1
         name = f"sent-{self._sound_id:04d}.wav"
-        _save_audio(self.dir / name, pcm)
+        _save_audio(self.audio_path.parent / name, pcm)
         return {
             "file": name,
             "bytes": len(pcm),
@@ -208,7 +220,7 @@ class PrivateReplay(FlywheelRecorder):
                 sha = hashlib.sha256(image).hexdigest()
                 if sha not in self._images:
                     path = f"frames/sent_{len(self._images):06d}.jpg"
-                    (self.dir / path).write_bytes(image)
+                    (self.audio_path.parent / path).write_bytes(image)
                     self._images[sha] = path
                 result.update(file=self._images[sha], sha256=sha, bytes=len(image))
             elif name == "session.update":
@@ -244,7 +256,7 @@ class PrivateReplay(FlywheelRecorder):
             result.update(_select(msg.get("error") or {}, "code"))
         return result
 
-    def _snapshot(self, state: str) -> None:
+    def _snapshot(self, state: str, *, rotating: bool = False) -> None:
         data = {
             "schema": "skydive-local-v1",
             "state": state,
@@ -258,11 +270,76 @@ class PrivateReplay(FlywheelRecorder):
         }
         raw = _clean(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
         raw = raw.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+        directory = self.audio_path.parent
+        name = "index.html"
+        template = self._template
+        if self._part > 1 or rotating:
+            if self._part == 1:
+                name = "part-0001.html"
+            back = "index.html" if self._part == 1 else "../index.html"
+            nav = f'<nav class="wrap"><a href="{back}">全部分卷</a> · 第 {self._part} 卷</nav>'
+            template = template.replace("<body>", "<body>" + nav, 1)
+        tmp = directory / "index.tmp"
+        tmp.write_text(template.replace("TRACE_DATA_HERE", raw), encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, directory / name)
+        if self._part > self._published:
+            self._publish_contents()
+        self._last_save = time.monotonic()
+
+    def _publish_contents(self):
         tmp = self.dir / "index.tmp"
-        tmp.write_text(self._template.replace("TRACE_DATA_HERE", raw), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as out:
+            out.write("""<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'">
+<title>实测回放</title><h1>实测回放</h1><p>仅本机 · 只读 · 各卷按录制顺序排列</p><ol>""")
+            for part in range(1, self._part + 1):
+                link = "part-0001.html" if part == 1 else f"part-{part:04d}/index.html"
+                out.write(f'<li><a href="{link}">第 {part} 卷</a></li>')
+            out.write("</ol>")
         tmp.chmod(0o600)
         os.replace(tmp, self.dir / "index.html")
-        self._last_save = time.monotonic()
+        self._published = self._part
+
+    def _finish_buffers(self, kind):
+        for socket in list(self._buffers):
+            data = self._flush_audio(socket)
+            self._append(time.monotonic(), kind, socket=socket, **data)
+        self._audio_start.clear()
+
+    def _rotate(self):
+        self._finish_buffers("audio_fragment")
+        self._audio_files.close()
+        self.manifest_path.write_text(json.dumps(self.manifest(), ensure_ascii=False), encoding="utf-8")
+        self._snapshot("closed", rotating=True)
+        self._part += 1
+        directory = self.dir / f"part-{self._part:04d}"
+        directory.mkdir(mode=0o700)
+        self._open_volume(directory)
+        self._rows.clear()
+        self._images.clear()
+        self._written = self._entries = self._last_mic_sample = 0
+
+    def _continues_volume(self, kind, body):
+        # The producer queues each pin immediately before its reference. Allow
+        # only that one event past the limit, even across writer batches.
+        if kind == "detail":
+            return body[1] == "end" and (not self._rows or self._rows[-1]["kind"] != "end")
+        if kind != "event" or not self._rows:
+            return False
+        pin = self._rows[-1]
+        if pin.get("step") != body.payload.get("step"):
+            return False
+        if pin["kind"] == "view" and body.kind == "model_start":
+            return pin["frame_seq"] == body.payload.get("frame_seq")
+        if pin["kind"] == "evidence" and body.kind == "receipt":
+            return pin["frame_seq"] == body.payload.get("evidence_seq")
+        return False
+
+    def _full(self):
+        # Keep ordinary turns together, but bound a turn that never finishes.
+        factor = 2 if self._in_turn else 1
+        return self._written >= factor * self.byte_budget or self._entries >= factor * self.event_budget
 
     def _write_batch(self, batch) -> None:
         save = False
@@ -270,6 +347,12 @@ class PrivateReplay(FlywheelRecorder):
             if self._damage:
                 break
             kind, body = entry
+            if kind == "close":
+                break
+            if self._full() and not self._continues_volume(kind, body):
+                self._rotate()
+                save = True
+            self._entries += 1
             if kind == "detail":
                 ts, event, turn, step, data = body
                 if event == "wire":
@@ -279,10 +362,11 @@ class PrivateReplay(FlywheelRecorder):
                     except (TypeError, KeyError, AttributeError, ValueError):
                         data = {"socket": data["socket"], "direction": data["direction"], "type": "invalid"}
                 elif event == "voice":
+                    self._in_turn = True
                     pcm = data.pop("pcm")
                     self._written += len(pcm)
                     name = f"voice-{data['speech']:04d}.wav"
-                    _save_audio(self.dir / name, pcm)
+                    _save_audio(self.audio_path.parent / name, pcm)
                     # A single client packet may span multiple utterances. Seek in the original WAV,
                     # without assuming that the native send time equals the service receive time.
                     end_byte = self._audio_bytes - data.pop("remaining_bytes")
@@ -293,21 +377,23 @@ class PrivateReplay(FlywheelRecorder):
                     _, role, step, _, image = body
                     self._written += len(image)
                     self._images[hashlib.sha256(image).hexdigest()] = f"frames/{role}_{step:06d}.jpg"
+                elif kind == "frame":
+                    self._written += len(body[2])
                 elif kind == "audio":
                     self._written += len(body[1])
-                elif kind == "event" and body.kind == "turn_end":
-                    save = True
+                elif kind == "event":
+                    if body.kind in ("utterance", "screen_wake"):
+                        self._in_turn = True
+                    elif body.kind == "turn_end":
+                        self._in_turn = False
+                        save = True
                 super()._write_batch([entry])
-            if self._written >= self.byte_budget or len(self._rows) >= 100000:
-                self._damage = "limit"
-                save = True
         if batch[-1][0] == "close":
-            for socket in list(self._buffers):
-                data = self._flush_audio(socket)
-                self._append(time.monotonic(), "uncommitted", socket=socket, **data)
+            self._finish_buffers("uncommitted")
         elif save or (not self._damage and time.monotonic() - self._last_save > 5):
             if self._wav is not None:
                 self._wav.writeframes(b"")
+                self._audio_file.flush()
             self._snapshot("recording")
 
     async def close(self):
