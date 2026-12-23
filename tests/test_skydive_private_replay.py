@@ -3,24 +3,35 @@
 import asyncio
 import base64
 import json
+import os
 import re
 import wave
 from unittest.mock import AsyncMock
 
 import brain_host
+import pytest
 
 from freefall.config import Config
 from freefall.server.session import HEADER, Session
 from freefall.skydive.adapters import qwen_realtime
 from freefall.skydive.audio import VADUtterance
+from freefall.skydive.private_replay import replay_root
 from test_qwen_direct_session import _FakeWS, _jpeg
 
 
 PROVIDER = "qwen-direct:qwen3.8-omni-flash-realtime"
 
 
+@pytest.fixture(autouse=True)
+def isolate_replays(tmp_path, monkeypatch):
+    # Path.home() uses USERPROFILE on Windows even when the simulated client is a Mac.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert replay_root().is_relative_to(tmp_path)
+
+
 def read_index(path, name="index.html"):
-    html = (path / name).read_text()
+    html = (path / name).read_text(encoding="utf-8")
     raw = html.split('<script id="trace" type="application/json">', 1)[1].split("</script>", 1)[0]
     return json.loads(raw)
 
@@ -55,9 +66,8 @@ class Peer:
         pass
 
 
-def setup(tmp_path, monkeypatch):
+def setup(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
-    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("STARDIVE_FLYWHEEL_DIR", raising=False)
     monkeypatch.delenv("STARDIVE_SKYDIVE_DB", raising=False)
     monkeypatch.setenv("STARDIVE_EDITION", "opensource")
@@ -97,14 +107,16 @@ async def phrase(agent, seq):
 
 def test_only_explicit_owner_request_records_one_session(tmp_path, monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         root = tmp_path / "Library/Application Support/StarDive/Skydive Replays"
         try:
             await start(s, True)
             replay_id = states(app)[-1].get("replay_id")
             assert replay_id and re.fullmatch(r"ep-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}", replay_id)
             ep = root / replay_id
-            assert ep.stat().st_mode & 0o077 == 0
+            assert ep.is_dir()
+            if os.name == "posix":
+                assert ep.stat().st_mode & 0o077 == 0
             assert read_index(ep)["state"] == "recording"
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg())
             await phrase(s.live, 1)
@@ -149,8 +161,8 @@ def test_only_explicit_owner_request_records_one_session(tmp_path, monkeypatch):
             for f in ep.rglob("*"):
                 if f.is_file():
                     assert b"NEVER-STORE" not in f.read_bytes() and b"FAKE-KEY-DO-NOT-LOG" not in f.read_bytes()
-            assert "仅作测试" not in (ep / "trajectory.jsonl").read_text()
-            assert "测试</script>" not in (ep / "index.html").read_text()
+            assert "仅作测试" not in (ep / "trajectory.jsonl").read_text(encoding="utf-8")
+            assert "测试</script>" not in (ep / "index.html").read_text(encoding="utf-8")
             peer.say("session.created")
             await start(s)
             assert "replay_id" not in states(app)[-1] and s.live.flywheel is None
@@ -164,7 +176,7 @@ def test_only_explicit_owner_request_records_one_session(tmp_path, monkeypatch):
 
 def test_escape_records_takeover_and_acknowledges_the_same_event(tmp_path, monkeypatch):
     async def run():
-        s, app, _ = setup(tmp_path, monkeypatch)
+        s, app, _ = setup(monkeypatch)
         s.capabilities.add("audio.fallback_id")
         try:
             await start(s, True)
@@ -185,7 +197,7 @@ def test_escape_records_takeover_and_acknowledges_the_same_event(tmp_path, monke
 
 def test_other_clients_cannot_request_private_recording(tmp_path, monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         s.owner = False
         try:
             await start(s, True)
@@ -201,7 +213,7 @@ def test_other_clients_cannot_request_private_recording(tmp_path, monkeypatch):
 
 def test_official_edition_rejects_replay_even_for_local_owner(tmp_path, monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         monkeypatch.setenv("STARDIVE_EDITION", "official")
         try:
             await start(s, True)
@@ -213,9 +225,9 @@ def test_official_edition_rejects_replay_even_for_local_owner(tmp_path, monkeypa
     asyncio.run(run())
 
 
-def test_replay_keeps_packet_times_separate_from_client_clock_and_does_not_save_raw_errors(tmp_path, monkeypatch):
+def test_replay_keeps_packet_times_separate_from_client_clock_and_does_not_save_raw_errors(monkeypatch):
     async def run():
-        s, app, _ = setup(tmp_path, monkeypatch)
+        s, app, _ = setup(monkeypatch)
         try:
             await start(s, True)
             replay = s.live.replay
@@ -259,9 +271,9 @@ def test_replay_keeps_packet_times_separate_from_client_clock_and_does_not_save_
     asyncio.run(run())
 
 
-def test_replay_stops_without_an_utterance_and_does_not_commit_pending_audio(tmp_path, monkeypatch):
+def test_replay_stops_without_an_utterance_and_does_not_commit_pending_audio(monkeypatch):
     async def run():
-        s, _, peer = setup(tmp_path, monkeypatch)
+        s, _, peer = setup(monkeypatch)
         await start(s, True)
         replay = s.live.replay
         s.live.feed_audio_packet(bytes(960), 1, 0.02)
@@ -280,7 +292,7 @@ def test_replay_stops_without_an_utterance_and_does_not_commit_pending_audio(tmp
 
 
 def volumes(root):
-    links = re.findall(r'href="([^"]+)"', (root / "index.html").read_text())
+    links = re.findall(r'href="([^"]+)"', (root / "index.html").read_text(encoding="utf-8"))
     assert len(links) >= 2
     for link in links:
         assert re.fullmatch(r"part-0001.html|part-[0-9]+/index.html", link)
@@ -290,11 +302,10 @@ def volumes(root):
         yield page.parent, data["events"]
 
 
-def test_replay_continues_after_silent_audio_and_frame_limit(tmp_path, monkeypatch):
+def test_replay_continues_after_silent_audio_and_frame_limit():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         replay = PrivateReplay(model="test", mode="dry-run", capture="app")
         replay.byte_budget = 600
         replay.start()
@@ -319,11 +330,10 @@ def test_replay_continues_after_silent_audio_and_frame_limit(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_replay_rotates_between_turns_and_reopens(tmp_path, monkeypatch):
+def test_replay_rotates_between_turns_and_reopens():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         replay = PrivateReplay(model="test", mode="dry-run", capture="app")
         replay.event_budget = 6
         replay.start()
@@ -357,11 +367,10 @@ def test_replay_rotates_between_turns_and_reopens(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_open_turn_preserves_pending_wire_audio_across_volumes(tmp_path, monkeypatch):
+def test_open_turn_preserves_pending_wire_audio_across_volumes():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         replay = PrivateReplay(model="test", mode="dry-run", capture="app")
         replay.event_budget = 2
         replay.start()
@@ -383,11 +392,10 @@ def test_open_turn_preserves_pending_wire_audio_across_volumes(tmp_path, monkeyp
     asyncio.run(run())
 
 
-def test_replay_snapshot_survives_final_write_failure(tmp_path, monkeypatch):
+def test_replay_snapshot_survives_final_write_failure(monkeypatch):
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         replay = PrivateReplay(model="test", mode="dry-run", capture="app")
         replay.start()
         replay.detail("wire", raw="invalid", direction="recv", socket=1)
@@ -409,9 +417,9 @@ def test_replay_snapshot_survives_final_write_failure(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_replay_omits_transcript_when_client_socket_write_fails(tmp_path, monkeypatch):
+def test_replay_omits_transcript_when_client_socket_write_fails(monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         try:
             await start(s, True)
             replay = s.live.replay
@@ -433,9 +441,9 @@ def test_replay_omits_transcript_when_client_socket_write_fails(tmp_path, monkey
     asyncio.run(run())
 
 
-def test_replay_tracks_move_then_failed_click_by_command_and_action(tmp_path, monkeypatch):
+def test_replay_tracks_move_then_failed_click_by_command_and_action(monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         peer.answers = iter(["move 200 200\nclick 500 500\n"])
         original = app.send
 
@@ -469,12 +477,11 @@ def test_replay_tracks_move_then_failed_click_by_command_and_action(tmp_path, mo
     asyncio.run(run())
 
 
-def test_no_transcript_is_invented_for_an_all_zero_segment(tmp_path, monkeypatch):
+def test_no_transcript_is_invented_for_an_all_zero_segment(monkeypatch):
     from freefall.audio import local_speech
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setattr(local_speech, "is_bundled", lambda _: True)
         transcribe = AsyncMock(return_value="unexpected")
         monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", transcribe)
@@ -488,11 +495,10 @@ def test_no_transcript_is_invented_for_an_all_zero_segment(tmp_path, monkeypatch
     asyncio.run(run())
 
 
-def test_end_detail_stays_with_full_turn(tmp_path, monkeypatch):
+def test_end_detail_stays_with_full_turn():
     from freefall.skydive.private_replay import PrivateReplay
     from freefall.skydive.replay import replay
 
-    monkeypatch.setenv("HOME", str(tmp_path))
     rec = PrivateReplay(model="test", mode="dry-run", capture="app")
     rec.event_budget = 2
     rec.record_event("utterance", {"turn": 1})
@@ -504,11 +510,10 @@ def test_end_detail_stays_with_full_turn(tmp_path, monkeypatch):
     assert replay(rec.dir) == 0
 
 
-def test_emergency_rotation_keeps_adjacent_step_images_with_references(tmp_path, monkeypatch):
+def test_emergency_rotation_keeps_adjacent_step_images_with_references():
     from freefall.skydive.private_replay import PrivateReplay
     from freefall.skydive.replay import replay
 
-    monkeypatch.setenv("HOME", str(tmp_path))
     rec = PrivateReplay(model="test", mode="dry-run", capture="app")
     rec.event_budget = 1
     rec.record_event("utterance", {"turn": 1})
@@ -529,7 +534,9 @@ def test_emergency_rotation_keeps_adjacent_step_images_with_references(tmp_path,
     actual = []
     for path, rows in volumes(rec.dir):
         assert replay(path) == 0
-        kinds = [json.loads(line)["kind"] for line in (path / "trajectory.jsonl").read_text().splitlines()]
+        kinds = [
+            json.loads(line)["kind"] for line in (path / "trajectory.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
         assert kinds == [row["kind"] for row in rows]
         assert len(kinds) <= 3
         actual.extend(kinds)
@@ -539,11 +546,10 @@ def test_emergency_rotation_keeps_adjacent_step_images_with_references(tmp_path,
     assert actual == expected
 
 
-def test_new_volume_snapshot_exposes_short_wav_before_close(tmp_path, monkeypatch):
+def test_new_volume_snapshot_exposes_short_wav_before_close():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
         rec = PrivateReplay(model="test", mode="dry-run", capture="app")
         rec.event_budget = 1
         rec.start()
@@ -553,7 +559,7 @@ def test_new_volume_snapshot_exposes_short_wav_before_close(tmp_path, monkeypatc
         part = rec.dir / "part-0002"
         try:
             async with asyncio.timeout(3):
-                while "part-0002/index.html" not in (rec.dir / "index.html").read_text():
+                while "part-0002/index.html" not in (rec.dir / "index.html").read_text(encoding="utf-8"):
                     await asyncio.sleep(0.005)
             assert read_index(part)["mic_ms"] == 20
             with wave.open(str(part / "audio.wav")) as wav:

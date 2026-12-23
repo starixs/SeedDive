@@ -85,7 +85,7 @@ def test_pivot_report_uses_saved_recipient(tmp_path, monkeypatch, correct):
     out = tmp_path / "advanced.json"
     args = SimpleNamespace(models="", html=None, calibrate=False, out=out)
     assert asyncio.run(advanced.run_advanced_eval_cli(args)) == 0
-    assert json.loads(out.read_text())[2]["passed"] is correct
+    assert json.loads(out.read_text(encoding="utf-8"))[2]["passed"] is correct
 
 
 @pytest.mark.parametrize("code,target", [("D17", "青松17"), ("D06", "岛屿61")])

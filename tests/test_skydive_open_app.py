@@ -9,6 +9,7 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER
 from freefall.skydive.dsl import parse_dsl_line
 from test_qwen_direct_session import _jpeg, _pcm24k_tone
+from test_skydive_private_replay import isolate_replays as isolate_replays
 from test_skydive_private_replay import setup
 
 
@@ -63,9 +64,9 @@ def test_application_name_only():
         "repeat",
     ],
 )
-def test_open_wire(case, tmp_path, monkeypatch):
+def test_open_wire(case, monkeypatch):
     async def run():
-        s, app, peer = setup(tmp_path, monkeypatch)
+        s, app, peer = setup(monkeypatch)
         s.platform = case if case in ("windows", "linux") else "macos"
         if case == "drive":
             s.platform, s.live_mac_client = None, True
