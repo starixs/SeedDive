@@ -31,6 +31,42 @@ MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
 _ENC_MAGIC = b"SDENC1"
 
 
+def _estimate_text_tokens(text: str) -> int:
+    return max(1, (len(text.encode("utf-8")) + 2) // 3) if text else 0
+
+
+def _estimate_audio_tokens(wav: bytes) -> int:
+    if not wav:
+        return 0
+    byte_rate, payload_bytes = 32_000, len(wav)
+    if len(wav) >= 44 and wav[:4] == b"RIFF" and wav[8:12] == b"WAVE":
+        parsed_rate = int.from_bytes(wav[28:32], "little")
+        if parsed_rate > 0:
+            byte_rate = parsed_rate
+        payload_bytes = max(0, len(wav) - 44)
+    return max(1, int((payload_bytes / byte_rate) * 25 + 0.999))
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Estimate tokens directly from the serialized outbound message payload."""
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += _estimate_text_tokens(content)
+            continue
+        if isinstance(content, list):
+            for part in content:
+                kind = part.get("type")
+                if kind == "text":
+                    total += _estimate_text_tokens(part.get("text") or "")
+                elif kind == "image" and (frame := part.get("frame")) is not None:
+                    total += frame.tiles if frame.tiles > 0 else (frame.width // 32) * (frame.height // 32)
+                elif kind == "audio_wav":
+                    total += _estimate_audio_tokens(part.get("wav") or b"")
+    return total
+
+
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     out = bytearray()
     ctr = 0
@@ -443,6 +479,15 @@ class ContextManager:
         self._live_tasks: dict[str, str] = {}
         self._live_notes = ""
         self._live_actions: deque[str] = deque(maxlen=8)
+        # Active user intent tracked across compactions; later corrections replace older goals.
+        self._goal: tuple[int, str, bytes | None] | None = None
+        self._header_goal: tuple[int, str, bytes | None] | None = None
+        self._header_step: int = 0
+        # Outbound HTTP watermark accounting (real provider usage overrides underestimate within active window).
+        self._default_include_audio: bool = False
+        self._default_strip_older_images: bool = False
+        self._observed_usage: tuple[int, int] | None = None
+        self._last_prepared_est: int | None = None
 
     @property
     def step_count(self) -> int:
@@ -479,6 +524,28 @@ class ContextManager:
             parts.append("VFS vfs/notes.md:" + self._live_notes)
         return "\n".join(parts)
 
+    def _record_goal(
+        self,
+        step_id: int,
+        *,
+        user_text: str = "",
+        audio_wav: bytes | None = None,
+        append_text: bool = False,
+    ) -> None:
+        cleaned = user_text.strip()
+        if not cleaned and not audio_wav:
+            return
+        if self._goal is not None and self._goal[0] == step_id:
+            prev_text, prev_wav = self._goal[1], self._goal[2]
+            new_text = f"{prev_text}\n{cleaned}" if (append_text and prev_text and cleaned) else (cleaned or prev_text)
+            self._goal = (step_id, new_text, audio_wav or prev_wav)
+        else:
+            self._goal = (step_id, cleaned, audio_wav)
+        # Refresh a freshly rolled header if a late correction lands on the same unsent step.
+        if self._header_step == step_id and self._header_goal is not None:
+            self._header_goal = None
+            self._window_header = self._compact_header("")
+
     def start_turn(
         self,
         *,
@@ -490,7 +557,8 @@ class ContextManager:
         receipt: str = "",
         recalled_frame: ScaledFrame | None = None,
     ) -> TurnRecord:
-        self._maybe_compact()
+        if receipt and self._window_turns and not self._window_turns[-1].receipt:
+            self._window_turns[-1].receipt = receipt
         self._step_counter += 1
         tail_parts: list[str] = []
         if frame is not None:
@@ -513,10 +581,13 @@ class ContextManager:
             user_text=composed,
             frame=frame,
             audio_wav=audio_wav,
-            receipt=receipt,
+            receipt="",
             recalled_frame=recalled_frame,
         )
+        self._last_prepared_est = None
+        self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
         self._window_turns.append(rec)
+        self._maybe_compact()
         return rec
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
@@ -533,6 +604,23 @@ class ContextManager:
         if self._window_turns and text:
             cur = self._window_turns[-1]
             cur.user_text = f"{cur.user_text}\n{text}" if cur.user_text else text
+            self._record_goal(cur.step_id, user_text=text, append_text=True)
+
+    def attach_turn_audio(self, audio_wav: bytes) -> None:
+        """Attach one-shot WAV audio to the current open turn so prefix and rollover stay consistent."""
+        if not audio_wav or not self._window_turns:
+            return
+        cur = self._window_turns[-1]
+        if cur.audio_wav is None:
+            cur.audio_wav = audio_wav
+            self._record_goal(cur.step_id, audio_wav=audio_wav)
+
+    def observe_usage(self, input_tokens: int) -> None:
+        """Record real provider-reported input_tokens for the current active window."""
+        if input_tokens <= 0:
+            return
+        est = self._last_prepared_est if self._last_prepared_est is not None else self.estimated_tokens()
+        self._observed_usage = (int(input_tokens), est)
 
     def latest_turn_text(self) -> str:
         return self._window_turns[-1].user_text if self._window_turns else ""
@@ -558,39 +646,73 @@ class ContextManager:
         frame = self.store.load_step_frame(archive_id)
         return replace(frame, seq=step_id) if frame is not None else None
 
-    def estimated_tokens(self) -> int:
-        total = len(self.system_prompt) // 3 + len(self._window_header) // 3
-        for idx, t in enumerate(self._window_turns):
-            total += (len(t.user_text) + len(t.assistant_text)) // 3
-            if self._turn_keeps_image(idx):
-                if t.frame is not None:
-                    total += t.frame.tiles
-                if t.recalled_frame is not None:
-                    total += t.recalled_frame.tiles
-        return total
+    def estimated_tokens(
+        self,
+        *,
+        include_audio: bool | None = None,
+        strip_older_images: bool | None = None,
+    ) -> int:
+        inc_audio = self._default_include_audio if include_audio is None else include_audio
+        strip_imgs = self._default_strip_older_images if strip_older_images is None else strip_older_images
+        return estimate_messages_tokens(self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs))
+
+    def _effective_tokens(self, est: int) -> int:
+        if self._observed_usage is None:
+            return est
+        obs_in, obs_est = self._observed_usage
+        return max(est, obs_in + max(0, est - obs_est))
 
     def _turn_keeps_image(self, idx: int) -> bool:
         return idx >= max(0, len(self._window_turns) - self.policy.max_hot_images)
 
-    def _maybe_compact(self) -> None:
-        need = (
-            len(self._window_turns) >= self.policy.max_turns_before_compact
-            or self.estimated_tokens() >= self.policy.max_est_tokens
-        )
-        if not need or not self._window_turns:
-            return
-
-        # Archive older turns into VFS summary and roll over a clean hot window.
-        keep = max(1, min(self.policy.max_hot_images, len(self._window_turns)))
-        evicted = self._window_turns[:-keep]
-        retained = self._window_turns[-keep:]
+    def _evict_turns(self, evicted: list[TurnRecord], retained: list[TurnRecord], current: TurnRecord) -> None:
+        retained_ids = {t.step_id for t in retained} | {current.step_id}
+        self._header_goal = self._goal if (self._goal is not None and self._goal[0] not in retained_ids) else None
+        self._header_step = current.step_id
         summary = "\n".join(
-            f"- step {t.step_id}: act={t.assistant_text.splitlines()[0] if t.assistant_text else 'none'} | receipt={t.receipt[:80]}"
+            f"- step {t.step_id}: act={' ; '.join(line.strip() for line in t.assistant_text.splitlines() if line.strip())[:160] or 'none'} | receipt={t.receipt[:120]}"
             for t in evicted
         )
         self._window_header = self._compact_header(summary)
-        self._window_turns = retained
+        self._window_turns = [*retained, current]
+
+    def _maybe_compact(
+        self,
+        *,
+        include_audio: bool | None = None,
+        strip_older_images: bool | None = None,
+        check_turns: bool = True,
+    ) -> tuple[list[dict[str, Any]], int]:
+        inc_audio = self._default_include_audio if include_audio is None else include_audio
+        strip_imgs = self._default_strip_older_images if strip_older_images is None else strip_older_images
+        msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+        est = estimate_messages_tokens(msgs)
+        if len(self._window_turns) <= 1:
+            return msgs, est
+        prior, current = self._window_turns[:-1], self._window_turns[-1]
+        over_turns = check_turns and len(prior) >= self.policy.max_turns_before_compact
+        over_tokens = self._effective_tokens(est) >= self.policy.max_est_tokens
+        if not (over_turns or over_tokens):
+            return msgs, est
+
+        keep = (
+            0
+            if over_tokens
+            else min(len(prior) - 1, self.policy.max_hot_images, max(1, self.policy.max_turns_before_compact - 2))
+        )
+        evicted = prior[:-keep] if keep > 0 else prior
+        retained = prior[-keep:] if keep > 0 else []
+        self._evict_turns(evicted, retained, current)
+        msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+        est = estimate_messages_tokens(msgs)
+        if retained and est >= self.policy.max_est_tokens:
+            self._evict_turns(retained, [], current)
+            msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+            est = estimate_messages_tokens(msgs)
+        self._observed_usage = None
+        self._last_prepared_est = None
         self.compactions += 1
+        return msgs, est
 
     def _compact_header(self, summary: str) -> str:
         if summary:
@@ -598,11 +720,34 @@ class ContextManager:
         tasks = self.store.list_tasks(prefix=self._prefix)
         files = self.store.list_files(prefix=self._prefix)
         header_parts = ["[MEMORY SNAPSHOT]"]
+        if self._header_goal is not None:
+            g_step, g_text, g_wav = self._header_goal
+            if g_text:
+                header_parts.append(f"Active goal (step {g_step}): {g_text[:600]}")
+            elif g_wav is not None and self._default_include_audio:
+                header_parts.append(f"Active voice goal (step {g_step}): [audio attached]")
         if tasks:
-            header_parts.append("Tasks: " + "; ".join(f"{x['task_id']}:{x['status']}:{x['title']}" for x in tasks))
+            tasks_line = "; ".join(f"{x['task_id']}:{x['status']}:{x['title']}" for x in tasks)
+            header_parts.append("Tasks: " + tasks_line[-1200:])
         for path, content in files.items():
             header_parts.append(f"VFS {path}:\n{content[-1200:]}")
         return "\n".join(header_parts)
+
+    def prepare_messages(
+        self,
+        *,
+        include_audio: bool = False,
+        strip_older_images: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Enforce token watermark for the actual outbound format, then build messages."""
+        self._default_include_audio = include_audio
+        self._default_strip_older_images = strip_older_images
+        msgs, self._last_prepared_est = self._maybe_compact(
+            include_audio=include_audio,
+            strip_older_images=strip_older_images,
+            check_turns=False,
+        )
+        return msgs
 
     def build_messages(
         self,
@@ -620,7 +765,10 @@ class ContextManager:
         """
         msgs: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         if self._window_header:
-            msgs.append({"role": "user", "content": [{"type": "text", "text": self._window_header}]})
+            header_parts: list[dict[str, Any]] = [{"type": "text", "text": self._window_header}]
+            if include_audio and self._header_goal is not None and self._header_goal[2]:
+                header_parts.append({"type": "audio_wav", "wav": self._header_goal[2]})
+            msgs.append({"role": "user", "content": header_parts})
             msgs.append({"role": "assistant", "content": "note memory_loaded"})
 
         for idx, t in enumerate(self._window_turns):

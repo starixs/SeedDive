@@ -113,7 +113,7 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
         if asr_transcript:
             context.append_turn_user_text(f"User said: {asr_transcript}")
 
-        raw_msgs = context.build_messages(include_audio=False)
+        raw_msgs = context.prepare_messages(include_audio=False)
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -165,3 +165,5 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
         tel.total_ms = (end - t0) * 1000.0
         tel.decode_ms = (end - first_tok_at) * 1000.0 if first_tok_at is not None else 0.0
         tel.raw_text = "".join(acc)
+        if not tel.error and not tel.cancelled and tel.input_tokens > 0:
+            context.observe_usage(tel.input_tokens)

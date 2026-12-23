@@ -111,15 +111,14 @@ class ArkSeedAdapter(ModelSessionAdapter):
         )
         self.last_telemetry = tel
 
+        if wav:
+            context.attach_turn_audio(wav)
+        raw_msgs = context.prepare_messages(include_audio=True)
+
         # Break server chain when context compaction rolled a clean new window.
         if context.compactions != self._last_compactions:
             self._prev_response_id = None
             self._last_compactions = context.compactions
-
-        raw_msgs = context.build_messages(include_audio=True)
-        if wav and raw_msgs and isinstance(raw_msgs[-1]["content"], list):
-            if not any(p.get("type") == "audio_wav" for p in raw_msgs[-1]["content"]):
-                raw_msgs[-1]["content"].insert(0, {"type": "audio_wav", "wav": wav})
 
         if self.use_previous_response_id and self._prev_response_id:
             # Delta-only input chained to previous_response_id.
@@ -211,3 +210,5 @@ class ArkSeedAdapter(ModelSessionAdapter):
         tel.total_ms = (end - t0) * 1000.0
         tel.decode_ms = (end - first_tok_at) * 1000.0 if first_tok_at is not None else 0.0
         tel.raw_text = "".join(acc)
+        if not tel.error and not tel.cancelled and tel.input_tokens > 0:
+            context.observe_usage(tel.input_tokens)

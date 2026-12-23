@@ -99,12 +99,9 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
         )
         self.last_telemetry = tel
 
-        raw_msgs = context.build_messages(include_audio=True)
-        # Ensure wav is attached if caller provided audio_pcm not yet stored on TurnRecord.
-        if wav and raw_msgs and isinstance(raw_msgs[-1]["content"], list):
-            has_wav = any(p.get("type") == "audio_wav" for p in raw_msgs[-1]["content"])
-            if not has_wav:
-                raw_msgs[-1]["content"].insert(0, {"type": "audio_wav", "wav": wav})
+        if wav:
+            context.attach_turn_audio(wav)
+        raw_msgs = context.prepare_messages(include_audio=True)
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -167,3 +164,5 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
         tel.total_ms = (end - t0) * 1000.0
         tel.decode_ms = (end - first_tok_at) * 1000.0 if first_tok_at is not None else 0.0
         tel.raw_text = "".join(acc)
+        if not tel.error and not tel.cancelled and tel.input_tokens > 0:
+            context.observe_usage(tel.input_tokens)
