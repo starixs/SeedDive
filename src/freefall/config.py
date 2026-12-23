@@ -61,6 +61,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "bailian": ["DASHSCOPE_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
+    "aimlapi": ["AIMLAPI_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
     # local Ollama runs without one; public #1276, #1283). Only Ollama's own
@@ -83,6 +84,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "raixis": RAIXIS_API + "/api/seeddive/v1",
     "deepseek": "https://api.deepseek.com",
     "vercel": "https://ai-gateway.vercel.sh/v1",
+    "aimlapi": "https://api.aimlapi.com/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -589,7 +591,7 @@ def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
 # Vendors that route to another company's model: the company is the model's
 # prefix ("openrouter:google/..." goes to Google, "openrouter:anthropic/..."
 # to Anthropic), so the vendor alone does not say who gets the screen.
-ROUTING_VENDORS = frozenset({"openrouter", "vercel"})
+ROUTING_VENDORS = frozenset({"openrouter", "vercel", "aimlapi"})
 # Specs that wrap another spec: "structured:<provider spec>", "jev:openrouter:<model>".
 WRAPPING_VENDORS = {"structured": "structured", "jev": "jev", "typesafe": "jev"}
 

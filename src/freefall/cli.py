@@ -28,6 +28,7 @@ DEFAULT_PING_MODELS = {
     "raixis": RAIXIS_SEED,
     "bailian": "bailian:qwen3-vl-plus",
     "deepseek": "deepseek:deepseek-flash",
+    "aimlapi": "aimlapi:google/gemini-3.1-flash-lite",
 }
 
 
@@ -513,6 +514,7 @@ KEY_ENV_FOR = {
     "bailian": "DASHSCOPE_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
+    "aimlapi": "AIMLAPI_API_KEY",
 }
 
 # StarDive.app: provider names in Settings -> brain vendor. Keys live in the
@@ -531,6 +533,8 @@ APP_PROVIDERS = {
     "deepseek": "deepseek",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
+    "ai/ml api": "aimlapi",
+    "aimlapi": "aimlapi",
     "local": "ollama",
     "demo": "fake",
 }
@@ -1599,7 +1603,7 @@ def cmd_bench(args) -> int:
 
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
-    """Public OpenRouter and Vercel model catalogs, no key sent."""
+    """Public OpenRouter, Vercel and AI/ML API model catalogs, no key sent."""
     if raixis_auth.is_official_build():
         emit(f"error: {raixis_auth.RAIXIS_ONLY_ERROR}", file=sys.stderr)
         return 2
@@ -1724,12 +1728,14 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
-    m = sub.add_parser("models", help=argparse.SUPPRESS if official else "list public OpenRouter or Vercel models")
+    m = sub.add_parser(
+        "models", help=argparse.SUPPRESS if official else "list public OpenRouter, Vercel or AI/ML API models"
+    )
     m.add_argument("--config", help="TOML config path")
     m.add_argument(
         "--provider",
         dest="catalog_vendor",
-        choices=["openrouter", "vercel"],
+        choices=["openrouter", "vercel", "aimlapi"],
         required=not official,
         help=argparse.SUPPRESS if official else "model catalog",
     )

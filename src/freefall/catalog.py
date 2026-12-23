@@ -1,4 +1,4 @@
-"""Live model catalogs (OpenRouter, Vercel AI Gateway) filtered to models that
+"""Live model catalogs (OpenRouter, Vercel AI Gateway, AI/ML API) filtered to models that
 can drive StarDive: they take images and call tools.
 
 The catalog request is a plain GET of the public model list: no key, no
@@ -30,7 +30,10 @@ import httpx
 
 from .config import DEFAULT_BASE_URLS, Config
 
-CATALOG_VENDORS = ("openrouter", "vercel")
+CATALOG_VENDORS = ("openrouter", "vercel", "aimlapi")
+# Model list path under the base URL. AI/ML API lists only part of its
+# catalog without `include=all`.
+CATALOG_PATHS = {"aimlapi": "/models?include=all"}
 TTL_S = 24 * 3600
 TIMEOUT = httpx.Timeout(15.0)
 USER_AGENT = "StarDive-catalog/1"
@@ -103,7 +106,30 @@ def _vercel(entry: dict[str, Any]) -> Model | None:
     )
 
 
-PARSERS: dict[str, Callable[[dict[str, Any]], Model | None]] = {"openrouter": _openrouter, "vercel": _vercel}
+def _aimlapi(entry: dict[str, Any]) -> Model | None:
+    # Only Chat Completions models: the catalog also lists image, video,
+    # speech and embedding models that StarDive cannot drive.
+    if entry.get("type") != "openai/chat-completions":
+        return None
+    caps = entry.get("capabilities") or []
+    mods = entry.get("modalities") or {}
+    if "text" not in (mods.get("output") or ["text"]):
+        return None
+    info = entry.get("info") or {}
+    return Model(
+        id=str(entry["id"]),
+        name=str(info.get("name") or entry["id"]),
+        vision="vision" in caps or "image" in (mods.get("input") or []),
+        tools="tools" in caps,
+        context=int(info.get("contextLength") or 0),
+    )
+
+
+PARSERS: dict[str, Callable[[dict[str, Any]], Model | None]] = {
+    "openrouter": _openrouter,
+    "vercel": _vercel,
+    "aimlapi": _aimlapi,
+}
 
 
 def parse(vendor: str, body: Any) -> list[Model]:
@@ -138,7 +164,7 @@ def tested_ids(vendor: str, path: Path | None = None) -> set[str]:
 def catalog_url(vendor: str, cfg: Config) -> str:
     if vendor not in CATALOG_VENDORS:
         raise CatalogError(f"no public catalog for {vendor!r}; pick one of: {', '.join(CATALOG_VENDORS)}")
-    return f"{cfg.base_url(vendor)}/models"
+    return f"{cfg.base_url(vendor)}{CATALOG_PATHS.get(vendor, '/models')}"
 
 
 def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:
@@ -171,7 +197,7 @@ def _cache_path(cfg: Config, vendor: str, url: str) -> Path:
     # Keep the public cache. A mirror may serve a different catalog even
     # when only the path on the same host changes.
     name = vendor
-    if url != f"{DEFAULT_BASE_URLS[vendor]}/models":
+    if url != f"{DEFAULT_BASE_URLS[vendor]}{CATALOG_PATHS.get(vendor, '/models')}":
         name = f"{vendor}-{hashlib.sha256(url.encode()).hexdigest()}"
     return Path(cfg.data_dir).expanduser() / "catalog" / f"{name}.json"
 
