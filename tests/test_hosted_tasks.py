@@ -568,12 +568,50 @@ def test_windows_idle_scoped_request_uses_complete_transcript(monkeypatch, op, w
 
 
 @pytest.mark.parametrize(
-    "text", ["在列表里打开它", "在窗口上不要点击确认", "在列表里点击哪个？", "从菜单打开", "继续上一次"]
+    "text",
+    [
+        "在列表里打开它",
+        "在窗口上不要点击确认",
+        "在列表里点击哪个？",
+        "从菜单打开",
+        "继续上一次",
+        "在对话框输入它",
+        "在对话框不要输入你好",
+        "在对话框输入",
+        "在对话框输入什么？",
+    ],
 )
 def test_scoped_fragment_is_not_a_new_task(text):
     from freefall.live.hosted_tasks import standalone_request
 
     assert not standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize("op", ["supplement", "replace"])
+@pytest.mark.parametrize(
+    "words",
+    [
+        "在对话框输入你好",
+        "帮我在搜索框里输入天气",
+        "输入你好",
+        "在微信对话框发送收到",
+        "在浏览器里打开知乎",
+        "按下回车",
+    ],
+)
+def test_macos_idle_scoped_and_input_requests_submit_cleanly(monkeypatch, op, words):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            s.platform = "macos"
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 7}))
+            request(peer, words, op=op)
+            assert (await result(peer))["ok"]
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args == (words,)
+            assert s.start.await_args.kwargs["key"] is None
+            assert not any(k == "say" for k, _ in events)
+
+    asyncio.run(run())
 
 
 def test_stalled_response_releases_input_and_returns_to_local_listening(monkeypatch):

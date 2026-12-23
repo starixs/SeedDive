@@ -33,6 +33,16 @@ def explicit_switch(text: str) -> bool:
     )
 
 
+_STANDALONE_VERBS_ZH = (
+    r"打开|进入|双击|单击|点击|搜索|查找|查看|切换到|切换|展示|演示|标注|教我|"
+    r"输入|打字|填写|填入|写入|键入|发送|回复|按下|按|滚动|滑动|选择|勾选|新建|创建|关闭|刷新|复制|粘贴"
+)
+_STANDALONE_VERBS_EN = (
+    r"(?:please\s+)?(?:open|double[- ]click|click|show|find|search for|"
+    r"type|enter|write|input|send|reply|press|scroll|select|create|close|copy|paste)\s+"
+)
+
+
 def standalone_request(text: str, *, scoped=False) -> bool:
     """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
     words = text.strip().rstrip("。.!！").strip()
@@ -51,14 +61,13 @@ def standalone_request(text: str, *, scoped=False) -> bool:
             return False
         words = re.sub(
             r"^((?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s))*)"
-            r"(?:在|从|用|通过)[\w -]{1,30}?[，,]?\s*(?=打开|进入|双击|单击|点击|搜索|查找|查看|切换到|展示|演示|标注)",
+            rf"(?:在|从|用|通过|往|向)[\w -]{{1,30}}?[，,]?\s*(?={_STANDALONE_VERBS_ZH})",
             r"\1",
             words,
         )
     match = re.fullmatch(
         r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)"
-        r"(?:打开|进入|双击|单击|点击|搜索|查找|查看|切换到|展示|演示|标注|教我|"
-        r"(?:please\s+)?(?:open|double[- ]click|click|show|find|search for)\s+)(.+)",
+        rf"(?:{_STANDALONE_VERBS_ZH}|{_STANDALONE_VERBS_EN})(.+)",
         words,
         re.I,
     )
@@ -192,8 +201,7 @@ class HostedTasks:
                 if unconfirmed:
                     return {"ok": False, "error": "unconfirmed_input"}
             elif op != "start":
-                windows = getattr(s, "platform", "") == "windows" and bool(s.desktop)
-                if not standalone_request(turn.text, scoped=windows) or s.sent_cmd_id in s.pending:
+                if not standalone_request(turn.text, scoped=True) or s.sent_cmd_id in s.pending:
                     return {"ok": False, "error": "needs_clarification"}
             if not self.current(turn):
                 return {"ok": False, "error": "task_changed"}
