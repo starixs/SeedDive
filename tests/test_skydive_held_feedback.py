@@ -109,8 +109,8 @@ class _CountingRealtimeAdapter(QwenRealtimeAdapter):
 
 
 def test_three_consecutive_held_turns_fail_immediately_without_calling_model_or_leaking_reason():
-    secret = "SECRET_VAULT_42"
-    raw_reason = f"frame held: focused password field has no bounds ({secret})"
+    marker = "private-field-example"
+    raw_reason = f"frame held: focused password field has no bounds ({marker})"
 
     async def run():
         client = Client("success")
@@ -136,7 +136,7 @@ def test_three_consecutive_held_turns_fail_immediately_without_calling_model_or_
             assert len(client.answers) == 3
             for ans in client.answers:
                 assert "屏幕" in ans
-                assert secret not in ans
+                assert marker not in ans
                 assert "password" not in ans
                 assert "bounds" not in ans
 
