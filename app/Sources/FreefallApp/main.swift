@@ -130,7 +130,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state.refreshRaixisAccount()
         }
         let checkingPermissions = state.resumePermissionRepairs()
-        if !state.onboarded {
+        let resumedPermissionFlow = state.consumePermissionFlowResume()
+        if let resumed = resumedPermissionFlow {
+            state.pickFirstModel { [weak self] in
+                guard let self else { return }
+                if self.state.edition.supportsChatGPTPlan, self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked {
+                    self.state.checkChatGPTPlan()
+                }
+                if resumed.surface == .settings && self.state.onboarded {
+                    self.state.connect()
+                }
+            }
+            switch resumed.surface {
+            case .onboarding:
+                showOnboarding(resumePermissions: true)
+            case .settings:
+                state.showSettings(.privacy)
+            }
+        } else if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
         } else {
@@ -156,6 +173,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windows["onboarding"]?.close()
         windows["onboarding"] = nil
         show("onboarding")
+    }
+
+    /// Reopens onboarding directly on the permissions step after a macOS "Quit & Reopen".
+    func showOnboarding(resumePermissions: Bool) {
+        windows["onboarding"]?.close()
+        windows["onboarding"] = nil
+        show("onboarding", resumePermissions: resumePermissions)
     }
 
     /// Opening StarDive again (Dock, Finder, Spotlight) opens the command box,
@@ -361,15 +385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateItem.isEnabled = u.menuEnabled
     }
 
-    func show(_ name: String) {
+    func show(_ name: String, resumePermissions: Bool = false) {
         state.cancelLiveStart()
         if !state.canStop { island.send(.dismiss) }
-        if let w = windows[name] {
+        if !resumePermissions, let w = windows[name] {
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let w = AppWindows.make(name, state: state) { [weak self] in
+        let w = AppWindows.make(name, state: state, resumePermissions: resumePermissions) { [weak self] in
             self?.windows[name]?.close()
             if name == "onboarding" {
                 self?.state.connect()
@@ -385,18 +409,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 enum AppWindows {
-    static func make(_ name: String, state: AppState, onboardingDone: @escaping () -> Void = {}) -> NSWindow {
+    static func make(_ name: String, state: AppState, resumePermissions: Bool = false, onboardingDone: @escaping () -> Void = {}) -> NSWindow {
         let view: AnyView
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
         var title = "StarDive"
         switch name {
         case "onboarding":
-            // A first run picks up where it left off (a relaunch for Screen
-            // Recording); Run onboarding again starts from the agent page.
-            let flow = state.onboarded ? OnboardingFlow()
-                : OnboardingFlow.resume(saved: state.onboardingResumeStep,
-                                        .init(consentCovered: state.disclosureAccepted,
-                                              permissionsGranted: PermissionsModel.allGranted))
+            // A first run or post-Quit-&-Reopen return picks up directly at the
+            // permissions step; Run onboarding again starts from the agent page.
+            let flow: OnboardingFlow
+            if resumePermissions {
+                flow = .walked(to: .share)
+            } else if state.onboarded {
+                flow = OnboardingFlow()
+            } else {
+                flow = OnboardingFlow.resume(saved: state.onboardingResumeStep,
+                                             .init(consentCovered: state.disclosureAccepted,
+                                                   permissionsGranted: PermissionsModel.allGranted))
+            }
             view = AnyView(OnboardingView(state: state, flow: flow, finish: onboardingDone))
             style.insert(.fullSizeContentView)
         case "settings":

@@ -61,6 +61,14 @@ struct OnboardingView: View {
             perms.stopPolling()
         }
         .onChange(of: flow.step) { _, step in if !isStatic { remember(step) } }
+        .onChange(of: perms.grants?.microphone) { _, _ in
+            guard !isStatic else { return }
+            mic.refresh()
+        }
+        .onChange(of: grantedCount) { _, count in
+            guard !isStatic, count == 3 else { return }
+            state.clearPersistedPermissionFlowResume()
+        }
         // Back from System Settings: pick up a switch turned on there and any newly opened apps.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !isStatic else { return }
@@ -100,6 +108,7 @@ struct OnboardingView: View {
 
     func complete() {
         state.dismissPermissionGuide()
+        state.clearPermissionFlowResume()
         state.onboarded = true
         state.onboardingResumeStep = nil
         finish()
@@ -300,7 +309,7 @@ struct OnboardingView: View {
     }
     var axGranted: Bool { reportedPermissions.accessibility }
     var screenGranted: Bool { reportedPermissions.screenRecording && (previewGrants != nil || !state.screenCaptureRefused) }
-    var micGranted: Bool { previewGrants?[2] ?? (mic.status == .authorized) }
+    var micGranted: Bool { previewGrants?[2] ?? (reportedPermissions.microphone == .allowed || mic.status == .authorized) }
     var grants: [Bool] { [axGranted, screenGranted, micGranted] }
     var grantedCount: Int { grants.filter { $0 }.count }
 
@@ -322,6 +331,12 @@ struct OnboardingView: View {
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
         let info = Self.permissionInfo
+        if let resumeNote = permissionResumeBanner {
+            Label(resumeNote, systemImage: "checkmark.circle.fill")
+                .font(.system(.callout, weight: .medium))
+                .foregroundStyle(P.success)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         VStack(spacing: 8) {
             ForEach(0..<3, id: \.self) { i in
                 if i > 0 { Divider() }
@@ -343,17 +358,36 @@ struct OnboardingView: View {
         }
     }
 
+    var permissionResumeBanner: String? {
+        guard !isStatic, let resumed = state.resumedPermissionFlow else { return nil }
+        let refused = state.screenCaptureRefused
+        guard resumed.pendingKind.isGranted(in: reportedPermissions, screenCaptureRefused: refused) else { return nil }
+        if let next = resumed.nextMissing(in: reportedPermissions, screenCaptureRefused: refused) {
+            return tr(
+                "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(grantedCount)/3）",
+                "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(grantedCount)/3)."
+            )
+        }
+        return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
+    }
+
     func openPermissionWithGuide(_ kind: PermissionKind) {
         openedPanes.insert(kind.settingsPane)
         switch kind {
         case .accessibility:
+            state.rememberPermissionFlowResume(surface: .onboarding, kind: .accessibility)
             PermissionsModel.open(kind.settingsPane)
             state.showPermissionGuide(.accessibility, true)
         case .screenRecording:
+            state.rememberPermissionFlowResume(surface: .onboarding, kind: .screenRecording)
             state.openScreenRecordingSettings(fromSetup: true)
             state.showPermissionGuide(.screenRecording, true)
         case .microphone:
-            Task { await mic.resolve { PermissionsModel.open(kind.settingsPane) } }
+            state.resumedPermissionFlow = nil
+            Task {
+                await mic.resolve { PermissionsModel.open(kind.settingsPane) }
+                perms.refresh()
+            }
         }
     }
 
@@ -377,7 +411,18 @@ struct OnboardingView: View {
         let repair = PermissionKind(settingsPane: p.pane).flatMap { state.permissionRepairs[$0]?.status }
         let offText = repair ?? (current ? tr("下一项", "Next") : tr("未开启", "Not yet"))
         let spoken = repair.map { p.name + " " + $0 } ?? tr("\(p.name)，未授权", "\(p.name): not allowed yet")
-        let button = isMic && mic.status == .notDetermined ? tr("允许", "Allow") : tr("打开设置", "Open Settings")
+        let isMicNotAsked = isMic && (reportedPermissions.microphone == .notAsked || mic.status == .notDetermined)
+        let button = isMicNotAsked ? tr("允许", "Allow") : tr("打开设置", "Open Settings")
+        let buttonAction = {
+            if let kind = PermissionKind(settingsPane: p.pane) {
+                openPermissionWithGuide(kind)
+            } else {
+                openedPanes.insert(p.pane)
+                PermissionsModel.open(p.pane)
+            }
+        }
+        let buttonLabel = isMicNotAsked ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)")
+        let buttonHint = sawFrame ? tr("在系统设置中核对屏幕录制权限。", "Check Screen Recording in System Settings.") : isMicNotAsked ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there.")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(P.ink)
@@ -397,18 +442,17 @@ struct OnboardingView: View {
                     .accessibilityElement(children: .ignore)
                     .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : spoken)
                     .accessibilityAddTraits(.isStaticText)
-                Button(button) {
-                    if let kind = PermissionKind(settingsPane: p.pane) {
-                        openPermissionWithGuide(kind)
-                    } else {
-                        openedPanes.insert(p.pane)
-                        PermissionsModel.open(p.pane)
-                    }
+                if current {
+                    Button(button, action: buttonAction)
+                        .buttonStyle(SeedPrimaryButton())
+                        .disabled(isMic ? mic.requesting : state.resettingPermission)
+                        .obControl(buttonLabel, hint: buttonHint)
+                } else {
+                    Button(button, action: buttonAction)
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(isMic ? mic.requesting : state.resettingPermission)
+                        .obControl(buttonLabel, hint: buttonHint)
                 }
-                .buttonStyle(SeedSecondaryButton())
-                .disabled(isMic ? mic.requesting : state.resettingPermission)
-                .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
-                           hint: sawFrame ? tr("在系统设置中核对屏幕录制权限。", "Check Screen Recording in System Settings.") : isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
             }
         }
         .padding(.vertical, 6)

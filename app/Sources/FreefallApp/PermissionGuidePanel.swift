@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import FreefallClient
 import FreefallCore
 import SwiftUI
@@ -10,20 +11,26 @@ final class PermissionGuideViewModel: ObservableObject {
     @Published var isDraggingApp = false
     let dragBundleURL: URL
     let onDragStarted: () -> Void
+    let onDragEnded: (Bool) -> Void
     let onOpenNext: (PermissionKind) -> Void
+    let onReturnToApp: () -> Void
     let onClose: () -> Void
 
     init(
         guide: PermissionGuideState,
         dragBundleURL: URL = PermissionGuideBundle.resolveDragURL(bundleURL: Bundle.main.bundleURL),
         onDragStarted: @escaping () -> Void = {},
+        onDragEnded: @escaping (Bool) -> Void = { _ in },
         onOpenNext: @escaping (PermissionKind) -> Void = { _ in },
+        onReturnToApp: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {}
     ) {
         self.guide = guide
         self.dragBundleURL = dragBundleURL
         self.onDragStarted = onDragStarted
+        self.onDragEnded = onDragEnded
         self.onOpenNext = onOpenNext
+        self.onReturnToApp = onReturnToApp
         self.onClose = onClose
     }
 }
@@ -49,7 +56,8 @@ private final class AppPermissionFloatingBarPanel: NSPanel {
 /// position and auto-dismissing when System Settings closes or the grant takes effect.
 @MainActor
 final class PermissionGuideController {
-    static let panelSize = CGSize(width: 500, height: 64)
+    static let panelSize = CGSize(width: 520, height: 64)
+    private static let accessibilityChangedNotification = Notification.Name("com.apple.accessibility.api")
 
     private weak var state: AppState?
     private var panel: AppPermissionFloatingBarPanel?
@@ -57,6 +65,11 @@ final class PermissionGuideController {
     private var tracker: SystemSettingsTracker?
     private var trackTimer: Timer?
     private var autoDismissWork: DispatchWorkItem?
+    private var postDropCheckWork: DispatchWorkItem?
+    private var accessibilityFollowUp: DispatchWorkItem?
+    private var distributedObserver: NSObjectProtocol?
+    private var napActivity: NSObjectProtocol?
+    private var lastGrants: InputReadiness.Permissions?
     private var fromSetup = false
 
     init(state: AppState) {
@@ -75,8 +88,11 @@ final class PermissionGuideController {
         self.fromSetup = fromSetup
         autoDismissWork?.cancel()
         autoDismissWork = nil
+        postDropCheckWork?.cancel()
+        postDropCheckWork = nil
 
         let grants = state.currentPermissions()
+        lastGrants = grants
         let nextState = PermissionGuideState(focus: target, grants: grants, screenCaptureRefused: state.screenCaptureRefused)
         if let model {
             model.guide = nextState
@@ -85,7 +101,9 @@ final class PermissionGuideController {
             model = PermissionGuideViewModel(
                 guide: nextState,
                 onDragStarted: { [weak self] in self?.ensureSettingsVisibleDuringDrag() },
+                onDragEnded: { [weak self] droppedOutside in self?.handleDragEnded(droppedOutside: droppedOutside) },
                 onOpenNext: { [weak self] next in self?.switchToNextPermission(next) },
+                onReturnToApp: { [weak self] in self?.returnToApp() },
                 onClose: { [weak self] in self?.dismiss() }
             )
         }
@@ -102,8 +120,20 @@ final class PermissionGuideController {
     func dismiss() {
         autoDismissWork?.cancel()
         autoDismissWork = nil
+        postDropCheckWork?.cancel()
+        postDropCheckWork = nil
+        accessibilityFollowUp?.cancel()
+        accessibilityFollowUp = nil
         trackTimer?.invalidate()
         trackTimer = nil
+        if let distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+            self.distributedObserver = nil
+        }
+        if let napActivity {
+            ProcessInfo.processInfo.endActivity(napActivity)
+            self.napActivity = nil
+        }
         tracker = nil
         panel?.orderOut(nil)
     }
@@ -136,9 +166,38 @@ final class PermissionGuideController {
 
     private func startTracking() {
         trackTimer?.invalidate()
-        trackTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in
+        if let distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+            self.distributedObserver = nil
+        }
+        if napActivity == nil {
+            napActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Track System Settings window and live permissions"
+            )
+        }
+        let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.tick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        trackTimer = timer
+
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.accessibilityChangedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.tick()
+                self.accessibilityFollowUp?.cancel()
+                let followUp = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in self?.tick() }
+                }
+                self.accessibilityFollowUp = followUp
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: followUp)
             }
         }
     }
@@ -146,13 +205,22 @@ final class PermissionGuideController {
     private func tick() {
         guard let state, let model, var tracker else { return }
 
-        // 1. Live non-prompting permission check.
+        // 1. Live non-prompting permission check synced immediately with Onboarding / Settings.
         let grants = state.currentPermissions()
+        if grants != lastGrants {
+            lastGrants = grants
+            NotificationCenter.default.post(name: PermissionsModel.didChangeNotification, object: nil)
+        }
         if grants.screenRecording && !state.screenCaptureRefused { state.finishPermissionRepair(.screenRecording) }
         if grants.accessibility { state.finishPermissionRepair(.accessibility) }
         let transition = model.guide.update(grants: grants, screenCaptureRefused: state.screenCaptureRefused)
-        if case .completed(_, let nextMissing) = transition, nextMissing == nil {
-            scheduleAutoDismiss(after: 1.2)
+        if case .completed(_, let nextMissing) = transition {
+            postDropCheckWork?.cancel()
+            postDropCheckWork = nil
+            if nextMissing == nil {
+                state.clearPermissionFlowResume()
+                scheduleAutoDismiss(after: 2.2)
+            }
         }
 
         // 2. Track System Settings window position & frontmost visibility.
@@ -186,13 +254,53 @@ final class PermissionGuideController {
         openSettingsPane(for: model.guide.active, state: state)
     }
 
+    private func handleDragEnded(droppedOutside: Bool) {
+        tick()
+        guard droppedOutside else { return }
+        postDropCheckWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else { return }
+                self.tick()
+                if !model.guide.isActiveGranted {
+                    model.guide.noteDropCompleted()
+                }
+            }
+        }
+        postDropCheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
+    }
+
     private func switchToNextPermission(_ kind: PermissionKind) {
-        guard let state, let model, kind.supportsAppDrag else { return }
+        guard let state, let model else { return }
         autoDismissWork?.cancel()
         autoDismissWork = nil
-        model.guide.focus(kind)
-        tracker = SystemSettingsTracker(startedAt: Date().timeIntervalSinceReferenceDate)
-        openSettingsPane(for: kind, state: state)
+        postDropCheckWork?.cancel()
+        postDropCheckWork = nil
+        if kind.supportsAppDrag {
+            state.rememberPermissionFlowResume(surface: fromSetup ? .onboarding : .settings, kind: kind)
+            model.guide.focus(kind)
+            tracker = SystemSettingsTracker(startedAt: Date().timeIntervalSinceReferenceDate)
+            openSettingsPane(for: kind, state: state)
+            return
+        }
+        // Step 3: Microphone uses the native macOS consent sheet or Privacy > Microphone.
+        dismiss()
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            NSApp.activate(ignoringOtherApps: true)
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: PermissionsModel.didChangeNotification, object: nil)
+                }
+            }
+        } else {
+            PermissionsModel.open(kind.settingsPane)
+        }
+    }
+
+    private func returnToApp() {
+        dismiss()
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func openSettingsPane(for kind: PermissionKind, state: AppState) {
@@ -240,13 +348,15 @@ final class PermissionGuideController {
         }
     }
 
-    /// True while macOS System Settings or its authentication prompt is frontmost.
+    /// True while macOS System Settings, its auth prompt, or its Quit & Reopen sheet is frontmost.
     private static func isSystemSettingsOrAuthFrontmost() -> Bool {
         guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
         return id == "com.apple.systempreferences"
             || id == "com.apple.SecurityAgent"
             || id == "com.apple.LocalAuthentication.UIAgent"
             || id == "com.apple.UserNotificationCenter"
+            || id == "com.apple.CoreServicesUIAgent"
+            || id == "com.apple.TCC.UserNotificationCenter"
     }
 
     /// Reads macOS System Settings' visible main window bounds (AppKit global coordinates).
@@ -282,12 +392,14 @@ final class PermissionGuideController {
 private struct AppBundleDragSource: NSViewRepresentable {
     let fileURL: URL
     let onDragStarted: () -> Void
+    let onDragEnded: (Bool) -> Void
     let onDraggingChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> DragSourceNSView {
         let view = DragSourceNSView()
         view.fileURL = fileURL
         view.onDragStarted = onDragStarted
+        view.onDragEnded = onDragEnded
         view.onDraggingChanged = onDraggingChanged
         return view
     }
@@ -295,12 +407,14 @@ private struct AppBundleDragSource: NSViewRepresentable {
     func updateNSView(_ nsView: DragSourceNSView, context: Context) {
         nsView.fileURL = fileURL
         nsView.onDragStarted = onDragStarted
+        nsView.onDragEnded = onDragEnded
         nsView.onDraggingChanged = onDraggingChanged
     }
 
     final class DragSourceNSView: NSView, NSDraggingSource {
         var fileURL: URL = Bundle.main.bundleURL
         var onDragStarted: (() -> Void)?
+        var onDragEnded: ((Bool) -> Void)?
         var onDraggingChanged: ((Bool) -> Void)?
         private var mouseDownEvent: NSEvent?
         private var mouseDownPoint: NSPoint = .zero
@@ -344,10 +458,12 @@ private struct AppBundleDragSource: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            let droppedOutside = window.map { !$0.frame.contains(screenPoint) } ?? true
             dragging = false
             mouseDownEvent = nil
             onDraggingChanged?(false)
             window?.invalidateCursorRects(for: self)
+            onDragEnded?(droppedOutside)
         }
     }
 }
@@ -458,6 +574,7 @@ struct PermissionGuideView: View {
                     AppBundleDragSource(
                         fileURL: model.dragBundleURL,
                         onDragStarted: model.onDragStarted,
+                        onDragEnded: model.onDragEnded,
                         onDraggingChanged: { model.isDraggingApp = $0 }
                     )
                 }
@@ -470,35 +587,53 @@ struct PermissionGuideView: View {
 
             CurvedDragArrow(color: P.accent)
 
-            Text(model.isDraggingApp
-                 ? PermissionGuideCopy.draggingInstruction()
-                 : PermissionGuideCopy.instruction())
+            Text(dragInstructionText)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(P.ink)
                 .lineLimit(1)
-                .minimumScaleFactor(0.92)
+                .minimumScaleFactor(0.9)
         }
     }
 
+    private var dragInstructionText: String {
+        if model.isDraggingApp {
+            return PermissionGuideCopy.draggingInstruction()
+        }
+        if guide.droppedAwaitingEffect {
+            return PermissionGuideCopy.postDropInstruction(for: guide.active)
+        }
+        return PermissionGuideCopy.instruction()
+    }
+
     private func completedRow(_ done: PermissionKind) -> some View {
-        HStack(spacing: 10) {
+        let next = guide.nextMissingPermission
+        return HStack(spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(P.success)
-            Text(tr("「\(done.displayName())」已授权", "\(done.displayName()) allowed"))
+            Text(next == nil
+                 ? tr("全部 3 项权限已就绪", "All 3 permissions ready")
+                 : tr("「\(done.displayName())」已授权", "\(done.displayName()) allowed"))
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(P.ink)
                 .lineLimit(1)
-            if let next = guide.nextMissingDragPermission {
+            if let next {
                 Button {
                     model.onOpenNext(next)
                 } label: {
                     HStack(spacing: 4) {
-                        Text(tr("继续开启「\(next.displayName())」", "Next: \(next.displayName())"))
+                        Text(next == .microphone
+                             ? tr("开启「\(next.displayName())」", "Allow \(next.displayName())")
+                             : tr("继续开启「\(next.displayName())」", "Next: \(next.displayName())"))
                         Image(systemName: "arrow.right").font(.system(size: 10.5, weight: .semibold))
                     }
                 }
                 .buttonStyle(SeedPrimaryButton())
+            } else {
+                Button(tr("返回 StarDive", "Return to StarDive")) {
+                    model.onReturnToApp()
+                }
+                .buttonStyle(SeedSecondaryButton())
             }
         }
         .padding(.leading, 4)

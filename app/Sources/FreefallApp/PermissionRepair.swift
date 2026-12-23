@@ -134,6 +134,40 @@ extension AppState {
         }
         return true
     }
+
+    /// Persist the active permissions surface before handing off to System Settings so
+    /// macOS "Quit & Reopen" brings the user right back to the exact step.
+    func rememberPermissionFlowResume(
+        surface: PermissionFlowResume.Surface,
+        kind: PermissionKind,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) {
+        let resume = PermissionFlowResume(surface: surface, pendingKind: kind, savedAt: now)
+        defaults.set(resume.encoded(), forKey: PermissionFlowResume.storageKey)
+        defaults.synchronize()
+        resumedPermissionFlow = nil
+    }
+
+    func clearPersistedPermissionFlowResume() {
+        defaults.removeObject(forKey: PermissionFlowResume.storageKey)
+    }
+
+    func clearPermissionFlowResume() {
+        clearPersistedPermissionFlowResume()
+        resumedPermissionFlow = nil
+    }
+
+    /// Consume once on launch after macOS "Quit & Reopen".
+    @discardableResult
+    func consumePermissionFlowResume(
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> PermissionFlowResume? {
+        guard let raw = defaults.dictionary(forKey: PermissionFlowResume.storageKey) else { return nil }
+        defaults.removeObject(forKey: PermissionFlowResume.storageKey)
+        let decoded = PermissionFlowResume.decode(from: raw, now: now)
+        resumedPermissionFlow = decoded
+        return decoded
+    }
 }
 
 struct PermissionRepairControls: View {

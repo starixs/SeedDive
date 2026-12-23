@@ -695,6 +695,8 @@ final class AppState: ObservableObject {
     var showHistory: () -> Void = {}
     var showPermissionGuide: @MainActor (PermissionKind?, Bool) -> Void = { _, _ in }
     var dismissPermissionGuide: @MainActor () -> Void = {}
+    /// Set once on relaunch when recovering from macOS "Quit & Reopen" during permission setup.
+    @Published var resumedPermissionFlow: PermissionFlowResume?
     var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
@@ -3528,21 +3530,77 @@ final class HistoryStore: Sendable {
 
 /// Permission checks; none of these prompt.
 final class PermissionsModel: ObservableObject {
+    static let didChangeNotification = Notification.Name("com.starixs.StarDive.permissionsDidChange")
+    private static let accessibilityChangedNotification = Notification.Name("com.apple.accessibility.api")
+
     @Published private(set) var grants: InputReadiness.Permissions?
     private weak var state: AppState?
     private var timer: Timer?
+    private var localObserver: NSObjectProtocol?
+    private var distributedObserver: NSObjectProtocol?
+    private var napActivity: NSObjectProtocol?
+    private var accessibilityFollowUp: DispatchWorkItem?
+
+    deinit {
+        stopPolling()
+    }
 
     func poll(_ state: AppState) {
         stopPolling()
         self.state = state
+        // Keep live permission checks responsive while System Settings is frontmost.
+        napActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Monitor macOS privacy permissions while setup is open"
+        )
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        let nextTimer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        RunLoop.main.add(nextTimer, forMode: .common)
+        timer = nextTimer
+
+        localObserver = NotificationCenter.default.addObserver(
+            forName: Self.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.accessibilityChangedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.refresh()
+            self.accessibilityFollowUp?.cancel()
+            let followUp = DispatchWorkItem { [weak self] in self?.refresh() }
+            self.accessibilityFollowUp = followUp
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: followUp)
+        }
     }
+
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+        accessibilityFollowUp?.cancel()
+        accessibilityFollowUp = nil
+        if let localObserver {
+            NotificationCenter.default.removeObserver(localObserver)
+            self.localObserver = nil
+        }
+        if let distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+            self.distributedObserver = nil
+        }
+        if let napActivity {
+            ProcessInfo.processInfo.endActivity(napActivity)
+            self.napActivity = nil
+        }
         state = nil
     }
+
     func refresh() {
         guard let state else { return }
         let current = state.currentPermissions()
@@ -3550,7 +3608,9 @@ final class PermissionsModel: ObservableObject {
         // suppresses repeat requests but never confirms a saved switch.
         if current.screenRecording && !state.screenCaptureRefused { state.finishPermissionRepair(.screenRecording) }
         if current.accessibility { state.finishPermissionRepair(.accessibility) }
-        grants = current
+        if grants != current {
+            grants = current
+        }
     }
     /// This app's grants as `InputReadiness` reads them (no prompt).
     static var current: InputReadiness.Permissions {

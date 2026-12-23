@@ -26,6 +26,55 @@ public extension PermissionKind {
     }
 }
 
+/// Persisted across macOS "Quit & Reopen" (e.g. after granting Screen Recording) so
+/// StarDive automatically reopens the exact permissions surface and keeps the 3-step flow intact.
+public struct PermissionFlowResume: Equatable, Sendable {
+    public enum Surface: String, Equatable, Sendable {
+        case onboarding
+        case settings
+    }
+
+    public static let storageKey = "permissionFlowResume"
+    public static let maxAgeSeconds: TimeInterval = 600
+
+    public let surface: Surface
+    public let pendingKind: PermissionKind
+    public let savedAt: TimeInterval
+
+    public init(surface: Surface, pendingKind: PermissionKind, savedAt: TimeInterval) {
+        self.surface = surface
+        self.pendingKind = pendingKind
+        self.savedAt = savedAt
+    }
+
+    public func encoded() -> [String: Any] {
+        [
+            "surface": surface.rawValue,
+            "kind": pendingKind.rawValue,
+            "savedAt": savedAt,
+        ]
+    }
+
+    public static func decode(from dictionary: [String: Any]?, now: TimeInterval) -> PermissionFlowResume? {
+        guard let dictionary,
+              let rawSurface = dictionary["surface"] as? String,
+              let surface = Surface(rawValue: rawSurface),
+              let rawKind = dictionary["kind"] as? String,
+              let kind = PermissionKind(rawValue: rawKind),
+              let savedAt = dictionary["savedAt"] as? Double else {
+            return nil
+        }
+        let age = now - savedAt
+        guard age >= -5, age <= maxAgeSeconds else { return nil }
+        return PermissionFlowResume(surface: surface, pendingKind: kind, savedAt: savedAt)
+    }
+
+    /// Next missing permission in the 3-step sequence after relaunch, if any.
+    public func nextMissing(in grants: InputReadiness.Permissions, screenCaptureRefused: Bool = false) -> PermissionKind? {
+        PermissionKind.guideOrder.first { !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }
+    }
+}
+
 /// Pure state for the slim UU-style floating drag bar attached below macOS System Settings.
 public struct PermissionGuideState: Equatable, Sendable {
     public enum Transition: Equatable, Sendable {
@@ -37,6 +86,9 @@ public struct PermissionGuideState: Equatable, Sendable {
     public private(set) var grants: InputReadiness.Permissions
     public private(set) var screenCaptureRefused: Bool
     public private(set) var completedKind: PermissionKind?
+    /// True once the user finished a drag gesture onto System Settings for the active step
+    /// and macOS has not yet flipped the live trust check.
+    public var droppedAwaitingEffect = false
 
     public init(focus: PermissionKind? = nil,
                 grants: InputReadiness.Permissions,
@@ -56,8 +108,9 @@ public struct PermissionGuideState: Equatable, Sendable {
         active.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
     }
 
-    public var nextMissingDragPermission: PermissionKind? {
-        PermissionKind.dragGuideOrder.first {
+    /// Next ungranted step across all 3 permissions (Accessibility -> Screen Recording -> Microphone).
+    public var nextMissingPermission: PermissionKind? {
+        PermissionKind.guideOrder.first {
             $0 != active && !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
         }
     }
@@ -66,6 +119,13 @@ public struct PermissionGuideState: Equatable, Sendable {
         guard kind.supportsAppDrag else { return }
         active = kind
         completedKind = nil
+        droppedAwaitingEffect = false
+    }
+
+    public mutating func noteDropCompleted() {
+        if !isActiveGranted {
+            droppedAwaitingEffect = true
+        }
     }
 
     @discardableResult
@@ -77,7 +137,8 @@ public struct PermissionGuideState: Equatable, Sendable {
         let nowGranted = active.isGranted(in: nextGrants, screenCaptureRefused: nextRefused)
         guard !wasGranted && nowGranted else { return .unchanged }
         completedKind = active
-        return .completed(active, nextMissing: nextMissingDragPermission)
+        droppedAwaitingEffect = false
+        return .completed(active, nextMissing: nextMissingPermission)
     }
 }
 
@@ -124,7 +185,7 @@ public struct SystemSettingsTracker: Equatable, Sendable {
     }
 }
 
-/// Single-sentence guidance copy for the slim floating drag bar.
+/// Concise single-line guidance copy for the slim floating drag bar.
 public enum PermissionGuideCopy {
     public static func instruction(appName: String = "StarDive", chinese: Bool = SeedLanguage.chinese) -> String {
         chinese
@@ -136,6 +197,21 @@ public enum PermissionGuideCopy {
         chinese
             ? "松手放入上方列表，并打开右侧开关"
             : "Drop onto the list above, then turn its switch on"
+    }
+
+    public static func postDropInstruction(for kind: PermissionKind, chinese: Bool = SeedLanguage.chinese) -> String {
+        switch kind {
+        case .screenRecording:
+            return chinese
+                ? "打开开关后点「退出并重新打开」，重启自动继续"
+                : "Turn on switch & click Quit & Reopen — resumes here"
+        case .accessibility:
+            return chinese
+                ? "请打开右侧开关；若已有旧项，先点「−」移除再拖"
+                : "Turn on switch; if an old entry stays off, remove − first"
+        case .microphone:
+            return instruction(chinese: chinese)
+        }
     }
 }
 

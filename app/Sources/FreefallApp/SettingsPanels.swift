@@ -120,15 +120,20 @@ extension SettingsView {
         return [SeedSelectOption("", title: emptyTitle)] + apps.map { SeedSelectOption($0, title: $0) }
     }
 
-    func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, action: @escaping () -> Void) -> some View {
+    func permissionRow(_ kind: PermissionKind, _ ok: Bool, request: Bool = false, sawFrame: Bool = false, emphasized: Bool = false, action: @escaping () -> Void) -> some View {
         PermissionSettingRow(name: kind.displayName(), allowed: ok, request: request, sawFrame: sawFrame,
-                             repair: state.permissionRepairs[kind], action: action)
+                             repair: state.permissionRepairs[kind], emphasized: emphasized, action: action)
     }
 
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
             let granted = perms.grants ?? state.currentPermissions()
             let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
+            let refused = state.screenCaptureRefused
+            let screenOK = granted.screenRecording && !refused
+            let micOK = granted.microphone == .allowed || (!preview && mic.status == .authorized)
+            let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
+            let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
 
             if !preview, case .differentInstall(let peers) = runningConflict {
                 HStack(alignment: .center, spacing: 10) {
@@ -161,18 +166,25 @@ extension SettingsView {
                 }
             }
 
-            let refused = state.screenCaptureRefused
-            let screenOK = granted.screenRecording && !refused
-            let micOK = preview ? granted.microphone == .allowed : mic.status == .authorized
-            PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
-                                 allowed: screenOK, request: false,
-                                 sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
-                                 repair: refused ? .manual : state.permissionRepairs[.screenRecording]) {
-                guard !preview else { return }
-                openSettingsPermissionWithGuide(.screenRecording)
+            if !preview, let resumed = state.resumedPermissionFlow,
+               resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
+                let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
+                let resumeText: String = {
+                    if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
+                        return tr(
+                            "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
+                            "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
+                        )
+                    }
+                    return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
+                }()
+                Label(resumeText, systemImage: "checkmark.circle.fill")
+                    .font(.system(.callout, weight: .medium))
+                    .foregroundStyle(P.success)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .disabled(state.resettingPermission)
-            permissionRow(.accessibility, granted.accessibility) {
+
+            permissionRow(.accessibility, granted.accessibility, emphasized: focus[0] == .current) {
                 guard !preview else { return }
                 openSettingsPermissionWithGuide(.accessibility)
             }
@@ -180,6 +192,15 @@ extension SettingsView {
             if !preview, let note = ControlPermission.displayNote() {
                 PreferenceHint(note)
             }
+            PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
+                                 allowed: screenOK, request: false,
+                                 sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
+                                 repair: refused ? .manual : state.permissionRepairs[.screenRecording],
+                                 emphasized: focus[1] == .current) {
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.screenRecording)
+            }
+            .disabled(state.resettingPermission)
             if state.canReconnectCapture(granted) {
                 PreferenceRow(tr("重新验证当前应用能否录屏", "Verify capture for this copy of StarDive")) {
                     Button(tr("验证录屏并连接", "Check and reconnect")) {
@@ -189,8 +210,7 @@ extension SettingsView {
                 }
             }
             PermissionRepairControls(state: state, missing: missingResettable)
-            permissionRow(.microphone, micOK,
-                          request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
+            permissionRow(.microphone, micOK, request: micRequest, emphasized: focus[2] == .current) {
                 guard !preview else { return }
                 openSettingsPermissionWithGuide(.microphone)
             }
@@ -206,6 +226,16 @@ extension SettingsView {
             guard !preview else { return }
             perms.stopPolling()
         }
+        .onChange(of: perms.grants?.microphone) { _, _ in
+            guard !preview else { return }
+            mic.refresh()
+        }
+        .onChange(of: perms.grants) { _, newGrants in
+            guard !preview, let newGrants else { return }
+            if newGrants.accessibility && newGrants.screenRecording && !state.screenCaptureRefused && newGrants.microphone == .allowed {
+                state.clearPersistedPermissionFlowResume()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !preview else { return }
             perms.refresh()
@@ -216,14 +246,20 @@ extension SettingsView {
 
     private func openSettingsPermissionWithGuide(_ kind: PermissionKind) {
         switch kind {
-        case .screenRecording:
-            state.openScreenRecordingSettings()
-            state.showPermissionGuide(.screenRecording, false)
         case .accessibility:
+            state.rememberPermissionFlowResume(surface: .settings, kind: .accessibility)
             PermissionsModel.open(kind.settingsPane)
             state.showPermissionGuide(.accessibility, false)
+        case .screenRecording:
+            state.rememberPermissionFlowResume(surface: .settings, kind: .screenRecording)
+            state.openScreenRecordingSettings()
+            state.showPermissionGuide(.screenRecording, false)
         case .microphone:
-            Task { await mic.resolve { PermissionsModel.open(kind.settingsPane) } }
+            state.resumedPermissionFlow = nil
+            Task {
+                await mic.resolve { PermissionsModel.open(kind.settingsPane) }
+                perms.refresh()
+            }
         }
     }
 
@@ -386,6 +422,7 @@ struct PermissionSettingRow: View {
     let request: Bool
     var sawFrame = false
     var repair: PermissionRepair?
+    var emphasized = false
     let action: () -> Void
 
     var status: String {
@@ -396,12 +433,20 @@ struct PermissionSettingRow: View {
 
     var body: some View {
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
+        let value = sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status
         return PreferenceRow(name) {
             StatusTag(text: status, color: allowed ? P.success : P.hold)
                 .accessibilityHidden(true)
-            Button(title, action: action)
-                .accessibilityLabel(name + " " + title)
-                .accessibilityValue(sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status)
+            if emphasized && !allowed {
+                Button(title, action: action)
+                    .buttonStyle(SeedPrimaryButton())
+                    .accessibilityLabel(name + " " + title)
+                    .accessibilityValue(value)
+            } else {
+                Button(title, action: action)
+                    .accessibilityLabel(name + " " + title)
+                    .accessibilityValue(value)
+            }
         }
     }
 }
