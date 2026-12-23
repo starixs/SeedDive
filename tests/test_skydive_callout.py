@@ -24,7 +24,9 @@ from test_qwen_live_control import Client
 from test_skydive_core import _FakeAdapter, _FakeEnv
 
 VALIDATOR = jsonschema.Draft202012Validator(
-    json.loads((Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text())
+    json.loads(
+        (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
+    )
 )
 # Shapes accepted by clients/windows-app/ui/ink.js.
 WINDOWS_INK_SHAPES = {
