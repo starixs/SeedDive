@@ -227,6 +227,21 @@ def test_readonly_intent_classification_boundaries():
         "别替我点，告诉我怎么操作",
         "不要点确定，先解释一下这个弹窗",
         "翻译一下这个删除确认弹窗",
+        "概括一下当前窗口里的内容",
+        "这张画面里有什么？",
+        "请勿发送",
+        "别按下回车",
+        "Do not delete this document",
+        "别点保存",
+        "请不要点击发送",
+        "怎么点关闭",
+        "Don't click Send",
+        "别点这个删除",
+        "不要点新建",
+        "先别点那个发送",
+        "Don't click Paste",
+        "屏幕上看到了些什么？",
+        "What can you see on my screen?",
     ):
         assert is_readonly_intent(text), f"expected read-only: {text!r}"
 
@@ -254,6 +269,27 @@ def test_readonly_intent_classification_boundaries():
         "read the field",
         "Open Google Translate",
         "Translate and type it into the box",
+        "总结一下项目计划",
+        "先概括这段文字再写入当前页面",
+        "打开页面告诉我看到了什么",
+        "把屏幕上的内容总结一下，复制到剪贴板",
+        "帮我导出页面上的总结",
+        "不要点发送，先保存草稿",
+        "请勿删除，改成点击保存",
+        "先别点提交，打开草稿箱",
+        "Don't click Send, press Escape",
+        "分别点击两个选项",
+        "识别输入框的类型",
+        "Do not delete it, open the document",
+        "告诉我这个文档写了什么，总结一下",
+        "把页面里的总结删掉",
+        "页面的总结改一下",
+        "按类别导出",
+        "把类别切换成产品",
+        "把性别填进去",
+        "将级别输入到表格",
+        "按组别发送",
+        "把币别填写到列表",
     ):
         assert not is_readonly_intent(text), f"unexpected read-only block: {text!r}"
 
@@ -261,7 +297,19 @@ def test_readonly_intent_classification_boundaries():
 @pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
     "transcript",
-    ["帮我翻译一下这段报错", "给我提词，怎么回复这条消息", "只看不动，解释一下这个页面", "指出保存按钮在哪里"],
+    [
+        "帮我翻译一下这段报错",
+        "给我提词，怎么回复这条消息",
+        "只看不动，解释一下这个页面",
+        "指出保存按钮在哪里",
+        "这块屏幕上你能看到什么？",
+        "告诉我你在看什么，做个概括",
+        "把页面中的信息做个总结",
+        "描述一下当前屏幕上的内容",
+        "不要点确认",
+        "不要点那个发送",
+        "Don't click Paste",
+    ],
 )
 def test_readonly_blocks_all_input_verbs_and_keeps_overlays(monkeypatch, tmp_path, mode, transcript):
     all_inputs_and_marks = (
@@ -550,6 +598,26 @@ def test_barge_in_does_not_relax_readonly_on_disagreement(monkeypatch, local, re
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("transcript", "replacement", "expected"),
+    [
+        ("不要打开 Chrome，换成 Translate", "open Translate", 'open "Translate"'),
+        ("不要点取消，选第二个", "click 500 500", "click 320 200"),
+        ("不要点左边，点中间", "click 500 500", "click 320 200"),
+        ("不要按回车，按 Esc", "key Esc", "press escape"),
+        ("Don't click Send, select Cancel", "click 500 500", "click 320 200"),
+    ],
+)
+def test_correction_keeps_replacement_action(monkeypatch, transcript, replacement, expected):
+    client, agent, _ = asyncio.run(
+        _run_turns(
+            monkeypatch,
+            [_WireTurn(transcript=transcript, deltas=[replacement + "\n"]), _WireTurn(deltas=["done ok\n"])],
+        )
+    )
+    assert client.commands == [expected] and agent.stats["commands_dispatched"] == 1
 
 
 def test_non_readonly_controls_and_cross_utterance_isolation(monkeypatch):
