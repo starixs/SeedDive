@@ -12,6 +12,8 @@ import base64
 import json
 import ssl
 import time
+import weakref
+from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 import certifi
@@ -30,6 +32,34 @@ from .base import ModelSessionAdapter, TurnTelemetry
 
 
 WireObserver = Callable[[int, str, str | bytes], None]
+
+
+@dataclass
+class _WsTurn:
+    item_ids: list[str]
+    snapshot_key: str = ""
+    is_voice_source: bool = False
+
+
+def _snapshot_memory_key(snapshot: str) -> str:
+    """Stable key for durable memory (tasks + VFS notes), ignoring per-step action churn."""
+    if not snapshot:
+        return ""
+    durable: list[str] = []
+    skip_actions = False
+    in_vfs = False
+    for line in snapshot.splitlines():
+        if line == "[MEMORY SNAPSHOT]":
+            continue
+        if not in_vfs and line.startswith("Prior actions and receipts"):
+            skip_actions = True
+            continue
+        if line.startswith("VFS "):
+            skip_actions = False
+            in_vfs = True
+        if not skip_actions:
+            durable.append(line)
+    return "\n".join(durable) if durable else "[actions]"
 
 
 class HostedError(ProviderError):
@@ -126,23 +156,48 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws: ClientConnection | _ObservedSocket | None = None
         self._system_prompt = ""
         self._sent_any_audio = False
-        self._ws_turn_items: list[tuple[str, list[str], bool]] = []
+        self._ws_turn_items: list[_WsTurn] = []
         self._goal_item_id: str | None = None
+        self._goal_pinned_text: str = ""
+        self._active_voice_goal: str = ""
+        self._active_voice_audio_id: str | None = None
+        self._active_voice_source_in_window: bool = False
+        self._goal_context: weakref.ref[ContextManager] | None = None
+        self._goal_step: int = 0
         self._ws_pruned_items: int = 0
         self._prestreamed = bytearray()
+
+    def _clear_voice_goal(self) -> None:
+        self._active_voice_goal = ""
+        self._active_voice_audio_id = None
+        self._active_voice_source_in_window = False
+        self._goal_pinned_text = ""
+        self._goal_context = None
+        self._goal_step = 0
+
+    def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
+        self._sent_any_audio = False
+        self._ws_turn_items.clear()
+        self._goal_item_id = None
+        self._goal_pinned_text = ""
+        self._active_voice_audio_id = None
+        self._active_voice_source_in_window = False
+        self._prestreamed.clear()
+        if not preserve_goal:
+            self._clear_voice_goal()
 
     async def open(self, system_prompt: str) -> None:
         if self._ws is not None:
             return
         self._system_prompt = system_prompt
-        self._sent_any_audio = False
-        self._ws_turn_items.clear()
-        self._goal_item_id = None
-        self._prestreamed.clear()
+        self._reset_socket_state(preserve_goal=True)
         try:
             await self._connect(system_prompt)
-        except Exception as exc:
-            if self.hosted_session is None:
+        except (Exception, asyncio.CancelledError) as exc:
+            # Only a successful reconnect can resume the preceding turn.
+            # Authentication and dialing can fail before a socket exists.
+            self._clear_voice_goal()
+            if isinstance(exc, asyncio.CancelledError) or self.hosted_session is None:
                 raise
             raise HostedError(hosted_error(exc)) from None
 
@@ -196,13 +251,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
 
     async def close(self, *, abort: bool = False) -> None:
+        await self._retire_socket(abort=abort, preserve_goal=False)
+
+    async def _retire_socket(self, *, abort: bool = False, preserve_goal: bool = False) -> None:
         # A second takeover can cancel close itself. Retire this session before
         # waiting for the network, including the audio prefix owned by its socket.
         ws, self._ws = self._ws, None
-        self._sent_any_audio = False
-        self._ws_turn_items.clear()
-        self._goal_item_id = None
-        self._prestreamed.clear()
+        self._reset_socket_state(preserve_goal=preserve_goal)
         if ws is not None:
             transport = getattr(ws, "transport", None)
             if abort and transport is not None:
@@ -254,20 +309,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         ws = self._ws
         assert ws is not None
         completed = False
+        recoverable_drop = False
         try:
             async for delta in self._stream(
                 ws, context, frame, user_text, audio_pcm, cancel_event, prestreamed_audio, recalled_frame
             ):
                 yield delta
             completed = not (self.last_telemetry.cancelled or self.last_telemetry.error)
+            recoverable_drop = (
+                bool(self.last_telemetry.error)
+                and not self.last_telemetry.cancelled
+                and (cancel_event is None or not cancel_event.is_set())
+            )
         except asyncio.CancelledError:
             if self._ws is ws:
                 await self.close(abort=True)
             raise
+        except Exception:
+            recoverable_drop = cancel_event is None or not cancel_event.is_set()
+            raise
         finally:
             # Never reuse a partial response. Reconnect only on the next request.
             if not completed and self._ws is ws:
-                await self.close()
+                await self._retire_socket(preserve_goal=recoverable_drop)
 
     async def _stream(
         self,
@@ -301,49 +365,76 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # In-place WS hot-window pruning: evict oldest turn items via
         # `conversation.item.delete` so visual tokens stay constant over
         # hundreds of turns without WS reconnect stalls.
-        carries_snapshot = False
-        if self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0:
-            if has_audio:
-                # Keep previous turns as history, never promote them to the new goal.
-                self._ws_turn_items = [("", ids, present) for _, ids, present in self._ws_turn_items]
+        window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
+        if self._goal_context is not None and (
+            self._goal_context() is not context or context.step_count < self._goal_step
+        ):
+            self._clear_voice_goal()
+        if has_audio:
+            # Keep previous turns as history, never promote them to the new goal.
+            self._clear_voice_goal()
+            for turn in self._ws_turn_items:
+                turn.is_voice_source = False
+            if window_enabled and self._goal_item_id:
+                await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                self._ws_pruned_items += 1
+                self._goal_item_id = None
+
+        sent_snapshot_key = ""
+        pending_pin_create = False
+        if window_enabled:
+            assert self.max_hot_ws_turns is not None
+            pruning = len(self._ws_turn_items) > self.max_hot_ws_turns
+            while len(self._ws_turn_items) > self.max_hot_ws_turns:
+                old_turn = self._ws_turn_items.pop(0)
+                if old_turn.is_voice_source:
+                    self._active_voice_source_in_window = False
+                for oid in old_turn.item_ids:
+                    await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                    self._ws_pruned_items += 1
+
+            reopened = not self._ws_turn_items and context.step_count > 1
+            if (
+                not has_audio
+                and self._active_voice_goal
+                and not self._active_voice_source_in_window
+                and self._goal_pinned_text != self._active_voice_goal
+                and (bool(self._ws_turn_items) or reopened)
+            ):
                 if self._goal_item_id:
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
                     self._ws_pruned_items += 1
                     self._goal_item_id = None
-            pruning = len(self._ws_turn_items) > self.max_hot_ws_turns
-            while len(self._ws_turn_items) > self.max_hot_ws_turns:
-                goal, old_ids, _ = self._ws_turn_items.pop(0)
-                for oid in old_ids:
-                    await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
-                    self._ws_pruned_items += 1
-                if goal:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": f"[Active voice goal]: {goal}"}],
-                                },
-                            }
-                        )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": f"[Active voice goal]: {self._active_voice_goal}"}
+                                ],
+                            },
+                        }
                     )
+                )
+                self._goal_pinned_text = self._active_voice_goal
+                pending_pin_create = True
 
             # A short socket window can evict a note well before the first
-            # local compaction. Keep one copy while its carrying turn survives.
-            reopened = not self._ws_turn_items and context.step_count > 1
-            if (pruning or reopened or context.compactions) and not any(
-                present for _, _, present in self._ws_turn_items
-            ):
+            # local compaction. Refresh whenever the surviving window lacks
+            # a snapshot matching the latest VFS notes and tasks.
+            if pruning or reopened or context.compactions:
                 snapshot = context.live_snapshot()
-                if snapshot:
-                    carries_snapshot = True
+                cur_key = _snapshot_memory_key(snapshot)
+                if snapshot and not any(t.snapshot_key == cur_key for t in self._ws_turn_items):
+                    sent_snapshot_key = cur_key
                     current = context.latest_turn_text()
                     # A visual follow-up may already include the receipt plus a transient instruction.
                     if current and not user_text.startswith(current):
-                        user_text = current
-                    user_text = f"{snapshot}\n{user_text}"
+                        user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
+                    user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_prestreamed:
@@ -445,10 +536,26 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         first_tok_at: float | None = None
         acc: list[str] = []
         cur_item_ids: list[str] = []
+        seen_item_ids: set[str] = set()
         audio_item = ""
         transcripts: dict[str, str] = {}
+        late_transcript: str | None = None
         # Time spent executing a yielded action is outside the model read budget.
         remaining = self.timeout_s - (time.monotonic() - t0)
+
+        def _record_item(raw_id: object) -> None:
+            if not raw_id:
+                return
+            iid = str(raw_id)
+            if iid == self._goal_item_id or iid in seen_item_ids:
+                return
+            seen_item_ids.add(iid)
+            cur_item_ids.append(iid)
+
+        def _publish_committed_transcript() -> None:
+            if has_audio and audio_item and audio_item in transcripts:
+                tel.transcript = transcripts[audio_item]
+                tel.extra["transcript_received"] = True
 
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -473,19 +580,40 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             ev = json.loads(raw)
             et = ev.get("type", "")
             if et == "input_audio_buffer.committed":
-                audio_item = str(ev.get("item_id") or "")
+                committed_id = str(ev.get("item_id") or "")
+                if committed_id:
+                    audio_item = committed_id
+                    _record_item(audio_item)
+                    _publish_committed_transcript()
             elif et == "conversation.item.created":
                 item = ev.get("item") or {}
-                iid = item.get("id")
+                iid = str(item.get("id") or "")
                 content_list = item.get("content") or []
                 is_pinned = any(
                     isinstance(c, dict) and str(c.get("text", "")).startswith("[Active voice goal]:")
                     for c in content_list
                 )
+                if (
+                    not is_pinned
+                    and pending_pin_create
+                    and iid
+                    and iid != audio_item
+                    and not content_list
+                    and item.get("role") in (None, "", "user")
+                ):
+                    is_pinned = True
                 if iid and is_pinned:
-                    self._goal_item_id = str(iid)
+                    self._goal_item_id = iid
+                    pending_pin_create = False
+                    if iid in seen_item_ids:
+                        seen_item_ids.discard(iid)
+                        cur_item_ids.remove(iid)
                 elif iid:
-                    cur_item_ids.append(str(iid))
+                    _record_item(iid)
+            elif et in ("response.output_item.added", "response.output_item.done"):
+                item = ev.get("item") or {}
+                if isinstance(item, dict):
+                    _record_item(item.get("id"))
             elif et == "response.text.delta":
                 delta = ev.get("delta") or ""
                 if delta:
@@ -495,10 +623,23 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     acc.append(delta)
                     yield delta
             elif et == "conversation.item.input_audio_transcription.completed":
-                if has_audio and isinstance(ev.get("transcript"), str):
-                    transcripts[str(ev.get("item_id") or "")] = ev["transcript"].strip()
+                if isinstance(ev.get("transcript"), str):
+                    tid = str(ev.get("item_id") or "")
+                    text = ev["transcript"].strip()
+                    if has_audio:
+                        transcripts[tid] = text
+                        if audio_item and tid == audio_item:
+                            _publish_committed_transcript()
+                    elif self._active_voice_audio_id and tid == self._active_voice_audio_id:
+                        self._active_voice_audio_id = None
+                        if text and not self._active_voice_goal:
+                            self._active_voice_goal = text
+                            late_transcript = text
             elif et == "response.done":
                 resp = ev.get("response") or {}
+                for out_item in resp.get("output") or ():
+                    if isinstance(out_item, dict):
+                        _record_item(out_item.get("id"))
                 status = resp.get("status")
                 if status in ("cancelled", "canceled"):
                     tel.cancelled = True
@@ -523,13 +664,35 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
         # A delayed transcript from the preceding response can arrive on the
         # same socket. Prefer the committed audio ID, then this turn's items.
-        for item_id in ([audio_item] if audio_item else cur_item_ids) + [""]:
-            if item_id in transcripts:
-                tel.transcript = transcripts[item_id]
-                tel.extra["transcript_received"] = True
-                break
-        if cur_item_ids and not tel.cancelled and not tel.error:
-            self._ws_turn_items.append((tel.transcript if has_audio else "", cur_item_ids, carries_snapshot))
+        if has_audio:
+            if not tel.extra.get("transcript_received"):
+                for item_id in ([audio_item] if audio_item else cur_item_ids) + [""]:
+                    if item_id in transcripts:
+                        tel.transcript = transcripts[item_id]
+                        tel.extra["transcript_received"] = True
+                        break
+        elif late_transcript is not None:
+            tel.transcript = late_transcript
+            tel.extra["transcript_received"] = True
+
+        if not tel.cancelled and not tel.error:
+            if has_audio:
+                self._goal_context = weakref.ref(context)
+                self._goal_step = context.step_count
+                if tel.transcript:
+                    self._active_voice_goal = tel.transcript
+                    self._active_voice_audio_id = None
+                elif not tel.extra.get("transcript_received"):
+                    self._active_voice_audio_id = audio_item or None
+                self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
+            if window_enabled and cur_item_ids:
+                self._ws_turn_items.append(
+                    _WsTurn(
+                        item_ids=cur_item_ids,
+                        snapshot_key=sent_snapshot_key,
+                        is_voice_source=has_audio,
+                    )
+                )
 
         end = time.monotonic()
         tel.total_ms = (end - t0) * 1000.0
