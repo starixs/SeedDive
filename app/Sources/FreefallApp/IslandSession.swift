@@ -411,11 +411,11 @@ final class IslandSession: ObservableObject {
             editing = false
             finishEditing()
             invitation = false
-            presented = false
+            presented = state.live
             wasBusy = false
             latestTask = nil
             completion = ""
-            set(.hidden)
+            set(state.live ? .listening : .hidden)
             return
         case .dismiss:
             state.cancelLiveStart()
@@ -434,7 +434,7 @@ final class IslandSession: ObservableObject {
 
     func toggleLive() {
         if state.live {
-            state.setLive(false)
+            state.pauseListening()
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true
@@ -629,9 +629,11 @@ final class IslandSession: ObservableObject {
             return
         }
         if let issue = state.arkCaptureIssue, !issue.isEmpty, !running && !thinking {
-            let text = issue.localizedCaseInsensitiveContains("screen recording")
-                ? tr("没有收到画面。请检查系统设置中 StarDive 的屏幕录制权限。", "No screen image. Check Screen Recording access for StarDive in System Settings.")
-                : issue
+            let text: String = switch issue {
+            case ScreenCapturer.needsScreenRecording: AppState.screenPermissionMessage
+            case ScreenCapturer.sharingStopped: AppState.screenStoppedMessage
+            default: issue
+            }
             set(.problem, .text(text))
             return
         }

@@ -20,6 +20,7 @@ enum Shots {
     }
 
     @MainActor static func run(name: String, argv: [String]) {
+        KeychainStore.service = suite
         isolateSettings()
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

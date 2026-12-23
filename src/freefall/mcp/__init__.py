@@ -24,7 +24,7 @@ from starlette.responses import Response
 from pydantic import BaseModel, BeforeValidator, Field
 
 from freefall import raixis_auth
-from freefall.config import Config, load_config
+from freefall.config import load_config
 from freefall.server import Session, _task_id_start, active_control_path, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
@@ -37,17 +37,9 @@ WAIT_MAX_S = 120.0
 _WAIT_UNTIL: ContextVar[float | None] = ContextVar("mcp_wait_until", default=None)
 
 
-def require_raixis_login() -> None:
-    """Require a signed-in Raixis account before invoking operational MCP tools."""
-    if not raixis_auth.is_logged_in():
-        raise ValueError(
-            "请先运行 `stardive login` 注册或登录锐识账号后再通过 MCP 使用 StarDive"
-            "（模型任务消耗锐识积分，本地看屏与原子操作需登录锐识账号后可用）。"
-        )
-
-
-async def _check_raixis_login() -> None:
-    await _to_thread(require_raixis_login)
+async def _check_raixis_login(provider: str | None = None, decider: str | None = None) -> None:
+    if raixis_auth.is_official_build():
+        await _to_thread(raixis_auth.require_official_operation, provider, decider)
 
 
 class LocalHTTP(FastMCP):
@@ -285,7 +277,7 @@ class Bridge:
         async with self._local_lock():
             if not self.local:
                 cfg = load_config()
-                if isinstance(cfg, Config):
+                if raixis_auth.is_official_build():
                     cfg = raixis_auth.enforce_raixis_config(cfg)
                 self.local = Session(cfg, task_ids=self.task_ids)
             local = self.local
@@ -331,7 +323,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label, task states and the
         accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
-        element commands take in modes that need them). Requires a Raixis login (`stardive login`)."""
+        element commands take in modes that need them). Official builds require `stardive login`."""
         await _check_raixis_login()
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
@@ -348,13 +340,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Uses your signed-in Raixis account and consumes Raixis credits
-        (`raixis:*` only). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
-        await _check_raixis_login()
-        if provider is not None and not raixis_auth.is_raixis_provider(provider):
-            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 provider={provider!r}）")
-        if decider is not None and not raixis_auth.is_raixis_decider(decider):
-            raise ValueError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 decider={decider!r}）")
+        without the app). Use an allowed model from freefall_status. Official builds use
+        Raixis credits. Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        await _check_raixis_login(provider, decider)
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()

@@ -16,8 +16,6 @@ struct OnboardingView: View {
     @ViewState var lastOpenSourceProvider: String?
     @ViewState var apps: [String] = []
     @ViewState var openedPanes: Set<String> = []
-    @ViewState var resettingPane: String?
-    @ViewState var permissionResetNote: [String: String] = [:]
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.onboardingStatic) var isStatic
     @ScaledMetric(relativeTo: .largeTitle) var titleSize: CGFloat = 24
@@ -53,7 +51,7 @@ struct OnboardingView: View {
         .tint(P.accent)
         .onAppear {
             guard !isStatic else { return }
-            perms.poll()
+            perms.poll(state)
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
             if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
@@ -265,18 +263,17 @@ struct OnboardingView: View {
     var privateAppRow: some View {
         HStack(spacing: 8) {
             Text(tr("共享应用", "App to share")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-            Group {
-                if isStatic {
-                    SetupField(text: state.privateApp.isEmpty ? tr("选择应用", "Pick an app") : state.privateApp, placeholder: state.privateApp.isEmpty,
-                                menu: true).frame(width: 220)
-                } else {
-                    Picker(tr("共享应用", "App to share"), selection: $state.privateApp) {
-                        Text(tr("选择应用", "Pick an app")).tag("")
-                        ForEach(apps, id: \.self) { Text($0).tag($0) }
-                    }
-                    .seedPicker(tr("共享应用", "Shared app"), value: state.privateApp.isEmpty ? tr("选择应用", "Pick an app") : state.privateApp).frame(width: 220)
-                }
-            }
+            let prompt = tr("选择应用", "Pick an app")
+            SeedSelect(
+                tr("共享应用", "Shared app"),
+                selection: $state.privateApp,
+                options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: state.privateApp),
+                placeholder: prompt,
+                fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
+                emptyText: tr("未检测到正在运行的应用", "No running apps found"),
+                onOpen: { if !isStatic { apps = SettingsView.appChoices(state.privateApp) } }
+            )
+            .frame(width: 220)
             .obControl(tr("选择仅共享的应用", "App to share in Private mode"), hint: tr("仅发送这个应用的窗口，其他内容遮黑。", "Only this app's windows are sent. The rest is blacked out."))
             if !isStatic {
                 Button {
@@ -293,8 +290,15 @@ struct OnboardingView: View {
 
     // MARK: - 2. Permissions
 
-    var axGranted: Bool { previewGrants?[0] ?? perms.accessibility }
-    var screenGranted: Bool { previewGrants?[1] ?? perms.screen }
+    var reportedPermissions: InputReadiness.Permissions {
+        if let previewGrants {
+            return .init(screenRecording: previewGrants[1], accessibility: previewGrants[0],
+                         microphone: previewGrants[2] ? .allowed : .denied)
+        }
+        return perms.grants ?? state.currentPermissions()
+    }
+    var axGranted: Bool { reportedPermissions.accessibility }
+    var screenGranted: Bool { reportedPermissions.screenRecording && (previewGrants != nil || !state.screenCaptureRefused) }
     var micGranted: Bool { previewGrants?[2] ?? (mic.status == .authorized) }
     var grants: [Bool] { [axGranted, screenGranted, micGranted] }
     var grantedCount: Int { grants.filter { $0 }.count }
@@ -328,6 +332,10 @@ struct OnboardingView: View {
             }
         }
         if !axGranted || !screenGranted {
+            let missing = PermissionRecovery.missingResettablePermissions(from: reportedPermissions).filter {
+                openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
+            }
+            PermissionRepairControls(state: state, missing: missing)
             Text(tr("看屏需要\(ControlPermission.chineseName())和屏幕录制权限，可稍后在设置中开启。",
                     "StarDive needs \(ControlPermission.name()) and Screen Recording to see your screen. You can allow both later in Settings."))
                 .font(.callout).foregroundStyle(P.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
@@ -351,8 +359,10 @@ struct OnboardingView: View {
     func permissionRow(_ i: Int, _ p: PermissionInfo, current: Bool) -> some View {
         let isMic = i == 2
         let sawFrame = i == 1 && previewGrants == nil && InputReadiness.framesSeen(lastFrame: state.permissionFrame)
+        let repair = PermissionKind(settingsPane: p.pane).flatMap { state.permissionRepairs[$0]?.status }
+        let offText = repair ?? (current ? tr("下一项", "Next") : tr("未开启", "Not yet"))
+        let spoken = repair.map { p.name + " " + $0 } ?? tr("\(p.name)，未授权", "\(p.name): not allowed yet")
         let button = isMic && mic.status == .notDetermined ? tr("允许", "Allow") : tr("打开设置", "Open Settings")
-        let canRecover = !isMic && openedPanes.contains(p.pane)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(P.ink)
@@ -368,73 +378,27 @@ struct OnboardingView: View {
                 }
                 .accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
-                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: sawFrame ? tr("收到过画面", "Frame received") : (current ? tr("下一项", "Next") : tr("未开启", "Not yet")))
+                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: sawFrame ? tr("收到过画面", "Frame received") : offText)
                     .accessibilityElement(children: .ignore)
-                    .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : tr("\(p.name)，未授权", "\(p.name): not allowed yet"))
+                    .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : spoken)
                     .accessibilityAddTraits(.isStaticText)
                 Button(button) {
                     openedPanes.insert(p.pane)
                     if isMic {
                         Task { await mic.resolve { PermissionsModel.open(p.pane) } }
+                    } else if i == 1 {
+                        state.openScreenRecordingSettings(fromSetup: true)
                     } else {
-                        PermissionsModel.open(p.pane, lastScreenFrame: state.permissionFrame)
+                        PermissionsModel.open(p.pane)
                     }
                 }
                 .buttonStyle(SeedSecondaryButton())
-                .disabled(isMic && mic.requesting)
+                .disabled(isMic ? mic.requesting : state.resettingPermission)
                 .obControl(isMic && mic.status == .notDetermined ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)"),
                            hint: sawFrame ? tr("在系统设置中核对屏幕录制权限。", "Check Screen Recording in System Settings.") : isMic && mic.status == .notDetermined ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there."))
             }
-            if canRecover, let kind = PermissionKind(settingsPane: p.pane) {
-                HStack(spacing: 12) {
-                    Text(tr("已打开但仍未生效？", "Already turned on?")).font(.caption).foregroundStyle(P.ink2)
-                    Button(resettingPane == p.pane ? tr("正在重置…", "Resetting…") : tr("重置旧权限并重开", "Reset stale permission")) {
-                        resetOnboardingPermission(kind, pane: p.pane, name: p.name)
-                    }
-                    .buttonStyle(SeedActionLink())
-                    .disabled(resettingPane != nil)
-                    .obControl(tr("重置\(p.name)旧权限", "Reset stale \(p.name) permission"),
-                               hint: tr("清除 StarDive 的旧权限记录并重新打开系统设置。", "Clears stale StarDive entries and reopens System Settings."))
-
-                    Button(tr("显示应用位置", "Reveal app")) {
-                        PermissionActions.revealAppInFinder()
-                    }
-                    .buttonStyle(SeedActionLink(color: P.ink2))
-                    .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
-                               hint: tr("打开访达并定位当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
-                }
-                .padding(.leading, 40)
-            }
-            if let note = permissionResetNote[p.pane] {
-                Text(note).font(.caption).foregroundStyle(P.ink2).padding(.leading, 40)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
         .padding(.vertical, 6)
-    }
-
-    func resetOnboardingPermission(_ kind: PermissionKind, pane: String, name: String) {
-        guard resettingPane == nil else { return }
-        resettingPane = pane
-        permissionResetNote[pane] = nil
-        PermissionActions.resetPermissions([kind], reopenPane: pane) { outcome in
-            resettingPane = nil
-            perms.refresh()
-            switch outcome {
-            case .succeeded:
-                permissionResetNote[pane] = tr(
-                    "已清除旧记录并重新打开「\(name)」，请在列表中打开 StarDive 开关。",
-                    "Cleared the stale entry and reopened \(name). Turn on StarDive in the list."
-                )
-            case .cancelled:
-                permissionResetNote[pane] = tr("已取消重置。", "Reset cancelled.")
-            case .invalidBundleID, .failed:
-                permissionResetNote[pane] = tr(
-                    "未能自动重置，请点「显示应用位置」，在系统设置中用减号移除旧条目后重新拖入。",
-                    "Could not reset automatically. Reveal the app, remove the old entry with -, and add this copy."
-                )
-            }
-        }
     }
 
     var micNote: String? {

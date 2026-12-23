@@ -13,7 +13,7 @@ from freefall.config import Config
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
+def offline(official_build, monkeypatch):
     monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(decider="local", stt="off"))
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
 
@@ -60,6 +60,7 @@ def test_doctor_keeps_the_refusal_and_continues_to_the_approved_ping(monkeypatch
 
 
 def test_unsupported_and_signed_out_commands_keep_their_exit_codes(monkeypatch):
+    monkeypatch.setattr(displays, "pick_display", lambda *_: pytest.fail("capture before provider validation"))
     ping = AsyncMock()
     monkeypatch.setattr(cli, "_ping", ping)
     for args in (["models", "--json"], ["bench", "--provider", "other:sample"]):

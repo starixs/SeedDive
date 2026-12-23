@@ -406,7 +406,7 @@ pub fn run_with_output(
         }
         Some(text)
             if desktop
-                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live")
+                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live" | "Raixis-Realtime")
                 && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") =>
         {
             c.start_seed_live(text)?;
@@ -662,7 +662,12 @@ fn wait_for_task<T: Transport>(
             return Ok(());
         }
         let before = c.results.len();
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let mut timeout = remaining.min(Duration::from_millis(100));
+        if let Some(next) = paint.next {
+            // Even when due, pump once so a queued reply or stop takes priority.
+            timeout = timeout.min(next.min(budget).saturating_sub(elapsed()));
+        }
+        let event = c.pump(timeout)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -1225,6 +1230,101 @@ mod tests {
                 c.send_text("fixture task").unwrap();
                 let error = wait_for_task(&mut c, "fixture task", budget, elapsed).unwrap_err();
                 assert_eq!(error, "unknown display (capture refresh, task text already sent)");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_paint_check_bounds_the_next_read() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+
+        struct Script<'a> {
+            now: &'a Cell<Duration>,
+            frames: &'a RefCell<Vec<Duration>>,
+            events: VecDeque<(Duration, String)>,
+        }
+        impl Transport for Script<'_> {
+            fn send_text(&mut self, _: String) -> Result<(), String> {
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.borrow_mut().push(self.now.get());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                let until = self.now.get() + timeout;
+                if self.events.front().is_some_and(|(at, _)| *at <= until) {
+                    let (at, message) = self.events.pop_front().unwrap();
+                    self.now.set(at);
+                    return Ok(Some(Incoming::Text(message)));
+                }
+                assert!(!timeout.is_zero(), "the synthetic clock must advance");
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let ms = Duration::from_millis;
+        for (reports, end, stop) in [
+            (&[][..], 600, false),
+            (&[79, 358][..], 600, false),
+            (&[][..], 80, false), // terminal message and paint are due together
+            (&[][..], 90, true),  // double Escape arrived during the read
+        ] {
+            let now = Rc::new(Cell::new(Duration::ZERO));
+            let frames = RefCell::new(Vec::new());
+            let input = json!({"cmds": [{"cmd_id":"c1", "frame_seq":1, "line":"click 10 10", "mode":"background"}]});
+            let mut events = VecDeque::from([(ms(0), encode(ev::COMMANDS, None, 0.0, 1, &input))]);
+            for &at in reports {
+                events.push_back((
+                    ms(at),
+                    encode(ev::CLOCK_REPORT, None, 0.0, at, &json!({"cmd_id": "c1"})),
+                ));
+            }
+            let task = json!({"task_id":1, "state":"done", "title":"fixture"});
+            events.push_back((ms(end), encode(ev::TASK_UPDATED, None, 0.0, end, &task)));
+            let wire = Script {
+                now: &now,
+                frames: &frames,
+                events,
+            };
+            let mut cfg = ClientConfig::new("stardive-windows/fixture");
+            cfg.owner_token = Some("fixture".into());
+            cfg.mode = Mode::Background;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut c = Client::new(cfg, wire, fakes::backends(Some(FAKE_TARGET)).0);
+            assert!(c.capture_once().unwrap());
+            if stop {
+                let clock = Rc::clone(&now);
+                let mut keys = Vec::from([0.05, 0.079].map(|t| UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                }));
+                c.set_user_monitor(Box::new(move || {
+                    if clock.get() >= ms(79) {
+                        std::mem::take(&mut keys)
+                    } else {
+                        vec![]
+                    }
+                }));
+            }
+            wait_for_task(&mut c, "fixture", ms(1000), || now.get()).unwrap();
+            assert_eq!(c.stopped(), stop);
+            if stop || end == 80 {
+                assert_eq!(&*frames.borrow(), &[ms(0)]);
+            } else {
+                assert_eq!(&*frames.borrow(), &[ms(0), ms(80), ms(360)]);
             }
         }
     }

@@ -367,6 +367,105 @@ def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatc
     assert not any("hint=folder" in entry for entry in log)
 
 
+@pytest.mark.parametrize("background", [True, False])
+def test_spoken_folder_without_ax_does_not_repeat_double_when_open_is_unverified(background):
+    brain, provider, *_ = make(
+        ["double 170 118\ndouble 170 118\n"] * 3,
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=background,
+        app_response_timeout_s=0.01,
+        early_done_threshold=0.8,
+    )
+    result = asyncio.run(brain.run("请帮我打开那个归档文件夹。"))
+    assert [t.command for t in result.timings] == ["double 170 118"]
+    assert result.status == "unverified"
+    assert len(provider.calls) == 1
+
+
+def test_spoken_folder_prefix_resolves_one_row_but_never_an_ambiguous_name():
+    from freefall.brain.completion import FolderGoal, navigation_target
+
+    task = "请帮我打开那个归档文件夹。"
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档"])).name == "归档"
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档", "那个归档"])) is None
+    assert navigation_target("请帮我打开归档文件夹，然后点提交") is None
+
+
+@pytest.mark.parametrize("score,expected", [(0.35, "unverified"), (0.9, "done")])
+def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expected):
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+
+    brain, provider, *_ = make(
+        ["double 170 118\n", "double 170 118\n"],
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=False,
+        app_response_timeout_s=0.02,
+        decider=FakeDecider({"risk": 0, "step_done": score}),
+    )
+    execute = brain.executor.execute
+
+    async def navigate(cmd, frame):
+        receipt = await execute(cmd, frame)
+        brain.ring.push(Frame(b"next", 1280, 831, brain.clock.now()))
+        return receipt
+
+    brain.executor.execute = navigate
+    result = asyncio.run(brain.run("请帮我打开归档文件夹。"))
+    assert result.status == expected
+    assert len(provider.calls) == 1
+    assert [t.command for t in result.timings] == ["double 170 118"]
+
+
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("opened", [True, False])
+def test_screen_navigation_rechecks_changed_view_without_new_input(background, opened):
+    from freefall.decide.fake import FakeDecider
+    from freefall.types import Frame
+
+    judge = FakeDecider({"risk": 0})
+    brain, *_ = make(
+        ["double 170 118\n"],
+        dry_run=False,
+        platform="macos",
+        app_client=True,
+        background=background,
+        app_response_timeout_s=0.05,
+        decider=judge,
+    )
+    execute = brain.executor.execute
+    decide = judge.decide
+    checked = []
+
+    def push(view):
+        brain.ring.push(Frame(view, 1280, 831, brain.clock.now()))
+
+    async def act(cmd, frame):
+        result = await execute(cmd, frame)
+        push(b"selected")
+        return result
+
+    async def check(questions, **kwargs):
+        if any(q.name == "step_done" for q in questions):
+            view = kwargs["images"][-1].jpeg
+            checked.append(view)
+            if view == b"selected":
+                push(b"opened" if opened else b"wrong")
+            judge.answers["step_done"] = 0.95 if view == b"opened" else 0.1
+        return await decide(questions, **kwargs)
+
+    brain.executor.execute = act
+    judge.decide = check
+    result = asyncio.run(brain.run("打开归档文件夹。"))
+    assert checked == [b"selected", b"opened" if opened else b"wrong"]
+    assert result.status == ("done" if opened else "unverified")
+    assert len(result.timings) == 1
+
+
 @pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize(
     "effect, expected",
@@ -453,3 +552,14 @@ def test_folder_observation_keeps_its_original_response_budget(monkeypatch, mode
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("task", ["open folder 那个归档", "打开 folder 那个归档", "open folder named 那个归档"])
+def test_mixed_language_directory_keeps_demonstrative_ambiguity(task):
+    from freefall.brain.completion import FolderGoal, unresolved_folder
+
+    assert FolderGoal.from_table(task, listing(1, "Home", ["归档"])).name == "归档"
+    ambiguous = listing(1, "Home", ["归档", "那个归档"])
+    assert FolderGoal.resolve(task, ambiguous) == (None, "target_ambiguous")
+    ambiguous.truncated = True
+    assert unresolved_folder(task, ambiguous, "table_truncated")

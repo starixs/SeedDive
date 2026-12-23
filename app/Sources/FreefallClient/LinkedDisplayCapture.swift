@@ -97,15 +97,23 @@ final class LinkedDisplayCapture {
                     if note != ScreenCapturer.needsAccessibility { self?.fail("display_capture") }
                 }
             }
-        }
-        Task { @MainActor [weak self] in
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                self?.startStreams(content)
-            } catch {
-                self?.fail("display_capture")
+            c.onStop = { [weak self] error in
+                DispatchQueue.main.async { self?.failCapture(error) }
             }
         }
+        Task { @MainActor [weak self] in
+            guard let self, !self.stream.stopped else { return }
+            do {
+                let content = try await self.options.checkedContent()
+                if !self.stream.stopped { self.startStreams(content) }
+            } catch {
+                self.failCapture(error)
+            }
+        }
+    }
+
+    private func failCapture(_ error: Error) {
+        fail(ScreenCaptureInterruption.reason(for: error)?.sharingCode ?? "display_capture")
     }
 
     private func startStreams(_ content: SCShareableContent) {
@@ -117,7 +125,7 @@ final class LinkedDisplayCapture {
                 guard let self, self.checkLayout(), let source = self.sources[id], !source.stopped else { return }
                 Task { @MainActor [weak self] in
                     do { try await source.start(content: content) }
-                    catch { if !source.stopped { self?.fail("display_capture") } }
+                    catch { if !source.stopped { self?.failCapture(error) } }
                 }
             }
         }

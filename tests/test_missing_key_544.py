@@ -104,7 +104,7 @@ def test_keyless_local_model_is_not_refused(monkeypatch):
     asyncio.run(run())
 
 
-def test_doctor_marks_the_selected_model_without_key_as_fail(monkeypatch):
+def test_doctor_marks_the_selected_model_without_key_as_fail(official_build, monkeypatch):
     _clear_keys(monkeypatch)
     cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
     lines = selected_key_report(cfg, None, None)

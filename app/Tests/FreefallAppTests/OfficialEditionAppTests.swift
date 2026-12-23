@@ -105,7 +105,7 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
 
     let officialLabels = await spoken(.agent, official).map(\.label)
     #expect(officialLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
-    #expect(!officialLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(!officialLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(!officialLabels.contains(tr("其他模型", "Configure manually")))
     #expect(!officialLabels.contains(tr("使用离线演示模型", "Use offline demo model")))
 
@@ -115,4 +115,123 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
         .frame(width: 600).environment(\.onboardingStatic, true))
     #expect(officialModels.cgImage != nil)
     #expect(openSourceModels.cgImage != nil)
+}
+
+@MainActor
+@Test func sourceBuildCanLeaveASavedRaixisAccountWithoutCompletingSignIn() {
+    let suite = "com.starixs.StarDive.edition-switch.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set("raixis", forKey: "provider")
+    store.set(RaixisAccount.defaultModel, forKey: "model")
+    store.set(true, forKey: "doubaoLive")
+    let state = AppState(store: store)
+    state.raixisStatus = .signedOut
+    state.keyIsSaved = { _ in false }
+    let setup = OnboardingView(state: state, flow: .walked(to: .agent))
+    #expect(state.needsRaixisSignIn && !setup.primaryEnabled)
+
+    var reply: ((Int32?, Data, Data, Bool) -> Void)?
+    var cancelled = false
+    state.runRaixisCLI = { _, _, done in
+        reply = done
+        return { cancelled = true }
+    }
+    state.signInRaixis()
+    state.chooseModel("Local")
+    reply?(0, Data(#"{"ok":true,"authenticated":true,"credits":42}"#.utf8), Data(), false)
+    #expect(cancelled && !state.needsRaixisSignIn && setup.primaryEnabled)
+    #expect(state.brainProviderSpec == "ollama:qwen3-vl:4b-instruct")
+    #expect(!state.automaticIslandVoice && state.brainAccounts.isEmpty)
+    #expect(!state.brainArguments.contains("--self-test"))
+    #expect(AppState(store: store).provider == "Local")
+
+    state.chooseModel(Doubao.name)
+    #expect(!state.needsRaixisSignIn && !setup.primaryEnabled)
+    state.keyIsSaved = { $0 == Doubao.key }
+    #expect(setup.primaryEnabled)
+    #expect(state.brainAccounts == [Doubao.key])
+    #expect(state.recipients(includeLive: true) == ["Volcengine Ark (Doubao)"])
+    #expect(state.brainProviderSpec == "ark:\(Doubao.model)")
+}
+
+@MainActor
+@Test func localModelKeepsCloudKeysOutOfTheServiceUnlessLiveIsSelected() {
+    let state = makeEditionState(edition: .openSource) { $0.set("Local", forKey: "provider") }
+    state.localModelBaseURL = "http://127.0.0.1:11434/v1"
+    state.keyIsSaved = { _ in true }
+    #expect(state.brainAccounts.isEmpty)
+    #expect(state.recipients(includeLive: false).isEmpty)
+    state.realtimeOnWake = state.selectedLiveProvider
+    #expect(state.brainAccounts == ["GEMINI_API_KEY"])
+    #expect(state.recipients(includeLive: true) == ["Google"])
+
+    state.realtimeOnWake = nil
+    state.consent = Disclosure.Consent(accepted: [])
+    state.session = ClientSession(config: SessionConfig())
+    var disclosures = 0
+    state.showDisclosure = { disclosures += 1 }
+    state.voiceEngine = .openai
+    state.voiceOn = true
+    #expect(disclosures == 1 && state.needsDisclosure)
+    #expect(state.recipients(includeLive: false) == ["OpenAI"])
+    #expect(state.brainAccounts.isEmpty)
+}
+
+@MainActor
+@Test func aSourcePlannerDisclosesItsActualCheckerAfterSwitchingFromRaixis() {
+    let state = makeEditionState(edition: .openSource) { $0.set("Local", forKey: "provider") }
+    let old = "structured:raixis:fixture"
+    let configured = Disclosure.deciderSpec(env: [:], configText: "decider = \"\(old)\"")
+    #expect(state.resolvedDecider(configured) == "local")
+    #expect(Disclosure.deciderCompany(state.resolvedDecider(configured)) == nil)
+    state.chooseModel("OpenAI")
+    #expect(state.resolvedDecider(" STRUCTURED: Raixis:fixture") == "local")
+    #expect(state.resolvedDecider("raixis-jev:jev-latest") == "local")
+    #expect(state.resolvedDecider("structured:gemini:fixture") == "structured:gemini:fixture")
+    state.autoStartBrain = false
+    #expect(state.resolvedDecider(configured) == old)
+    state.autoStartBrain = true
+    state.brainReportsDecider = old
+    #expect(state.deciderSpec == old)
+    #expect(state.recipients(includeLive: false).contains("Raixis"))
+}
+
+@MainActor
+@Test func officialLaunchDoesNotAdoptExternalServiceOrOverwriteSourceSettings() {
+    let suite = "com.starixs.StarDive.edition-roundtrip.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    for provider in ["Local", "OpenAI"] {
+        store.set(provider, forKey: "provider")
+        store.set("fixture-model", forKey: "model")
+        store.set("wss://example.invalid/v1/session", forKey: "brainURL")
+        store.set(false, forKey: "autoStartBrain")
+
+        let release = AppState(store: store, edition: .official)
+        #expect(release.provider == RaixisAccount.providerName)
+        #expect(release.brainURL == StarDive.defaultBrainURL)
+        #expect(release.autoStartBrain)
+        #expect(release.keyAccountsForBrain.isEmpty)
+        release.model = "fixture-official"
+        #expect(AppState(store: store, edition: .official).model == "fixture-official")
+
+        let source = AppState(store: store, edition: .openSource)
+        #expect(source.provider == provider)
+        #expect(source.model == "fixture-model")
+        #expect(!source.needsRaixisSignIn)
+        #expect(source.brainURL == "wss://example.invalid/v1/session")
+        #expect(!source.autoStartBrain)
+    }
+}
+
+@MainActor
+@Test func officialServiceIgnoresUnmanagedLoopbackAndRequiresOwnerProof() throws {
+    let state = makeEditionState(edition: .official) { d in
+        d.set("ws://localhost:9999/custom", forKey: "brainURL")
+    }
+    #expect(state.brainURL == StarDive.defaultBrainURL)
+    state.openSession(at: try #require(URL(string: "wss://example.invalid/v1/session")))
+    #expect(state.session == nil)
+    #expect(state.status == .unreachable(BrainLaunch.ownBrainMissingNote))
 }

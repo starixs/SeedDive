@@ -231,9 +231,14 @@ final class UpdateController: NSObject {
             }
             return
         }
+        let editionNote = state.edition == .openSource
+            ? tr("安装后将切换到需要锐识账号的官方版。要继续使用自有密钥或本地模型，请从源码重新构建。",
+                 "The official release requires Raixis sign-in. Rebuild from source to keep using your own keys or local models.")
+            : ""
         presentAlert(tr("下载 StarDive \(o.version)？当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)). Download?"),
                      sourceText
-                     + tr("支持断点续传，安装前会验证更新签名。", "Supports resuming; StarDive checks its signature before anything is installed."),
+                     + tr("支持断点续传，安装前会验证更新签名。", "Supports resuming. StarDive verifies the signature before installation. ")
+                     + editionNote,
                      buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
             switch a {
             case .alertFirstButtonReturn: self?.download(o)

@@ -212,8 +212,57 @@ def test_tool_call_lines_follow_the_declared_argument_order():
     assert tool_call_line("done", "not json") == "done"
 
 
-def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monkeypatch, tmp_path, capsys):
-    """CLI refuses third-party providers like vercel:* while VercelProvider remains in code."""
+@pytest.mark.parametrize("provider", ["vercel:openai/gpt-6-luna", "ollama:fixture"])
+def test_source_dry_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider):
+    """Synthetic frames and two turns through the configured loopback server."""
+    from test_voice_local import _fake_capture
+
+    local = provider.startswith("ollama:")
+    turns = iter(
+        [
+            ({"choices": [{"delta": {"content": "click 40 50\n"}}]},)
+            if local
+            else tool_call_events(args='{"x": 40, "y": 50}'),
+            ({"choices": [{"delta": {"content": 'done "clicked Apply"\n'}}]},),
+        ]
+    )
+    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse(*next(turns))
+    vercel_cfg(monkeypatch, server)
+    monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", server.url + "/v1")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "unrelated")
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: pytest.fail("unexpected live input"))
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
+    conf = tmp_path / "c.toml"
+    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    _fake_capture(monkeypatch)
+    code = main(
+        [
+            "run",
+            "--config",
+            str(conf),
+            "--provider",
+            provider,
+            "--no-tap",
+            "--text",
+            "click Apply",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "dry-run" in out and "cmd 1.1  click 40 50" in out and "would post: mouse_move(40.5,50.5)" in out
+    assert "result: done after 2 turn(s)" in out and "clicked Apply" in out
+    assert len(server.requests) == 2 and KEY not in out
+    for request in server.requests:
+        assert request["body"]["model"] == provider.split(":", 1)[1]
+        assert request["headers"].get("authorization") == (None if local else f"Bearer {KEY}")
+    assert offline == []
+
+
+def test_official_rejects_vercel_before_capture(official_build, offline, server, monkeypatch, tmp_path, capsys):
+    """The official CLI rejects third-party providers before any capture or request."""
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: pytest.fail("unexpected capture"))
     vercel_cfg(monkeypatch, server)
     # Only the temporary paths in this test's config should affect CLI validation.
     monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
@@ -360,7 +409,24 @@ def test_catalog_with_no_network_and_no_cache_is_a_plain_error(offline, monkeypa
 
 
 def test_models_command_lists_only_qualifying_models(offline, server, monkeypatch, tmp_path, capsys):
-    """The third-party `stardive models` catalog CLI is retired in favor of Raixis-only login."""
+    """Done check: `stardive models --provider openrouter --vision --tools`."""
+    catalog_cfg(monkeypatch, server, tmp_path)
+    monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
+    monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
+    conf = tmp_path / "c.toml"
+    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\n')
+    assert main(["models", "--config", str(conf), "--provider", "openrouter", "--vision", "--tools"]) == 0
+    out = capsys.readouterr().out
+    assert "openrouter:google/gemini-3.1-flash-lite" in out
+    assert "text/only" not in out and "vision/no-tools" not in out and "image/maker" not in out
+    assert "1 of 3" in out
+    assert main(["models", "--config", str(conf), "--provider", "vercel", "--vision", "--tools", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["vendor"] == "vercel" and [m["id"] for m in data["models"]] == ["openai/gpt-6-luna", "xai/grok-vision"]
+    assert all(m["vision"] and m["tools"] for m in data["models"]) and data["source"] == "network"
+
+
+def test_official_rejects_third_party_catalogs(official_build, offline, server, monkeypatch, tmp_path, capsys):
     cfg = catalog_cfg(monkeypatch, server, tmp_path)
     monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
     monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
@@ -434,7 +500,7 @@ def test_ollama_is_detected_by_spec_or_its_loopback_port():
     assert "think" not in body and "reasoning_effort" not in body
 
 
-def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
+def test_doctor_lists_the_vercel_key_by_name_only(official_build, monkeypatch, capsys):
     from freefall import cli
 
     monkeypatch.setenv("AI_GATEWAY_API_KEY", KEY)

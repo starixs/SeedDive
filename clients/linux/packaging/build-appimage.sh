@@ -102,6 +102,8 @@ for f in "$APPDIR"/python/lib/python3*/site-packages/*.dist-info/direct_url.json
   rm -f "$f"
   sed -i "\#^$(basename "$dist")/direct_url.json,#d" "$dist/RECORD"
 done
+SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
+"$APPDIR/python/bin/python3" -I -B "$ROOT/scripts/stage_edition.py" "$SITE/freefall"
 # Byte-compile once here, as the DMG and the MSI do: the image is read-only,
 # so without this every start would compile the brain again and keep nothing.
 # unchecked-hash: valid whatever the file times are in the image. -s and -p:
@@ -111,7 +113,6 @@ done
   -s "$APPDIR/python" -p / "$APPDIR/python/lib"
 
 echo "5/6 no build machine paths in what we ship"
-SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
 OURS=("$APPDIR/usr" "$APPDIR/AppRun" "$APPDIR/com.starixs.StarDive.desktop" "$SITE/freefall" "$SITE"/stardive-*.dist-info)
 HOME_PATTERN=$HOME
 # "/root" is also the final component of the standard AT-SPI D-Bus

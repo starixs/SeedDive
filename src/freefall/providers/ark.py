@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
 import os
@@ -154,7 +155,11 @@ class ArkProvider:
         )
         route = "asr" if transcript or audio_input else "assessment" if buffered is not None else "model"
         request = request_number()
-        trace: _JournalArgs = {"journal_request": (route, request)} if os.environ.get("STARDIVE_JOURNAL") == "1" else {}
+        trace: _JournalArgs = (
+            {"journal_request": (route, request)}
+            if os.environ.get("STARDIVE_JOURNAL") == "1" or os.environ.get("STARDIVE_TIMELINE") == "1"
+            else {}
+        )
         events = (sse or sse_json)(
             f"{self.base_url}/responses",
             headers=headers,
@@ -165,6 +170,11 @@ class ArkProvider:
         )
         first = True
         complete = False
+        reason, status = "incomplete", None
+        stream_error = None
+        windows_planner = vendor == "raixis" and route == "model" and os.getenv("STARDIVE_DESKTOP_UI") == "1"
+        received_text = False
+        only_progress = True
         timeline_mark(route + "_request", request=request)
         try:
             async for event in events:
@@ -172,6 +182,8 @@ class ArkProvider:
                     timeline_mark(route + "_first_event", request=request)
                     first = False
                 kind = event.get("type")
+                if kind not in ("response.created", "response.in_progress", "response.queued") or event.get("error"):
+                    only_progress = False
                 if buffered is None and kind in ("response.output_text.delta", "response.output_text.done"):
                     if not part.select(event):
                         break
@@ -180,6 +192,7 @@ class ArkProvider:
                     if not isinstance(delta, str) or part.done:
                         break
                     if delta:
+                        received_text = True
                         data = delta.encode()
                         received.update(data)
                         part.checksum.update(data)
@@ -234,19 +247,60 @@ class ArkProvider:
                     "response.refusal.delta",
                     "response.refusal.done",
                 ):
+                    if "refusal" in kind:
+                        reason = "model_refusal"
+                    elif kind == "response.incomplete":
+                        reason = "incomplete"
+                        response = event.get("response")
+                        details = response.get("incomplete_details") if isinstance(response, dict) else None
+                        if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+                            reason = "output_limit"
+                    else:
+                        reason = "stream_error"
+                        # Reuse the planner's existing one-retry budget only for
+                        # explicit numerical server failures before any output.
+                        # A stream code is not the gateway's HTTP status.
+                        if windows_planner:
+                            source = event.get("response") if kind == "response.failed" else event
+                            if isinstance(source, dict):
+                                detail = source.get("error", source)
+                                if isinstance(detail, dict):
+                                    stream_error = ProviderError.from_stream(
+                                        "Raixis model stream failed", detail.get("code"), received=received_text
+                                    )
+                                    if stream_error.status is not None:
+                                        reason = "stream_busy"
                     break
+            else:
+                # EOF after only progress events is a dropped Responses stream.
+                # The normal planner may replan once. Explicit refusals,
+                # incomplete results and all partial output remain terminal.
+                if windows_planner and not first and only_progress:
+                    reason = "unexpected_eof"
+        except (GeneratorExit, asyncio.CancelledError) as exc:
+            reason = "closed" if isinstance(exc, GeneratorExit) else "cancelled"
+            raise
         except ProviderError as exc:
+            reason, status = "upstream", exc.status
             raise _UpstreamProviderError(exc) from None
         except UnicodeEncodeError:
+            reason = "invalid_text"
             raise ProviderError(f"{error_prefix} returned invalid text", vendor=vendor) from None
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "transport"
             raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None
         finally:
             # Stop or replan can close the planner halfway through a reply.
             if not complete:
-                timeline_mark(route + "_aborted", request=request)
+                timeline_mark(route + "_aborted", request=request, reason=reason, status=status)
             if close := getattr(events, "aclose", None):
                 await close()
+        if reason == "unexpected_eof":
+            raise ProviderError("Raixis model stream failed", vendor=vendor) from httpx.RemoteProtocolError(
+                "Responses stream ended during progress"
+            )
+        if stream_error is not None:
+            raise stream_error
         raise ProviderError(f"{error_prefix} did not return a complete response", vendor=vendor)
 
     async def responses(

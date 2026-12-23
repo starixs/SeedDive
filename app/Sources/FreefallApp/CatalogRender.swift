@@ -49,6 +49,26 @@ enum CatalogRender {
                     state.settingsPane = pane
                     try save("settings-" + pane.rawValue.lowercased(), SettingsView(state: state))
                 }
+                state.settingsPane = .privacy
+                state.status = .off
+                state.arkFrameReady = false
+                state.arkCaptureIssue = ScreenCapturer.needsScreenRecording
+                state.answer = AppState.screenPermissionMessage
+                state.answerIsProblem = true
+                let originalPermissions = state.readPermissions
+                state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+                try save("settings-screen-permission", SettingsView(state: state))
+                try save("island-screen-permission", AgentIsland(state: state, preview: .problem))
+                state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+                state.defaults.set(true, forKey: PermissionRepair.refusedKey)
+                try save("settings-screen-refused", SettingsView(state: state))
+                state.defaults.removeObject(forKey: PermissionRepair.refusedKey)
+                state.readPermissions = originalPermissions
+                state.status = .connected
+                state.arkCaptureIssue = nil
+                state.arkFrameReady = true
+                state.answer = nil
+                state.answerIsProblem = false
                 state.provider = "Local"
                 state.model = "qwen4-local"
                 state.localModelBaseURL = "http://127.0.0.1:18080/v1"
@@ -74,6 +94,7 @@ enum CatalogRender {
                 try save("sharing", DisclosureView(state: state))
                 state.keyIsSaved = { $0 == Doubao.key }
                 try save("brand", PointingPoster())
+                try save("dropdown", SeedSelectShowcase())
                 #if DEBUG
                 let tuner = IslandTuner()
                 tuner.preview = .thinking

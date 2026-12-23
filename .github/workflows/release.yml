@@ -1,4 +1,6 @@
 # On a v* tag:
+#   - vX.Y.Z listed in tool.stardive.release.macos-only builds the DMG and its
+#     signed update manifest, leaving the Windows desktop channel and hotfixes alone.
 #   - vX.Y.Z   (full release): builds StarDive-macOS.dmg, StarDive-linux-x86_64.AppImage,
 #     StarDive-windows-x64.msi, StarDive-windows-x64.exe, and the signed pure-Python
 #     brain hotfix bundle; publishes verified installers & hotfix to Starixs OSS and
@@ -41,6 +43,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # Distribution policy is independent of platform, optimization and code signing.
+  STARDIVE_EDITION: official
   RUST_TOOLCHAIN: "1.98.1"
 
 jobs:
@@ -72,7 +76,8 @@ jobs:
           import sys
           import tomllib
 
-          base = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          project = tomllib.load(open("pyproject.toml", "rb"))
+          base = project["project"]["version"]
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
           event = os.environ.get("GITHUB_EVENT_NAME", "")
           input_mode = (os.environ.get("INPUT_MODE") or "auto").strip()
@@ -109,6 +114,9 @@ jobs:
                       fail(f"pyproject.toml version {base!r} is not X.Y.Z")
                   mode, version, tag = "full", base, f"v{base}"
 
+          if mode == "full" and base in project["tool"]["stardive"]["release"]["macos-only"]:
+              mode = "macos"
+
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a", encoding="utf-8") as fh:
               fh.write(f"mode={mode}\n")
@@ -125,6 +133,7 @@ jobs:
   hotfix:
     name: hotfix
     needs: version
+    if: needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'hotfix'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -227,7 +236,7 @@ jobs:
   dmg:
     name: dmg
     needs: version
-    if: needs.version.outputs.mode == 'full'
+    if: needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos'
     runs-on: macos-latest
     timeout-minutes: 90
     # The signing and notary secrets live in this environment only (Settings,
@@ -356,12 +365,12 @@ jobs:
         run: |
           if [ "$HAS_SIGNING" = true ] && [ "$HAS_NOTARY" = true ]; then
             if [ -n "$EXPECTED_TEAM" ]; then
-              scripts/check_dmg.sh --require-signed --expected-team "$EXPECTED_TEAM"
+              scripts/check_dmg.sh --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition official
             else
-              scripts/check_dmg.sh --require-signed
+              scripts/check_dmg.sh --require-signed --expected-edition official
             fi
           else
-            scripts/check_dmg.sh
+            scripts/check_dmg.sh --expected-edition official
           fi
       - name: Release name
         if: steps.has.outputs.dmg == 'true'
@@ -554,7 +563,7 @@ jobs:
   publish-oss:
     name: publish-oss
     needs: [version, dmg, msi]
-    if: ${{ !cancelled() && !failure() && needs.version.outputs.mode == 'full' }}
+    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
@@ -599,7 +608,7 @@ jobs:
           name: release-dmg
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        if: steps.ready.outputs.publish == 'true'
+        if: steps.ready.outputs.publish == 'true' && needs.version.outputs.mode == 'full'
         with:
           name: release-msi
           path: dist
@@ -609,6 +618,7 @@ jobs:
       - name: Sign update manifest and verify SHA-256
         if: steps.ready.outputs.publish == 'true'
         env:
+          RELEASE_MODE: ${{ needs.version.outputs.mode }}
           RELEASE_KEY_DATA: ${{ secrets.STARDIVE_RELEASE_KEY || secrets.SEEDDIVE_RELEASE_KEY }}
           EXPECTED_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
@@ -620,10 +630,14 @@ jobs:
             printf '%s' "$RELEASE_KEY_DATA" | base64 --decode > "$KEY_PATH"
           fi
           chmod 600 "$KEY_PATH"
-          ( cd dist && sha256sum StarDive-macOS.dmg StarDive-windows-x64.msi > SHA256SUMS )
-          python scripts/sign_update_manifest.py sign \
-            --macos-dmg dist/StarDive-macOS.dmg \
-            --windows-msi dist/StarDive-windows-x64.msi \
+          files=(StarDive-macOS.dmg)
+          args=(--macos-dmg dist/StarDive-macOS.dmg)
+          if [ "$RELEASE_MODE" = full ]; then
+            files+=(StarDive-windows-x64.msi)
+            args+=(--windows-msi dist/StarDive-windows-x64.msi)
+          fi
+          ( cd dist && sha256sum "${files[@]}" > SHA256SUMS )
+          python scripts/sign_update_manifest.py sign "${args[@]}" \
             --team-id "${EXPECTED_TEAM:-2AR7MGAGB6}" \
             --key "$KEY_PATH" \
             --out-dir dist
@@ -640,7 +654,9 @@ jobs:
             echo "### China OSS Direct Downloads (${RELEASE_TAG})"
             echo "- macOS DMG: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/StarDive-macOS.dmg"
             echo "- macOS Latest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg"
-            echo "- Windows MSI: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/StarDive-windows-x64.msi"
+            if [ -f dist/StarDive-windows-x64.msi ]; then
+              echo "- Windows MSI: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/StarDive-windows-x64.msi"
+            fi
             echo "- Manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-update.json"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -658,8 +674,8 @@ jobs:
 
   release:
     name: draft-release
-    needs: [version, dmg, appimage, msi, windows-desktop, hotfix]
-    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.hotfix.outputs.published == 'true') }}
+    needs: [version, dmg, appimage, msi, windows-desktop, hotfix, publish-oss]
+    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos' || needs.hotfix.outputs.published == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

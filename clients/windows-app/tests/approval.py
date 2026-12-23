@@ -39,8 +39,11 @@ def test_pointer_events():
         stdout=[
             b"SDUI " + json.dumps(data).encode()
             for data in (
-                dict(event="step", verb="click", point=dict(x=8, y=20), surface=dict(width=25, height=25)),
-                dict(event="ack", verb="click"),
+                dict(
+                    event="step", cmd_id="c_7", verb="click", point=dict(x=8, y=20), surface=dict(width=25, height=25)
+                ),
+                dict(event="ack", cmd_id="c_7", verb="click", channel="sendinput"),
+                dict(event="ack", cmd_id="c_8", verb="click", channel="uia"),
                 dict(event="ack", verb="inspect"),
                 dict(event="ack", verb="press"),
                 dict(event="input_refused", reason="off_target_window"),
@@ -49,9 +52,11 @@ def test_pointer_events():
     )
     with patch.object(bridge, "emit") as emit:
         sample.events()
-        assert [c.args[0] for c in emit.call_args_list] == ["step", "pointer_end", "pointer_end"]
-        assert emit.call_args_list[1].kwargs == {"verb": "click", "ok": True}
-        assert emit.call_args_list[2].kwargs == {"ok": False}
+        assert [c.args[0] for c in emit.call_args_list] == ["step", "pointer_end", "pointer_end", "pointer_end"]
+        assert emit.call_args_list[0].kwargs["cmd_id"] == "c_7"
+        assert emit.call_args_list[1].kwargs == {"cmd_id": "c_7", "verb": "click", "ok": True}
+        assert emit.call_args_list[2].kwargs == {"cmd_id": "c_8", "verb": "click", "ok": False}
+        assert emit.call_args_list[3].kwargs == {"ok": False}
     print("PASS movement acknowledgement only on pointer actions, rejection cancels animation")
 
 
@@ -207,6 +212,7 @@ async def approval_loop():
             typed_line=TypedLine(),
         )
         b = object.__new__(SessionBrain)
+        b._navigation = None
         b.executor, b.gate = WireSink(s), WireGate(s, None)
         b.interrupted, b.killswitch, b.interrupt = asyncio.Event(), NS(trigger=Mock(), stopped=False), Mock()
         b._releasing, b.recording = False, None
@@ -247,6 +253,43 @@ async def approval_loop():
         assert responses.count("computer.commands") == int(restored)
         assert b.killswitch.trigger.called is not restored
     print("PASS temporary frame change settles after one confirmation, permanent change ends without retry")
+
+
+async def speech_hold_trace():
+    for reason in ("aborted", "stale"):
+        ring = FrameRing()
+        source = ring.push(Frame(b"", 320, 200, 9.9, meta={"display": 1}))
+        live = NS(holding_input=lambda: True, wait_for_speech=AsyncMock(), job=asyncio.current_task())
+        s = NS(
+            live=live,
+            job=live.job if reason == "stale" else None,
+            owner=True,
+            local=False,
+            platform="windows",
+            cmd_id="c_42",
+            clock=NS(now=lambda: 10),
+            ring=ring,
+            mode="drive",
+            desktop=NS(send=Mock(), surface=Mock(return_value={})),
+            validate_mode=Mock(),
+            label=AsyncMock(),
+            request=AsyncMock(),
+        )
+        with (
+            patch("freefall.server.dispatch.timeline_mark") as trace,
+            patch("freefall.server.dispatch._approved_frame", return_value=None),
+        ):
+            result = await WireSink(s).execute(parse_line("click 45 70"), source)
+        live.wait_for_speech.assert_awaited_once()
+        s.desktop.send.assert_not_called()
+        assert result.error and not s.request.called
+        assert [c.args[0] for c in trace.call_args_list] == [
+            "speech_hold_begin",
+            "speech_hold_end",
+            "speech_hold_" + reason,
+        ]
+        assert all(c.kwargs == {"cmd_id": "c_42", "verb": "click"} for c in trace.call_args_list)
+    print("PASS voice wait, interrupted job and stale frame distinguished without dispatch")
 
 
 async def desktop_preference():
@@ -492,4 +535,5 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions are required")
     os.environ["STARDIVE_PACE"] = "2"
+    asyncio.run(speech_hold_trace())
     asyncio.run(test())

@@ -96,7 +96,8 @@ struct AgentIsland: View {
         .frame(width: session.size.width, height: session.size.height)
         .background(isCompactPill ? P.midnight : P.surface, in: shape)
         .overlay(shape.strokeBorder(phase == .approval ? P.hold.opacity(0.75) : phase == .invitation ? P.signal.opacity(0.66) : isCompactPill ? Color.white.opacity(0.19) : P.hairlineStrong,
-                                    lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75))
+                                    lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
+            .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
             if phase != .hidden && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
                 IslandMark(signal: session.signal, level: state.micBars,
@@ -166,7 +167,9 @@ struct AgentIsland: View {
     }
 
     @ViewBuilder private var wakeHint: some View {
-        if let key = state.workingOpenShortcut {
+        if state.listeningPaused {
+            Text(tr("已停止监听", "Listening paused")).font(T.headline)
+        } else if let key = state.workingOpenShortcut {
             HStack(spacing: 6) {
                 SeedKeycap(text: key.display, lit: phase == .invitation)
                 Text(tr("唤起即听", "to talk")).font(T.headline)
@@ -196,6 +199,7 @@ struct AgentIsland: View {
         if state.awaitingLiveStart { return tr("正在连接，麦克风未开", "Connecting · Mic off") }
         if state.menuBarMicWarning != nil { return tr("未收到声音", "No microphone audio") }
         if state.live {
+            if state.reconnectingVoice { return tr("语音重连中，请稍候", "Reconnecting voice") }
             if !state.liveReady { return tr("正在连接语音", "Starting voice") }
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
             return tr("正在听", "Listening")
@@ -368,21 +372,29 @@ struct AgentIsland: View {
                 }
                 Spacer(minLength: 0)
             }
-            if state.live && phase != .listening {
-                if (phase == .processing || phase == .working) && state.liveReady &&
-                    state.micBars != nil && state.menuBarMicWarning == nil && !state.waitingForDecision {
-                    Label(tr("仍在听", "Listening"), systemImage: "mic.fill")
-                        .font(T.caption).foregroundStyle(P.signal).fixedSize()
-                } else {
-                    Image(systemName: "mic.fill").font(T.caption)
-                        .foregroundStyle(isCompactPill ? P.signal : P.success)
-                        .accessibilityLabel(tr("麦克风开", "Microphone on"))
-                }
+            if state.live {
+                stopListeningButton
+            } else if state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart &&
+                        !state.needsRaixisSignIn && (phase == .ready || phase == .reply) {
+                icon("mic", tr("开始监听", "Start Listening")) { session.toggleLive() }
             }
             if state.canStop || phase == .processing || phase == .working {
                 StopControl { session.send(.stop) }
             } else { dismiss }
         }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+    }
+
+    private var stopListeningButton: some View {
+        Button {
+            if state.live { session.toggleLive() }
+        } label: {
+            Image(systemName: state.hostedVoice ? "snowflake" : "mic.fill")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(isCompactPill ? P.signal : P.success)
+        }
+        .buttonStyle(SeedIconButton(size: 28))
+        .accessibilityLabel(state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening"))
+        .help(state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
     }
 
     private var reading: some View {
@@ -448,6 +460,10 @@ struct AgentIsland: View {
                         .buttonStyle(SeedActionLink())
                 }
                 Spacer(minLength: 0)
+            } else if state.needsScreenPermissionHelp {
+                Button(tr("检查录屏权限", "Check Screen Recording")) { state.showSettings(.privacy) }
+                    .buttonStyle(SeedPrimaryButton())
+                Spacer(minLength: 0)
             } else {
                 if state.needsTarget {
                     Button(tr("选择应用…", "Choose app…")) { state.showSettings(.privacy) }
@@ -477,53 +493,8 @@ struct AgentIsland: View {
     }
 
     private var more: some View {
-        Menu {
-            ForEach(InputMode.allCases, id: \.self) { item in
-                let locked = item == .drive && !state.driveConsent
-                Button {
-                    if locked { state.showSettings(.safety) }
-                    else if state.mode != item { state.mode = item }
-                } label: {
-                    let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
-                    Label(item.title + "  " + (locked ? InputMode.lockedDriveAction : note),
-                          systemImage: locked ? "lock" : item == state.effectiveMode ? "checkmark" : item.icon)
-                }
-            }
-            Divider()
-            Button {
-                state.showSettings(.privacy)
-            } label: {
-                let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
-                Label(tr("共享范围：\(target)", "Scope: \(target)"), systemImage: state.captureMode == .app ? "macwindow" : "display")
-            }
-            Divider()
-            if state.live {
-                Button(tr("关闭连续语音", "End hands-free voice")) {
-                    state.setLive(false)
-                }.disabled(state.listening || state.waitingForDecision)
-            }
-            if phase == .reply && !state.answerIsProblem {
-                Button(tr("放入草稿", "Edit as a draft")) { state.useReplyAsDraft(); session.send(.edit) }.disabled(!state.draft.isEmpty)
-                Button(tr("插入到先前的输入框", "Insert into previous field")) {
-                    session.finishEditing()
-                    state.insertAnswer()
-                }.disabled(state.canStop)
-            }
-            if phase == .problem && state.answerIsProblem {
-                Button(tr("复制诊断报告", "Copy diagnostic report")) { state.copyReport() }
-            }
-            // Building a SwiftUI Menu runs on every redraw, even when closed.
-            // Keep this path independent of a pending macOS Keychain dialog.
-            Button(tr("模型与语音…", "Model & voice…")) { state.showSettings(.models) }
-            if state.updateNote != nil {
-                Button(tr("查看更新", "View update")) { state.openUpdate() }
-            }
-            Divider()
-            Button(tr("任务记录", "History"), action: state.showHistory)
-            Button(tr("设置…", "Settings…")) { state.showSettings(.general) }
-            Divider()
-            Button(tr("退出 StarDive", "Quit StarDive"), action: state.quitApp)
-        } label: {
+        SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
+                 verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
             if phase == .ready || phase == .typing {
                 HStack(spacing: 3) {
                     Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
@@ -532,12 +503,83 @@ struct AgentIsland: View {
                     .frame(minHeight: 28)
             } else {
                 Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(P.ink2).frame(width: 26, height: 22)
+                    .foregroundStyle(P.ink2).frame(width: 28, height: 28)
             }
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(P.ink2).fixedSize()
+        .fixedSize()
         .accessibilityLabel(tr("\(state.effectiveMode.title) · 更多操作", "\(state.effectiveMode.title) · More actions"))
         .help(state.effectiveMode.note)
+    }
+
+    private var moreMenuSections: [SeedMenuSection] {
+        let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
+            let locked = item == .drive && !state.driveConsent
+            let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
+            return SeedMenuItem(
+                id: "mode-\(item.rawValue)",
+                title: item.title,
+                detail: locked ? InputMode.lockedDriveAction : note,
+                symbol: locked ? "lock" : item.icon,
+                isSelected: !locked && item == state.effectiveMode
+            ) {
+                if locked { state.showSettings(.safety) }
+                else if state.mode != item { state.mode = item }
+            }
+        }
+        let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
+        let scopeSection = SeedMenuSection([
+            SeedMenuItem(
+                id: "scope",
+                title: tr("共享范围：\(target)", "Scope: \(target)"),
+                symbol: state.captureMode == .app ? "macwindow" : "display"
+            ) {
+                state.showSettings(.privacy)
+            }
+        ])
+
+        var actionItems: [SeedMenuItem] = []
+        if state.live {
+            actionItems.append(SeedMenuItem(id: "stop-live", title: tr("停止监听", "Stop Listening"), symbol: "mic.slash") {
+                if state.live { session.toggleLive() }
+            })
+        }
+        if phase == .reply && !state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "draft", title: tr("放入草稿", "Edit as a draft"), symbol: "square.and.pencil",
+                                            isDisabled: !state.draft.isEmpty) {
+                state.useReplyAsDraft()
+                session.send(.edit)
+            })
+            actionItems.append(SeedMenuItem(id: "insert", title: tr("插入到先前的输入框", "Insert into previous field"),
+                                            symbol: "text.insert", isDisabled: state.canStop) {
+                session.finishEditing()
+                state.insertAnswer()
+            })
+        }
+        if phase == .problem && state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "report", title: tr("复制诊断报告", "Copy diagnostic report"), symbol: "doc.on.doc") {
+                state.copyReport()
+            })
+        }
+        actionItems.append(SeedMenuItem(id: "models", title: tr("模型与语音…", "Model & voice…"), symbol: "waveform") {
+            state.showSettings(.models)
+        })
+        if state.updateNote != nil {
+            actionItems.append(SeedMenuItem(id: "update", title: tr("查看更新", "View update"), symbol: "arrow.down.circle") {
+                state.openUpdate()
+            })
+        }
+
+        let navSection = SeedMenuSection([
+            SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
+            SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
+                state.showSettings(.general)
+            },
+        ])
+        let quitSection = SeedMenuSection([
+            SeedMenuItem(id: "quit", title: tr("退出 StarDive", "Quit StarDive"), symbol: "power",
+                         isDestructive: true, action: state.quitApp),
+        ])
+        return [SeedMenuSection(modeItems), scopeSection, SeedMenuSection(actionItems), navSection, quitSection]
     }
 
     private var typeButton: some View {
@@ -566,7 +608,8 @@ struct AgentIsland: View {
                     .foregroundStyle(P.hold)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(P.warning, in: Capsule())
-                if recording && !decision.voice { Image(systemName: "mic.fill").foregroundStyle(P.success).accessibilityLabel(tr("麦克风开", "Microphone on")) }
+                if state.live { stopListeningButton }
+                else if recording && !decision.voice { Image(systemName: "mic.fill").foregroundStyle(P.success).accessibilityLabel(tr("麦克风开", "Microphone on")) }
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                     let (remaining, paused) = decision.countdown(at: BuddyModel.now)
@@ -583,8 +626,8 @@ struct AgentIsland: View {
                         .background(P.negative, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(tr("停止任务并关麦，也可以连按两次 Esc", "Stop the task and microphone. Esc twice also stops."))
-                .accessibilityLabel(tr("停止任务并关麦", "Stop the task and microphone"))
+                .help(tr("停止当前任务。连按两次 Esc 可同时关麦", "Stop this task. Press Esc twice to also stop listening."))
+                .accessibilityLabel(tr("停止任务", "Stop task"))
             }
             ScrollView {
                 Text(decision.summary).font(.system(size: 16.5, weight: .semibold)).lineSpacing(4.5)

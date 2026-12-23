@@ -150,11 +150,9 @@ class QwenTranscription:
         self.lock = threading.Lock()
         self.recognizer = None
 
-    def _decode(self, pcm, rate):
-        import numpy as np
+    def _load(self):
         import sherpa_onnx as so
 
-        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
         with self.lock:
             if self.recognizer is None:
                 self.recognizer = so.OfflineRecognizer.from_qwen3_asr(
@@ -164,9 +162,20 @@ class QwenTranscription:
                     tokenizer=str(self.root / "tokenizer"),
                     num_threads=min(4, os.cpu_count() or 1),
                 )
-            stream = self.recognizer.create_stream()
+            return self.recognizer
+
+    async def warm(self):
+        await asyncio.to_thread(self._load)
+
+    def _decode(self, pcm, rate):
+        import numpy as np
+
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
+        recognizer = self._load()
+        with self.lock:
+            stream = recognizer.create_stream()
             stream.accept_waveform(rate, samples)
-            self.recognizer.decode_stream(stream)
+            recognizer.decode_stream(stream)
             return transcript_text(stream.result.text)
 
     async def transcribe(self, pcm, rate):

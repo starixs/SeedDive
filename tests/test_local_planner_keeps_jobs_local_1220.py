@@ -15,16 +15,16 @@ from test_ptt_overlay_fits import _listen
 
 from freefall import config as config_mod
 from freefall.audio.stt import OffSTT, SpeechOff, make_stt
-from freefall.config import Config, load_config
+from freefall.config import RAIXIS_SEED, Config, load_config
 from freefall.safety import egress
 from freefall.server.session import OVERLAY_CHARS
 
-HOSTED_DECIDER = Config().decider
-HOSTED_STT = Config().stt
+HOSTED_DECIDER = f"structured:{RAIXIS_SEED}"
+HOSTED_STT = RAIXIS_SEED
 
 
 @pytest.fixture
-def env(monkeypatch, tmp_path):
+def env(official_build, monkeypatch, tmp_path):
     """No user config, no FREEFALL_/FREEFALL_ variables; an OpenAI key set."""
     for name in list(os.environ):
         if name.startswith(("FREEFALL_", "FREEFALL_")):
@@ -35,12 +35,9 @@ def env(monkeypatch, tmp_path):
     return monkeypatch
 
 
-def test_defaults_are_hosted():
-    from freefall.config import RAIXIS_SEED
-
-    # The premise: without this fix, both jobs default to hosted Raixis.
-    assert HOSTED_DECIDER == f"structured:{RAIXIS_SEED}"
-    assert HOSTED_STT == RAIXIS_SEED
+def test_official_defaults_are_hosted(official_build):
+    assert Config().decider == HOSTED_DECIDER
+    assert Config().stt == HOSTED_STT
 
 
 @pytest.mark.parametrize("provider", ["ollama:qwen3-vl:8b", "lmstudio:m", "vllm:m", "openai-compatible:m"])

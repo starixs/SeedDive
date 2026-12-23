@@ -141,8 +141,11 @@ image=".scratch/appimage/StarDive-$(uname -m).AppImage"
 "$image" --appimage-extract-and-run brain --help
 ```
 
-`--fake` simulates the desktop. Running a task still requires a brain
-signed in to Raixis.
+`--fake` simulates the desktop. Self-built AppImages and MSIs accept a local
+model or provider key without a Raixis login. For example, set
+`FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct` after starting Ollama and
+loading that model. Official packages require a Raixis login. The release
+workflow builds all installers with `STARDIVE_EDITION=official`.
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in

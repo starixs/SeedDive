@@ -59,9 +59,9 @@ def _identity(table: ElementTable) -> bool:
             continue
         role = element_role(el)
         text = " ".join((el.get("value") or el.get("title") or el.get("label") or "").casefold().split())
-        if role in ("textfield", "searchfield", "combobox"):
+        if role in ("textfield", "searchfield", "combobox", "field"):
             addresses.append(text)
-        elif role in ("window", "statictext", "tab", "radiobutton", "button"):
+        elif role in ("window", "statictext", "text", "tab", "radiobutton", "radio", "button"):
             title |= text == "2048 classic edition by gabriele cirulli"
             standalone |= text == "2048 classic · classic.play2048.co" and y < table.height * 0.06
     if not addresses:
@@ -208,7 +208,7 @@ def read_board(frame: Frame, table: ElementTable | None) -> Board | None:
     numbers = []
     won = False
     for key, el in table.elements.items():
-        if element_role(el) != "statictext":
+        if element_role(el) not in ("statictext", "text"):
             continue
         text = el.get("value") or el.get("title") or el.get("label") or ""
         x, y = table.center(key, "pixels")

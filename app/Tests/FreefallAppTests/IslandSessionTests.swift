@@ -212,7 +212,9 @@ import Testing
     island.send(.dismiss)
     #expect(island.phase == .listening && !state.listening)
     island.send(.stop)
-    #expect(!state.live && island.phase == .hidden)
+    #expect(state.live && island.phase == .listening)
+    island.toggleLive()
+    #expect(!state.live)
 }
 
 

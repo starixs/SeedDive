@@ -95,17 +95,20 @@ def print_report(text: str, first: str = "", rest: str | None = None) -> None:
 def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
     for pair in pairs or []:
         vendor, sep, env = pair.partition("=")
-        if not sep or not env:
-            raise SystemExit(f"--key-env expects VENDOR=ENV_NAME, got {pair!r}")
+        if not sep or not vendor.strip() or not env.strip().isidentifier():
+            raise ConfigError("--key-env expects VENDOR=ENV_NAME. Supply the variable name, never its value.")
         cfg.set_key_env(vendor.strip().lower(), env.strip())
 
 
-def _enforce_cli_raixis(args, cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
-    if getattr(args, "key_env", None):
-        raise ConfigError(
-            "StarDive 仅支持锐识账号接入，不再支持自定义 API 密钥（--key-env）。请运行 stardive login 登录锐识账号。"
-        )
-    return raixis_auth.enforce_raixis_config(cfg, allow_self_test_demo=allow_self_test_demo)
+def _command_config(args) -> Config:
+    """Resolve the selected desktop profile before applying the release policy."""
+    cfg = _config_from_args(args)
+    if raixis_auth.is_official_build():
+        return raixis_auth.enforce_raixis_config(cfg, allow_self_test_demo=getattr(args, "self_test", False))
+    from .providers import parse_provider_spec
+
+    parse_provider_spec(cfg.provider)
+    return cfg
 
 
 def _require_cli_login() -> bool:
@@ -137,7 +140,10 @@ def _config_from_args(args) -> Config:
         raise SystemExit(str(exc)) from None
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
-    _apply_key_envs(cfg, getattr(args, "key_env", None))
+    if key_envs := getattr(args, "key_env", None):
+        if raixis_auth.is_official_build():
+            raise ConfigError(f"{raixis_auth.RAIXIS_ONLY_ERROR}（不支持 --key-env）")
+        _apply_key_envs(cfg, key_envs)
     _desktop_profile(cfg, overrides, extra.get("app_provider"))
     return cfg
 
@@ -161,6 +167,24 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.key_envs["deepseek"] = ["DEEPSEEK_API_KEY"]
         return
     if vendor not in ("ark", "raixis", "bailian"):
+        if raixis_auth.is_official_build():
+            return
+        if app and app_spec:
+            # A different desktop planner must not inherit another build's Raixis
+            # account or auxiliary recipients from the shared user config.
+            if _is_raixis_spec(cfg.decider) and not overrides.get("decider"):
+                cfg.decider = "local"
+            if _is_raixis_spec(cfg.stt) and not overrides.get("stt"):
+                cfg.stt = "off"
+            if _is_raixis_spec(cfg.grounder):
+                cfg.grounder = ""
+            if _is_raixis_spec(cfg.live_provider):
+                cfg.live_provider = ""
+        if "stt" not in cfg.named:
+            if vendor == "deepseek":
+                cfg.stt = "deepseek:asr"
+            elif vendor in ("openai", "openai-responses"):
+                cfg.stt = "openai:gpt-4o-mini-transcribe"
         return
     seed = vendor in ("ark", "raixis")
     if app:
@@ -193,17 +217,20 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         cfg.risk_timeout_s = 8.0
 
 
+_RAIXIS_LOGIN_VENDORS = ("raixis", "raixis-realtime", "raixis-jev")
+
+
 def _is_raixis_spec(spec: str) -> bool:
     vendor, rest = split_spec(spec)
     if vendor == "structured":
         return _is_raixis_spec(rest)
-    return vendor == "raixis"
+    return vendor in _RAIXIS_LOGIN_VENDORS
 
 
 def _key_vendor(spec: str) -> str | None:
-    """The vendor whose key a spec needs (None = no key needed)."""
+    """The vendor whose API key a spec needs. Raixis checks account login separately."""
     vendor, rest = split_spec(spec)
-    if vendor in {
+    if vendor in _RAIXIS_LOGIN_VENDORS or vendor in {
         "local",
         "heuristic",
         "none",
@@ -217,7 +244,6 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
-        "raixis",
         "sensevoice",
         "qwen3-asr",
     }:
@@ -706,23 +732,36 @@ def _model_fixes(
     cfg: Config,
     app: tuple[str | None, bool | None],
 ) -> None:
-    if not raixis_auth.is_raixis_provider(cfg.provider):
+    official = raixis_auth.is_official_build()
+    vendor = split_spec(cfg.provider)[0]
+    if official and not raixis_auth.is_raixis_provider(cfg.provider):
         fixes.append(
             f"Configured model {cfg.provider} is no longer supported on the CLI. "
             "Remove custom provider overrides in ~/.config/stardive/config.toml and run `stardive login`."
         )
+    elif _is_raixis_spec(cfg.provider):
+        if not _vendor_has_key(cfg, cfg.provider):
+            fixes.append(f"Not signed in to Raixis for {cfg.provider}. Run `stardive login` to sign in.")
     elif not _vendor_has_key(cfg, cfg.provider):
-        fixes.append(
-            f"Not signed in to Raixis for {cfg.provider}. Run `stardive login` to register or sign in with your Raixis account."
-        )
+        key_vendor = _key_vendor(cfg.provider) or vendor
+        env = (cfg.key_envs.get(key_vendor) or [KEY_ENV_FOR.get(key_vendor, f"the {key_vendor} key")])[0]
+        alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
+        hint = f", or use --provider {alt}" if alt else ""
+        fixes.append(f"The configured model {cfg.provider} needs {env}. Set {env} in your environment{hint}.")
+    elif vendor in LOCAL_SERVERS and vendor not in local_up:
+        name, start = LOCAL_SERVERS[vendor]
+        fixes.append(f"The configured model {cfg.provider} needs {name}. Run {start} and load the model.")
     app_name, app_key_saved = app
-    if app_name:
+    app_vendor = APP_PROVIDERS.get((app_name or "").lower(), "")
+    if app_name and (official or app_vendor == "raixis"):
         signed_in = raixis_auth.is_logged_in() if app_key_saved is None else bool(app_key_saved)
         if not signed_in:
             fixes.append(
                 "StarDive.app needs a Raixis login, but none is saved yet, so every request in the app fails. "
                 "Sign in via StarDive > Settings > Models or run `stardive login`."
             )
+    elif app_name and app_key_saved is False and (key := KEY_ENV_FOR.get(app_vendor)):
+        fixes.append(f"StarDive.app uses {app_name}. Add {key} in StarDive > Settings > Models.")
 
 
 def doctor_notes(cfg: Config) -> list[str]:
@@ -788,8 +827,7 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     if vendor == "off":
         # Not a problem to fix: typing works, and no audio goes anywhere.
         return (
-            "off (your model runs on this computer; pick a speech model here with --stt sensevoice:small "
-            "or Settings > Voice, or set stt to choose a hosted one)",
+            "off (use --stt sensevoice:small for local speech recognition or choose a service in Settings > Voice)",
             None,
         )
     if local_speech.is_local(cfg.stt):
@@ -910,16 +948,35 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"\nDisplays: error {exc}")
     print()
-    signed_in = raixis_auth.is_logged_in()
-    print_report(
-        "Raixis account: "
-        + (
-            "signed in (run `stardive whoami` to inspect credits)"
-            if signed_in
-            else "not signed in (run `stardive login` to register or sign in)"
-        ),
-        rest="  ",
-    )
+    official = raixis_auth.is_official_build()
+    keys: set[str] = set()
+    up: set[str] = set()
+    if official or _is_raixis_spec(cfg.provider):
+        signed_in = raixis_auth.is_logged_in()
+        print_report(
+            "Raixis account: "
+            + (
+                "signed in (run `stardive whoami` to inspect credits)"
+                if signed_in
+                else "not signed in (run `stardive login` to register or sign in)"
+            ),
+            rest="  ",
+        )
+        if signed_in:
+            up.add("raixis")
+    if not official:
+        print_report("Provider keys (environment variable names only):")
+        for vendor in cfg.key_envs:
+            src = cfg.api_key_source(vendor)
+            if src:
+                keys.add(vendor)
+            status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs[vendor]) + ")"
+            print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
+        print("\nLocal OpenAI-compatible servers:")
+        local = asyncio.run(_local_servers(cfg))
+        up.update(_local_up(local))
+        for vendor, status in local:
+            print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
     from freefall.datadir import report as data_folder_report
 
     for line in data_folder_report(cfg.data_dir):
@@ -943,12 +1000,14 @@ def cmd_doctor(args) -> int:
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
     if args.ping:
-        print("\nPing (tiny text request via Raixis, credits may apply):")
-        specs = args.ping_spec or (
-            [cfg.provider if raixis_auth.is_raixis_provider(cfg.provider) else RAIXIS_SEED] if signed_in else []
-        )
+        print("\nPing (tiny text requests, charges may apply):")
+        if official:
+            selected = cfg.provider if raixis_auth.is_raixis_provider(cfg.provider) else RAIXIS_SEED
+            specs = args.ping_spec or ([selected] if "raixis" in up else [])
+        else:
+            specs = args.ping_spec or _ping_specs(cfg)
         for spec in specs:
-            if not raixis_auth.is_raixis_provider(spec):
+            if official and not raixis_auth.is_raixis_provider(spec):
                 emit(f"  {spec:<40} FAIL {raixis_auth.RAIXIS_ONLY_ERROR}")
                 failed_pings.append(spec)
                 continue
@@ -960,17 +1019,18 @@ def cmd_doctor(args) -> int:
     print_report(f"Pointer lane: {point_line}", rest="  ")
     voice_line, voice_fix = voice_check(cfg)
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
-    keys: set[str] = set()
-    up = {"raixis"} if signed_in else set()
+    if not official and split_spec(cfg.provider)[0] in {"chatgpt", "codex"}:
+        plan_line, plan_fix = chatgpt_plan_check(cfg)
+        print_report(f"ChatGPT plan: {plan_line}", rest="  ")
+        if plan_fix:
+            app_fixes.append(plan_fix)
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `stardive run` in this terminal, never StarDive.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
             print(f"\nNote (only for stardive run in this terminal, StarDive.app does not need it): {fix}")
     if failed_pings:
-        fixes.append(
-            f"Check the ping results above for {', '.join(failed_pings)}. Verify your Raixis sign-in and credits."
-        )
+        fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model and access.")
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:
@@ -1259,8 +1319,8 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     if split_spec(cfg.stt)[0] == "off":
         # public #1220: refuse before recording anything.
         raise SystemExit(
-            f"speech-to-text: your model {cfg.provider} runs on this computer, so voice is not sent to a hosted "
-            "service. Pass --stt with a speech model on this computer (sensevoice:small) or the hosted one you want."
+            "speech-to-text: voice is off. Pass --stt with a speech model on this computer "
+            "(sensevoice:small) or the hosted one you want."
         )
     try:
         stt = make_stt(cfg.stt, cfg)
@@ -1361,7 +1421,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 
 def cmd_run(args) -> int:
-    cfg = _enforce_cli_raixis(args, _config_from_args(args), allow_self_test_demo=False)
+    cfg = _command_config(args)
     # A blank path is falsy below and would quietly fall back to the mic or --text.
     if args.voice_file is not None and not args.voice_file.strip():
         print("error: --voice-file requires a nonblank WAV path", file=sys.stderr)
@@ -1386,7 +1446,7 @@ def cmd_run(args) -> int:
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
-    if not _require_cli_login():
+    if _is_raixis_spec(cfg.provider) and not _require_cli_login():
         return 3
     if args.live:
         cfg.dry_run = False
@@ -1484,10 +1544,11 @@ def cmd_bench(args) -> int:
     if args.target == "live":
         from freefall.bench_live import bench_live
 
-        cfg = _enforce_cli_raixis(args, _config_from_args(args), allow_self_test_demo=False)
-        if not raixis_auth.is_raixis_provider(args.live_provider) or not raixis_auth.is_raixis_provider(args.planner):
+        cfg = _command_config(args)
+        specs = (args.live_provider, args.planner)
+        if raixis_auth.is_official_build() and not all(raixis_auth.is_raixis_provider(s) for s in specs):
             raise ConfigError(raixis_auth.RAIXIS_ONLY_ERROR)
-        if not _require_cli_login():
+        if any(_is_raixis_spec(s) for s in specs) and not _require_cli_login():
             return 3
         try:
             return asyncio.run(bench_live(args, cfg))
@@ -1497,11 +1558,16 @@ def cmd_bench(args) -> int:
     from freefall.capture.displays import pick_display
     from freefall.capture.gate import encode_jpeg
 
-    cfg = _enforce_cli_raixis(args, _config_from_args(args), allow_self_test_demo=False)
-    if args.provider:
-        if not raixis_auth.is_raixis_provider(args.provider):
+    cfg = _command_config(args)
+    if args.provider is not None:
+        # The benchmark pings the literal flag after measuring capture. Validate
+        # that exact value now, even if a desktop profile changed cfg.provider.
+        from .providers import parse_provider_spec
+
+        if raixis_auth.is_official_build() and not raixis_auth.is_raixis_provider(args.provider):
             raise ConfigError(raixis_auth.RAIXIS_ONLY_ERROR)
-        if not _require_cli_login():
+        parse_provider_spec(args.provider)
+        if _is_raixis_spec(args.provider) and not _require_cli_login():
             return 3
     try:
         display = pick_display(cfg.display)
@@ -1533,12 +1599,34 @@ def cmd_bench(args) -> int:
 
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
-    """Third-party provider catalog listing is retired on the Raixis-only CLI."""
+    """Public OpenRouter and Vercel model catalogs, no key sent."""
+    if raixis_auth.is_official_build():
+        emit(f"error: {raixis_auth.RAIXIS_ONLY_ERROR}", file=sys.stderr)
+        return 2
+    from . import catalog
+
+    cfg = _config_from_args(args)
+    try:
+        cat = catalog.load(args.catalog_vendor, cfg, refresh=args.refresh)
+    except (catalog.CatalogError, ValueError) as exc:
+        emit(f"error: {exc}", file=sys.stderr)
+        return 1
+    models = cat.filtered(vision=args.vision, tools=args.tools)
+    if args.json:
+        emit(json.dumps(catalog.to_json(cat, models), indent=1))
+        return 0
+    wants = " and ".join(w for w, on in (("take images", args.vision), ("call tools", args.tools)) if on)
     emit(
-        f"error: {raixis_auth.RAIXIS_ONLY_ERROR}（默认模型为 {RAIXIS_SEED}，请运行 `stardive whoami` 查看锐识账号与可用模型。）",
-        file=sys.stderr,
+        f"{cat.vendor} models{' that ' + wants if wants else ''}: {len(models)} of {len(cat.models)} "
+        f"(catalog from {cat.date}, {cat.source})"
     )
-    return 2
+    for m in models:
+        mark = "  tested with StarDive" if m.tested else ""
+        caps = ",".join(c for c, on in (("images", m.vision), ("tools", m.tools)) if on) or "-"
+        emit(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
+    if not args.vision or not args.tools:
+        emit(f"StarDive needs both: stardive models --provider {cat.vendor} --vision --tools")
+    return 0
 
 
 # ------------------------------------------------------------------------ main
@@ -1560,41 +1648,52 @@ class _ExactArgs(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
+    official = raixis_auth.is_official_build()
     p = _ExactArgs(
         prog="stardive",
-        description="StarDive | Desktop assistance with voice and screen context (Raixis account and credits).",
-        epilog="Sign in with stardive login, then run stardive run / serve / mcp / doctor.",
+        description="StarDive | Desktop assistance with voice and screen context.",
+        epilog="Sign in with stardive login to use Raixis credits."
+        if official
+        else "Use a local model or a provider API key. Check your setup with stardive doctor.",
     )
     p.add_argument("--version", action="version", version=f"stardive {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def common(sp):
-        sp.add_argument("--config", help="TOML config path")
+    def key_env(sp):
         sp.add_argument(
             "--key-env",
             action="append",
             metavar="VENDOR=ENV",
-            help=argparse.SUPPRESS,
+            help=argparse.SUPPRESS if official else "read VENDOR's key from environment variable ENV",
         )
+
+    def common(sp):
+        sp.add_argument("--config", help="TOML config path")
+        key_env(sp)
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
         sp.add_argument(
             "--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)"
         )
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
-    r = sub.add_parser("run", help="run the agent loop with your Raixis account")
+    r = sub.add_parser("run", help="run the agent loop")
     common(r)
-    r.add_argument("--provider", help=f"Raixis model spec, default {RAIXIS_SEED}")
+    provider_help = (
+        f"Raixis model spec, default {RAIXIS_SEED}" if official else f"vendor:model, default {Config().provider}"
+    )
+    r.add_argument("--provider", help=provider_help)
     r.add_argument(
         "--decider",
-        help=f"structured:{RAIXIS_SEED} | local",
+        help=f"structured:{RAIXIS_SEED} | local" if official else "local | structured:<vendor:model>",
     )
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help=f"speech-to-text spec: {RAIXIS_SEED} (Raixis), or on-device sensevoice:small / whisper-local / off",
+        help=f"{RAIXIS_SEED} or on-device sensevoice:small / whisper-local / off"
+        if official
+        else "speech-to-text spec, e.g. sensevoice:small, whisper-local, openai:gpt-4o-mini-transcribe or off",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     mode = r.add_mutually_exclusive_group()
@@ -1611,32 +1710,44 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
 
-    d = sub.add_parser("doctor", help="check permissions, Raixis sign-in and local setup")
+    d = sub.add_parser("doctor", help="check permissions, model access and local setup")
     common(d)
-    d.add_argument("--ping", action="store_true", help="send a tiny request to Raixis (credits may apply)")
-    d.add_argument("--ping-spec", action="append", help="Raixis model spec to ping (repeatable)")
+    d.add_argument(
+        "--ping",
+        action="store_true",
+        help="send a tiny request to Raixis (credits may apply)"
+        if official
+        else "send tiny requests to available providers (charges may apply)",
+    )
+    d.add_argument("--ping-spec", action="append", help="model spec to ping (repeatable)")
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. sensevoice:small)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
-    m = sub.add_parser("models", help=argparse.SUPPRESS)
-    m.add_argument("--config", help=argparse.SUPPRESS)
-    m.add_argument("--provider", dest="catalog_vendor", choices=["openrouter", "vercel"], help=argparse.SUPPRESS)
-    m.add_argument("--vision", action="store_true", help=argparse.SUPPRESS)
-    m.add_argument("--tools", action="store_true", help=argparse.SUPPRESS)
-    m.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
-    m.add_argument("--refresh", action="store_true", help=argparse.SUPPRESS)
+    m = sub.add_parser("models", help=argparse.SUPPRESS if official else "list public OpenRouter or Vercel models")
+    m.add_argument("--config", help="TOML config path")
+    m.add_argument(
+        "--provider",
+        dest="catalog_vendor",
+        choices=["openrouter", "vercel"],
+        required=not official,
+        help=argparse.SUPPRESS if official else "model catalog",
+    )
+    m.add_argument("--vision", action="store_true", help="only models that take images")
+    m.add_argument("--tools", action="store_true", help="only models that call tools")
+    m.add_argument("--json", action="store_true", help="machine-readable output for the app")
+    m.add_argument("--refresh", action="store_true", help="bypass the 24-hour cache")
     m.set_defaults(func=cmd_models)
 
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
     rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
     rp.set_defaults(func=cmd_replay)
 
-    b = sub.add_parser("bench", help="measure capture and Raixis latency, or Live mode vs the planner (bench live)")
+    b = sub.add_parser("bench", help="measure capture and model latency, or Live mode vs the planner (bench live)")
     common(b)
     b.add_argument("target", nargs="?", default="capture", choices=["capture", "live"])
     b.add_argument("-n", type=int, default=10)
-    b.add_argument("--provider", help=f"also ping this Raixis model (e.g. {RAIXIS_SEED})")
+    b.add_argument("--provider", help=provider_help)
     b.add_argument("--provider-n", type=int, default=3)
     lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")
     lb.add_argument("--runs", type=int, default=10)
@@ -1646,8 +1757,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="headless",
         help="comma list: headless, overlay (the client with the companion overlay the app shows)",
     )
-    lb.add_argument("--live-provider", default=RAIXIS_SEED)
-    lb.add_argument("--planner", default=RAIXIS_SEED, help="Raixis provider for the planner loop")
+    lb.add_argument("--live-provider", default=RAIXIS_SEED if official else "gemini-live:gemini-live-1")
+    lb.add_argument(
+        "--planner",
+        default=RAIXIS_SEED if official else "gemini-computer-use:gemini-3.5-flash-lite",
+        help="provider for the planner loop",
+    )
     lb.add_argument("--decider", help="decider for the safety gate and check (default from config)")
     lb.add_argument("--stt", help="speech-to-text for the planner path")
     lb.add_argument(
@@ -1660,15 +1775,17 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
     lb.add_argument("--json", help="also copy results.json here")
     b.set_defaults(func=cmd_bench)
-    serve = sub.add_parser("serve", help="listen for v1 app sessions (Raixis account only)")
+    serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
-    for key in ("provider", "decider", "stt", "config"):
+    serve.add_argument("--provider", help=provider_help)
+    key_env(serve)
+    for key in ("decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument(
         "--app-provider",
         metavar="SPEC",
-        help="the app's Raixis model choice",
+        help="the app's model choice",
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
@@ -2035,8 +2152,7 @@ async def until_terminated(coro):
 def cmd_serve(args):
     from freefall.server import serve
 
-    allow_self_test = bool(getattr(args, "self_test", False))
-    cfg = _enforce_cli_raixis(args, _config_from_args(args), allow_self_test_demo=allow_self_test)
+    cfg = _command_config(args)
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
     # a host that cannot be resolved reaches it as socket.gaierror: both are
     # values the user typed, so validate them before login/startup.
@@ -2048,9 +2164,8 @@ def cmd_serve(args):
     except socket.gaierror as exc:
         print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
         return 2
-    if not (allow_self_test and cfg.provider == "fake:demo"):
-        if not _require_cli_login():
-            return 3
+    if _is_raixis_spec(cfg.provider) and not _require_cli_login():
+        return 3
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     if getattr(args, "only_named_hosted", False):

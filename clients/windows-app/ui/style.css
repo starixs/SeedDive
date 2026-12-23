@@ -1,4 +1,13 @@
-#seedKey{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
+.accountCard{padding:16px;border:1px solid #bedde4;background:#f3fbfc;border-radius:16px}
+.accountHeader{display:flex;align-items:center;gap:10px}
+.accountHeader img{width:32px;height:32px;object-fit:contain}
+.accountHeader strong{font-size:16px}
+#accountBadge{margin-left:auto;color:#006983;background:#dff6fb;padding:4px 10px;border-radius:20px;font-size:12px}
+.accountDetails{background:white;border-radius:10px;padding:10px 12px;overflow-wrap:anywhere;margin:10px 0;line-height:1.6}
+#accountEmail,#realtimeState{color:#546169;font-size:13px}
+#login{background:var(--accent);color:white;border-radius:9px;padding:9px 14px}
+#accountNote:empty{display:none}
+#accountNote{margin-bottom:0;color:#8a4c00}
 #seedNote{color:var(--accent)}
 .replyRow{display:flex;align-items:center;gap:10px;min-height:46px;font-size:13px;color:#546169}
 .replyRow label{width:auto;margin-right:auto;color:#1b242a}
@@ -27,8 +36,8 @@
 @media (forced-colors:active){#settings input[type=checkbox]{appearance:auto}#settings input[type=checkbox]::after{display:none}}
 #editor{flex:1;min-width:0}#editor #prompt{width:100%;box-sizing:border-box;padding:7px 10px}#editor small{margin:2px 0 0 5px;line-height:16px;font-size:11px}
 :root{font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;color:#1b242a;--accent:#006983;--line:#e6e3df;--wash:#dff6fb}
-#arkKey{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
-#arkNote{color:var(--accent)}
+#providerKey,#ollamaModel{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
+#keyNote{color:var(--accent)}
 *{box-sizing:border-box}body,h1,h2,h3,p{margin:0}button,input,select{font:inherit;color:inherit}button{background:none;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:8px 11px;font-weight:550}button:hover{background:#e9eeef}button:disabled{opacity:.5;cursor:auto}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #0d92b0;outline-offset:-2px}
 [hidden]{display:none!important}#settings{display:flex;height:100vh;background:#fcfbf9;overflow:hidden}aside{width:212px;background:#f2f1ed;border-right:1px solid var(--line);display:flex;flex-direction:column;padding:30px 12px 18px}h2{display:flex;align-items:center;gap:9px;font-size:19px;padding:5px 12px 18px}img{width:23px;border-radius:6px}nav{display:grid;gap:4px}nav button,footer{text-align:left;color:#49585e}nav button{display:flex;align-items:center;gap:10px;height:39px;font-size:13px}svg{width:17px;height:17px;stroke:currentColor;stroke-width:1.6;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .active,button.active:hover{color:var(--accent);background:var(--wash)}footer{margin-top:auto;font-size:12px;padding:0 12px}footer p{color:#006f56;margin:9px 0}footer p:before{content:"●";margin-right:7px}footer button,.regular,.actions button{border-color:#d6d7d4;background:#fff;font-size:13px}

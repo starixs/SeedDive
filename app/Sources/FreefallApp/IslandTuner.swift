@@ -56,10 +56,18 @@ struct TuningView: View {
                             Text(title(signal))
                             Text(tr("原尺寸 28 pt", "Actual size 28 pt")).foregroundStyle(.secondary)
                         }
-                        Picker(tr("曲线", "Shape"), selection: $tuner.motion.family) {
-                            Text(tr("玫瑰", "Rose")).tag(IslandFamily.rose)
-                            Text(tr("圆形", "Circle")).tag(IslandFamily.circle)
-                            Text(tr("涟漪", "Ripple")).tag(IslandFamily.ripple)
+                        HStack(spacing: 8) {
+                            Text(tr("曲线", "Shape")).font(T.body).foregroundStyle(P.ink2)
+                            SeedSelect(
+                                tr("曲线", "Shape"),
+                                selection: $tuner.motion.family,
+                                options: [
+                                    SeedSelectOption(IslandFamily.rose, title: tr("玫瑰", "Rose")),
+                                    SeedSelectOption(IslandFamily.circle, title: tr("圆形", "Circle")),
+                                    SeedSelectOption(IslandFamily.ripple, title: tr("涟漪", "Ripple")),
+                                ]
+                            )
+                            .frame(width: 120)
                         }
                     }
                     Spacer()

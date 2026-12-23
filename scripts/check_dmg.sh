@@ -47,6 +47,8 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
 mkdir -p "$OUTPUT_ROOT" "$MNT"
 OUT="$(mktemp -d "$OUTPUT_ROOT/run.XXXXXX")"
+CHECK_HOME="$(cd "$OUT" && pwd -P)/home"
+mkdir -m 700 "$CHECK_HOME"
 echo "== self-test output: $OUT"
 
 echo "== mount $DMG (read-only)"
@@ -55,7 +57,8 @@ trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "
 APP="$MNT/StarDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
-APP_EDITION="$(plutil -extract StarDiveEdition raw -o - "$APP/Contents/Info.plist" 2>/dev/null || echo opensource)"
+APP_EDITION="$(plutil -extract StarDiveEdition raw -o - "$APP/Contents/Info.plist")" || fail "missing StarDiveEdition"
+case "$APP_EDITION" in opensource|official) ;; *) fail "invalid StarDiveEdition" ;; esac
 echo "   edition:      $APP_EDITION"
 if [ -n "$EXPECTED_EDITION" ] && [ "$APP_EDITION" != "$EXPECTED_EDITION" ]; then
   fail "expected StarDiveEdition=$EXPECTED_EDITION in $APP/Contents/Info.plist, got $APP_EDITION"
@@ -109,6 +112,8 @@ OWN_DIST=""
 for d in "$RUNTIME"/lib/python3*/site-packages/freefall; do [ -d "$d" ] && OWN_PKG="$d"; done
 for d in "$RUNTIME"/lib/python3*/site-packages/stardive-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
 [ -n "$OWN_PKG" ] || fail "no brain package (site-packages/freefall) inside the app"
+BRAIN_EDITION="$(env -i PATH="$CLEAN_PATH" HOME="$CHECK_HOME" "$PY" -I -B -c 'from freefall.edition import is_official_build; print("official" if is_official_build() else "opensource")')"
+[ "$APP_EDITION" = "$BRAIN_EDITION" ] || fail "app ($APP_EDITION) and brain ($BRAIN_EDITION) editions disagree"
 [ -n "$OWN_DIST" ] || fail "no stardive dist-info in the app's site-packages"
 LEAKS="$({
   find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +
@@ -125,7 +130,8 @@ echo "   none"
 
 echo "== StarDive --self-test (onboarding > Demo model > disclosure > dry run)"
 START=$(date +%s)
-env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" PATH="$CLEAN_PATH" \
+# Keep service discovery, consent and model settings away from a running app.
+env -i HOME="$CHECK_HOME" CFFIXED_USER_HOME="$CHECK_HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" PATH="$CLEAN_PATH" \
   "$APP/Contents/MacOS/StarDive" --self-test "$OUT" >"$OUT/self-test.out" 2>"$OUT/self-test.err" || true
 END=$(date +%s)
 [ -f "$OUT/result.json" ] || { cat "$OUT/self-test.err" >&2; fail "the self-test wrote no result"; }

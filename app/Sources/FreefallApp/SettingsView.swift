@@ -59,9 +59,6 @@ struct SettingsView: View {
     @StateObject var perms = PermissionsModel()
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
-    @ViewState var resettingPermissions = false
-    @ViewState var permissionActionNote: String?
-    @ViewState var permissionActionIsError = false
     @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
     @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
@@ -93,10 +90,7 @@ struct SettingsView: View {
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if selected.section == .privacy || selected.section == .general {
-                        HStack(spacing: 4) {
-                            SeedKeycap(text: "Esc"); SeedKeycap(text: "Esc")
-                            Text(tr("停止", "Stop")).font(T.label).foregroundStyle(P.danger)
-                        }
+                        StopShortcutHint(showsAction: true)
                     }
                 }.frame(height: 56).padding(.top, 16).padding(.horizontal, 28)
                 Rectangle().fill(P.hairline).frame(height: 1)
@@ -218,14 +212,14 @@ struct SettingsView: View {
 
     private var currentProviderLabel: String {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
-        if state.usesArk { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
         if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
-        if item.vendor == "ark" { return tr("锐识 Dive 模型", "Raixis Dive") }
+        if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -307,7 +301,7 @@ struct SettingsView: View {
 
     var safetySection: some View {
         Group {
-            if !state.usesSeedRealtime {
+            if !state.directRealtimeActions {
                 PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
                     PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
                                      tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
@@ -322,14 +316,14 @@ struct SettingsView: View {
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
-                if state.usesSeedRealtime {
+                if state.directRealtimeActions {
                     PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
                 }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
                                  tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
                                  $state.driveConsent)
                 PreferenceRow(tr("紧急停止", "Stop everything")) {
-                    SeedKeycap(text: "Esc"); SeedKeycap(text: "Esc")
+                    StopShortcutHint()
                 }
                 PreferenceRow(tr("鼠标接管灵敏度", "Pointer tolerance")) {
                     SetupSegments(label: tr("接管灵敏度", "Pointer tolerance"),
@@ -347,17 +341,21 @@ struct SettingsView: View {
     var brainSection: some View {
         PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
             PreferenceRow(tr("连接地址", "Service address")) {
-                TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
-                    .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                if state.edition == .openSource {
+                    TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
+                        .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                } else {
+                    Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
+                }
                 if case .unreachable = state.status { Button(tr("重试","Retry")) { state.connect() } }
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
-            PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                             RaixisAccount.isRaixisOnly(edition: state.edition)
-                                 ? tr("自动启动并管理本机 StarDive 服务。", "Start and manage the local StarDive service automatically.")
-                                 : tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                      "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
-                             $state.autoStartBrain)
+            if state.edition == .openSource {
+                PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
+                                 tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
+                                    "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
+                                 $state.autoStartBrain)
+            }
         }
     }
 
@@ -414,7 +412,7 @@ struct SettingsView: View {
                     label: tr("接入方式", "Connection"),
                     options: [
                         (true, tr("锐识账号", "Raixis account")),
-                        (false, tr("自有密钥 / 开源方式", "Own key / Open-source")),
+                        (false, tr("自有密钥 / 本地模型", "API key / Local model")),
                     ],
                     selection: Binding(
                         get: { state.usesRaixis },
@@ -447,13 +445,15 @@ struct SettingsView: View {
                                 .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
                         }
                         Spacer()
-                        Picker(tr("选择服务商", "Provider"), selection: Binding(get: { state.provider }, set: selectProvider)) {
-                            ForEach(RaixisAccount.openSourceProviders(edition: state.edition), id: \.name) { item in
-                                Text(providerPickerLabel(item)).tag(item.name)
-                            }
-                        }.seedPicker(tr("选择服务商", "Provider"),
-                                     value: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel)
-                            .frame(width: 196)
+                        SeedSelect(
+                            tr("选择服务商", "Provider"),
+                            selection: Binding(get: { state.provider }, set: selectProvider),
+                            options: RaixisAccount.openSourceProviders(edition: state.edition).map {
+                                SeedSelectOption($0.name, title: providerPickerLabel($0))
+                            },
+                            fallbackTitle: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel
+                        )
+                        .frame(width: 196)
                     }
                     if let issue = state.seedPlannerIssue {
                         PreferenceHint(issue.full, color: P.hold)
@@ -483,15 +483,20 @@ struct SettingsView: View {
                                           "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
                     }
                     if state.usesArk {
-                        PreferenceHint(tr("默认使用锐识 Dive 模型（coze-2-2-turbo-261215）；自定义火山方舟推理接入点（ep-*）同样可用于规划与豆包连续语音。", "Defaults to Raixis Dive (coze-2-2-turbo-261215); Ark endpoints (ep-*) also support planning and Doubao voice clips."))
+                        PreferenceHint(tr("默认模型为 \(Doubao.model)。也可以填写火山方舟推理接入点（ep-*），用于规划与豆包连续语音。", "The default model is \(Doubao.model). Ark endpoints (ep-*) also support planning and Doubao voice clips."))
                     } else { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
                     PreferenceRow(tr("密钥归属", "Key for")) {
-                        Picker(tr("密钥", "Key"), selection: $keyAccount) {
-                            ForEach(BrainLaunch.keyAccounts(for: state.edition), id: \.self) { Text(keyAccountLabel($0)).font(T.mono).tag($0) }
-                        }
-                        .seedPicker(tr("密钥", "Key"), value: keyAccountLabel(keyAccount), monospaced: keyAccount != Doubao.realtimeKey).frame(width: 242)
+                        SeedSelect(
+                            tr("密钥", "Key"),
+                            selection: $keyAccount,
+                            options: BrainLaunch.keyAccounts(for: state.edition).map {
+                                SeedSelectOption($0, title: keyAccountLabel($0), monospaced: $0 != Doubao.realtimeKey)
+                            },
+                            fallbackTitle: keyAccountLabel(keyAccount)
+                        )
+                        .frame(width: 242)
                         .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
                     }
                     let saved = savedKeyStatus
@@ -521,6 +526,23 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+struct StopShortcutHint: View {
+    var showsAction = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(tr("1 秒内连按两次", "Press"))
+            SeedKeycap(text: "Esc")
+            if !SeedLanguage.chinese { Text("twice within 1 second") }
+            if showsAction {
+                Text(tr("即可停止任务并关麦", "to stop and mute")).foregroundStyle(P.danger)
+            }
+        }
+        .font(T.label)
+        .accessibilityElement(children: .combine)
     }
 }
 

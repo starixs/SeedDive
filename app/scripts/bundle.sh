@@ -20,8 +20,8 @@
 #                                      ad-hoc signature: every rebuild drops the
 #                                      permissions. The DMG build (scripts/build_dmg.sh)
 #                                      never uses a local identity.
-# All packaged builds use Raixis account sign-in and Raixis credits only
-# (underlying multi-provider implementations remain in source code).
+# Source builds support user keys and local models. Release jobs set
+# STARDIVE_EDITION=official even when ad-hoc signing the app.
 #
 # Notarization is a separate, manual step (xcrun notarytool); this script never
 # uploads anything.
@@ -29,6 +29,11 @@ set -eu
 cd "$(dirname "$0")/.."
 
 CONFIG="${FREEFALL_CONFIG:-release}"
+EDITION="${STARDIVE_EDITION:-opensource}"
+case "$EDITION" in
+  opensource|official) ;;
+  *) echo "error: STARDIVE_EDITION must be opensource or official" >&2; exit 2 ;;
+esac
 APP_ONLY="${FREEFALL_BUNDLE_APP_ONLY:-0}"
 SIGN_ID="${FREEFALL_SIGN_ID:-}"
 OUT="build"
@@ -119,6 +124,10 @@ make_app() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
   cp "$plist" "$app/Contents/Info.plist"
+  if [ "$name" = StarDive ]; then
+    plutil -replace StarDiveEdition -string "$EDITION" "$app/Contents/Info.plist"
+    echo "    edition: $EDITION"
+  fi
   if [ "$name" = StarDive ] && [ "${STARDIVE_TEST_GATEWAY:-0}" = 1 ]; then
     plutil -insert StarDiveTestGateway -bool true "$app/Contents/Info.plist"
   fi

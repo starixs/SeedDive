@@ -14,7 +14,7 @@
 #   FREEFALL_NOTARY_PROFILE   notarytool keychain profile (xcrun notarytool store-credentials NAME)
 #     or FREEFALL_NOTARY_KEY + FREEFALL_NOTARY_KEY_ID + FREEFALL_NOTARY_ISSUER (App Store Connect API key)
 #
-# All packaged builds use Raixis account sign-in and Raixis credits only.
+# STARDIVE_EDITION=official builds the Raixis-only release.
 # Without FREEFALL_SIGN_ID the app and DMG are ad-hoc signed and
 # notarization is skipped (said clearly at the end). With FREEFALL_SIGN_ID and
 # only part of the notary key set, the build stops. Output: dist/StarDive.dmg,
@@ -150,5 +150,5 @@ case "$MODE" in
 esac
 echo "    Check it: scripts/check_dmg.sh $DMG"
 if [ "$CHECK" = 1 ]; then
-  "$ROOT/scripts/check_dmg.sh" "$DMG"
+  "$ROOT/scripts/check_dmg.sh" --expected-edition "${STARDIVE_EDITION:-opensource}" "$DMG"
 fi

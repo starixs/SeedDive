@@ -1686,6 +1686,44 @@ def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, ha
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["drive", "background", "dry-run"])
+@pytest.mark.parametrize("change", ["stable", "gap", "focus", "reverted", "expired", "stalled", "missing_meta"])
+def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode, change):
+    async def run():
+        async with desktop(monkeypatch, mode, target_app="Canvas") as d:
+            original_label = d.s.label
+            source = d.s.ring.newest()
+
+            async def slow_gate(label, *args, **kwargs):
+                await original_label(label, *args, **kwargs)
+                if label != "Working" or d.s.ring.newest() is not source:
+                    return
+                source.t -= 5.2 if change == "expired" else 2.54
+                if change == "focus":
+                    d.s.state["ax_focus"] = {"role": "AXButton", "title": "Other"}
+                for seq in (2, 3, 4):
+                    if seq == 3 and change == "gap":
+                        continue
+                    d.s.media(frame(seq, "blue" if change == "reverted" and seq == 3 else "red"))
+                    if change != "stalled":
+                        d.s.ring.newest().t -= (4 - seq) * 0.84
+                    if change != "missing_meta" or seq != 3:
+                        await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
+
+            monkeypatch.setattr(d.s, "label", slow_gate)
+            d.call("late", view=1, line="double 30 15")
+            result = await d.result("late")
+            if change == "stable":
+                assert result["ok"]
+                assert [(c["frame_seq"], c["mode"]) for c in d.commands] == [(4, mode)]
+                assert d.commands[0]["target"] == {"x": 30, "y": 15, "display": 0}
+            else:
+                assert not result["ok"]
+                assert not d.commands
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "platform, mode, target, opens",
     [
