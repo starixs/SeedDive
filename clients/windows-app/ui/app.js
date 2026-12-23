@@ -14,7 +14,7 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"local",provider:"raixis"};
+  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis"};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
@@ -1165,7 +1165,7 @@ function island(){
 }
 invoke("official_build").then(value=>{
   official=value!==false;
-  if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct"});
+  if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
   invoke("confirmation_default").catch(()=>true).then(enabled=>{
     defaults.confirmRisky=enabled!==false;
     if($("settings"))settings();else island();

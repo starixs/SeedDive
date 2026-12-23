@@ -120,7 +120,8 @@ fn find(name: &str) -> Result<App, String> {
                 App::Packaged(id)
             } else {
                 let path = shell_text(info.GetString(&TARGET)).ok_or("unsupported_app")?;
-                if !local_exe(&path) || shell_text(info.GetString(&ARGUMENTS)).is_some_and(|s| !benign_shortcut_args(&s))
+                if !local_exe(&path)
+                    || shell_text(info.GetString(&ARGUMENTS)).is_some_and(|s| !benign_shortcut_args(&s))
                 {
                     return Err("unsupported_app".into());
                 }

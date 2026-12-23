@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardive"
-version = "0.0.17"
+version = "0.0.18"
 description = "Mandarin voice control for macOS and Windows with Doubao Seed and optional local Qwen3-ASR, plus a Linux CLI"
 maintainers = [{ name = "Starixs" }]
 keywords = [
