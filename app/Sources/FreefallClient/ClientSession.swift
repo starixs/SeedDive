@@ -240,7 +240,10 @@ public final class ClientSession {
     let work = DispatchQueue(label: "com.starixs.StarDive.exec")
     let axWork = DispatchQueue(label: "com.starixs.StarDive.ax")
     public private(set) var live: LiveState? {
-        didSet { if skipsElementTables { retireElementTables() } }
+        didSet {
+            if skipsElementTables { retireElementTables() }
+            syncSkydiveSampling()
+        }
     }
     // The brain processes these controls in order. Each tracked Live
     // request ends with one off, even when startup itself was refused.
@@ -286,6 +289,12 @@ public final class ClientSession {
     }
 
     private var skydive: Bool { LiveProviders.isSkydive(live?.provider) }
+    private var skydiveSamplingActive: Bool { skydive && config.linkedDisplays == nil && !closed }
+
+    private func syncSkydiveSampling() {
+        guard config.linkedDisplays == nil else { return }
+        capturer?.setSkydiveSampling(skydiveSamplingActive)
+    }
     private var localReview: (id: String, resolve: (Bool) -> Void)?
     var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead
     var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead
@@ -476,6 +485,8 @@ public final class ClientSession {
             live = nil
             awaitingManualInput = false
             seedReply = .idle
+        } else if skydive {
+            live = nil
         }
         connection.onMedia = nil
         connection.onEvent = nil
@@ -733,6 +744,7 @@ public final class ClientSession {
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
+        if skydiveSamplingActive { c.setSkydiveSampling(true) }
         return c
     }
 
@@ -1063,6 +1075,7 @@ public final class ClientSession {
         request.guide_points = references
         resumeManualInput()
         send(EventType.inputTextAppend, request)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1215,6 +1228,7 @@ public final class ClientSession {
             pointer = .init(x: p.x.rounded(), y: p.y.rounded())
         }
         send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1928,7 +1942,10 @@ public final class ClientSession {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user", t.final == true { linkedCapture?.prioritize(t.text) }
+                if t.role == "user", t.final == true {
+                    linkedCapture?.prioritize(t.text)
+                    if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+                }
                 if t.role == "user" {
                     if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
                 } else {
@@ -1938,6 +1955,9 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
+                if skydiveSamplingActive, a.who == "user", !a.active {
+                    capturer?.noteSkydiveBoundary()
+                }
                 if a.manual_input == true {
                     // Stay muted until the next real voice reply. A manual
                     // command still goes through the normal confirmation gate.
@@ -2744,6 +2764,11 @@ public final class ClientSession {
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if skydiveSamplingActive {
+            let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+            capturer?.noteSkydiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
+                                          allowUnchanged: realAction)
+        }
         // The local note may name another app: log and show it, never send it.
         // While the model may see StarDive the pill can land in a frame, so
         // it then shows the error without the name.
@@ -2867,6 +2892,7 @@ public final class ClientSession {
             released = exec.releaseAll()
         }
         guard let scope else { return }
+        if skydiveSamplingActive, !stopped { capturer?.noteSkydiveBoundary() }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput {
                 if seedLive {

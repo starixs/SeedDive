@@ -47,26 +47,174 @@ public struct FrameGate {
         return out
     }
 
-    /// Feed a grid; returns nil when unchanged, else the changed rect
-    /// `[x, y, w, h]` in a `width` x `height` frame.
-    public mutating func feed(_ grid: [UInt8], width: Int, height: Int) -> [Int]? {
+    /// Compare `grid` against `last` without advancing the baseline.
+    /// Returns nil when unchanged, else `[x, y, w, h]` in frame pixels.
+    public func diff(_ grid: [UInt8], width: Int, height: Int) -> [Int]? {
         guard let prev = last, prev.count == grid.count else {
-            last = grid
             return [0, 0, width, height]
         }
         var minC = Int.max, minR = Int.max, maxC = -1, maxR = -1
-        for i in 0..<grid.count where abs(Int(grid[i]) - Int(prev[i])) > threshold {
-            let r = (i / Self.cols) % Self.rows, c = i % Self.cols
-            minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
+        let limit = threshold
+        let cols = Self.cols, rows = Self.rows
+        grid.withUnsafeBufferPointer { curBuf in
+            prev.withUnsafeBufferPointer { prevBuf in
+                guard let cur = curBuf.baseAddress, let old = prevBuf.baseAddress else { return }
+                for i in 0..<grid.count {
+                    let delta = Int(cur[i]) - Int(old[i])
+                    if delta > limit || delta < -limit {
+                        let r = (i / cols) % rows, c = i % cols
+                        if c < minC { minC = c }
+                        if c > maxC { maxC = c }
+                        if r < minR { minR = r }
+                        if r > maxR { maxR = r }
+                    }
+                }
+            }
         }
         guard maxC >= 0 else { return nil }
-        // Keep the baseline until a change is reported so successive small
-        // updates can accumulate instead of disappearing into heartbeats.
-        last = grid
-        let cw = Double(width) / Double(Self.cols), rh = Double(height) / Double(Self.rows)
+        let cw = Double(width) / Double(cols), rh = Double(height) / Double(rows)
         let x = Int(Double(minC) * cw), y = Int(Double(minR) * rh)
         return [x, y, Int(Double(maxC + 1) * cw) - x, Int(Double(maxR + 1) * rh) - y]
     }
 
+    /// Commit `grid` as the receiver's baseline after a frame is sent.
+    public mutating func commit(_ grid: [UInt8]) {
+        last = grid
+    }
+
+    /// Feed a grid; returns nil when unchanged, else the changed rect
+    /// `[x, y, w, h]` in a `width` x `height` frame.
+    public mutating func feed(_ grid: [UInt8], width: Int, height: Int) -> [Int]? {
+        guard let rect = diff(grid, width: width, height: height) else { return nil }
+        // Keep the baseline until a change is reported so successive small
+        // updates can accumulate instead of disappearing into heartbeats.
+        commit(grid)
+        return rect
+    }
+
     public mutating func reset() { last = nil }
+}
+
+/// Pure pacing state machine for Skydive 30 fps local sampling.
+/// Inspects every sampled frame cheaply and decides whether to encode/send now,
+/// record a trailing recapture intent until `minInterval` elapses, or skip.
+public struct FramePacer: Sendable {
+    public enum Decision: Equatable, Sendable {
+        /// Encode and send this frame immediately.
+        case sendNow
+        /// Record a recapture intent and schedule a trailing recapture after `delay` seconds.
+        case deferUntil(delay: Double)
+        /// Do not encode; optionally clear a superseded pending intent.
+        case skip(clearPending: Bool)
+    }
+
+    private struct Boundary: Sendable {
+        var after: Double?
+
+        func satisfied(by time: Double?) -> Bool {
+            guard let after else { return true }
+            guard let time else { return false }
+            return time >= after
+        }
+    }
+
+    public var minInterval: Double
+    private var changeBoundary: Boundary?
+    private var actionBoundary: Boundary?
+    public private(set) var hasPending = false
+
+    public init(minInterval: Double) {
+        self.minInterval = max(0, minInterval)
+    }
+
+    /// Record an action or voice/user boundary. Returns true when an already
+    /// pending changed intent satisfies the boundary and should flush now.
+    public mutating func noteBoundary(after: Double? = nil, allowUnchanged: Bool = false,
+                                      pendingCaptured: Double? = nil) -> Bool {
+        let incoming = Boundary(after: after)
+        if hasPending, incoming.satisfied(by: pendingCaptured) {
+            if changeBoundary?.satisfied(by: pendingCaptured) == true { changeBoundary = nil }
+            if actionBoundary?.satisfied(by: pendingCaptured) == true { actionBoundary = nil }
+            return true
+        }
+        if allowUnchanged {
+            actionBoundary = Boundary(after: Self.later(actionBoundary?.after, after))
+        } else {
+            changeBoundary = Boundary(after: Self.later(changeBoundary?.after, after))
+        }
+        return false
+    }
+
+    /// Decide what to do with a freshly sampled frame at session time `now`.
+    public mutating func onSample(changed: Bool, now: Double, lastSent: Double,
+                                  lastAttempt: Double = -1, heartbeat: Double,
+                                  captured: Double?, afterHold: Bool) -> Decision {
+        if afterHold {
+            changeBoundary = nil
+            actionBoundary = nil
+            hasPending = false
+            return .sendNow
+        }
+        let hitAction = actionBoundary?.satisfied(by: captured) == true
+        let hitChange = changed && (changeBoundary?.satisfied(by: captured) == true)
+        if hitAction || hitChange {
+            clearSatisfiedBoundaries(by: captured)
+            hasPending = false
+            return .sendNow
+        }
+        let sentElapsed = lastSent < 0 ? Double.infinity : max(0, now - lastSent)
+        let recentAttempt = max(lastSent, lastAttempt)
+        let paceElapsed = recentAttempt < 0 ? Double.infinity : max(0, now - recentAttempt)
+        if changed {
+            if paceElapsed >= minInterval {
+                clearSatisfiedBoundaries(by: captured)
+                hasPending = false
+                return .sendNow
+            }
+            hasPending = true
+            return .deferUntil(delay: max(0.001, minInterval - paceElapsed))
+        }
+        if sentElapsed >= heartbeat && paceElapsed >= minInterval {
+            clearSatisfiedBoundaries(by: captured)
+            hasPending = false
+            return .sendNow
+        }
+        let clear = hasPending
+        hasPending = false
+        return .skip(clearPending: clear)
+    }
+
+    /// Clear any armed boundary already satisfied by a frame sent via a direct flush.
+    public mutating func noteSent(captured: Double?) {
+        clearSatisfiedBoundaries(by: captured)
+        hasPending = false
+    }
+
+    private mutating func clearSatisfiedBoundaries(by captured: Double?) {
+        if actionBoundary?.satisfied(by: captured) == true { actionBoundary = nil }
+        if changeBoundary?.satisfied(by: captured) == true { changeBoundary = nil }
+    }
+
+    /// Consume an armed post-action boundary when an idle callback proves the
+    /// screen is unchanged after `after`.
+    public mutating func consumeIdleBoundary(now: Double, captured: Double?) -> Bool {
+        guard let b = actionBoundary, b.satisfied(by: captured) else { return false }
+        clearSatisfiedBoundaries(by: captured)
+        return true
+    }
+
+    public mutating func clearPending() { hasPending = false }
+
+    public mutating func reset() {
+        changeBoundary = nil
+        actionBoundary = nil
+        hasPending = false
+    }
+
+    private static func later(_ a: Double?, _ b: Double?) -> Double? {
+        switch (a, b) {
+        case (nil, let x), (let x, nil): return x
+        case (let x?, let y?): return max(x, y)
+        }
+    }
 }
