@@ -1181,7 +1181,13 @@ class Session:
                             and self.mode == "drive"
                             and self.capture_mode == "screen"
                             and not self.private_capture
-                            and isinstance(self.live, ArkConversation)
+                            and (
+                                isinstance(self.live, ArkConversation)
+                                or (
+                                    isinstance(self.live, SeedRealtimeAgent)
+                                    and getattr(self.live, "hosted", None) is not None
+                                )
+                            )
                             and self.cfg.provider.startswith("raixis:")
                             and f is self.ring.newest()
                             and getattr(self, "mapping_floor", None) is not None

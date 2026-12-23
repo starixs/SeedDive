@@ -13,7 +13,7 @@ import httpx
 from ..commands import NORM1000
 from ..windows_timing import mark as timeline_mark, request_number
 from ..config import Config
-from ._http import sse_json
+from ._http import WINDOWS_PLANNER_TIMEOUT, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_responses import inputs
 
@@ -160,21 +160,26 @@ class ArkProvider:
             if os.environ.get("STARDIVE_JOURNAL") == "1" or os.environ.get("STARDIVE_TIMELINE") == "1"
             else {}
         )
-        events = (sse or sse_json)(
+        windows_planner = vendor == "raixis" and route == "model" and os.getenv("STARDIVE_DESKTOP_UI") == "1"
+        stream_fn = sse or sse_json
+        extra_kwargs: dict[str, Any] = dict(trace)
+        if windows_planner and getattr(stream_fn, "func", stream_fn) is sse_json:
+            extra_kwargs["timeout"] = WINDOWS_PLANNER_TIMEOUT
+        events = stream_fn(
             f"{self.base_url}/responses",
             headers=headers,
             payload=payload,
             timing=timing,
             base_url=self.base_url,
-            **trace,
+            **extra_kwargs,
         )
         first = True
         complete = False
         reason, status = "incomplete", None
         stream_error = None
-        windows_planner = vendor == "raixis" and route == "model" and os.getenv("STARDIVE_DESKTOP_UI") == "1"
         received_text = False
         only_progress = True
+        timed_out = False
         timeline_mark(route + "_request", request=request)
         try:
             async for event in events:
@@ -288,13 +293,19 @@ class ArkProvider:
             raise ProviderError(f"{error_prefix} returned invalid text", vendor=vendor) from None
         except httpx.HTTPError as exc:
             reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "transport"
-            raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None
+            if windows_planner and isinstance(exc, httpx.TimeoutException):
+                timed_out = True
+            else:
+                raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None
         finally:
             # Stop or replan can close the planner halfway through a reply.
             if not complete:
                 timeline_mark(route + "_aborted", request=request, reason=reason, status=status)
             if close := getattr(events, "aclose", None):
                 await close()
+        if timed_out:
+            cause = httpx.ReadTimeout("Raixis model request timed out") if not received_text else None
+            raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from cause
         if reason == "unexpected_eof":
             raise ProviderError("Raixis model stream failed", vendor=vendor) from httpx.RemoteProtocolError(
                 "Responses stream ended during progress"

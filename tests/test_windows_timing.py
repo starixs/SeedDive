@@ -158,6 +158,76 @@ def test_gateway_stream_retry_requires_numeric_server_failure_before_output(monk
     assert asyncio.run(run("response.created", None, partial=True)) is None
 
 
+def test_windows_planner_timeout_is_bounded_and_retryable_before_output(monkeypatch):
+    from contextlib import asynccontextmanager
+    from functools import partial
+    from types import SimpleNamespace
+
+    import httpx
+    import pytest
+
+    from freefall.providers import _http
+    from freefall.providers.ark import ArkProvider
+    from freefall.providers.base import ProviderError, StreamTiming, blip_delay
+
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    seen_timeouts = []
+
+    class FakeClient:
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ReadTimeout("secret-token-should-not-leak")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(_http, "client", lambda base: FakeClient())
+
+    async def call_real_sse():
+        source = ArkProvider._stream_responses_once(
+            SimpleNamespace(base_url="https://example.invalid"),
+            headers={},
+            payload={},
+            buffered=None,
+            timing=StreamTiming(),
+            error_prefix="Raixis",
+            vendor="raixis",
+            sse=partial(_http.sse_json, read_responses_tail=True),
+        )
+        with pytest.raises(ProviderError, match="^Raixis transport failed$") as exc:
+            async for _ in source:
+                pass
+        return exc.value
+
+    err = asyncio.run(call_real_sse())
+    assert seen_timeouts == [_http.WINDOWS_PLANNER_TIMEOUT]
+    assert "secret-token" not in str(err)
+    assert "secret-token" not in repr(err.__cause__)
+    assert blip_delay(err) is not None
+
+    async def timeout_after_partial():
+        async def partial_then_timeout(*args, **kwargs):
+            yield {"type": "response.output_text.delta", "delta": "hi", "output_index": 0, "content_index": 0}
+            raise httpx.ReadTimeout("mid-stream timeout")
+
+        source = ArkProvider._stream_responses_once(
+            SimpleNamespace(base_url="https://example.invalid"),
+            headers={},
+            payload={},
+            buffered=None,
+            timing=StreamTiming(),
+            error_prefix="Raixis",
+            vendor="raixis",
+            sse=partial_then_timeout,
+        )
+        with pytest.raises(ProviderError, match="^Raixis transport failed$") as exc:
+            async for _ in source:
+                pass
+        return exc.value
+
+    partial_err = asyncio.run(timeout_after_partial())
+    assert blip_delay(partial_err) is None
+
+
 def test_gateway_upload_does_not_count_proxy_tunnel():
     from contextlib import asynccontextmanager
     from types import SimpleNamespace

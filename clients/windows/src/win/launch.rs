@@ -56,6 +56,31 @@ fn local_exe(path: &str) -> bool {
         && !path.split('\\').any(|part| part == "..")
 }
 
+// Windows 10/11 Start Menu shortcuts for mainstream browsers and desktop apps
+// often include harmless launch-origin telemetry flags while still launching
+// cleanly when invoked directly with no arguments. Reject all other flags.
+fn benign_shortcut_args(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.split_whitespace().all(|token| {
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "--source-shortcut-location=start-menu"
+                | "--source-shortcut-location=desktop"
+                | "--source-shortcut-location=taskbar"
+                | "--launch-from=startmenu"
+                | "--launch-from=start-menu"
+                | "--launch-from=desktop"
+                | "--launch-from=taskbar"
+                | "/from=startmenu"
+                | "/from=desktop"
+                | "/from=taskbar"
+        )
+    })
+}
+
 unsafe fn shell_text(value: windows::core::Result<PWSTR>) -> Option<String> {
     let ptr = value.ok()?;
     if ptr.is_null() {
@@ -95,7 +120,8 @@ fn find(name: &str) -> Result<App, String> {
                 App::Packaged(id)
             } else {
                 let path = shell_text(info.GetString(&TARGET)).ok_or("unsupported_app")?;
-                if !local_exe(&path) || shell_text(info.GetString(&ARGUMENTS)).is_some_and(|s| !s.is_empty()) {
+                if !local_exe(&path) || shell_text(info.GetString(&ARGUMENTS)).is_some_and(|s| !benign_shortcut_args(&s))
+                {
                     return Err("unsupported_app".into());
                 }
                 App::Desktop(path)
@@ -650,6 +676,23 @@ mod tests {
             r"C:\a.exe:b.exe",
         ] {
             assert!(!local_exe(p));
+        }
+        assert!(benign_shortcut_args(""));
+        assert!(benign_shortcut_args("   "));
+        assert!(benign_shortcut_args("--source-shortcut-location=start-menu"));
+        assert!(benign_shortcut_args("--SOURCE-SHORTCUT-LOCATION=Start-Menu"));
+        assert!(benign_shortcut_args("--launch-from=startmenu"));
+        assert!(benign_shortcut_args("/from=startmenu"));
+        for bad in [
+            "/c calc.exe",
+            "/k cmd",
+            "--app=https://example.com",
+            "--profile-directory=Default",
+            "--source-shortcut-location=start-menu --incognito",
+            "/x {1234}",
+            "-removeonly",
+        ] {
+            assert!(!benign_shortcut_args(bad), "should reject: {bad}");
         }
     }
     #[test]

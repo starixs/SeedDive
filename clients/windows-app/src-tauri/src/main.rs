@@ -82,7 +82,11 @@ fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
 }
 
 fn show(app: &AppHandle, label: &str) {
+    app.state::<island::FocusTracker>().observe_foreground();
     if let Some(window) = app.get_webview_window(label) {
+        if label == "island" {
+            island::set_no_activate(&window, false);
+        }
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -123,6 +127,7 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         "hide" => {
             let _ = app.emit_to("main", "cancel-recording", ());
             let _ = app.get_webview_window("main").unwrap().hide();
+            app.state::<island::FocusTracker>().restore_external_focus(None);
         }
         "clear" | "fade" => {
             MOTION.fetch_add(1, Ordering::AcqRel);
@@ -308,6 +313,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             }
         } else {
             *cache = None;
+        }
+    }
+    if task && req["mode"] == "drive" {
+        if let Some(island_win) = app.get_webview_window("island") {
+            island::set_no_activate(&island_win, true);
+        }
+        if let Some(required_pid) = island::restore_target_pid(&req) {
+            app.state::<island::FocusTracker>().restore_external_focus(required_pid);
         }
     }
     let mut child = cmd.spawn().map_err(|_| "找不到内置 Python 服务")?;
@@ -503,6 +516,7 @@ fn main() {
     tauri::Builder::default()
         .manage(Running::default())
         .manage(island::HitArea::default())
+        .manage(island::FocusTracker::default())
         .manage(Context::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
@@ -520,6 +534,7 @@ fn main() {
             journal_enabled,
             panel,
             island::island_shape,
+            island::island_focus,
             painted,
             ink_trace,
             confirmation_default,
@@ -577,6 +592,12 @@ fn main() {
                     let _ = window.emit("cancel-recording", ());
                 }
                 let _ = window.hide();
+                if window.label() == "main" {
+                    window
+                        .app_handle()
+                        .state::<island::FocusTracker>()
+                        .restore_external_focus(None);
+                }
             }
         })
         .run(tauri::generate_context!())

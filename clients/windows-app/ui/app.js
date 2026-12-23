@@ -1050,6 +1050,9 @@ function island(){
     }
     $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
     $("keyboard").title=open?"发送":"打开指令框";
+    Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
+      .then(()=>{if(open&&editing)input.focus();})
+      .catch(()=>{});
     if(open)input.focus();
   }
   function state(value){busy=value;$("mic").disabled=busy;$("keyboard").disabled=busy;localStorage.setItem("state",value?"处理中":"待命");}

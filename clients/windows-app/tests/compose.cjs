@@ -4,7 +4,7 @@ const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
 function island(prefs,defaultAsk=false,reply,official=true){
-  const events={}, ids={}, tasks=[];
+  const events={}, ids={}, tasks=[], focusCalls=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};}
   });
@@ -12,6 +12,7 @@ function island(prefs,defaultAsk=false,reply,official=true){
     core:{invoke(name,payload){
       if(name==="official_build")return {then(fn){fn(official);}};
       if(name==="journal_ui")return Promise.resolve(true);
+      if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
       if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(defaultAsk);}};
       if(name==="request"){
         tasks.push(payload.req);
@@ -25,7 +26,7 @@ function island(prefs,defaultAsk=false,reply,official=true){
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(){},
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
-  return {events,ids,tasks};
+  return {events,ids,tasks,focusCalls};
 }
 const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
@@ -50,15 +51,18 @@ for(const provider of ["ollama","ark","deepseek","raixis","unavailable"]){
   assert.match(ids.destination.textContent,{ollama:/本机 Ollama/,ark:/火山方舟/,deepseek:/DeepSeek/,raixis:/锐识/}[provider]);
 }
 for(const path of ["keyboard","caption","shortcut"]){
-  const {events,ids,tasks}=island(p);
+  const {events,ids,tasks,focusCalls}=island(p);
   assert.equal(tasks.length,0);
+  assert.deepEqual(focusCalls,[false]);
   if(path==="shortcut")events.input({});else ids[path].onclick();
   events.input({});
   assert.equal(tasks.length,0,"opening the editor must not launch a task or a permission dialog");
   assert.equal(ids.prompt.hidden,false);
+  assert.equal(focusCalls.at(-1),true,"opening the editor must allow island focus");
   assert.match(ids.destination.textContent,/锐识网关.*Sample/);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,0);
+  assert.equal(focusCalls.at(-1),true,"blank Enter keeps editor open");
   ids.prompt.value="查看样例";
   ids.prompt.onkeydown({...enter,isComposing:true});
   ids.prompt.onkeydown({...enter,repeat:true});
@@ -67,6 +71,7 @@ for(const path of ["keyboard","caption","shortcut"]){
   ids.prompt.onkeydown(enter);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,1);
+  assert.equal(focusCalls.at(-1),false,"submitting a task restores non-activating island state");
   assert.equal(tasks[0].compose,undefined);
   assert.equal(tasks[0].text,"查看样例");
   assert.equal(tasks[0].target,p.target);
