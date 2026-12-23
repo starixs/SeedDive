@@ -1061,6 +1061,20 @@ def _arithmetic(pairs: dict[int, int], i: int, limit: int) -> bool:
     return inner is not None and pairs.get(i) == inner + 1 and inner + 1 < limit
 
 
+def _read_ansi_c_string(text: str, i: int, limit: int, cut: bool, decoded: dict[str, str]) -> tuple[str, int]:
+    """Read one $'...' within this context. Only identical complete bodies
+    can share a result, and only for the duration of one reading."""
+    j = i + 2
+    while j < limit and text[j] != "'":
+        j += 2 if text[j] == "\\" else 1
+    if j >= limit:
+        return text[i:limit], limit
+    body = text[i + 2 : j]
+    if body not in decoded:
+        decoded[body] = _ansi_c_body(body, cut)
+    return decoded[body], j + 1
+
+
 def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
     r"""ansi_c_strings with quotes: $'...' decoded only where bash decodes
     it. A stack of contexts keeps it linear (no recursion): a command (the
@@ -1075,6 +1089,7 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
     are always arithmetic, as #340 read them; normalize_for_deny checks both
     readings, so the newer one can only add denies."""
     out: list[str] = []
+    decoded: dict[str, str] = {}
     n = len(text)
     # [kind, closer, depth, limit, after, cases, cmd_pos]: kind "cmd"
     # (closer "", ")" or "`"), "ar", "dq", "par" or "hd"; depth counts ( to
@@ -1144,15 +1159,8 @@ def _bash_reading(text: str, cut: bool, legacy: bool = False) -> str:
                 i += 2
                 continue
             if nxt == "'" and kind in ("cmd", "ar", "par"):
-                j = i + 2
-                while j < limit and text[j] != "'":
-                    j += 2 if text[j] == "\\" else 1
-                if j >= limit:
-                    out.append(text[i:limit])
-                    i = limit
-                    continue
-                out.append(_ansi_c_body(text[i + 2 : j], cut))
-                i = j + 1
+                piece, i = _read_ansi_c_string(text, i, limit, cut, decoded)
+                out.append(piece)
                 continue
             if nxt == '"' and kind in ("cmd", "par"):
                 i += 1  # the $ of $"..." goes: the string reads like "..."
@@ -1289,6 +1297,7 @@ def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: boo
     if quotes:
         return _bash_reading(text, cut, legacy)
     out: list[str] = []
+    decoded: dict[str, str] = {}
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -1300,14 +1309,8 @@ def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: boo
             out.append(c)
             i += 1
             continue
-        j = i + 2
-        while j < n and text[j] != "'":
-            j += 2 if text[j] == "\\" else 1
-        if j >= n:
-            out.append(text[i:])
-            break
-        out.append(_ansi_c_body(text[i + 2 : j], cut))
-        i = j + 1
+        piece, i = _read_ansi_c_string(text, i, n, cut, decoded)
+        out.append(piece)
     return "".join(out)
 
 
