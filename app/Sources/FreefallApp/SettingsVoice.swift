@@ -22,7 +22,80 @@ extension SettingsView {
         if case .failed(let error) = state.raixisStatus { PreferenceHint(error, color: P.hold) }
     }
 
+    var liveStreamNote: String {
+        let stream = state.selectedLiveProvider
+        let recipient = AppState.recipientLabel(Disclosure.recipient(spec: stream) ?? stream)
+        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「停止监听」或连按两次 Esc 关麦。",
+                  "Streams your voice and sends shared screen images to \(recipient). Choose Stop Listening or press Esc twice to mute.")
+    }
+
+    /// Show the model from the actual voice selection, without the engine prefix.
+    var qwenVoiceModel: String? {
+        let route = state.selectedLiveProvider
+        guard route == Bailian.live || route == LiveProviders.qwenDirect else { return nil }
+        return route.split(separator: ":", maxSplits: 1).last.map(String.init)
+    }
+
+    var liveEnginePicker: SetupSegments<String> {
+        SetupSegments(
+            label: tr("连续语音模式", "Voice mode"),
+            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, "Skydive")],
+            selection: Binding(
+                get: { state.usesSkydive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
+                set: { next in
+                    let skydive = next == LiveProviders.qwenDirect
+                    guard state.canChooseSkydive, state.usesSkydive != skydive else { return }
+                    if state.usesArk {
+                        state.skydiveForArk = skydive
+                    } else {
+                        let wakeEnabled = state.realtimeOnWake == state.selectedLiveProvider
+                        state.liveProvider = next
+                        if wakeEnabled { state.realtimeOnWake = state.selectedLiveProvider }
+                    }
+                    state.applyBrainSettings()
+                }
+            )
+        )
+    }
+
+    var voiceBusy: Bool {
+        state.live || state.wantsLive || state.awaitingLiveStart || state.listening || state.current != nil
+            || state.waitingForDecision || state.status == .connecting
+    }
+
+    @ViewBuilder private var voiceMode: some View {
+        PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
+            if state.canChooseSkydive {
+                liveEnginePicker.disabled(voiceBusy)
+                if let id = qwenVoiceModel {
+                    PreferenceRow(tr("实时语音模型", "Realtime voice model")) {
+                        Text(verbatim: id).font(T.mono)
+                    }
+                }
+                if state.usesSkydive {
+                    PreferenceHint(tr("千问会接收语音和共享画面。Skydive 会跟踪任务，逐步检查操作结果。你可以随时打断或改口。",
+                                      "Qwen receives your voice and shared screen. Skydive tracks the task, follows your chosen control mode and checks each step. Speak to interrupt."))
+                    SkydiveControls(state: state, busy: voiceBusy)
+                } else {
+                    PreferenceHint(state.provider == Bailian.name
+                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。Skydive 会跟踪多步任务、检查结果，支持中途改口。",
+                             "Both modes use this voice model. Standard calls desktop tools. Skydive tracks multi-step tasks, checks results and handles interruptions.")
+                        : tr("标准模式沿用当前的语音设置。选 Skydive 可用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
+                             "Standard keeps your voice settings. Skydive uses Qwen for multi-step tasks, checks results and handles interruptions. Your desktop model stays the same."))
+                }
+            } else {
+                PreferenceHint(tr("Skydive 使用千问实时语音，可在多步操作中打断或改口。当前服务不支持此模式。",
+                                  "Skydive uses Qwen for interruptible, multi-step voice tasks. Your current service does not support this mode."))
+                Button(tr("切换到千问并选择 Skydive", "Switch to Qwen and select Skydive")) {
+                    state.chooseModel(Bailian.name)
+                    liveEnginePicker.selection = LiveProviders.qwenDirect
+                }.disabled(voiceBusy)
+            }
+        }
+    }
+
     @ViewBuilder var voice: some View {
+        if state.edition == .openSource && !state.usesRaixis { voiceMode }
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
                 let micOptions: [SeedSelectOption<String>] = {
@@ -87,17 +160,19 @@ extension SettingsView {
                 }
             }
         }
-        if LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo") {
+        if state.hostedSkydive || !state.usesSkydive && (LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo")) {
             let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
             PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
                     PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
-                        StatusTag(text: state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause"),
-                                  color: P.accent, symbol: "waveform", pillFill: P.tint)
+                        let name = state.hostedSkydive ? tr("星图锐识 · Skydive", "Raixis · Skydive")
+                            : state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
+                        StatusTag(text: name, color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
-                    PreferenceHint(state.hostedVoice
+                    PreferenceHint(state.hostedSkydive ? state.liveAudioNote
+                                   : state.hostedVoice
                                    ? tr("持续传输画面与声音，连按两次 Esc 停止。",
                                         "Streams screen and audio. Press Esc twice to stop.")
                                    : tr("停顿后自动发送，连按两次 Esc 关麦。",
@@ -135,7 +210,7 @@ extension SettingsView {
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
                                      ark && state.seedRealtime ? tr("持续传输画面与声音，连按两次 Esc 停止。", "Streams screen and audio. Press Esc twice to stop.")
                                       : clips ? tr("停顿后自动发送，连按两次 Esc 关麦。", "Sends on pause. Press Esc twice to mute.")
-                                      : tr("实时传输声音，连按两次 Esc 关麦。", "Streams audio live. Press Esc twice to mute."),
+                                      : liveStreamNote,
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
                                          if clips {
                                              state.doubaoLive = $0
@@ -173,6 +248,10 @@ extension SettingsView {
     }
 
     var cloudSpeechNote: String {
+        if state.hostedSkydive {
+            return tr("Skydive 不朗读回复。下方设置仅用于其他回复。",
+                      "Skydive does not read replies aloud. These settings apply to other replies.")
+        }
         if state.usesSeedRealtime {
             return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",
                       "Live sessions play audio from Doubao Voice. The settings below apply to other replies.")
@@ -196,7 +275,7 @@ extension SettingsView {
                 PreferenceHint(tr("切换朗读会关闭连续语音。需要继续时请重新开启麦克风。",
                                   "Changing spoken replies stops Live. Turn the microphone back on to continue."))
             }
-            if state.usesSeedRealtime { PreferenceHint(cloudSpeechNote) }
+            if state.usesSeedRealtime || state.hostedSkydive { PreferenceHint(cloudSpeechNote) }
             let local = state.speechSettings.engine == .system
             if !RaixisAccount.isRaixisOnly(edition: state.edition) {
                 PreferenceRow(tr("朗读方式", "Voice engine")) {
@@ -234,6 +313,73 @@ extension SettingsView {
             if !local && !state.startingLocalService && !state.keyIsSaved("OPENAI_API_KEY") {
                 PreferenceHint(tr("添加 OpenAI 密钥前由本机朗读", "Add an OpenAI key in Models; using local speech until then"))
             }
+        }
+    }
+}
+
+// The key draft belongs only to this editor, never to the desktop provider.
+private struct SkydiveControls: View {
+    @ObservedObject var state: AppState
+    let busy: Bool
+    @ViewState private var draft = KeychainDraft()
+
+    var body: some View {
+        let local = state.localSkydive
+        let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
+        let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
+        if state.live {
+            PreferenceRow(state.liveReady ? tr("Skydive 正在监听", "Skydive is listening")
+                                            : tr("正在连接 Skydive…", "Connecting to Skydive…")) {
+                Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+            }
+        } else if state.startingLocalService || state.status == .connecting {
+            PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
+        } else if local && (!saved || draft.replacing) {
+            PreferenceRow(tr("千问 API 密钥", "Qwen API key")) {
+                SecureField(tr("粘贴千问密钥", "Paste a Qwen key"), text: $draft.value)
+                    .modifier(SeedField()).frame(width: 236)
+                if draft.replacing {
+                    Button(tr("取消", "Cancel")) { draft = KeychainDraft() }
+                }
+                Button(tr("保存", "Save")) {
+                    if draft.save(using: { KeychainStore.save($0, account: Bailian.key) }) {
+                        state.keySaved(account: Bailian.key)
+                    }
+                }.buttonStyle(SeedPrimaryButton()).disabled(!draft.canSave)
+            }.disabled(busy)
+            if draft.saveFailed {
+                PreferenceHint(tr("未能保存千问密钥，请重试。", "Could not save the Qwen key. Try again."), color: P.danger)
+            }
+        } else {
+            PreferenceRow(local ? tr("千问密钥已保存", "Qwen key saved")
+                                : tr("使用外接服务的千问密钥", "Uses the external service’s Qwen key")) {
+                if local {
+                    Button(tr("更换密钥", "Replace key")) { draft.beginReplacement() }
+                        .buttonStyle(SeedActionLink()).disabled(busy)
+                }
+                Button(tr("启动 Skydive", "Start Skydive")) {
+                    if state.onboarded { state.setLive(true) } else { state.runOnboarding() }
+                }.buttonStyle(SeedPrimaryButton()).disabled(busy || localVoice)
+            }
+        }
+        if !state.live && !draft.replacing {
+            HStack {
+                Text(state.effectiveMode.title).font(T.label).foregroundStyle(P.accent)
+                PreferenceHint(state.effectiveMode.note)
+                Spacer()
+                Button(tr("更改操作模式", "Change mode")) { state.settingsPane = .general }
+                    .buttonStyle(SeedActionLink()).fixedSize()
+            }
+        }
+        if localVoice {
+            PreferenceHint(tr("当前仅允许本机转写。关闭下方的本机转写后，才能开启连续语音。",
+                              "Local transcription is on. Turn it off below before starting live voice."), color: P.hold)
+        } else if saved {
+            PreferenceSwitch(tr("唤起小岛时自动开启 Skydive", "Start Skydive when summoned"),
+                             tr("连按两次 Esc 或点「停止监听」关麦。", "Press Esc twice or choose Stop listening to mute."),
+                             Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
+                                     set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))
+                .disabled(busy)
         }
     }
 }

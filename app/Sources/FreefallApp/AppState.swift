@@ -226,7 +226,7 @@ final class AppState: ObservableObject {
             // A pending browser sign-in may finish after the user has picked
             // their own model. Its callback must not change that choice.
             if usesRaixis { cancelRaixisSignIn() }
-            endDoubaoLive(next: BrainLaunch.spec(provider: newValue, model: model, edition: edition))
+            endLiveForProviderChange()
         }
         didSet {
             guard edition == .openSource else { return }
@@ -354,7 +354,7 @@ final class AppState: ObservableObject {
         didSet {
             if consent != oldValue {
                 cancelLiveStart()
-                if live && usesSeedRealtime && !disclosureAccepted { endLive(notify: true) }
+                if live && (usesSeedRealtime || usesSkydive) && !disclosureAccepted { endLive(notify: true) }
             }
             defaults.set(consent.stored, forKey: "disclosureRecipients")
         }
@@ -371,6 +371,9 @@ final class AppState: ObservableObject {
         if name == "Raixis" || name == "Raixis (Doubao Seed)" {
             return SeedLanguage.chinese ? "星图锐识" : "Raixis"
         }
+        if name == Disclosure.raixisSkydiveRecipient {
+            return SeedLanguage.chinese ? "锐识（阿里云千问）" : name
+        }
         if name == Disclosure.raixisRealtimeRecipient {
             return SeedLanguage.chinese ? "星图锐识（实时音视频）" : "Raixis (Live A/V)"
         }
@@ -381,7 +384,7 @@ final class AppState: ObservableObject {
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
         return name
     }
-    var shownRecipients: [String] { recipients(includeLive: live || wantsLive || (needsDisclosure && automaticIslandVoice)) }
+    var shownRecipients: [String] { recipients(includeLive: live || wantsLive || reviewingReplay || (needsDisclosure && automaticIslandVoice)) }
     /// Accepted, and the acceptance covers everyone who would receive data now.
     /// No frame is sent before this (connect() waits for it).
     var disclosureAccepted: Bool { consent.covers(shownRecipients) }
@@ -528,7 +531,16 @@ final class AppState: ObservableObject {
         if menuBarMicWarning != nil { return .voice }
         return .general
     }
+    private var showingAccessibilityHold: Bool {
+        answerIsProblem && problemPane == .privacy && answer == ScreenCapturer.needsAccessibility
+    }
+
     var problemDescription: String? {
+        if showingAccessibilityHold {
+            let access = ControlPermission.displayName()
+            return tr("画面已暂停，暂时无法检查密码框。请在「隐私与安全 → \(access)」允许 StarDive。若已允许，请退出并重新打开 StarDive。",
+                      "Sharing paused while StarDive cannot check password fields. Allow StarDive in Privacy & Security → \(access). If already allowed, quit and reopen StarDive.")
+        }
         guard answerIsProblem, let problem = inputProblem, problem.full == answer else { return answer }
         let message: String
         switch problem.id {
@@ -551,7 +563,10 @@ final class AppState: ObservableObject {
 
     @Published var status: ConnectionStatus = .off {
         didSet {
-            if status != .connecting && status != .connected { cancelLiveStart() }
+            if status != .connecting && status != .connected {
+                cancelLiveStart()
+                replay.disconnected()
+            }
         }
     }
     @Published var label: BuddyState = .idle {
@@ -576,6 +591,43 @@ final class AppState: ObservableObject {
         didSet { session?.confirmCountdown = confirmationWait }
     }
     @Published var liveDetail: String?
+    @Published var reviewingReplay = false
+    @Published private(set) var replay = SkydiveReplay.idle
+    var canAccessSkydiveReplay: Bool { edition == .openSource && !usesRaixis }
+    var localSkydive: Bool { canChooseSkydive && usesSkydive && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil }
+
+    func recordSkydive() {
+        guard localSkydive, onboarded, !firstLook, !canStop else { return }
+        guard consent.covers(recipients(includeLive: true)) else {
+            reviewingReplay = true
+            return
+        }
+        setLive(true, silentWhenNoMicrophone: false, recordReplay: true)
+    }
+
+    // Only the sheet opened by the recording button continues this request.
+    func finishReplayDisclosure() {
+        guard reviewingReplay else { return }
+        reviewingReplay = false
+        recordSkydive()
+    }
+
+    private func startStream(_ client: ClientSession, recordReplay: Bool) {
+        // The shared target can disappear while the local service is connecting.
+        if usesSkydive && needsTarget {
+            endLive(notify: false)
+            return
+        }
+        if recordReplay {
+            guard localSkydive, disclosureAccepted, client.canRecordSkydive else {
+                endLive(notify: false)
+                replay = .unconfirmed
+                return
+            }
+            replay = .requested
+        }
+        client.startLive(provider: selectedLiveProvider, recordReplay: recordReplay)
+    }
     @Published private(set) var listeningPaused = false
 
     func pauseListening() {
@@ -609,7 +661,23 @@ final class AppState: ObservableObject {
             self?.speechModel = id
         }
     }
-    @Published var liveProvider: String { didSet { if liveProvider != oldValue { cancelLiveStart() }; defaults.set(liveProvider, forKey: "liveProvider") } }
+    @Published var liveProvider: String {
+        willSet { if liveProvider != newValue { endLiveForProviderChange() } }
+        didSet { defaults.set(liveProvider, forKey: "liveProvider") }
+    }
+    // Ark used to ignore the saved realtime engine. Give it an explicit opt-in
+    // so an old selection from another planner cannot change an existing mic.
+    @Published var skydiveForArk: Bool {
+        willSet { if skydiveForArk != newValue && usesArk { endLiveForProviderChange() } }
+        didSet { defaults.set(skydiveForArk, forKey: "skydiveForArk") }
+    }
+    var canChooseSkydive: Bool { edition == .openSource && !usesRaixis && provider != "Demo" }
+    var hostedSkydive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisSkydive }
+    var usesSkydive: Bool {
+        if usesRaixis { return hostedSkydive }
+        return canChooseSkydive && (usesArk ? skydiveForArk : liveProvider == LiveProviders.qwenDirect)
+    }
+
     /// A realtime stream needs its own opt-in. Never inherit it from the clip provider.
     @Published var realtimeOnWake: String? {
         didSet {
@@ -627,12 +695,11 @@ final class AppState: ObservableObject {
         didSet { defaults.set(seedRealtime, forKey: "seedRealtime") }
     }
     var hostedVoice: Bool {
-        guard usesRaixis, usesDoubaoLive, case .signedIn(let profile) = raixisStatus else { return false }
-        return profile.realtimeAvailable
+        usesRaixis && usesDoubaoLive && raixisStatus.realtimeProvider == LiveProviders.raixisRealtime
     }
     var usesSeedRealtime: Bool { hostedVoice || (usesArk && usesDoubaoLive && seedRealtime) }
     var directRealtimeActions: Bool { usesSeedRealtime && !hostedVoice }
-    var usesDoubaoLive: Bool { (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
+    var usesDoubaoLive: Bool { !usesSkydive && (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
     /// A pasted Live name in the desktop field disables Ark speech. Keep
     /// custom endpoints intact and require an explicit switch to streaming.
     var seedPlannerIssue: CompanionNotice? {
@@ -665,11 +732,15 @@ final class AppState: ObservableObject {
     }
 
     var selectedLiveProvider: String {
+        if hostedSkydive { return LiveProviders.raixisSkydive }
+        if usesSkydive { return LiveProviders.qwenDirect }
         if provider == Bailian.name { return Bailian.live }
         if hostedVoice { return LiveProviders.raixisRealtime }
         if usesRaixis { return providerSpec }
         if usesSeedRealtime { return LiveProviders.seedRealtime }
-        return usesDoubaoLive ? providerSpec : LiveProviders.forApp(liveProvider, edition: edition)
+        if usesDoubaoLive { return providerSpec }
+        let standard = liveProvider == LiveProviders.qwenDirect ? LiveProviders.appDefault : liveProvider
+        return LiveProviders.forApp(standard, edition: edition)
     }
     var usesRaixis: Bool { provider == RaixisAccount.providerName }
     var usesArk: Bool { provider == Doubao.name }
@@ -841,8 +912,9 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         if let decision = pendingDecision { decline(decision) }
         pendingText.removeAll()
+        reviewingReplay = false
         wantsLive = false
-        if live && !keepingLive { endLive(notify: usesSeedRealtime) }
+        if live && !keepingLive { endLive(notify: usesSeedRealtime || usesSkydive) }
         if listening {
             listening = false
             mic.stop()
@@ -858,9 +930,9 @@ final class AppState: ObservableObject {
     @Published var raixisStatus: RaixisAccount.Status = .unchecked {
         willSet {
             guard usesRaixis else { return }
-            let next: Bool
-            if case .signedIn(let profile) = newValue { next = profile.realtimeAvailable } else { next = false }
-            if next != hostedVoice { endDoubaoLive() }
+            if newValue.realtimeProvider != raixisStatus.realtimeProvider || (raixisStatus.isSignedIn && !newValue.isSignedIn) {
+                endLiveForProviderChange()
+            }
         }
     }
     @Published var raixisSigningOut = false
@@ -962,7 +1034,22 @@ final class AppState: ObservableObject {
     var forcedMode: InputMode?
     var session: ClientSession? {
         didSet {
+            if oldValue !== session, oldValue != nil { replay.disconnected() }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
+            if oldValue !== session, live, usesSkydive {
+                if oldValue != nil {
+                    audioWatchLock.withLock {
+                        audioTarget = nil
+                        qwenOpeningAudio = nil
+                    }
+                }
+                // Keep a cold start's first words. A replacement session gets
+                // a clean packet boundary even when the mic never stopped.
+                if session != nil, audioWatchLock.withLock({ qwenOpeningAudio == nil }) {
+                    mic.discardPendingAudio()
+                    audioWatchLock.withLock { qwenOpeningAudio = Data() }
+                }
+            }
         }
     }
     let mic: any MicrophoneStreaming
@@ -987,7 +1074,11 @@ final class AppState: ObservableObject {
     /// Set only by a fresh Live acknowledgement for the current capture.
     /// The mic callback reads it under audioWatchLock.
     private weak var doubaoAudioSession: ClientSession?
-    private weak var talkSession: ClientSession?
+    // Seed push-to-talk and acknowledged Qwen Direct send on the audio queue.
+    private weak var audioTarget: ClientSession?
+    // Before the acknowledgement the brain would treat PCM as push-to-talk
+    // if startup failed. Keep that prefix with this capture under audioWatchLock.
+    private var qwenOpeningAudio: Data?
     @Published private var audioWarningShowing = false
     static let noAudioWarning = tr("未收到麦克风音频", "No microphone audio")
     var confirmStarted: [String: Date] = [:]
@@ -1074,6 +1165,7 @@ final class AppState: ObservableObject {
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
+        skydiveForArk = d.bool(forKey: "skydiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
@@ -1193,6 +1285,7 @@ final class AppState: ObservableObject {
     var brainEnvironment: [String: String] {
         var env: [String: String] = [:]
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
+        if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         if provider == "Local", let url = configuredLocalModelBaseURL {
             env["FREEFALL_OLLAMA_BASE_URL"] = url
         }
@@ -1244,6 +1337,11 @@ final class AppState: ObservableObject {
     }
 
     var disclosureText: String {
+        if hostedSkydive && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisSkydiveRecipient) {
+            return liveAudioNote + tr("桌面任务所需的控件文字、指令和操作结果也会经锐识转发。",
+                                      " Raixis also relays control text, instructions and action results.")
+                + (companion.memoryEnabled ? tr("近期任务和偏好摘要会随规划请求发送。", " Planning includes recent tasks and preferences.") : "")
+        }
         if hostedVoice && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisRealtimeRecipient) {
             return seedRealtimeNote + tr("任务所需的控件文字、指令和操作结果也会经锐识转发。", " Raixis also relays control text, instructions and action results.")
                 + (companion.memoryEnabled ? tr("近期任务和偏好摘要会随规划请求发送。", " Planning includes recent tasks and preferences.") : "")
@@ -1353,7 +1451,7 @@ final class AppState: ObservableObject {
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed else { return }
-        if singlePlatform { cancelCaptureInput() }
+        if singlePlatform || usesSkydive { cancelCaptureInput() }
         endDoubaoLive()
         guard session != nil || (usesSeedModel && onboarded && !quietSessions) else { return }
         connect()
@@ -1403,10 +1501,10 @@ final class AppState: ObservableObject {
     }
 
     var keyAccountsForBrain: [String] {
-        if usesArk && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
+        if usesArk && !usesSkydive && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
         // The fallback Live vendor is not an opt-in to read cloud credentials
         // while using a local planner.
-        if provider == "Local" && !automaticIslandVoice && !live && !wantsLive { return [] }
+        if provider == "Local" && !usesSkydive && !automaticIslandVoice && !live && !wantsLive { return [] }
         return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
             + (usesJev && !usesHostedJev ? [BrainLaunch.jevKey] : [])
     }
@@ -1475,7 +1573,9 @@ final class AppState: ObservableObject {
     private var connectionAttempt = UUID()
 
     /// Start the local brain if needed (and allowed), then open the session.
-    func connect() {
+    func connect() { connect(recordReplay: false) }
+
+    private func connect(recordReplay: Bool) {
         if captureMode == .screen, reviewDisplays, !firstLook { return }
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
@@ -1496,6 +1596,9 @@ final class AppState: ObservableObject {
         retireCurrentSession()
         session?.close()
         session = nil
+        // A replacement connection never inherits the original click.
+        if recordReplay { replay = .connecting }
+        else if replay == .connecting { replay.disconnected() }
         reportedPlanner = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
@@ -1680,6 +1783,12 @@ final class AppState: ObservableObject {
         }
     }
 
+    // The service negotiates direct streaming at session creation, before live.start.
+    func configureLiveCapabilities(_ config: inout SessionConfig) {
+        config.seedDirect = !usesRaixis || hostedSkydive
+        config.seedJev = usesJev
+    }
+
     func openSession(at url: URL) {
         session?.close()
         session = nil
@@ -1707,8 +1816,7 @@ final class AppState: ObservableObject {
         cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
-        cfg.seedDirect = !usesRaixis
-        cfg.seedJev = usesJev
+        configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
@@ -1809,7 +1917,7 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 self.notify(refusal, state: .error)
             } else if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
-                s.startLive(provider: self.selectedLiveProvider)
+                self.startStream(s, recordReplay: self.replay == .connecting)
             } else if self.live {
                 self.endLive(notify: false)
             }
@@ -1830,7 +1938,21 @@ final class AppState: ObservableObject {
             if lost { self.recover(after: why) }
         }
         s.events.frame = { [weak self, weak s] _ in
-            guard let self, let s, self.session === s, self.usesSeedModel, !self.arkFrameReady else { return }
+            guard let self, let s, self.session === s else { return }
+            // A grant can precede working AX reads. Wait for an actual frame
+            // from this session, even after the first frame or outside Ark.
+            if self.showingAccessibilityHold, s.config.captureEnabled, s.lastScreenFrameAt != nil {
+                self.answer = nil
+                self.answerIsProblem = false
+                self.problemPane = nil
+                if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+                let model = self.overlay.model
+                if model.state == .error, model.confirm == nil,
+                   model.labelText == CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText) {
+                    model.set(state: self.live ? .listening : .idle)
+                }
+            }
+            guard self.usesSeedModel, !self.arkFrameReady else { return }
             self.arkFrameReady = true
             if self.barDetail == "画面就绪后，请再次开启麦克风。" || self.barDetail == "画面尚未就绪，请稍后再按住说话。" {
                 if self.answerIsProblem && self.answer == self.barDetail { self.answer = nil }
@@ -1898,11 +2020,29 @@ final class AppState: ObservableObject {
             guard let self, let s else { return false }
             return self.session === s && self.live
         }
+        s.events.skydiveStopped = { [weak self, weak s] in
+            guard let self, let s, self.session === s, case .closing = self.replay else { return }
+            self.replay.stop(waitForReply: false)
+        }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             let wasReady = self.liveReady
-            let matched = l.on && self.live && (!self.usesDoubaoLive || l.provider == self.selectedLiveProvider)
+            let matched = l.on && self.live && (!(self.usesDoubaoLive || self.usesSkydive) || l.provider == self.selectedLiveProvider)
             self.liveReady = matched
+            if self.live && self.usesSkydive {
+                self.audioWatchLock.withLock {
+                    if matched, let start = self.qwenOpeningAudio {
+                        self.audioTarget = s
+                        if !start.isEmpty {
+                            self.audioSeq &+= 1
+                            s.sendAudio(start, seq: self.audioSeq)
+                        }
+                    } else if !matched {
+                        self.audioTarget = nil
+                    }
+                    self.qwenOpeningAudio = nil
+                }
+            }
             if matched {
                 self.voiceRetry?.cancel()
                 self.voiceRetry = nil
@@ -1914,7 +2054,10 @@ final class AppState: ObservableObject {
                 self.doubaoAudioSession = matched ? s : nil
                 self.audioWatchLock.unlock()
             }
-            if matched && self.usesSeedRealtime {
+            if matched && self.usesSkydive {
+                if self.localSkydive { self.replay.acknowledge(l.replay_id) }
+                self.liveDetail = tr("Skydive · 千问实时语音", "Skydive · Qwen Live")
+            } else if matched && self.usesSeedRealtime {
                 self.liveDetail = self.hostedVoice
                     ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
                     : tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
@@ -1927,10 +2070,10 @@ final class AppState: ObservableObject {
             }
             if !l.on && self.live {
                 if self.retrySeedStream(l, client: s, wasReady: wasReady) { return }
-                let startup = !wasReady && !self.usesDoubaoLive && l.provider == self.selectedLiveProvider
+                let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
                 self.endLive(notify: false, startupError: startup ? l.error : nil)
-                // Doubao clips and Seed streaming have their own voice settings.
-                if self.usesDoubaoLive, let reason = l.error, !reason.isEmpty {
+                // Account streams and Doubao clips report refusals under Voice.
+                if self.usesDoubaoLive || self.hostedSkydive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
                     self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
                 }
@@ -2047,6 +2190,10 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
+            if e.code == "accessibility", e.message == ScreenCapturer.needsAccessibility {
+                self.showProblem(e.message, pane: .privacy)
+                return
+            }
             if e.code == "capture_start" && (e.message == ScreenCapturer.needsScreenRecording || e.message == ScreenCapturer.sharingStopped) {
                 // The local captureInterrupted callback owns permission state.
                 // A server error with the same text must not change it.
@@ -2346,13 +2493,15 @@ final class AppState: ObservableObject {
     /// that run's generation, so a late callback from an earlier run is ignored.
     private func beginAudioCapture(requiresLive: Bool) {
         let waitForDoubao = requiresLive && usesDoubaoLive
+        let waitForQwen = requiresLive && usesSkydive
         let isSeedPTT = usesSeedModel && !requiresLive
         audioWarningShowing = false
         audioWatchLock.lock()
         audioGeneration &+= 1
         let gen = audioGeneration
         doubaoAudioSession = nil
-        talkSession = isSeedPTT ? session : nil
+        audioTarget = isSeedPTT ? session : nil
+        qwenOpeningAudio = waitForQwen ? Data() : nil
         audioWatch.start(now: audioClock())
         audioWatchLock.unlock()
         mic.onLevel = { [weak self] lv in
@@ -2385,14 +2534,26 @@ final class AppState: ObservableObject {
                 }
                 return
             }
-            if isSeedPTT {
+            if isSeedPTT || waitForQwen {
                 // Finish a packet before endAudio even if the main thread is busy.
-                self.audioWatchLock.lock()
-                if self.audioGeneration == gen, let target = self.talkSession {
-                    self.audioSeq &+= 1
-                    target.sendAudio(c, seq: self.audioSeq)
+                self.audioWatchLock.withLock {
+                    guard self.audioGeneration == gen else { return }
+                    if let target = self.audioTarget {
+                        self.audioSeq &+= 1
+                        target.sendAudio(c, seq: self.audioSeq)
+                    } else if let count = self.qwenOpeningAudio?.count {
+                        if count + c.count <= SpeechFallback.maxBytes {
+                            self.qwenOpeningAudio?.append(c)
+                        } else {
+                            self.qwenOpeningAudio = nil
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.audioGeneration == gen, self.live else { return }
+                                self.endLive(notify: true)
+                                self.overlay.model.showError(tr("语音连接超时，请重试", "Voice connection timed out. Try again."))
+                            }
+                        }
+                    }
                 }
-                self.audioWatchLock.unlock()
             } else {
                 if requiresLive && !self.live { return }
                 self.audioSeq &+= 1
@@ -2413,7 +2574,8 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         doubaoAudioSession = nil
-        talkSession = nil
+        audioTarget = nil
+        qwenOpeningAudio = nil
         audioWatch.stop()
         audioWatchLock.unlock()
     }
@@ -2498,6 +2660,10 @@ final class AppState: ObservableObject {
     }
 
     var liveAudioNote: String {
+        if hostedSkydive {
+            return tr("唤起小岛后，锐识会向阿里云千问实时转发麦克风声音和共享画面。点「停止监听」或连按两次 Esc 关麦。停止任务后仍会监听。",
+                      "Summoning the island streams microphone audio and the shared view through Raixis to Alibaba Cloud Qwen. Choose Stop Listening or press Esc twice to mute. Stopping a task keeps listening on.")
+        }
         if usesSeedRealtime { return seedRealtimeNote }
         return usesDoubaoLive
             ? (usesRaixis
@@ -2510,13 +2676,14 @@ final class AppState: ObservableObject {
     /// or keep speech local even when both app settings are off.
     var doubaoLiveRefusal: CompanionNotice? {
         if let issue = seedPlannerIssue { return issue }
+        if usesSkydive && !hostedSkydive { return nil }
         if usesArk && doubaoLive && seedRealtime,
            !LiveProviders.isDoubao(providerSpec) || (status == .connected && reportedPlanner != providerSpec) {
             return CompanionNotice(short: tr("豆包实时音视频已关闭", "Doubao Live is off"),
                 full: tr("豆包实时音视频需要服务确认使用所选方舟桌面模型。",
                          "Doubao Voice requires the service to confirm the selected Ark planner."))
         }
-        guard usesDoubaoLive else { return nil }
+        guard usesDoubaoLive || hostedSkydive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             if usesRaixis {
                 return CompanionNotice(short: tr("连续语音已关闭", "Hands-free voice is off"),
@@ -2563,11 +2730,20 @@ final class AppState: ObservableObject {
         return CompanionNotice(short: short, full: "\(action) \(liveAudioNote)")
     }
 
+    // The desktop provider can also select a different voice engine. Neither
+    // an open mic nor a pending request to start it can follow that switch.
+    private func endLiveForProviderChange() {
+        reviewingReplay = false
+        cancelLiveStart()
+        wantsLive = false
+        endLive(notify: true)
+    }
+
     private func endDoubaoLive(next: String? = nil) {
         cancelLiveStart()
         // Never switch an open mic into or out of the clip route on a settings change.
         let nextIsRaixisLive = next?.lowercased().hasPrefix("raixis:") == true && LiveProviders.isDoubao(next)
-        guard usesDoubaoLive || ((doubaoLive || nextIsRaixisLive) && LiveProviders.isDoubao(next)) else { return }
+        guard usesDoubaoLive || hostedSkydive || ((doubaoLive || nextIsRaixisLive) && LiveProviders.isDoubao(next)) else { return }
         wantsLive = false
         if live { endLive(notify: true) }
     }
@@ -2676,8 +2852,9 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    private func setLive(_ on: Bool, silentWhenNoMicrophone: Bool) -> LiveStartResult {
+    private func setLive(_ on: Bool, silentWhenNoMicrophone: Bool, recordReplay: Bool = false) -> LiveStartResult {
         cancelLiveStart()
+        reviewingReplay = false
         if on == live { return .unchanged }
         if !on { wantsLive = false; endLive(notify: true); return .unchanged }
         // Both streams and clips send audio off this Mac. Refuse before consent.
@@ -2699,11 +2876,15 @@ final class AppState: ObservableObject {
             showDisclosure()
             return .failed
         }
-        if (usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
+        if usesSkydive && needsTarget && !quietSessions {
+            showSettings(.privacy)
+            return .failed
+        }
+        if (usesSkydive || usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return .failed
         }
-        if usesSeedModel && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
+        if usesSeedModel && !usesSkydive && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
             if needsTarget { showSettings(.privacy) }
             else if status != .connecting && status != .connected { connect() }
             barDetail = "画面就绪后，请再次开启麦克风。"
@@ -2725,7 +2906,15 @@ final class AppState: ObservableObject {
         listeningPaused = false
         live = true
         liveDetail = tr("正在启动…", "Starting")
-        if let session, status == .connected { session.startLive(provider: selectedLiveProvider) } else if status != .connecting { connect() }
+        replay = .idle
+        if let session, status == .connected {
+            startStream(session, recordReplay: recordReplay)
+        } else if status != .connecting {
+            connect(recordReplay: recordReplay)
+        } else if recordReplay {
+            replay = .connecting
+        }
+        if recordReplay && !live { return .failed }
         overlay.model.set(state: .listening)
         return .started
     }
@@ -2776,6 +2965,7 @@ final class AppState: ObservableObject {
         voiceRetryCount = 0
         connectedSince = nil
         overlay.model.clearLiveCaption()
+        replay.stop(waitForReply: notify)
         live = false
         liveDetail = nil
         liveConfirmation = nil
@@ -3106,10 +3296,10 @@ final class AppState: ObservableObject {
             guard let self, self.raixisOpToken == token else { return }
             self.raixisRefreshCancel = nil
             if let profile = RaixisAccount.Profile.parse(stdout) {
+                let previous = (self.hostedSkydive, self.usesHostedJev)
                 self.raixisStatus = .signedIn(profile)
-                let previous = self.usesHostedJev
                 self.defaults.set(profile.jevAvailable, forKey: RaixisAccount.jevPreference)
-                if previous != self.usesHostedJev { self.applyBrainSettings() }
+                if previous != (self.hostedSkydive, self.usesHostedJev) { self.applyBrainSettings() }
                 return
             }
             let err = RaixisAccount.parseError(stdout) ?? RaixisAccount.parseError(stderr)

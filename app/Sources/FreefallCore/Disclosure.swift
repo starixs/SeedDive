@@ -4,6 +4,7 @@ import Foundation
 /// the wording is tested and the same in onboarding, the popover and the
 /// menu bar.
 public enum Disclosure {
+    public static let raixisSkydiveRecipient = "Raixis (Alibaba Cloud Qwen)"
     public static let raixisRealtimeRecipient = "Raixis (Doubao Live A/V)"
     public static let seedRealtimeRecipient = "Doubao Voice (Seed-Realtime)"
     /// The company that receives data for a brain vendor prefix; nil when
@@ -18,7 +19,7 @@ public enum Disclosure {
         case "xai", "grok": return "xAI"
         case "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
-        case "bailian", "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
+        case "bailian", "dashscope", "qwen", "qwen-omni", "qwen-direct": return "Alibaba Cloud"
         case "raixis-realtime": return raixisRealtimeRecipient
         case "seed-realtime": return seedRealtimeRecipient
         case "ark": return "Volcengine Ark (Doubao)"
@@ -84,6 +85,7 @@ public enum Disclosure {
     /// `baseURL`: a self-hosted vendor's address as the brain reads it.
     public static func recipient(spec: String?, baseURL: (String) -> String? = { _ in nil }) -> String? {
         guard let raw = spec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw == LiveProviders.raixisSkydive { return raixisSkydiveRecipient }
         if raw == unknownSpeechSpec { return "an unknown speech-to-text service" }
         let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         let vendor = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
@@ -121,9 +123,7 @@ public enum Disclosure {
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         add(plannerName(provider: provider, model: model))
         if BrainLaunch.provider(named: provider).vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
-        if !voiceLocal, let live = liveProvider, let vendor = live.split(separator: ":").first {
-            add(company(vendor: String(vendor)))
-        }
+        if !voiceLocal { add(recipient(spec: liveProvider, baseURL: baseURL)) }
         add(deciderCompany(decider))
         if openAIKey { add("OpenAI") }
         brainSpecs.forEach { add(recipient(spec: $0, baseURL: baseURL)) }

@@ -268,6 +268,7 @@ struct SettingsView: View {
     private var currentProviderLabel: String {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
         if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
+        if state.provider == Bailian.name { return tr("千问", "Qwen (China)") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
@@ -275,6 +276,7 @@ struct SettingsView: View {
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
         if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
+        if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -343,6 +345,11 @@ struct SettingsView: View {
                 if !showsDirectBanner {
                     destination(firstTitle, firstDetail, .models,
                                 dot: (state.needsRaixisSignIn || lowCreditProfile != nil) ? P.hold : nil)
+                    SeedInsetDivider(leading: 16)
+                }
+                if state.edition == .openSource {
+                    destination(tr("连续语音", "Live voice"),
+                                state.usesSkydive ? "Skydive" : tr("标准 · 可切换到 Skydive", "Standard · Switch to Skydive"), .voice)
                     SeedInsetDivider(leading: 16)
                 }
                 destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
@@ -546,7 +553,8 @@ struct SettingsView: View {
     }
 
     private func keyAccountLabel(_ account: String) -> String {
-        account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
+        if account == Bailian.key { return tr("千问", "Qwen (China)") }
+        return account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
     }
 
     var savedKeyStatus: Bool? {
@@ -603,7 +611,8 @@ struct SettingsView: View {
                 }
             } else {
                 let currentNeedsKey = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount != nil
-                PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
+                PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
+                                                      : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
                         SeedMark(size: 32)
                         VStack(alignment: .leading, spacing: 4) {
@@ -675,7 +684,7 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    PreferenceRow(tr("模型", "Model")) {
+                    PreferenceRow(tr("桌面模型 · 常规任务", "Desktop model · Regular tasks")) {
                         ModelSelectorControl(
                             state: state,
                             provider: state.provider,
@@ -683,7 +692,16 @@ struct SettingsView: View {
                             onApply: { state.brainSettingsChanged() }
                         )
                     }
-                    if !state.usesArk { ModelPicksNote(provider: state.provider, model: state.model) }
+                    if let id = qwenVoiceModel {
+                        PreferenceRow(state.usesSkydive ? tr("实时语音 · Skydive", "Live voice · Skydive")
+                                                        : tr("实时语音 · 标准", "Live voice · Standard")) {
+                            Text(verbatim: id).font(T.mono)
+                            Button(tr("设置 Skydive", "Set up Skydive")) { state.settingsPane = .voice }
+                                .buttonStyle(SeedActionLink()).fixedSize()
+                        }
+                    } else if !state.usesArk {
+                        ModelPicksNote(provider: state.provider, model: state.model)
+                    }
                 }
                 if currentNeedsKey {
                     PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {

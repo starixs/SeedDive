@@ -81,7 +81,7 @@ extension AppState {
             keySaved(account: keyAccount)
             let preselected = applyDiscoveredModels(
                 inspection.models,
-                recommended: inspection.recommendedModel,
+                recommended: model == current ? inspection.recommendedModel : nil,
                 for: providerName,
                 verdict: inspection.verdict
             )
@@ -126,7 +126,7 @@ extension AppState {
         if inspection.verdict.saves {
             let preselected = applyDiscoveredModels(
                 inspection.models,
-                recommended: inspection.recommendedModel,
+                recommended: model == current ? inspection.recommendedModel : nil,
                 for: providerName,
                 verdict: inspection.verdict
             )
@@ -158,7 +158,7 @@ extension AppState {
 
         if result.reachable {
             var applied: String?
-            if provider == providerName, let picked = result.recommendedModel, !picked.isEmpty {
+            if provider == providerName, model == current, let picked = result.recommendedModel, !picked.isEmpty {
                 applied = picked
                 if model != picked {
                     model = picked
@@ -166,7 +166,7 @@ extension AppState {
                 }
             }
             modelDiscovery[providerName] = ModelDiscoveryState(
-                phase: .localReady(preselected: applied ?? result.recommendedModel),
+                phase: .localReady(preselected: applied),
                 models: result.models
             )
         } else {
@@ -181,7 +181,7 @@ extension AppState {
         for providerName: String,
         verdict: KeyCheck.Verdict
     ) -> String? {
-        var applied: String? = recommended
+        var applied: String?
         if provider == providerName, let picked = recommended, !picked.isEmpty {
             applied = picked
             if model != picked {
@@ -214,12 +214,19 @@ struct ModelSelectorControl: View {
     private var discovery: ModelDiscoveryState { state.discoveryState(for: provider) }
 
     private var baseOptions: [ModelPickerOption] {
-        ModelCatalog.options(
-            for: provider,
+        Self.plannerOptions(
+            provider: provider,
             discovered: discovery.models,
-            currentModel: state.model,
+            current: state.model,
             edition: state.edition
         )
+    }
+
+    func selectModel(_ id: String) {
+        guard state.provider == provider, state.model != id,
+              baseOptions.contains(where: { $0.id == id }) else { return }
+        state.model = id
+        onApply()
     }
 
     private var selectOptions: [SeedSelectOption<String>] {
@@ -228,7 +235,7 @@ struct ModelSelectorControl: View {
         }
         let customOption = SeedSelectOption(
             ModelCatalog.customSentinel,
-            title: tr("自定义模型 ID…", "Custom model ID…"),
+            title: tr("高级 · 自定义模型 ID…", "Advanced · Custom model ID…"),
             detail: tr("填写推理接入点（如 ep-*）或其他模型名", "Enter a custom endpoint or model ID")
         )
         return items + [customOption]
@@ -260,10 +267,7 @@ struct ModelSelectorControl: View {
                                 editingCustom = true
                             } else {
                                 editingCustom = false
-                                if state.model != chosen {
-                                    state.model = chosen
-                                    onApply()
-                                }
+                                selectModel(chosen)
                             }
                         }
                     ),
@@ -352,13 +356,19 @@ struct ModelSelectorControl: View {
     }
 
     private func commitCustom() {
-        let trimmed = customDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        editingCustom = false
-        if state.model != trimmed {
-            state.model = trimmed
+        if applyCustom(customDraft) { editingCustom = false }
+    }
+
+    @discardableResult
+    func applyCustom(_ draft: String) -> Bool {
+        let id = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state.provider == provider, !id.isEmpty, !id.contains(where: \.isNewline),
+              id != ModelCatalog.customSentinel else { return false }
+        if state.model != id {
+            state.model = id
             onApply()
         }
+        return true
     }
 
     private var statusSummary: (text: String, symbol: String, color: Color, bannerFill: Color?)? {
@@ -373,12 +383,13 @@ struct ModelSelectorControl: View {
         case .verified(let verdict, let preselected):
             let count = discovery.models.count
             if count > 0 {
-                let picked = preselected ?? state.model
-                let text = verdict == .limited
-                    ? tr("密钥可用（额度受限）· 检测到 \(count) 个模型，已预选 \(picked)",
-                         "Key accepted (rate/quota limited) · \(count) models found, preselected \(picked)")
-                    : tr("已检测到 \(count) 个可用模型，已预选 \(picked)",
-                         "\(count) available models found, preselected \(picked)")
+                var text = verdict == .limited
+                    ? tr("密钥可用（额度受限）· 检测到 \(count) 个模型",
+                         "Key accepted (rate/quota limited) · \(count) models found")
+                    : tr("已检测到 \(count) 个可用模型", "\(count) available models found")
+                if let picked = preselected, picked == state.model {
+                    text += tr("，已预选 \(picked)", ", preselected \(picked)")
+                }
                 return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success, nil)
             }
             return nil
@@ -387,10 +398,11 @@ struct ModelSelectorControl: View {
         case .localReady(let preselected):
             let count = discovery.models.count
             if count > 0 {
-                let picked = preselected ?? state.model
-                return (tr("已检测 \(count) 个模型 · \(picked)",
-                           "\(count) models ready · \(picked)"),
-                        "checkmark.circle.fill", P.success, nil)
+                var text = tr("本机服务已连接 · 检测到 \(count) 个模型", "Local server ready · \(count) models found")
+                if let picked = preselected, picked == state.model {
+                    text += tr("，已预选 \(picked)", ", preselected \(picked)")
+                }
+                return (text, "checkmark.circle.fill", P.success, nil)
             }
             return (tr("尚未拉取本地模型", "No local models pulled"),
                     "info.circle", P.hold, P.warning)
