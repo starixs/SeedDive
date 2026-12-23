@@ -23,11 +23,16 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from .edition import is_official_build
+from .first_model import LOCAL_DEFAULT
+
 ARK_SEED = "ark:coze-2-2-turbo-261215"
 RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
 RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raixis.com"
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
+RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
+REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
 def is_ark_live_spec(spec: str) -> bool:
@@ -216,8 +221,9 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
-    provider: str = RAIXIS_SEED
-    decider: str = f"structured:{RAIXIS_SEED}"
+    # A source checkout never picks a remote company just because its key is set.
+    provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else f"ollama:{LOCAL_DEFAULT}")
+    decider: str = field(default_factory=lambda: f"structured:{RAIXIS_SEED}" if is_official_build() else "local")
     dry_run: bool = True
 
     # capture
@@ -283,7 +289,7 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = RAIXIS_SEED  # or local on-device sensevoice:small / whisper-local
+    stt: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "off")
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
@@ -295,8 +301,8 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = RAIXIS_SEED
-    grounder: str = RAIXIS_SEED  # "" = AX only
+    live_provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")
+    grounder: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off

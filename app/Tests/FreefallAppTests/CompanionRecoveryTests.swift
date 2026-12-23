@@ -106,3 +106,44 @@ struct CompanionRecoveryTests {
         #expect(state.answer == "The invoice total is 120 EUR." && !state.answerIsProblem)
     }
 }
+
+extension CompanionRecoveryTests {
+    @Test func unverifiedFolderAndVoiceSubmissionDoNotPinTheIsland() throws {
+        let (state, _, _) = app()
+        let s = session(state)
+        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
+        for code in ["unverified", "voice_task"] {
+            let error = ErrorEvent(code: code, message: code == "voice_task" ? "本次请求未提交，请核对当前任务。" : message)
+            try s.handle(Envelope(type: EventType.error, ts: 0, data: JSONValue.from(error)))
+            #expect(!state.answerIsProblem)
+            #expect(state.overlay.model.labelText.contains(code == "voice_task" ? "请求" : "文件夹"))
+        }
+        for message in ["No new screen frame after the input.", "No visible navigation after the input.",
+                        "No new evidence of navigation while waiting."] {
+            s.events.error(ErrorEvent(code: "unverified", message: message))
+            #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("画面"))
+        }
+        s.events.error(ErrorEvent(code: "stopped", message: "Task stopped: command failed or denied"))
+        #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("已停止"))
+        state.showProblem("请检查录屏权限。", pane: .privacy)
+        s.events.error(ErrorEvent(code: "voice_task", message: "本次请求未提交。"))
+        #expect(state.answerIsProblem && state.answer == "请检查录屏权限。")
+    }
+}
+
+extension CompanionRecoveryTests {
+    @Test func localizedDirectoryFeedbackExpiresWithoutUserAction() async throws {
+        let (state, _, _) = app()
+        let s = session(state)
+        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
+        try s.handle(Envelope(type: EventType.error, ts: 0,
+                              data: JSONValue.from(ErrorEvent(code: "unverified", message: message))))
+        #expect(state.overlay.model.labelText == "已发出双击，暂时无法确认文件夹是否打开。")
+        let deadline = ContinuousClock.now + .seconds(6)
+        while state.overlay.model.state == .error && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(state.overlay.model.state != .error)
+        #expect(!state.answerIsProblem && state.answer == nil)
+    }
+}

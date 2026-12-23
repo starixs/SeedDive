@@ -6,6 +6,8 @@ from freefall import cli, raixis_auth
 from freefall.cli import doctor_fixes, main
 from freefall.config import RAIXIS_SEED, Config
 
+pytestmark = pytest.mark.usefixtures("official_build")
+
 ALL_OK = [
     ("Screen Recording", "ok", ""),
     ("Input Monitoring", "ok", ""),

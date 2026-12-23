@@ -79,7 +79,7 @@ public enum BrainLaunch {
     ]
 
     /// Providers enabled for `edition`. Open-source builds keep all entries;
-    /// official packages omit ChatGPT plan and OpenAI.
+    /// official packages offer Raixis only.
     public static func providers(for edition: AppEdition) -> [Provider] {
         providers.filter { edition.allows(provider: $0) }
     }
@@ -94,11 +94,8 @@ public enum BrainLaunch {
         return providers(for: edition).compactMap(\.keyAccount) + [Doubao.realtimeKey, jevKey]
     }
 
-    /// The accounts handed to the brain the app starts: the selected
-    /// provider's key, the Live model's key, and the OpenAI key, which the
-    /// brain uses for push-to-talk speech-to-text and the safety checker (it
-    /// falls back to an offline checker without one). Other saved keys stay
-    /// in the Keychain.
+    /// Hosted planners may use an OpenAI key for separately configured speech
+    /// or checks. The local planner needs only a separately selected Live key.
     public static func brainKeyAccounts(provider name: String, liveProvider: String,
                                         edition: AppEdition = .openSource) -> [String] {
         let selected = provider(named: name, edition: edition)
@@ -112,6 +109,7 @@ public enum BrainLaunch {
                "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY", "openai": "OPENAI_API_KEY"]
             : ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY"]
         let liveKey = liveKeyMap[liveVendor]
+        if selected.vendor == "ollama" { return liveKey.map { [$0] } ?? [] }
         let extraOpenAI: String? = (edition.supportsOpenAI && selected.vendor != "ark") ? "OPENAI_API_KEY" : nil
         var out: [String] = []
         for a in [selected.keyAccount, liveKey, extraOpenAI].compactMap({ $0 }) where !out.contains(a) {
@@ -144,7 +142,7 @@ public enum BrainLaunch {
     /// its own environment; this is only the app's launch.
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil, providerSpec: String = "",
-                                        extraEnv: [String: String] = [:]) -> [String: String] {
+                                        extraEnv: [String: String] = [:], edition: AppEdition = .current) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
@@ -152,11 +150,14 @@ public enum BrainLaunch {
             env = env.filter { allowed.contains($0.key) }
             if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         }
-        let given = providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
+        let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
             env[k] = v
         }
+        // Derive policy from the bundle even when the child uses a development
+        // interpreter. Shell and per-model settings cannot select the edition.
+        env["STARDIVE_EDITION"] = edition.rawValue
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
         if RaixisAccount.testGateway { env["FREEFALL_RAIXIS_TEST"] = "1" }

@@ -383,3 +383,31 @@ extension PlanningTakeoverTests {
         #expect(sent.last?.elements != nil)
     }
 }
+
+extension PlanningTakeoverTests {
+    @MainActor @Test(arguments: InputMode.allCases)
+    func hostedVoiceDoesNotOwnPlannerQueue(mode: InputMode) async {
+        var config = SessionConfig()
+        config.mode = mode
+        config.captureEnabled = false
+        config.driveConsent = true
+        let s = ClientSession(config: config)
+        s.startLive(provider: LiveProviders.raixisRealtime)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.raixisRealtime)
+        ]))
+        s.handle(Envelope(type: EventType.liveActivity, ts: 1, data: ["who": "agent", "active": true]))
+        s.handle(Envelope(type: EventType.commands, ts: 2, data: [
+            "cmds": [["cmd_id": "planner", "line": "wait 300", "mode": "dry-run"]]
+        ]))
+        #expect(s.inputUnfinished)
+        s.handle(Envelope(type: EventType.liveActivity, ts: 3, data: [
+            "who": "agent", "active": false, "interrupted": true, "cancel_actions": false
+        ]))
+        #expect(s.inputUnfinished)
+        s.stopLive()
+        #expect(s.inputUnfinished)
+        s.userStop()
+        #expect(!s.inputUnfinished)
+    }
+}

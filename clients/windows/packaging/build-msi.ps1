@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.0.14",
+  [string] $Version = "0.0.17",
   [string] $WixVersion = "5.0.2",
   [string] $CacheDir = "",
   [switch] $SkipMsi
@@ -242,6 +242,10 @@ foreach ($Scripts in @((Join-Path $SitePackages "bin"), (Join-Path $PyDir "Scrip
   if (Test-Path -LiteralPath $Scripts) { Remove-Item -LiteralPath $Scripts -Recurse -Force }
 }
 Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+& $Python -I -B "$PSScriptRoot/../../../scripts/windows_pillow.py"
+if ($LASTEXITCODE) { throw "Windows Pillow check failed" }
+& $Python -I -B "$Root/scripts/stage_edition.py" (Join-Path $SitePackages "freefall")
+if ($LASTEXITCODE) { throw "Windows brain edition check failed" }
 & $Python -I -B -m compileall -f -q -j 0 --invalidation-mode unchecked-hash -s $PyDir -p "brain\python" (Join-Path $PyDir "Lib")
 if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
 & $Python -I -B -c "import freefall, sys; print('brain', freefall.__name__, sys.version)"

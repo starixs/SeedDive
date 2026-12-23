@@ -160,6 +160,10 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let raixisRealtime = "raixis-realtime:1.3.0.0"
+    public static func isSeedStream(_ spec: String?) -> Bool {
+        spec == seedRealtime || spec == raixisRealtime
+    }
     public static let seedRealtime = "seed-realtime:1.3.0.0"
     /// Selected separately, only when a matching Doubao Seed model or Ark endpoint is in use.
     public static let doubao = BrainLaunch.spec(provider: "Doubao", model: "")
@@ -287,6 +291,10 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
+    public var directory_names: [String]?
+    public var directory_frame: UInt32?
+    public var directory_gesture: String?
+    public var directory_token: String?
     public var query_id: String
     public var app: String?
 }
@@ -340,6 +348,8 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
 }
 
 public struct AXResult: Codable, Equatable, Sendable {
+    public var directory_status: String?
+    public var directory_token: String?
     public var query_id: String
     public var app: String?
     public var elements: [AXElementInfo]
@@ -801,7 +811,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.14"
+    public static let version = "0.0.17"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

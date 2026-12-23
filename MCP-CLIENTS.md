@@ -1,6 +1,6 @@
 # Connect a local agent to StarDive
 
-The **0.7.0** server exposes 11 tools. The executable is `stardive`. Existing tool identifiers, transport flags and `FREEFALL_*` environment variables remain compatible. The server name in a client configuration is a local label. The examples below keep the label `freefall` for clients with saved permissions or tool references.
+The StarDive server exposes 11 tools. The executable is `stardive`. Existing tool identifiers, transport flags and `FREEFALL_*` environment variables remain compatible. The server name in a client configuration is a local label. The examples below keep the label `freefall` for clients with saved permissions or tool references.
 
 | Tool | Use |
 |---|---|
@@ -16,7 +16,9 @@ The **0.7.0** server exposes 11 tools. The executable is `stardive`. Existing to
 | `freefall_stop` | Request a stop. Already executed actions cannot be undone. |
 | `freefall_set_mode` | Choose a supported mode. Real foreground input still requires app consent. |
 
-Start with `freefall_status`. **Sign in to your Raixis account first** (`stardive login`, or via the StarDive desktop app): while signed out, only `freefall_status` is callable (reporting `raixis_logged_in: false`), and all operational tools require a signed-in Raixis account and use Raixis credits only. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
+Start with `freefall_status`. Source builds can use a local model or a provider key without a Raixis account. For example, start Ollama, load a vision model, and launch `FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp`. For a hosted model, set the provider and its key in the server environment. Keep credentials out of shared configuration files.
+
+Official builds require a Raixis account. While signed out, only `freefall_status` is available. Sign in with `stardive login` or through the app to use Raixis. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
 If the app connects during a local dry run, `freefall_tasks` lists the busy local session.
 Use `freefall_task_status` or `freefall_wait_task` with the original ID for the outcome.

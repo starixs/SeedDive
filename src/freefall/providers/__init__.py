@@ -57,14 +57,20 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     raise ValueError(f"{module.__name__} has no create() or *{suffix} class")
 
 
-def get_provider(spec: str, config: Config | None = None) -> Provider:
-    config = config or Config()
+def parse_provider_spec(spec: str) -> tuple[str, str]:
+    """Validate without loading an adapter or touching any user resources."""
     vendor, model = split_spec(spec)
-    mod_name = VENDORS.get(vendor)
-    if mod_name is None:
+    if vendor not in VENDORS:
         raise ConfigError(f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}")
     if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
         raise ConfigError(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
+    return vendor, model
+
+
+def get_provider(spec: str, config: Config | None = None) -> Provider:
+    config = config or Config()
+    vendor, model = parse_provider_spec(spec)
+    mod_name = VENDORS[vendor]
     try:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:

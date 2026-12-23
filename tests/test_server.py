@@ -864,7 +864,7 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
                 s.request.assert_awaited_once()
                 (sent,) = s.request.await_args.kwargs["cmds"]
                 (name, step), ack = events
-                assert ack == ("ack", {"verb": "click"})
+                assert ack == ("ack", {"cmd_id": sent["cmd_id"], "verb": "click"})
                 assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
                 assert step["cmd_id"] == sent["cmd_id"] == "test"
                 assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}

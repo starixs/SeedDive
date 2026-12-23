@@ -14,6 +14,7 @@ from unittest.mock import patch
 stage = Path(sys.executable).parents[2]
 os.chdir(stage)
 sys.path.insert(0, str(stage))
+expected_edition = os.environ.get("STARDIVE_EDITION")
 for key in list(os.environ):
     if key.startswith(("STARDIVE_", "FREEFALL_", "RAIXIS_", "SEEDDIVE_")) or key.endswith(("_BASE_URL", "_API_KEY")):
         del os.environ[key]
@@ -192,7 +193,7 @@ def test_raixis_only_surface():
         patch.object(bridge, "allowed_account") as account,
         patch.object(bridge, "confirm", return_value=False) as deny,
     ):
-        for provider in ("ark", "deepseek", "not-a-provider"):
+        for provider in ("ark", "deepseek", "ollama", "not-a-provider"):
             task = bridge.Task()
             try:
                 task.run(dict(req, provider=provider))
@@ -234,6 +235,39 @@ def test_raixis_only_surface():
             raise AssertionError("non-raixis live route accepted")
         assert not account.called
         print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops and non-Raixis providers")
+
+
+def test_source_surface():
+    """Use the real DPAPI store and the real recipient probe, with no capture or inference."""
+    req = dict(op="task", scope="screen", target="pointer", text="Sample", mode="dry-run", tolerance="standard", pace=1)
+    with (
+        patch.dict(os.environ),
+        patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
+        patch.object(bridge.Task, "commands"),
+        patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
+        patch.object(bridge, "confirm", return_value=False) as deny,
+    ):
+        os.environ.pop("RAIXIS_ACCESS_TOKEN", None)
+        for provider, key in (("ark", FAKE_KEY), ("deepseek", DS_KEY), ("ollama", None)):
+            if key:
+                assert bridge.run(dict(op=provider + "_save", key=key)) == {"saved": True}
+                assert key.encode() not in bridge.key_path(provider).read_bytes()
+                assert bridge.saved_key(provider) == key
+            task = bridge.Task()
+            try:
+                task.run(dict(req, provider=provider, ollamaModel="qwen3-vl:4b-instruct"))
+            except bridge.Failure as exc:
+                assert "未共享" in str(exc), exc
+            else:
+                raise AssertionError("denial ignored")
+            assert task.client is None and task.service.poll() is not None
+            assert FAKE_KEY not in str(deny.call_args) and DS_KEY not in str(deny.call_args)
+        assert deny.call_count == 3
+        with patch.object(bridge, "confirm", return_value=True):
+            for provider in ("ark", "deepseek"):
+                assert bridge.run(dict(op=provider + "_remove")) == {"saved": False}
+                assert bridge.saved_key(provider) is None
+        print("PASS source DPAPI and direct / local model probes without Raixis login")
 
 
 def test_terminal():
@@ -396,7 +430,15 @@ if __name__ == "__main__":
         test_denial()
         test_transport("raixis")
         test_transport("raixis", success=True)
-        test_raixis_only_surface()
+        if expected_edition:
+            assert bridge.is_official_build() == (expected_edition == "official")
+        if bridge.is_official_build():
+            test_raixis_only_surface()
+        else:
+            test_source_surface()
+            for provider in ("ark", "deepseek"):
+                test_transport(provider)
+                test_transport(provider, success=True)
         memory = dict(op="memory", provider="raixis")
         bridge.run(dict(memory, action="toggle", enabled=True))
         bridge.run(dict(memory, action="add", text="sample-pref"))

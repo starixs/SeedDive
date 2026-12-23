@@ -87,7 +87,8 @@ public final class BrainProcess {
                              exists: { FileManager.default.fileExists(atPath: $0) })
     }
 
-    public init() {}
+    private let edition: AppEdition
+    public init(edition: AppEdition = .current) { self.edition = edition }
 
     public var running: Bool { tokenLock.withLock { _process?.isRunning == true } }
 
@@ -269,7 +270,7 @@ public final class BrainProcess {
         p.arguments = cmd.arguments
         let token = BrainLaunch.newOwnerToken()
         p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token,
-                                                     providerSpec: providerSpec, extraEnv: environment)
+                                                     providerSpec: providerSpec, extraEnv: environment, edition: edition)
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         // The last run's log moves to brain.1.log first, so a restart after the

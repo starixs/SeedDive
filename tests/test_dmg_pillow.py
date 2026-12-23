@@ -22,6 +22,8 @@ def staged_runtime(py, version="13.0.0"):
         "PIL/_imagingmath.pyi",
         "PIL/_imagingmath.cpython-313-darwin.so",
         "PIL/_imagingmath.so",
+        "PIL/_imagingmath.cp313-win_amd64.pyd",
+        "PIL/_imagingmath.pyd",
         "PIL/_imaging.cpython-313-darwin.so",
         "PIL/ImageChops.py",
         "PIL/Image.py",
@@ -57,6 +59,7 @@ def test_new_pillow_pin_restores_unmodified_wheel(tmp_path):
     assert record.read_bytes() == before
     assert (pil / "ImageMath.py").is_file()
     assert (pil / "_imagingmath.cpython-313-darwin.so").is_file()
+    assert (pil / "_imagingmath.cp313-win_amd64.pyd").is_file()
 
 
 @pytest.mark.parametrize("leftover", ["", "_imagingmath" + EXTENSION_SUFFIXES[0], "ImageMath.py"])

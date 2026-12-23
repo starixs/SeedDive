@@ -84,16 +84,19 @@ enum OnboardingRender {
         Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
         Shot(name: "2-permissions", step: .permissions),
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
+        Shot(name: "2-permissions-repair", step: .permissions, grants: [false, false, true]) {
+            $0.permissionRepairs = [.accessibility: .manual, .screenRecording: .checked]
+        },
         Shot(name: "2-permissions-all", step: .permissions, grants: [true, true, true]),
         Shot(name: "1-offline", step: .agent) { $0.provider = "Demo" },
     ]
 
-    /// A fresh state shaped like a first launch: OpenAI picked, no key, Live
-    /// off, consent given (so the later steps show their normal state).
+    /// A fresh setup for this build with no credentials and sample consent.
     static func reset(_ s: AppState) {
+        s.permissionRepairs = [:]
         s.keyIsSaved = { _ in false }  // a first launch: no key saved, no Keychain read
-        s.provider = Doubao.name
-        s.model = Doubao.model
+        s.provider = s.edition == .official ? RaixisAccount.providerName : Doubao.name
+        s.model = s.edition == .official ? RaixisAccount.defaultModel : Doubao.model
         s.doubaoLive = true
         s.chatgptSignIn = .missing
         s.agentAccounts = accounts([])
@@ -126,8 +129,12 @@ enum OnboardingRender {
         for shot in shots {
             for scheme in [ColorScheme.light, .dark] {
                 reset(state)
-                shot.setup(state)
-                if shot.step != .agent { state.keyIsSaved = { $0 == Doubao.key } }
+                if state.edition == .official && shot.step == .agent {
+                    state.raixisStatus = .signedOut
+                } else {
+                    shot.setup(state)
+                    if shot.step != .agent { state.keyIsSaved = { $0 == Doubao.key } }
+                }
                 let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
                 app.appearance = appearance
                 let view = OnboardingView(state: state, flow: .walked(to: shot.step), guide: shot.guide,

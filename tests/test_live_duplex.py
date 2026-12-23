@@ -83,7 +83,7 @@ def pcm(n, value=1000):
     return array.array("h", [value] * n).tobytes()
 
 
-def test_default_live_model_is_gemini_live_1():
+def test_default_live_model_is_gemini_live_1(official_build):
     from freefall.config import RAIXIS_SEED
 
     assert DEFAULT_LIVE == "gemini-live:gemini-live-1"

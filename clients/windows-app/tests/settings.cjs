@@ -4,7 +4,7 @@ const fs=require("node:fs"),path=require("node:path"),assert=require("node:asser
 const evidence=path.resolve(process.argv[2]);
 const assets=path.resolve(__dirname,"../ui");
 (async()=>{
- const browser=await chromium.launch({channel:"msedge",headless:true});
+ const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
   const page=await browser.newPage({viewport:{width:900,height:650}});
   const errors=[];
@@ -29,9 +29,20 @@ const assets=path.resolve(__dirname,"../ui");
       speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
     })});
     window.__TAURI__={event:{listen(){}},core:{invoke:async(name,{req}={})=>{
+      if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
+      if(/^(ark|deepseek)_(status|save|verify|remove)$/.test(req.op)){
+        const [provider,op]=req.op.split("_");
+        const store=window.keysSaved??={};
+        if(op==="save"){
+          if(req.key!=="synthetic")throw Error("unexpected key");
+          store[provider]=true;
+        }
+        if(op==="remove")store[provider]=false;
+        return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
+      }
       if(req.op==="asr_model"){
         if(req.action==="install")window.downloaded=req.asrModel;
         return {installed:window.downloaded===req.asrModel};
@@ -89,13 +100,20 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("general");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
-  assert.equal(await page.locator("#arkKey").count(),0);
+  assert.equal(await page.locator("#providerKey").count(),0);
   assert.equal(await page.locator("#seedKey").count(),0);
   assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key|豆包|Doubao/i);
   await snap("gateway");
   assert.equal(await page.isVisible("#login"),false);
   assert.equal(await page.isVisible("#logout"),true);
+  assert.equal(await page.isVisible("#recharge"),true);
+  await page.evaluate(()=>window.account={signed:true,name:"示例账号",email:"demo@example.org",credits:123,debt:0,realtime:true});
+  await page.click("#whoami");
+  assert.equal(await page.innerText("#accountEmail"),"demo@example.org");
+  await snap("account-online");
   await page.click("#logout");
+  assert.equal(await page.isVisible("#recharge"),false);
+  await snap("account-offline");
   assert.equal(await page.textContent("#profile"),"未登录");
   assert.equal(await page.isVisible("#logout"),false);
   assert.equal(await page.isVisible("#login"),true);
@@ -142,6 +160,14 @@ const assets=path.resolve(__dirname,"../ui");
   await page.selectOption("#speech","raixis");
   assert.equal(await page.isVisible("#asrModel"),false);
   await page.selectOption("#speechMode","live");
+  assert.match(await page.innerText("#speechHint"),/按句/);
+  await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
+  await page.click("#tabs button:first-child");
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
+  assert.match(await page.innerText("#speechHint"),/实时音视频/);
+  assert.match(await page.innerText("#liveDisclosure"),/按时长计费/);
+  await snap("voice-hosted");
   assert.equal(await page.inputValue("#speaker"),"session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
@@ -272,5 +298,47 @@ const assets=path.resolve(__dirname,"../ui");
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");
+  await page.evaluate(()=>localStorage.edition="opensource");
+  await page.reload();
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.isVisible("#raixisPanel"),false);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
+  assert.equal(await page.inputValue("#ollamaModel"),"qwen3-vl:4b-instruct");
+  await page.fill("#ollamaModel","my-local-vision:latest");
+  await page.press("#ollamaModel","Tab");
+  await snap("source-local");
+  await page.click('[data-page="2"]');
+  assert.equal(await page.isVisible("#memoryPanel"),false);
+  await page.click('[data-page="1"]');
+  for(const provider of ["ark","deepseek"]){
+    await page.click('[data-provider="'+provider+'"]');
+    assert.equal(await page.isDisabled("#keyVerify"),true);
+    await page.fill("#providerKey","synthetic");
+    await page.click("#keySave");
+    assert.equal(await page.inputValue("#providerKey"),"");
+    assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
+    await page.click("#keyVerify");
+    assert.match(await page.innerText("#keyNote"),/密钥有效/);
+    await snap("source-"+provider);
+    await page.click("#keyRemove");
+    assert.equal(await page.isDisabled("#keyVerify"),true);
+    await page.fill("#providerKey","unsaved");
+    await page.click("#tabs button:last-child");
+    assert.equal(await page.inputValue("#providerKey"),"");
+    assert.equal(await page.isDisabled("#speechMode"),true);
+    assert.equal(await page.inputValue("#speech"),"local");
+    await page.click("#tabs button:first-child");
+  }
+  await page.reload();
+  await page.click('[data-jump="2"]');
+  assert.match(await page.innerText("#keyTitle"),/DeepSeek/);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
+  await page.click('[data-provider="ollama"]');
+  assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
+  await page.click('[data-provider="raixis"]');
+  assert.equal(await page.isVisible("#raixisPanel"),true);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
+  assert.deepEqual(errors,[]);
+  console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

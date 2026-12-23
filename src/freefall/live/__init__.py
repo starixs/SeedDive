@@ -37,6 +37,7 @@ LIVE_VENDORS = {
     "realtime": "openai",
     "openai": "openai",
     "seed-realtime": "seed_realtime",
+    "raixis-realtime": "seed_realtime",
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "dashscope": "qwen",
@@ -50,6 +51,8 @@ def make_backend(spec: str | None, config, **kw) -> LiveBackend:
     if mod is None:
         raise ValueError(f"unknown live provider {vendor!r}; known: {', '.join(sorted(LIVE_VENDORS))}")
     module = importlib.import_module(f"{__name__}.{mod}")
+    if vendor == "raixis-realtime":
+        return module.SeedRealtimeBackend(model, api_key=None, hosted_session=kw["session_id"])
     return module.create(model, config, **kw)
 
 

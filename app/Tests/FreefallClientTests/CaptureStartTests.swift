@@ -3,9 +3,65 @@ import Testing
 @testable import FreefallClient
 import FreefallCore
 
-/// No screen capture or system permission prompt. Only exercise the failure callback.
+/// Synthetic discovery and failure callbacks. Never ask macOS to enumerate screen content.
 @MainActor
 @Suite struct CaptureStartTests {
+    @Test func automaticCaptureCannotPromptBeforeDiscovery() async {
+        for mode in [CaptureMode.screen, .app] {
+            var config = SessionConfig()
+            config.captureMode = mode
+            config.sharedDisplayID = 7
+            if mode == .app { config.targetApp = "FixtureApp" }
+            config.capture.preflight = { false }
+            config.capture.discover = {
+                Issue.record("ScreenCaptureKit discovery can prompt")
+                throw ScreenCaptureInterruption.permission
+            }
+            let session = ClientSession(config: config)
+            defer { session.close() }
+            // A frame from the old stream cannot authorize its replacement.
+            session.noteScreenFrame()
+            session.captureRestarts = 1
+            var errors: [ErrorEvent] = []
+            session.events.error = { errors.append($0) }
+            let reason: ScreenCaptureInterruption = await withCheckedContinuation { done in
+                session.events.captureInterrupted = { done.resume(returning: $0) }
+                session.startCapture()
+            }
+            #expect(reason == .permission)
+            #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
+            #expect(!session.capturing && session.captureRestart == nil && session.appObservers.isEmpty)
+        }
+    }
+
+    @Test func matchingServerTextCannotRaiseALocalPermissionEvent() {
+        let session = ClientSession(config: SessionConfig())
+        var errors: [ErrorEvent] = []
+        session.events.error = { errors.append($0) }
+        session.events.captureInterrupted = { _ in Issue.record("Remote error treated as local permission state") }
+        let message = ScreenCapturer.needsScreenRecording
+        let data: JSONValue = ["code": .string("capture_start"), "message": .string(message)]
+        session.handle(Envelope(type: EventType.error, ts: 0, data: data))
+        #expect(errors == [ErrorEvent(code: "capture_start", message: message)])
+    }
+
+    @Test func linkedDiscoveryChecksPermissionBeforeRequestingAnyScreen() async {
+        var options = CaptureOptions()
+        options.preflight = { false }
+        options.discover = {
+            Issue.record("Linked discovery can prompt")
+            throw ScreenCaptureInterruption.permission
+        }
+        let group = LinkedDisplayCapture(LinkedDisplayTests.selection, options: options, clock: SessionClock())
+        group.inventory = { LinkedDisplayTests.layout }
+        let failure: String = await withCheckedContinuation { done in
+            group.onFailure = { done.resume(returning: $0) }
+            group.start()
+        }
+        #expect(failure == "screen_recording")
+        #expect(group.stream.stopped && group.active == nil)
+    }
+
     @Test func screenChoiceOverridesPointerButNotAppCapture() {
         var config = SessionConfig()
         config.captureEnabled = false
@@ -36,7 +92,13 @@ import FreefallCore
         session.captureStartFailed(source, error: refused, permitted: false)
         #expect(!session.capturing)
         #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
+        // Once permission is missing, a late failure from the retired source
+        // cannot replace the reason. An explicit retry uses a fresh source.
         session.captureStartFailed(source, error: refused, permitted: true)
+        #expect(errors.count == 1)
+        let retry = session.newCapturer()
+        session.capturer = retry
+        session.captureStartFailed(retry, error: refused, permitted: true)
         #expect(errors.last?.message == "Show the shared app's window")
         #expect(!logs.joined().contains("PrivateTestTarget"))
         #expect(session.configCapture().mode == .app)

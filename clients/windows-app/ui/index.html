@@ -12,7 +12,7 @@
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
 <button class="row" data-jump="4">共享范围<span id="summary"></span></button>
-<p>本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
+<p id="memorySummary">本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
 <button class="row" data-jump="5">系统权限<span>查看授权　〉</span></button>
 <button class="row" data-jump="1">打开指令框<span>Ctrl Shift Space　〉</span></button>
 <h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
@@ -26,15 +26,36 @@
 <p>管理员窗口可能拦截 Esc。也可以从小岛或任务栏菜单停止。</p>
 </section>
 <section hidden>
-<h3>模型服务</h3>
-<div id="raixisPanel">
-<label>星图锐识<span>锐识账号</span></label>
-<p>注册并登录锐识账号即可使用，任务通过锐识网关发送并消耗账号积分，无需填写 API 密钥。</p>
-<button class="row" data-jump="3">连续语音<span>在语音中选择锐识网关　〉</span></button>
-<h3>锐识账号</h3><label id="profile" aria-live="polite"></label><div class="actions">
-<button id="login" hidden>登录 / 注册锐识账号</button><button id="whoami">刷新账号</button><button id="logout" hidden>退出登录</button></div>
+<h3>模型与服务</h3>
+<template id="sourceModels">
+<div class="segments" id="providers" aria-label="选择模型服务">
+<button data-provider="ollama">本机 Ollama</button><button data-provider="ark">火山方舟</button>
+<button data-provider="deepseek">DeepSeek</button><button data-provider="raixis">星图锐识</button></div>
+<p id="chooseProvider" role="status" hidden>已保存的模型服务不可用，请重新选择。</p>
+<div id="ollamaPanel" hidden>
+<label for="ollamaModel">本机视觉模型<span>localhost:11434</span></label>
+<input id="ollamaModel" type="text" maxlength="128" spellcheck="false" autocomplete="off" placeholder="qwen3-vl:4b-instruct">
+<p>启动 Ollama，填写已安装的视觉模型名称。指令、画面和控件信息交给本机 Ollama 服务处理，无需密钥或锐识账号。</p>
+</div>
+<div id="directPanel" hidden>
+<label id="keyTitle" for="providerKey"></label>
+<input id="providerKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
+<div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证密钥</button><button id="keyRemove" disabled>移除密钥</button></div>
+<p id="keyNote" role="status"></p>
+<p id="directInfo"></p>
+<p>密钥在当前 Windows 用户下加密保存。验证时经你确认后只查询模型列表，不发送画面和指令。</p>
+</div>
+<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识并登录。</p>
+</template>
+<div id="raixisPanel" class="accountCard">
+<div class="accountHeader"><img src="mark.png" alt=""><strong>星图锐识账号</strong><span id="accountBadge">正在同步</span></div>
+<p>在浏览器中注册或登录，使用锐识积分进行语音对话、看屏和桌面操作。无需填写 API 密钥。</p>
+<div class="accountDetails"><strong id="profile" aria-live="polite"></strong><div id="accountEmail" hidden></div></div>
+<div class="actions">
+<button id="login" hidden>登录 / 注册锐识账号</button><button id="cancelLogin" hidden>取消登录</button><button id="whoami">刷新</button><button id="recharge" hidden>充值积分</button><button id="logout" hidden>退出登录</button></div>
 <p id="accountNote" role="status"></p>
 </div>
+<button class="row" data-jump="3">语音设置<span>选择对话方式　〉</span></button>
 </section>
 <section hidden>
 <h3>语音输入</h3>
@@ -92,6 +113,7 @@
 <label><span id="which"></span><select id="target"></select></label><button class="regular" id="refresh">刷新列表</button>
 <p id="scopeNote"></p><h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
+<div id="memoryPanel">
 <h3>本机记忆</h3>
 <label>记住最近的任务和偏好<input id="memoryOn" type="checkbox" disabled></label>
 <p id="memoryRoute"></p>
@@ -101,6 +123,7 @@
 <button class="regular" id="memoryAdd" disabled>添加</button></form>
 <div class="actions"><button id="memoryClear" disabled>清空记忆</button><button id="memoryCancel" hidden>取消</button></div>
 <p id="memoryNote" role="status"></p>
+</div>
 <h3>应用备注</h3>
 <p>备注单独保存在本机，独立于记忆开关。匹配当前前台或指定应用时，会随请求发给当前模型，切换服务后仍然适用。请勿填写敏感信息。</p>
 <div id="noteList"></div>

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
-from freefall.raixis_auth import _windows_session_bytes
+from freefall.raixis_auth import _windows_session_bytes, is_official_build
 from freefall.windows_pipe import lines
 
 ROOT = Path(__file__).resolve().parent
@@ -29,11 +29,13 @@ CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
 DEEPSEEK_RECIPIENT = "hosted services the brain sends screen, text or audio to: DeepSeek (planner)"
+LOCAL_RECIPIENT = "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
 DEEPSEEK_FLASH = "deepseek:deepseek-flash"
 DIRECT = {
     "ark": ("火山方舟北京区", ARK_SEED, "ARK_API_KEY"),
     "deepseek": ("DeepSeek", DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
 }
+RECIPIENTS = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT, "ollama": LOCAL_RECIPIENT}
 MODES = {"dry-run": "预演", "guide": "指导", "background": "后台操作", "drive": "前台控制"}
 send_lock = threading.Lock()
 
@@ -111,7 +113,7 @@ def read_request():
             continue
         body.extend(stream.read(end + 1))
         req = json.loads(body)
-        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task") else b""
+        extra = stream.read(len(block) - end - 1) if req.get("op") in ("voice", "live", "task", "login") else b""
         return req, extra
     raise EOFError
 
@@ -148,16 +150,52 @@ def watch_voice(timeout, extra):
         os._exit(2)
 
 
-def account(action):
+def _browser_login(extra):
+    from freefall import raixis_auth
+    from freefall.windows_pipe import lines
+
+    cancel = threading.Event()
+
+    def watch():
+        try:
+            for line in lines(sys.stdin.buffer, extra):
+                msg = json.loads(line)
+                if msg.get("cancel_login") or msg.get("stop"):
+                    break
+        finally:
+            cancel.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        profile = raixis_auth.login_via_browser(cancel=cancel)
+    except (raixis_auth.RaixisAuthError, OSError):
+        raise Failure("已取消登录。" if cancel.is_set() else "浏览器登录未完成，请重试。") from None
+    return _profile(profile)
+
+
+def _profile(data):
+    return dict(
+        signed=True,
+        name=data.get("display_name") or data.get("email") or "锐识",
+        email=data.get("email") or "",
+        realtime=data.get("realtime_available") is True,
+        credits=int(data.get("credits") or 0),
+        debt=int(data.get("credit_debt") or 0),
+    )
+
+
+def account(action, extra=b""):
     if action not in ("whoami", "login", "logout"):
         raise Failure("不支持的账号操作")
     if action == "logout" and not confirm("退出锐识", "退出本机锐识账号？"):
         raise Failure("已取消退出")
+    if action == "login":
+        return _browser_login(extra)
     result = sp.run(
         [*CLI, action, "--json"],
         capture_output=True,
         stdin=sp.DEVNULL,
-        timeout=315 if action == "login" else 35,
+        timeout=35,
         creationflags=sp.CREATE_NO_WINDOW,
     )
     data = json.loads(result.stdout)
@@ -176,12 +214,7 @@ def account(action):
         return dict(signed=False)
     if not (data.get("authenticated") or data.get("logged_in")):
         raise Failure("请先登录锐识账号")
-    return dict(
-        signed=True,
-        name=data.get("display_name") or data.get("email") or "锐识",
-        credits=int(data.get("credits") or 0),
-        debt=int(data.get("credit_debt") or 0),
-    )
+    return _profile(data)
 
 
 def allowed_account():
@@ -190,6 +223,15 @@ def allowed_account():
         raise Failure("登录已过期，请重新登录锐识账号。" if a.get("expired") else "请先登录锐识账号")
     if a["debt"] > 0 or a["credits"] <= 0:
         raise Failure("锐识积分不足或存在欠费，请检查账号。")
+    return a
+
+
+def live_route(speech, profile):
+    # Mirror AppState.hostedVoice. Only the authenticated account can select
+    # hosted A/V, never a model name or a capability supplied by the webview.
+    if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
+        return "Raixis-Realtime"
+    return "Raixis-Live"
 
 
 def key_path(provider):
@@ -306,7 +348,46 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
+def task_service(provider, req):
+    """Select the disclosed task destination. No key or endpoint comes from the task request."""
+    if provider == "raixis":
+        return RAIXIS_SEED, "星图锐识", "可能消耗锐识积分", {}
+    if is_official_build():
+        raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
+    if provider == "ollama":
+        model = req.get("ollamaModel")
+        if (
+            not isinstance(model, str)
+            or not 1 <= len(model) <= 128
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
+            or model.lower().endswith(("-cloud", ":cloud"))
+        ):
+            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        return f"ollama:{model}", "本机 Ollama", "由本机 Ollama 服务处理", {}
+    if isinstance(provider, str) and provider in DIRECT:
+        label, spec, key_env = DIRECT[provider]
+        key = saved_key(provider)
+        if not key:
+            raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
+        return spec, label, f"由{label}账号计费", {key_env: check_key_format(key)}
+    raise Failure("请重新选择模型服务。")
+
+
 def problem(message, provider="raixis"):
+    if provider == "ollama":
+        return "请检查本机 Ollama 服务是否已启动，所选模型是否已安装并支持看图。"
+    for notice in (
+        "锐识实时语音请求无效",
+        "锐识登录已过期，请重新登录",
+        "锐识积分不足，请充值后恢复监听",
+        "锐识实时语音未开通",
+        "锐识实时语音连接过多",
+        "锐识实时语音服务拒绝了请求",
+        "请检查锐识账号登录和实时语音权限",
+        "请先登录锐识账号",
+    ):
+        if notice in message:
+            return notice
     if provider == "deepseek":
         match = re.search(r"\bHTTP (\d{3}) from api\.deepseek\.com\b", message)
         status = match[1] if match else ""
@@ -348,12 +429,22 @@ REFUSAL_DETAILS = {
 
 def live_problem(code, message, refusal=None):
     """The desktop may refuse an action after a valid response from the gateway."""
+    if code == "audio" and message in ("本机处理积压，已停止通话。", "本地语音过滤异常，已停止通话。"):
+        return message
     if refusal in REFUSAL_DETAILS:
         return REFUSAL_DETAILS[refusal]
     if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
         return "画面已变化，未执行该步。请核对当前画面，已执行的步骤不会自动撤销。"
     if refusal == "ambiguous_app":
         return "找到多个目标窗口，未能确定应打开哪一个。"
+    if refusal == "open_not_found":
+        return "在已安装的应用中找不到指定名称，未打开目标。"
+    if refusal == "unsupported_app":
+        return "Windows 启动器不支持这个目标，未执行打开操作。"
+    if refusal == "open_failed":
+        return "Windows 未能启动目标应用。"
+    if refusal == "open_needs_location":
+        return "未能定位目标应用的窗口，没有发送输入。"
     if refusal in (
         "off_target_app",
         "off_target_window",
@@ -364,6 +455,11 @@ def live_problem(code, message, refusal=None):
         return "目标窗口未在所选范围内或不在前台，该步已停止。"
     if refusal:
         return "本机未能执行这一步，请核对目标窗口及操作权限。"
+    if message.startswith("Model call failed"):
+        if "Raixis model stream failed" in message or "did not return a complete response" in message:
+            return "模型响应中断，请核对已执行的步骤。"
+        if "transport failed" in message:
+            return "模型连接中断，请核对网络和当前画面。"
     if message.startswith("Waiting for a fresh screen"):
         return "尚未收到新画面，请核对共享窗口后再说。"
     if message.startswith("Doubao Live skipped a long recording"):
@@ -373,14 +469,25 @@ def live_problem(code, message, refusal=None):
         if status and status[1] not in ("401", "402", "502"):
             return f"锐识网关请求失败（HTTP {status[1]}）。"
         return problem(message)
+    if code == "voice_task" and message in (
+        "当前任务还在进行，请说明要补充还是改做其他任务。",
+        "上一步的操作结果还不确定，请先确认画面。",
+        "当前任务已变化，请重新说明需求。",
+    ):
+        return message
     return {
+        "voice_task": "本次语音指令未提交，请核对当前任务。",
+        "instant": "快捷操作未得到执行确认，请核对目标窗口。",
         "stopped": "本轮操作已停止，请核对已执行的步骤。",
-        "unverified": "已操作，未能从新画面确认结果。",
+        "unverified": "未能确认任务完成，请核对当前画面。",
         "max_turns": "已达到操作步骤上限，请核对当前画面。",
         "stuck": "未观察到任务进展，已停止。",
         "timeout": "本轮等待超时，请核对当前结果。",
         "audio": "本句语音处理未完成，请稍后重试。",
         "provider": "模型服务未返回有效结果。",
+        "agent_acting": "另一个任务正在操作电脑，本次指令未执行。",
+        "acting_lock": "无法取得本机操作锁，本次指令未执行。",
+        "error": "任务执行出错，请核对已执行的步骤。",
     }.get(code, "本句处理未完成，无法确定失败原因。")
 
 
@@ -434,7 +541,7 @@ def scope(req):
 
 
 def verified(probe, provider="raixis"):
-    expected = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT}.get(provider)
+    expected = RECIPIENTS.get(provider)
     return (
         "brain verified: it is the brain this launch started" in probe.splitlines()
         and "connected, no screen sent" in probe
@@ -587,6 +694,10 @@ class Task:
                 if data.get("stop"):
                     reason = "manual"
                     break
+                if "ink" in data:
+                    if self.timeline is not None:
+                        self.timeline.ink(data)
+                    continue
                 if data.get("played") is True and self.reply_voice and data.get("stream") == self.live_id:
                     self.record("voice_played")
                     continue
@@ -744,6 +855,8 @@ class Task:
                 emit("private_context", value=msg["value"])
             elif event == "live" and self.live_id:
                 kind = msg.get("kind")
+                if kind == "reply_only":
+                    emit("live", stream=self.live_id, kind="reply_only")
                 if kind == "view" and msg.get("status") in ("stale", "ready"):
                     self.record("live_view_" + msg["status"])
                     emit("live", stream=self.live_id, kind="view", status=msg["status"])
@@ -821,6 +934,8 @@ class Task:
                 self.dismiss_prompt(ident)
             elif event in ("readback_begin", "readback_only"):
                 self.record(event)
+                if self.live_id:
+                    emit("live", stream=self.live_id, kind="review")
             elif event == "post_frame":
                 self.record("fresh_after_input" if msg.get("fresh") is True else "missing_after_input")
             elif event in ("approval_pending", "ack"):
@@ -846,7 +961,8 @@ class Task:
                     verb = "other"
                 self.record(event + "_" + verb)
                 if event == "ack" and verb in ("move", "double", "click", "drag", "scroll"):
-                    emit("pointer_end", verb=verb, ok=True)
+                    posted = msg.get("channel") in ("sendinput", "postmessage")
+                    emit("pointer_end", cmd_id=msg.get("cmd_id"), verb=verb, ok=posted)
             elif event == "speech_cancelled_job" and self.live_id:
                 self.record("speech_cancelled_job")
             elif (
@@ -880,6 +996,8 @@ class Task:
                     "unsupported_app",
                     "app_not_foreground_on_display",
                     "open_failed",
+                    "open_needs_location",
+                    "open_not_found",
                     "focus_unverified",
                     "off_target_app",
                     "element_disabled",
@@ -923,6 +1041,8 @@ class Task:
                 self.needs_input = msg.get("needs_input") is True
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
+                    if self.live_id:
+                        emit("live", stream=self.live_id, kind="task", state=msg["state"], needs_input=self.needs_input)
             elif event == "summary" and not self.live_id:
                 if text and not self.answers:
                     conversation("agent", text)
@@ -936,8 +1056,10 @@ class Task:
                 self.record(verb if verb in known else "step")
                 if self.timeline and msg.get("point") and msg.get("surface") and self.pointer and verb != "inspect":
                     self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
-                emit("step", verb=msg.get("verb"), point=msg.get("point"), surface=msg.get("surface"))
+                emit("step", cmd_id=msg.get("cmd_id"), verb=verb, point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
+                if msg.get("shape") in ("box", "rect"):
+                    self.record("annotation_box")
                 if msg.get("shape") == "answer":
                     self.answer(str(msg["args"].get("text", "")), drawing=True)
                     self.reply(ident, True)
@@ -1025,7 +1147,8 @@ class Task:
             route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
-                or route not in (("raixis", "raixis-live"), ("raixis", "local-live"))
+                or route[0] != "raixis"
+                or route[1] not in ("raixis-live", "local-live")
                 or req.get("mode") not in ("drive", "guide", "dry-run")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
@@ -1034,16 +1157,15 @@ class Task:
                 local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
-            self.record("voice_disabled")
             req = dict(req, provider="raixis", text="Raixis-Live")
-        if req.get("provider", "raixis") != "raixis":
-            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
+        self.provider = req.get("provider", "raixis")
+        service = task_service(self.provider, req)
         selected = scope(req)
         self.binding = None
         for attempt in range(2):
             start = len(self.trace)
             try:
-                return self.run_once(req, island, selected)
+                return self.run_once(req, island, selected, service)
             except Failure:
                 phases = [phase for _, phase in self.trace[start:]]
                 if self.event_error:
@@ -1070,21 +1192,29 @@ class Task:
                 self.problem_code = None
                 self.needs_input = False
 
-    def run_once(self, req, island, selected):
+    def run_once(self, req, island, selected, service):
         app, description, original_pin = selected
         pin = original_pin.copy()
         mode, text = req["mode"], req["text"].strip()
-        self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         if mode == "drive" and req.get("drive") is not True:
             raise Failure("请先在安全设置中开启前台控制。")
+        spec, label, cost, service_keys = service
+        if self.provider == "raixis":
+            emit("status", text="正在验证锐识账号")
+            self.record("account_start")
+            try:
+                profile = allowed_account()
+            except Exception:
+                self.record("account_failed")
+                raise
+            self.record("account_ready")
+            if self.live_id:
+                text = live_route(req["speech"], profile)
+                hosted = text == "Raixis-Realtime"
+                emit("live", stream=self.live_id, kind="route", hosted=hosted)
+                self.record("realtime_gateway" if hosted else "voice_disabled")
+        self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         args = task_args(mode, app, text, island=island)
-        self.provider = req.get("provider", "raixis")
-        if self.provider != "raixis":
-            raise Failure("StarDive 仅支持锐识账号接入，不再支持自定义 API 或其他第三方模型。请先登录锐识账号。")
-        emit("status", text="正在验证锐识账号")
-        allowed_account()
-        spec, label, cost = RAIXIS_SEED, "星图锐识", "可能消耗锐识积分"
-        service_keys = {}
         self.record(self.provider)
         if self.live_id:
             self.record("live_connect")
@@ -1126,6 +1256,8 @@ class Task:
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        if self.provider == "ollama":
+            env["FREEFALL_OLLAMA_BASE_URL"] = DEFAULT_BASE_URLS["ollama"]
         if self.live_id and self.provider == "raixis":
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
@@ -1282,6 +1414,21 @@ def local_model(req):
 
 def run(req, extra=b""):
     op = req["op"]
+    if op == "recharge":
+        import webbrowser
+        from freefall import raixis_auth
+
+        # Do not accept a URL from the WebView. Use the Mac account page and
+        # its HTTPS Raixis host restriction for server-provided links.
+        profile = raixis_auth.fetch_account()
+        url = profile.get("recharge_url")
+        if not isinstance(url, str) or not re.fullmatch(
+            r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
+        ):
+            url = "https://www.raixis.com/recharge?tab=credits&from=stardive"
+        if not webbrowser.open(url):
+            raise Failure("无法打开锐识充值页面，请检查默认浏览器。")
+        return {}
     if op == "asr_model":
         from freefall.audio import windows_asr as asr
 
@@ -1347,7 +1494,9 @@ def run(req, extra=b""):
         "deepseek_remove",
         "deepseek_verify",
     ):
-        raise Failure("StarDive 仅支持锐识账号登录，不支持自定义 API 密钥。")
+        if is_official_build() or op.startswith("seed_"):
+            raise Failure("当前版本不支持此 API 密钥。")
+        return key_settings(req)
     if op == "notes":
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
@@ -1367,10 +1516,13 @@ def run(req, extra=b""):
     if op == "memory":
         from freefall.server.windows_memory import Memory
 
-        if req.get("provider", "raixis") != "raixis":
-            raise Failure("StarDive 仅支持锐识账号服务。")
+        provider = req.get("provider", "raixis")
+        if provider != "raixis" and is_official_build():
+            raise Failure("官方版仅支持锐识账号服务。")
+        if provider not in ("raixis", "ark"):
+            raise Failure("当前模型服务没有本机记忆。")
         try:
-            return Memory("raixis").update(req)
+            return Memory(provider).update(req)
         except (OSError, ValueError):
             raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
     if op == "version_info":
@@ -1396,6 +1548,7 @@ def run(req, extra=b""):
                 shell_version=shell,
                 deps_sha256=st["deps_sha256"],
                 patch_root=None,
+                windows_desktop=True,
             )
         except update.UpdateError as exc:
             raise Failure(f"检查更新失败：{exc}") from None
@@ -1450,7 +1603,7 @@ def run(req, extra=b""):
             raise
         finally:
             timeline.close()
-    return account(op)
+    return account(op, extra)
 
 
 def speech_language(req):

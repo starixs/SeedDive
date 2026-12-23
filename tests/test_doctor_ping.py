@@ -9,7 +9,7 @@ from freefall.providers.base import ProviderError
 
 
 @pytest.fixture
-def doctor(monkeypatch, capsys):
+def doctor(official_build, monkeypatch, capsys):
     cfg = Config(provider=RAIXIS_SEED, decider="local")
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(raixis_auth, "get_access_token", lambda *a, **k: "synthetic-token")

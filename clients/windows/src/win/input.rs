@@ -39,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetPhysicalCursorPos, WindowFromPh
 pub struct WinInput {
     held: Held,
     landing: landing::Probe,
+    receiver: Option<super::receiver::Proof>,
+    activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
     /// The layout the keys in `held` went down with (public #1561).
@@ -100,7 +102,6 @@ pub(super) fn in_scope(h: HWND) -> bool {
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
 // largest intersection, which can be on the other side of a monitor seam.
 fn scoped(h: HWND, point: Option<POINT>) -> bool {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
     // SAFETY: read-only window queries. A destroyed window fails closed.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
@@ -113,6 +114,11 @@ fn scoped(h: HWND, point: Option<POINT>) -> bool {
     {
         return false;
     }
+    on_selected_display(root, point)
+}
+
+pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
     let Ok(spec) = std::env::var("STARDIVE_DISPLAY") else {
         return true;
     };
@@ -144,6 +150,34 @@ fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<is
         let id = format!("{}:{}", target.pid, target.start_time);
         if !allowed.to_string_lossy().split(',').any(|item| item == id) {
             return Err("off_target_window".into());
+        }
+    }
+    if let [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown {
+            button: freefall_client_core::lines::Button::Left,
+        },
+        PlannedEvent::MouseUp {
+            button: freefall_client_core::lines::Button::Left,
+        },
+    ] = events
+    {
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        // SAFETY: read-only hit test. Revalidate the exact receiver before Invoke.
+        let receiver = unsafe { WindowFromPoint(point) };
+        let matches = || {
+            (unsafe { WindowFromPoint(point) } == receiver)
+                && owned_by(receiver, target)
+                && clicked.is_none_or(|id| receiver.0 as isize == id && scoped(receiver, Some(point)))
+        };
+        if !matches() {
+            return Err("off_target_window".into());
+        }
+        if let Some(via) = super::ax::background_press(point, target, matches)? {
+            return Ok(via);
         }
     }
     let msgs = background::messages(events)?;
@@ -673,7 +707,33 @@ impl WinInput {
 
 impl Input for WinInput {
     fn open_app(&mut self, name: &str) -> Result<(), String> {
-        super::launch::activate(name)
+        self.activated = None;
+        self.activated = super::launch::activate(name)?;
+        Ok(())
+    }
+
+    fn open_state(&self) -> &'static str {
+        self.activated.as_ref().map_or("unknown", |a| a.state())
+    }
+
+    fn supports_guarded_keys(&self) -> bool {
+        true
+    }
+
+    fn observe_receiver(&mut self, target: TargetBinding, region: [f64; 4]) {
+        self.receiver = super::receiver::Proof::read(target, region);
+    }
+
+    fn guarded_arrow(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        let proof = self.receiver.take().ok_or("focus_unverified")?;
+        let [PlannedEvent::KeyDown { key: down }, PlannedEvent::KeyUp { key: up }] = events else {
+            return Err("stale_target".into());
+        };
+        if down != up || !matches!(down.as_str(), "up" | "down" | "left" | "right") {
+            return Err("stale_target".into());
+        }
+        let id = proof.verify(target).ok_or("focus_unverified")?;
+        background(events, target, Some(id))
     }
 
     fn screen_background(&self) -> bool {

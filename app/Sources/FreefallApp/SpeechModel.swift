@@ -128,13 +128,18 @@ struct SpeechRecognitionSection: View {
     var body: some View {
         PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
             PreferenceRow(tr("识别方式", "Transcription")) {
-                Picker(tr("识别方式", "Transcription"), selection: $state.speechModel) {
-                    Text(state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud")).tag("")
-                    ForEach(LocalSpeechModel.all.filter { models.state($0.id).isReady || $0.id == state.speechModel }) {
-                        Text($0.name + tr("（本机）", " (on this Mac)")).tag($0.id)
-                    }
-                }.seedPicker(tr("识别方式", "Transcription"), value: LocalSpeechModel.named(state.speechModel)?.name
-                    ?? (state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud"))).frame(width: 245)
+                let defaultName = state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud")
+                let speechOptions = [SeedSelectOption("", title: defaultName)]
+                    + LocalSpeechModel.all
+                        .filter { models.state($0.id).isReady || $0.id == state.speechModel }
+                        .map { SeedSelectOption($0.id, title: $0.name, detail: tr("本机转写", "On this Mac")) }
+                SeedSelect(
+                    tr("识别方式", "Transcription"),
+                    selection: $state.speechModel,
+                    options: speechOptions,
+                    fallbackTitle: LocalSpeechModel.named(state.speechModel)?.name ?? defaultName
+                )
+                .frame(width: 245)
             }
             PreferenceHint(note)
             if !models.available || models.needsRuntime {
@@ -210,7 +215,7 @@ struct SpeechRecognitionSection: View {
         if !state.speechModel.isEmpty || state.voiceLocal || state.voiceStaysLocal {
             return tr("当前录音留在本机，连续语音已关闭。", "Recordings stay on this Mac. Live is off. ") + state.liveAudioNote
         }
-        if state.edition == .official, state.usesRaixis, state.status == .connected,
+        if state.status == .connected,
            state.session != nil, state.brainReportsTranscriptionOff {
             return tr("当前连接已关闭“按住说话”的云端转写。你可以选择下方的本机模型，或直接打字。",
                       "Cloud transcription for push to talk is off for this connection. You can choose an on-device model below or type your request.")

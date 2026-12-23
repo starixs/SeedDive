@@ -22,6 +22,7 @@ extension AppState {
 struct SharingControls: View {
     @ObservedObject var state: AppState
     let apps: [String]
+    var onRefreshApps: (() -> Void)? = nil
     @ViewState private var layout: DisplayTopology?
     private struct Draft: Identifiable {
         let id = UUID()
@@ -48,26 +49,31 @@ struct SharingControls: View {
         }
         if state.captureMode == .app {
             PreferenceRow(tr("共享应用", "App to share")) {
-                Picker(tr("共享应用", "App to share"), selection: $state.privateApp) {
-                    Text(tr("选择应用", "Choose an app")).tag("")
-                    ForEach(apps, id: \.self) { Text($0).tag($0) }
-                }
-                .seedPicker(tr("共享应用", "App to share"),
-                            value: state.privateApp.isEmpty ? tr("选择应用", "Choose an app") : state.privateApp)
+                let prompt = tr("选择应用", "Choose an app")
+                SeedSelect(
+                    tr("共享应用", "App to share"),
+                    selection: $state.privateApp,
+                    options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: state.privateApp),
+                    placeholder: prompt,
+                    fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
+                    emptyText: tr("未检测到正在运行的应用", "No running apps found"),
+                    onOpen: onRefreshApps
+                )
                 .frame(width: 240)
                 .accessibilityLabel(tr("选择仅共享的应用", "App to share in Private mode"))
             }
         } else if state.linkedDisplays == nil && !state.reviewDisplays && (screens.count > 1 || state.sharedDisplayID != nil) {
             PreferenceRow(tr("共享显示器", "Display to share")) {
-                Picker(tr("共享显示器", "Display to share"), selection: $state.sharedDisplayID) {
-                    Text(name(nil)).tag(UInt32?.none)
-                    ForEach(screens, id: \.self) { id in Text(name(id)).tag(Optional(id)) }
+                let displayOptions: [SeedSelectOption<UInt32?>] = {
+                    var list: [SeedSelectOption<UInt32?>] = [SeedSelectOption(nil, title: name(nil))]
+                    list += screens.map { SeedSelectOption(Optional($0), title: name($0)) }
                     if let id = state.sharedDisplayID, !screens.contains(id) {
-                        Text(name(id)).tag(Optional(id)).disabled(true)
+                        list.append(SeedSelectOption(Optional(id), title: name(id), isDisabled: true))
                     }
-                }
-                .seedPicker(tr("共享显示器", "Display to share"), value: name(state.sharedDisplayID))
-                .frame(width: 260)
+                    return list
+                }()
+                SeedSelect(tr("共享显示器", "Display to share"), selection: $state.sharedDisplayID, options: displayOptions)
+                    .frame(width: 260)
             }
         }
         if state.captureMode == .screen, let layout,
@@ -103,7 +109,9 @@ struct DisclosureView: View {
                     Text(tr("确认共享范围", "Review sharing"))
                         .font(T.display).accessibilityAddTraits(.isHeader)
                     PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "macwindow") {
-                        SharingControls(state: state, apps: apps)
+                        SharingControls(state: state, apps: apps) {
+                            if !isStatic { apps = SettingsView.appChoices(state.privateApp) }
+                        }
                         Text(state.captureMode == .app || state.linkedDisplays != nil || state.reviewDisplays ? state.sendingText :
                                 tr("会共享当前显示器的可见窗口。要缩小范围，请选「仅一个应用」。",
                                    "Visible windows on the current display may be included. Choose One app to limit sharing."))

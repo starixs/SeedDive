@@ -2,22 +2,16 @@ import AppKit
 import AVFoundation
 import CoreServices
 import Foundation
+import FreefallClient
 import FreefallCore
 
 /// Opens macOS System Settings reliably to the requested privacy pane, registers the current app bundle,
 /// resets stale TCC entries for StarDive alone, and reveals the active bundle in Finder when needed.
 enum PermissionActions {
     private static let workQueue = DispatchQueue(label: "com.starixs.StarDive.permission-recovery", qos: .userInitiated)
-    private static let stateLock = NSLock()
-    private static var promptedAccessibilityInProcess = false
-
-    private static func markAccessibilityPrompted(_ value: Bool) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        let previous = promptedAccessibilityInProcess
-        promptedAccessibilityInProcess = value
-        return previous
-    }
+    // Opening the pane again must not start a second authorization request.
+    // Only a successful, explicit reset can request the same service again.
+    @MainActor private static var prompted: Set<PermissionKind> = []
 
     /// Registers the running `.app` with LaunchServices so macOS and `tccutil` recognize this path.
     static func registerCurrentBundle() {
@@ -26,44 +20,32 @@ enum PermissionActions {
         LSRegisterURL(url as CFURL, true)
     }
 
-    /// Opens the target Privacy & Security sub-pane and brings System Settings to the foreground.
-    /// - Parameter forcePrompt: When true (e.g. right after resetting TCC), always re-triggers the system
-    ///   registration prompt so macOS re-inserts the current bundle into the privacy list.
-    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil) {
+    @MainActor
+    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil,
+                             requestScreenRecording: Bool = false) {
         registerCurrentBundle()
-        var triggeredPrompt = false
-        switch pane {
-        case "Privacy_Microphone":
+        switch PermissionKind(settingsPane: pane) {
+        case .microphone:
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 AVCaptureDevice.requestAccess(for: .audio) { _ in }
                 return
             }
-        case "Privacy_ScreenCapture":
-            if PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(),
-                                                             lastFrame: forcePrompt ? nil : lastScreenFrame) {
+        case .screenRecording:
+            // Recovery is navigation only. A refused or stale entry must
+            // never bring back the same modal on top of System Settings.
+            if requestScreenRecording,
+               PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame),
+               prompted.insert(.screenRecording).inserted {
                 _ = CGRequestScreenCaptureAccess()
             }
-        case "Privacy_Accessibility":
-            if !AXIsProcessTrusted() {
-                let alreadyPrompted = markAccessibilityPrompted(true)
-                if forcePrompt || !alreadyPrompted {
-                    _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-                    triggeredPrompt = true
-                }
+        case .accessibility:
+            if !AXPermission.trusted, prompted.insert(.accessibility).inserted || forcePrompt {
+                _ = AXPermission.check(prompt: true)
             }
-        default:
+        case nil:
             break
         }
-
-        let openBlock = {
-            openSystemSettingsPane(pane)
-        }
-        if triggeredPrompt {
-            // Let macOS register the app before surfacing System Settings so the pane opens cleanly in front.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: openBlock)
-        } else {
-            DispatchQueue.main.async(execute: openBlock)
-        }
+        openSystemSettingsPane(pane)
     }
 
     private static func openSystemSettingsPane(_ pane: String) {
@@ -100,68 +82,36 @@ enum PermissionActions {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
-    /// Resets stale macOS TCC entries for StarDive only (never global), then re-opens the matching System Settings pane.
-    /// Tries non-elevated `tccutil` first and falls back to the standard macOS admin authorization prompt if required.
-    static func resetPermissions(
-        _ kinds: [PermissionKind],
-        bundleID: String? = Bundle.main.bundleIdentifier,
-        reopenPane: String? = nil,
+    /// One explicit repair is scoped to one service of this running app. The
+    /// caller decides when to request it again, after checking the live grants.
+    static func resetPermission(
+        _ kind: PermissionKind,
         completion: @escaping @MainActor (PermissionRecovery.ResetOutcome) -> Void
     ) {
-        guard !kinds.isEmpty else {
-            Task { @MainActor in completion(.succeeded(usedAdminPrompt: false)) }
-            return
-        }
-        guard let id = bundleID, PermissionRecovery.isSafeBundleIdentifier(id) else {
+        guard kind != .microphone, let id = Bundle.main.bundleIdentifier,
+              let args = PermissionRecovery.tccutilArguments(for: kind, bundleID: id),
+              let script = PermissionRecovery.adminResetAppleScript(for: kind, bundleID: id) else {
             Task { @MainActor in completion(.invalidBundleID) }
             return
         }
 
         workQueue.async {
             registerCurrentBundle()
-
-            var directAllSucceeded = true
-            var lastError = ""
-            for kind in kinds {
-                guard let args = PermissionRecovery.tccutilArguments(for: kind, bundleID: id) else {
-                    Task { @MainActor in completion(.invalidBundleID) }
-                    return
-                }
-                let result = runProcess(executable: "/usr/bin/tccutil", arguments: args)
-                if result.exitCode != 0 {
-                    directAllSucceeded = false
-                    lastError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    break
-                }
-            }
-
+            let result = runProcess(executable: "/usr/bin/tccutil", arguments: args)
             let outcome: PermissionRecovery.ResetOutcome
-            if directAllSucceeded {
+            if result.exitCode == 0 {
                 outcome = .succeeded(usedAdminPrompt: false)
-            } else if let script = PermissionRecovery.adminResetAppleScript(for: kinds, bundleID: id) {
-                let adminResult = runProcess(executable: "/usr/bin/osascript", arguments: ["-e", script])
-                if adminResult.exitCode == 0 {
+            } else {
+                let admin = runProcess(executable: "/usr/bin/osascript", arguments: ["-e", script])
+                if admin.exitCode == 0 {
                     outcome = .succeeded(usedAdminPrompt: true)
-                } else if PermissionRecovery.isUserCancelled(exitCode: adminResult.exitCode, stderr: adminResult.stderr) {
+                } else if PermissionRecovery.isUserCancelled(exitCode: admin.exitCode, stderr: admin.stderr) {
                     outcome = .cancelled
                 } else {
-                    let msg = adminResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    outcome = .failed(msg.isEmpty ? lastError : msg)
+                    outcome = .failed(admin.stderr.isEmpty ? result.stderr : admin.stderr)
                 }
-            } else {
-                outcome = .failed(lastError)
             }
-
-            Task { @MainActor in
-                if case .succeeded = outcome {
-                    if kinds.contains(.accessibility) {
-                        _ = markAccessibilityPrompted(false)
-                    }
-                    let targetPane = reopenPane ?? kinds[0].settingsPane
-                    openSettings(for: targetPane, forcePrompt: true)
-                }
-                completion(outcome)
-            }
+            Task { @MainActor in completion(outcome) }
         }
     }
 

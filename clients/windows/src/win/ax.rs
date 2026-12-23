@@ -13,7 +13,7 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -27,6 +27,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BSTR, Interface};
 
 use super::{monitor, probe};
@@ -74,6 +75,7 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    explorer: bool,
 }
 
 impl WinAx {
@@ -113,6 +115,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                explorer: false,
             })
         }
     }
@@ -215,10 +218,18 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
-impl Accessibility for WinAx {
-    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+impl WinAx {
+    fn read_windows(
+        &mut self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+        only: Option<isize>,
+        folder_evidence: bool,
+    ) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        self.explorer = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
@@ -228,6 +239,7 @@ impl Accessibility for WinAx {
         let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
             .into_iter()
             .rev()
+            .filter(|(hwnd, _)| only.is_none_or(|h| h == *hwnd))
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
@@ -247,8 +259,136 @@ impl Accessibility for WinAx {
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
+        if folder_evidence && let [root] = self.last.as_mut_slice() {
+            self.explorer = super::explorer::annotate(root, target.pid);
+        }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+}
+impl Accessibility for WinAx {
+    fn inspect(
+        &mut self,
+        binding: Option<TargetBinding>,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Inspection, String> {
+        let front = || unsafe { GetForegroundWindow() }.0 as isize;
+        let only = binding.is_none().then(front);
+        let candidates = probe::windows();
+        let Some(target) = binding.or_else(|| {
+            candidates
+                .iter()
+                .find(|(h, w)| Some(*h) == only && w.on_screen)
+                .map(|(_, w)| w.owner)
+        }) else {
+            return Ok(Inspection::default());
+        };
+        if target.pid == std::process::id() {
+            return Ok(Inspection::default());
+        }
+        let rects = |windows: &[(isize, freefall_client_core::privacy::WindowInfo)]| {
+            winlist::paint_order(windows, target)
+                .into_iter()
+                .filter(|(h, _)| only.is_none_or(|id| id == *h))
+                .filter_map(|(h, r)| {
+                    let [x, y, w, hgt] = uia::frame_rect(r, region, frame);
+                    let (l, t) = (x.max(0), y.max(0));
+                    let width = (x + w).min(i64::from(frame[0])) - l;
+                    let height = (y + hgt).min(i64::from(frame[1])) - t;
+                    (width > 0 && height > 0 && !winlist::is_shell_window(&probe::class_name(probe::hwnd(h))))
+                        .then_some((h, [l, t, width, height]))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = rects(&candidates);
+        if before.is_empty() {
+            return Ok(Inspection::default());
+        }
+        let nodes = self.read_windows(target, region, frame, only, false)?;
+        if only.is_some_and(|id| front() != id) || before != rects(&probe::windows()) {
+            return Ok(Inspection::default());
+        }
+        let mut elements = freefall_client_core::privacy::element_table(&nodes, target, frame).0;
+        elements.retain_mut(|e| {
+            if only.is_some() {
+                e.n = None;
+                e.value = None;
+                e.dialog = None;
+                e.id = None;
+                e.label = None;
+                // Full-screen hints are read-only. Omit obscured controls and edit contents.
+                if matches!(e.role.as_str(), "field" | "combobox") {
+                    e.title = None;
+                }
+                let point = windows::Win32::Foundation::POINT {
+                    x: (region[0] + (e.x as f64 + e.w as f64 / 2.) * region[2] / frame[0] as f64).floor() as i32,
+                    y: (region[1] + (e.y as f64 + e.h as f64 / 2.) * region[3] / frame[1] as f64).floor() as i32,
+                };
+                // SAFETY: read-only hit test in physical desktop coordinates.
+                let root = unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPhysicalPoint};
+                    GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT)
+                };
+                if Some(root.0 as isize) != only {
+                    return false;
+                }
+                if !matches!(
+                    e.role.as_str(),
+                    "button"
+                        | "link"
+                        | "tab"
+                        | "menuitem"
+                        | "checkbox"
+                        | "radio"
+                        | "row"
+                        | "cell"
+                        | "field"
+                        | "combobox"
+                ) {
+                    return false;
+                }
+            }
+            before
+                .iter()
+                .any(|(_, [x, y, w, h])| e.x >= *x && e.y >= *y && e.x + e.w <= x + w && e.y + e.h <= y + h)
+        });
+        Ok(Inspection {
+            elements,
+            windows: before.into_iter().map(|(_, r)| r).collect(),
+        })
+    }
+
+    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.read_windows(target, region, frame, None, true)
+    }
+
+    fn open_folder(&mut self, target: TargetBinding, element: &AxElement) -> Result<&'static str, String> {
+        let start = probe::memo_start_time();
+        let found = uia::locate(&self.last, element, &start, target).ok_or("stale_target")?;
+        if !self.explorer
+            || found.class_name != "UIItem"
+            || !found.is_enabled
+            || !found.automation_id.starts_with("explorer-child-")
+        {
+            return Err("stale_target".into());
+        }
+        let live = self.store.get(found.handle).ok_or("stale_target")?;
+        let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+        // SAFETY: the re-read row belongs to this bound Explorer instance.
+        unsafe {
+            let invoke = live
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .map_err(|_| "folder_unsupported")?;
+            if live.CurrentName().map_err(|_| "stale_target")? != found.name
+                || live.CurrentProcessId().map_err(|_| "stale_target")? as u32 != target.pid
+                || monitor::motion_epoch() != Some(epoch)
+            {
+                return Err("stale_target".into());
+            }
+            invoke.Invoke().map_err(|_| "folder_unverified")?;
+        }
+        Ok("ax-press")
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -339,6 +479,91 @@ impl Accessibility for WinAx {
     }
 }
 
+/// Only an unmodified left click may use this fast path. No second dispatch after a pattern call.
+pub(super) fn background_press(
+    point: windows::Win32::Foundation::POINT,
+    target: TargetBinding,
+    still_hit: impl Fn() -> bool,
+) -> Result<Option<&'static str>, String> {
+    let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+    // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
+    unsafe {
+        let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+            return Ok(None);
+        };
+        let Ok(mut el) = client.ElementFromPoint(point) else {
+            return Ok(None);
+        };
+        let leaf = el.clone();
+        for depth in 0..3 {
+            if el.CurrentProcessId().ok().map(|x| x as u32) != Some(target.pid) {
+                return Err("off_target_window".into());
+            }
+            if !el.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+                return Err("secure_target".into());
+            }
+            let Ok(kind) = el.CurrentControlType() else {
+                return Ok(None);
+            };
+            let role = uia::role(kind.0);
+            if matches!(role, "text" | "image") && depth < 2 {
+                let Ok(parent) = client.ControlViewWalker().and_then(|w| w.GetParentElement(&el)) else {
+                    return Ok(None);
+                };
+                el = parent;
+                continue;
+            }
+            if !matches!(role, "button" | "checkbox" | "radio" | "link" | "tab") {
+                return Ok(None);
+            }
+            if !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) {
+                return Err("element_disabled".into());
+            }
+            let verify = || -> Result<(), String> {
+                let r = el.CurrentBoundingRectangle().map_err(|_| "stale_target")?;
+                if monitor::motion_epoch() != Some(epoch)
+                    || !still_hit()
+                    || !(r.left..r.right).contains(&point.x)
+                    || !(r.top..r.bottom).contains(&point.y)
+                    || !client
+                        .ElementFromPoint(point)
+                        .and_then(|now| client.CompareElements(&leaf, &now))
+                        .is_ok_and(|v| v.as_bool())
+                {
+                    return Err("stale_target".into());
+                }
+                Ok(())
+            };
+            let call = match role {
+                "checkbox" => {
+                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
+                        return Ok(None);
+                    };
+                    verify()?;
+                    p.Toggle()
+                }
+                "radio" | "tab" => {
+                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                    else {
+                        return Ok(None);
+                    };
+                    verify()?;
+                    p.Select()
+                }
+                _ => {
+                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
+                        return Ok(None);
+                    };
+                    verify()?;
+                    p.Invoke()
+                }
+            };
+            return call.map(|_| Some("ax-press")).map_err(|_| "press_unverified".into());
+        }
+    }
+    Ok(None)
+}
+
 fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
@@ -378,4 +603,79 @@ mod tests {
         let automatic = unsafe { client.AutoSetFocus() }.unwrap();
         assert!(!automatic.as_bool());
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens dedicated empty directories in Windows Explorer"]
+fn explorer_transition() {
+    use std::{thread::sleep, time::Duration};
+    let _com = super::init().unwrap();
+    let mut ax = WinAx::new(false).unwrap();
+    let unique = format!("StarDiveValidation{}", std::process::id());
+    let dir = std::env::temp_dir().join(&unique);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(dir.join("ProofFolder")).unwrap();
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .unwrap()
+        .wait()
+        .unwrap();
+    let find = || {
+        probe::windows().into_iter().find(|(h, w)| {
+            w.on_screen && probe::class_name(probe::hwnd(*h)) == "CabinetWClass" && probe::title(*h).contains(&unique)
+        })
+    };
+    let (h, w) = (0..50)
+        .find_map(|_| {
+            sleep(Duration::from_millis(100));
+            find()
+        })
+        .unwrap();
+    sleep(Duration::from_millis(1100));
+    ax.read_windows(w.owner, [0., 0., 3000., 2000.], [3000, 2000], Some(h), true)
+        .unwrap();
+    let elements = |ax: &WinAx| {
+        let nodes = vec![uia::to_ax(&ax.last[0], &probe::memo_start_time())];
+        freefall_client_core::privacy::element_table(&nodes, w.owner, [3000, 2000]).0
+    };
+    let before = elements(&ax);
+    assert!(ax.explorer);
+    let child = before
+        .iter()
+        .find(|e| e.title.as_deref() == Some("ProofFolder") && e.role == "row")
+        .unwrap();
+    let key = child.id.as_ref().unwrap().strip_prefix("explorer-child-").unwrap();
+    let header = format!("explorer-dir-{key}");
+    assert_eq!(ax.open_folder(w.owner, child).unwrap(), "ax-press");
+    for _ in 0..25 {
+        sleep(Duration::from_millis(120));
+        ax.read_windows(w.owner, [0., 0., 3000., 2000.], [3000, 2000], Some(h), true)
+            .unwrap();
+        if elements(&ax)
+            .iter()
+            .any(|e| e.id.as_ref() == Some(&header) && e.title.as_deref() == Some("ProofFolder"))
+        {
+            assert!(ax.open_folder(w.owner, child).is_err());
+            println!("new directory identity confirmed, original row no longer actionable");
+            // SAFETY: close only the newly created, verified Explorer fixture.
+            if probe::title(h).contains("ProofFolder") {
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(probe::hwnd(h)),
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                }
+            }
+            sleep(Duration::from_millis(300));
+            std::fs::remove_dir(dir.join("ProofFolder")).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            return;
+        }
+    }
+    panic!("no fresh directory proof");
 }

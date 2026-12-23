@@ -304,6 +304,12 @@ pub struct AxElements {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AxResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_state: Option<String>,
     pub query_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,

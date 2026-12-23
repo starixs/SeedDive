@@ -136,6 +136,7 @@ def test_doctor_fixes_leave_the_terminal_out_when_the_app_is_installed(monkeypat
 
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     perms = [("Screen Recording", "MISSING", ""), ("Accessibility", "MISSING", ""), ("Microphone", "DENIED", "")]
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
     cfg = Config()
     with_app = cli.doctor_fixes(perms, set(), {"raixis"}, cfg, host_app="Ghostty", app_installed=True)
     assert with_app == []
@@ -149,6 +150,7 @@ def run_doctor(monkeypatch, capsys, tmp_path, app_status_data, perms):
     from freefall import raixis_auth
 
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
     write(tmp_path, app_status_data)
     real_check = app_status.check  # the conftest's, pinned to an empty home
     monkeypatch.setattr(app_status, "check", lambda: real_check(tmp_path))

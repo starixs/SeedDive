@@ -66,6 +66,28 @@ class SpeechGate(EnergyVAD):
     def _onset_ready(self, db):
         return self.model.is_speech_detected() and super()._onset_ready(db)
 
+    @property
+    def clip_samples(self):
+        return len(self._buf) // 2
+
+    @property
+    def quiet_tail(self):
+        # A possible endpoint can start local work, never commit a phrase.
+        return self._active and self.unvoiced > 0 and self._silent_samples * 1000 >= 360 * self.rate
+
+    def drop_background(self, checked_bytes):
+        """End only a rejected clip. Keep the overlap so a new onset isn't clipped."""
+        if not self._active or not 0 <= len(self._buf) - checked_bytes <= self.rate * 2 // 5:
+            return False
+        block = self.rate * 2 // 25
+        tail = self._buf[-block * self.pre_blocks :]
+        self.clear_utterance()
+        for i in range(0, len(tail), block):
+            packet = bytes(tail[i : i + block])
+            self._pre.append(packet)
+            self.model.accept_waveform(resample(packet))
+        return True
+
     def feed(self, pcm, **kwargs):
         raw = self.tail + pcm
         self.tail = raw[len(raw) // 6 * 6 :]

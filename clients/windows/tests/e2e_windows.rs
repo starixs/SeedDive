@@ -334,6 +334,228 @@ fn full_screen_capture_sends_the_primary_display() {
 /// Use the real full-screen mapping and both input paths. The frame stays in
 /// memory. Only the test fixture's Name field and button may receive input.
 #[test]
+#[ignore = "starts Calculator on the selected display, verifies real foreground and only reads its buttons"]
+fn activate_windows_calculator() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    assert!(std::env::var_os("STARDIVE_DISPLAY").is_some());
+    let _com = win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let display = b
+        .capture
+        .displays()
+        .into_iter()
+        .find(|d| d.origin == [0., 0.])
+        .unwrap()
+        .id;
+    let region = b.capture.display_bounds(display).unwrap();
+    b.input.open_app("计算器").unwrap();
+    for _ in 0..20 {
+        // SAFETY: foreground read-only query. Never inspect any other app.
+        let front = unsafe { GetForegroundWindow() };
+        let pid = win::probe::owner_of(front).0;
+        if win::probe::image_path(pid).is_some_and(|p| p.to_ascii_lowercase().ends_with("\\calculatorapp.exe")) {
+            let info = b.ax.inspect(None, region, [1280, 720]).unwrap();
+            if info
+                .elements
+                .iter()
+                .any(|e| e.role == "button" && e.title.as_deref().is_some_and(|s| matches!(s, "七" | "7" | "Seven")))
+            {
+                assert!(info.elements.iter().all(|e| e.n.is_none() && e.value.is_none()));
+                eprintln!("activation verified: CalculatorApp in foreground with visible numeral 7");
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    panic!("no foreground calculator button proof");
+}
+
+#[test]
+#[ignore = "read-only inspection of a running Windows Calculator"]
+fn calculator_window_controls() {
+    let _com = win::init().unwrap();
+    let target = win::find_target("CalculatorApp.exe")
+        .map_err(|_| "calculator unavailable")
+        .unwrap();
+    let mut b = win::backends(Some(target), false).unwrap();
+    let display = b
+        .capture
+        .displays()
+        .into_iter()
+        .find(|d| d.origin == [0., 0.])
+        .unwrap()
+        .id;
+    let region = b.capture.display_bounds(display).unwrap();
+    for _ in 0..2 {
+        let info = b.ax.inspect(Some(target), region, [1280, 720]).unwrap();
+        eprintln!(
+            "windows={} controls={} buttons={}",
+            info.windows.len(),
+            info.elements.len(),
+            info.elements.iter().filter(|e| e.role == "button").count()
+        );
+        assert_eq!(info.windows.len(), 1);
+        assert!(info.elements.iter().any(|e| e.id.as_deref() == Some("num7Button")));
+        assert!(info.elements.iter().any(|e| e.id.as_deref() == Some("equalButton")));
+    }
+}
+
+#[test]
+#[ignore = "only on a dedicated blank Calculator window with explicit test inputs"]
+fn calculator_native_result() {
+    use freefall_client_core::{lines, plan};
+    let _com = win::init().unwrap();
+    let target = win::find_target("CalculatorApp.exe")
+        .map_err(|_| "calculator unavailable")
+        .unwrap();
+    let mut b = win::backends(Some(target), true).unwrap();
+    let display = b
+        .capture
+        .displays()
+        .into_iter()
+        .find(|d| d.origin == [0., 0.])
+        .unwrap()
+        .id;
+    let region = b.capture.display_bounds(display).unwrap();
+    let frame = [region[2] as u32, region[3] as u32];
+    let mapping = plan::Mapping { region, frame };
+    let sequence = std::env::var("STARDIVE_CALC_CASE").unwrap();
+    let expected = match sequence.as_str() {
+        "C23+19=" => "42",
+        "C16+21=" => "37",
+        _ => panic!("unsupported test case"),
+    };
+    for key in sequence.chars() {
+        let id = match key {
+            'C' => "clearButton".into(),
+            '+' => "plusButton".into(),
+            '=' => "equalButton".into(),
+            digit => format!("num{digit}Button"),
+        };
+        let info = b.ax.inspect(Some(target), region, frame).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        let mut buttons = info
+            .elements
+            .iter()
+            .filter(|e| e.id.as_ref() == Some(&id) && e.role == "button");
+        let item = buttons.next().expect("missing calculator button");
+        assert!(buttons.next().is_none());
+        let line = lines::parse(&format!("click {} {}", item.x + item.w / 2, item.y + item.h / 2)).unwrap();
+        let via = b
+            .input
+            .post(&plan::plan(&line, &mapping).unwrap(), Mode::Background, Some(target))
+            .unwrap();
+        eprintln!("calculator button={key} channel={via}");
+        assert_eq!(via, "ax-press");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let mut verified = false;
+    for _ in 0..8 {
+        let info = b.ax.inspect(Some(target), region, frame).unwrap();
+        if info.elements.iter().any(|e| {
+            e.id.as_deref() == Some("CalculatorResults")
+                && e.title
+                    .as_ref()
+                    .is_some_and(|t| t.split_whitespace().last() == Some(expected))
+        }) {
+            verified = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    assert!(verified, "result not observed");
+    eprintln!("verified CalculatorResults={expected}");
+}
+
+#[test]
+fn guarded_arrow_requires_non_editable_focus() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::{lines, plan};
+    let _com = win::init().unwrap();
+    for flag in ["--arrow-button", "--arrow-edit", "--arrow-button", "--arrow-edit"] {
+        let fx = launch_fixture(&[flag]);
+        let target = TargetBinding {
+            pid: fx.pid,
+            start_time: win::probe::start_time(fx.pid).unwrap(),
+        };
+        let mut b = win::backends(Some(target), true).unwrap();
+        let region = b.capture.display_bounds(1).unwrap();
+        let keys = plan::plan(
+            &lines::parse("press right").unwrap(),
+            &plan::Mapping {
+                region,
+                frame: [1280, 720],
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        b.input.observe_receiver(target, region);
+        let reply = b.input.guarded_arrow(&keys, target);
+        eprintln!("receiver={flag} result={reply:?}");
+        if flag == "--arrow-button" {
+            assert!(reply.is_ok());
+            assert_eq!(fx.out.recv_timeout(Duration::from_secs(1)).unwrap(), "arrow right");
+            assert!(
+                b.input.guarded_arrow(&keys, target).is_err(),
+                "proof cannot be replayed"
+            );
+        } else {
+            assert!(reply.is_err());
+        }
+        assert!(fx.out.recv_timeout(Duration::from_millis(80)).is_err());
+    }
+}
+
+#[test]
+fn inspect_visible_native_controls() {
+    if !enabled() {
+        return;
+    }
+    let _com = win::init().unwrap();
+    let mut b = win::backends(None, false).unwrap();
+    let display = b
+        .capture
+        .displays()
+        .into_iter()
+        .find(|d| d.origin == [0., 0.])
+        .unwrap()
+        .id;
+    let region = b.capture.display_bounds(display).unwrap();
+    for _ in 0..2 {
+        let fx = fixture();
+        let target = TargetBinding {
+            pid: fx.pid,
+            start_time: win::probe::start_time(fx.pid).unwrap(),
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        for scope in [Some(target), None] {
+            if scope.is_none() {
+                let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                assert_eq!(win::probe::pid_of(foreground), fx.pid, "fixture not foreground");
+            }
+            let info = b.ax.inspect(scope, region, [1280, 720]).unwrap();
+            assert_eq!(info.windows.len(), 1);
+            assert!(
+                info.elements
+                    .iter()
+                    .any(|e| e.title.as_deref() == Some("Press me") && e.role == "button")
+            );
+            assert!(!format!("{:?}", info.elements).contains(SECRET));
+            if scope.is_none() {
+                assert!(info.elements.iter().all(|e| e.value.is_none() && e.n.is_none()));
+            }
+            eprintln!(
+                "native inspect bound={} controls={} secret=false",
+                scope.is_some(),
+                info.elements.len()
+            );
+        }
+    }
+}
+
+#[test]
 fn whole_screen_fixture_clicks() {
     use freefall_client_core::{lines, plan};
     use windows::Win32::Foundation::POINT;
@@ -417,10 +639,39 @@ fn whole_screen_fixture_clicks() {
         let via = b.input.post(&events, mode, None).unwrap();
         assert_eq!(fx.out.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
         eprintln!("{mode:?} via {via}: fixture confirmed Unicode input and button press");
+        if mode == Mode::Drive {
+            let mut actual = POINT::default();
+            // SAFETY: read the physical position after the target independently acknowledged the button.
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos(&mut actual).unwrap() };
+            let error = (actual.x - at.x, actual.y - at.y);
+            eprintln!("physical hotspot error={error:?}");
+            assert_eq!(error, (0, 0));
+        }
         assert!(b.input.held().is_empty());
         let after = b.capture.grab(display, &capture).unwrap();
         assert_eq!([after.width, after.height], mapping.frame);
     }
+    // A real overlapping process must not receive events intended for the obscured window.
+    let bound = TargetBinding {
+        pid: fx.pid,
+        start_time: win::probe::start_time(fx.pid).unwrap(),
+    };
+    let cover = launch_fixture(&["--fullscreen-fixture"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut top = 0;
+    // SAFETY: read-only hit-test, both windows belong to this test.
+    unsafe { GetWindowThreadProcessId(WindowFromPoint(at), Some(&mut top)) };
+    assert_eq!(top, cover.pid);
+    assert!(
+        b.input
+            .post(&events, Mode::Background, Some(bound))
+            .unwrap_err()
+            .starts_with("off_target_window")
+    );
+    assert!(cover.out.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(fx.out.recv_timeout(Duration::from_millis(100)).is_err());
+    eprintln!("occluded receiver rejected, no button event in either fixture");
+    drop(cover);
     // SAFETY: restore only if the user has not moved away from the test button.
     unsafe {
         let mut now = POINT::default();
