@@ -17,6 +17,12 @@ from typing import AsyncIterator, Callable
 import certifi
 from websockets.asyncio.client import ClientConnection, connect as ws_connect
 
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from ... import raixis_auth
+from ...config import ws_proxy
+from ...live.seed_realtime import _Connect as hosted_connect
+from ...providers.base import ProviderError
 from ..audio import CHUNK_BYTES, wait_for_qwen_session
 from ..context import ContextManager
 from ..vision import ScaledFrame
@@ -24,6 +30,43 @@ from .base import ModelSessionAdapter, TurnTelemetry
 
 
 WireObserver = Callable[[int, str, str | bytes], None]
+
+
+class HostedError(ProviderError):
+    """Only fixed, user-facing reasons may cross the gateway boundary."""
+
+
+def hosted_error(exc: Exception) -> str:
+    if isinstance(exc, HostedError):
+        return str(exc)
+    code = 0
+    if isinstance(exc, ConnectionClosed) and exc.rcvd:
+        code = exc.rcvd.code
+    elif isinstance(exc, InvalidStatus):
+        code = exc.response.status_code
+    elif isinstance(exc, raixis_auth.RaixisAuthError):
+        code = exc.status_code or 0
+    return {
+        401: "锐识登录已过期，请重新登录。",
+        403: "请确认锐识账号已开通 Skydive。",
+        4401: "锐识登录已过期，请重新登录。",
+        4402: "锐识积分不足，请充值后恢复监听。",
+        4403: "请确认锐识账号已开通 Skydive。",
+        4429: "锐识实时连接过多，请关闭其他监听后重试。",
+        4503: "锐识实时服务暂不可用，请稍后重试。",
+        4510: "锐识实时服务拒绝了请求，请检查模型权限。",
+    }.get(code, "锐识实时连接失败，请检查网络和登录状态。")
+
+
+def _authorize(base: str, model: str) -> str:
+    token = raixis_auth.get_access_token(api_base_url=base)
+    if not token:
+        raise HostedError("请先登录锐识账号。")
+    account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
+    models = account.get("realtime_models")
+    if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
+        raise HostedError("锐识账号未开通 Skydive，请检查实时模型权限。")
+    return token
 
 
 class _ObservedSocket:
@@ -64,10 +107,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         api_key: str,
         *,
         model: str = "qwen3.8-omni-flash-realtime",
+        hosted_session: str | None = None,
         host: str = "dashscope.aliyuncs.com",
         timeout_s: float = 20.0,
         max_hot_ws_turns: int | None = None,
     ) -> None:
+        self.hosted_session = hosted_session
         self.api_key = api_key.strip()
         self.model = model
         self.host = host
@@ -94,12 +139,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_turn_items.clear()
         self._goal_item_id = None
         self._prestreamed.clear()
-        url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-        raw = await ws_connect(
+        try:
+            await self._connect(system_prompt)
+        except Exception as exc:
+            if self.hosted_session is None:
+                raise
+            raise HostedError(hosted_error(exc)) from None
+
+    async def _connect(self, system_prompt: str) -> None:
+        connect = ws_connect
+        if self.hosted_session is not None:
+            base = raixis_auth.api_base()
+            token = await asyncio.to_thread(_authorize, base, self.model)
+            url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
+            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self.hosted_session}
+            connect = hosted_connect  # Seed's connector refuses redirects carrying the bearer.
+        else:
+            url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+        raw = await connect(
             url,
-            additional_headers={"Authorization": f"Bearer {self.api_key}"},
-            ssl=ssl_ctx,
+            additional_headers=headers,
+            proxy=ws_proxy(url),
+            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
             open_timeout=10,
             max_size=16 * 1024 * 1024,
         )
@@ -383,6 +445,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         first_tok_at: float | None = None
         acc: list[str] = []
         cur_item_ids: list[str] = []
+        audio_item = ""
+        transcripts: dict[str, str] = {}
         # Time spent executing a yielded action is outside the model read budget.
         remaining = self.timeout_s - (time.monotonic() - t0)
 
@@ -408,7 +472,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
             ev = json.loads(raw)
             et = ev.get("type", "")
-            if et == "conversation.item.created":
+            if et == "input_audio_buffer.committed":
+                audio_item = str(ev.get("item_id") or "")
+            elif et == "conversation.item.created":
                 item = ev.get("item") or {}
                 iid = item.get("id")
                 content_list = item.get("content") or []
@@ -429,7 +495,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     acc.append(delta)
                     yield delta
             elif et == "conversation.item.input_audio_transcription.completed":
-                tel.transcript = (ev.get("transcript") or "").strip()
+                if has_audio and isinstance(ev.get("transcript"), str):
+                    transcripts[str(ev.get("item_id") or "")] = ev["transcript"].strip()
             elif et == "response.done":
                 resp = ev.get("response") or {}
                 status = resp.get("status")
@@ -454,6 +521,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 tel.error = err_str
                 break
 
+        # A delayed transcript from the preceding response can arrive on the
+        # same socket. Prefer the committed audio ID, then this turn's items.
+        for item_id in ([audio_item] if audio_item else cur_item_ids) + [""]:
+            if item_id in transcripts:
+                tel.transcript = transcripts[item_id]
+                tel.extra["transcript_received"] = True
+                break
         if cur_item_ids and not tel.cancelled and not tel.error:
             self._ws_turn_items.append((tel.transcript if has_audio else "", cur_item_ids, carries_snapshot))
 

@@ -87,6 +87,28 @@ def _inside(box, windows):
     return any(a <= x and b <= y and x + w <= a + c and y + h <= b + d for a, b, c, d in windows)
 
 
+def _display_bounds(s, display):
+    d = s.displays.get(display, {})
+    layout = d.get("origin")
+    size = [d.get("width_pt"), d.get("height_pt")]
+    if _numbers(layout, 2) and _numbers(size, 2) and min(size) > 0:
+        return [*layout, *size]
+    return None
+
+
+def shared_frame_bounds(s, frame):
+    """Global point rectangle of a shared screen frame, when known."""
+    if s.capture_mode != "screen":
+        return None
+    bounds = _display_bounds(s, frame.meta.get("display"))
+    region = frame.meta.get("region")
+    if region is None:
+        return bounds
+    if bounds and _numbers(region, 4) and min(region[2:]) > 0 and _inside(region, [bounds]):
+        return region
+    return None
+
+
 def _current(s, view, frame):
     return (
         frame is not None
@@ -228,11 +250,9 @@ async def _inspect_view(s, view, *, query: str, limit: int) -> dict:
         ax="unavailable",
         controls=[],
     )
-    d = s.displays.get(display, {})
-    layout = d.get("origin")
-    size = [d.get("width_pt"), d.get("height_pt")]
-    if _numbers(layout, 2) and _numbers(size, 2) and min(size) > 0:
-        result["display_pt"] = [*layout, *size]
+    bounds = _display_bounds(s, display)
+    if bounds is not None:
+        result["display_pt"] = bounds
     region = frame.meta.get("region")
     if region is not None:
         if (

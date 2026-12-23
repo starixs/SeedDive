@@ -174,11 +174,18 @@ def _browser_login(extra):
 
 
 def _profile(data):
+    models = data.get("realtime_models")
+    qwen = (
+        isinstance(models, list)
+        and all(isinstance(model, str) for model in models)
+        and "qwen3.8-omni-flash-realtime" in models
+    )
     return dict(
         signed=True,
         name=data.get("display_name") or data.get("email") or "锐识",
         email=data.get("email") or "",
-        realtime=data.get("realtime_available") is True,
+        realtime=qwen or data.get("realtime_available") is True,
+        qwenRealtime=qwen,
         credits=int(data.get("credits") or 0),
         debt=int(data.get("credit_debt") or 0),
     )
@@ -230,7 +237,7 @@ def live_route(speech, profile):
     # Mirror AppState.hostedVoice. Only the authenticated account can select
     # hosted A/V, never a model name or a capability supplied by the webview.
     if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
-        return "Raixis-Realtime"
+        return "Raixis-Qwen" if profile.get("qwenRealtime") is True else "Raixis-Realtime"
     return "Raixis-Live"
 
 
@@ -1212,7 +1219,7 @@ class Task:
             self.record("account_ready")
             if self.live_id:
                 text = live_route(req["speech"], profile)
-                hosted = text == "Raixis-Realtime"
+                hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
                 self.record("realtime_gateway" if hosted else "voice_disabled")
         self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"

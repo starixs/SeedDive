@@ -32,6 +32,7 @@ RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raix
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
+RAIXIS_SKYDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 

@@ -261,9 +261,11 @@ public struct LiveStart: Codable, Equatable, Sendable {
     /// Play the live model's voice. Spoken replies are opt-in: the brain sends
     /// no voice unless this is true.
     public var speak: Bool?
-    public init(provider: String? = nil, speak: Bool? = nil) {
+    public var record_replay: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil, record_replay: Bool? = nil) {
         self.provider = provider
         self.speak = speak
+        self.record_replay = record_replay
     }
 }
 
@@ -271,6 +273,7 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var on: Bool
     public var provider: String?
     public var fps: Double?
+    public var replay_id: String?
     public var error: String?
 }
 
@@ -710,11 +713,13 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 public struct InkDraw: Codable, Equatable, Sendable {
     public var shape: String  // circle | rect | arrow | line | text | clear
     public var params: JSONValue
+    public var frame_seq: UInt32?
     public var color: String?
     public var ttl_ms: Int?
-    public init(shape: String, params: JSONValue, color: String? = nil, ttlMs: Int? = nil) {
+    public init(shape: String, params: JSONValue, frameSeq: UInt32? = nil, color: String? = nil, ttlMs: Int? = nil) {
         self.shape = shape
         self.params = params
+        frame_seq = frameSeq
         self.color = color
         self.ttl_ms = ttlMs
     }

@@ -247,6 +247,8 @@ pub struct LiveStart {
     /// Spoken replies are opt-in: anything but true keeps the voice silent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speak: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_replay: Option<bool>,
 }
 
 /// One row of the accessibility table. Role and names are untrusted app text.
@@ -599,6 +601,8 @@ pub struct InkDraw {
     pub shape: InkShape,
     pub params: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
@@ -614,6 +618,8 @@ pub struct LiveState {
     pub fps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
