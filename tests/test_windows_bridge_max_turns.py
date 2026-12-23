@@ -18,6 +18,7 @@ def _load_bridge(monkeypatch):
         apps=lambda: [],
         dismissible_dialog=None,
         focus_bound_app=lambda *a, **kw: None,
+        prepare_bound_app=lambda *a, **kw: None,
         screens=lambda: [],
         u=SimpleNamespace(),
     )

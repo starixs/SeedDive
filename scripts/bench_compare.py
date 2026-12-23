@@ -15,6 +15,9 @@ if __package__:
 else:
     from bench_click_timing import click_timing, speed_click_timing
 
+# Keep the published workload independent of later additions to bench_speed.
+SPEED_CASES = {"search", "answer", "scroll", "find", "click"}
+
 
 @dataclass(frozen=True)
 class Sample:
@@ -101,6 +104,10 @@ def normalize(data, select=None, metric=None):
             raise ValueError("unsupported speed clock")
         signature = {k: v for k, v in args.items() if k not in ("label", "port", "runs", "scenario")}
         signature["machine"] = data.get("machine")
+        # Both reports can lose the same scenario and still have identical row keys.
+        if select is None and "scenario" in args:
+            planned = SPEED_CASES if args["scenario"] == "all" else {args["scenario"]}
+            complete = data["results"].keys() == planned
         for name, trials in data["results"].items():
             if select and select != name:
                 continue

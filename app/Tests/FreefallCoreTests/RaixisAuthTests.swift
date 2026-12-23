@@ -3,6 +3,27 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct RaixisAuthTests {
+    @Test func raixisSkydiveRequiresAnExactStringArray() throws {
+        let model = "qwen3.8-omni-flash-realtime"
+        func status(_ models: String, legacy: String = "false") throws -> RaixisAccount.Status {
+            let data = Data("""
+            {"ok":true,"logged_in":true,"credits":7,"realtime_available":\(legacy),"realtime_models":\(models)}
+            """.utf8)
+            let profile = try #require(RaixisAccount.Profile.parse(data))
+            #expect(profile.credits == 7)
+            return .signedIn(profile)
+        }
+        let valid = #"["other","\#(model)"]"#
+        #expect(try status(valid).realtimeProvider == LiveProviders.raixisSkydive)
+        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisSkydive)
+        for bad in ["null", "{}", "[]", #""\#(model)""#, #"["\#(model)",1]"#, #"["\#(model) "]"#] {
+            #expect(try status(bad).realtimeProvider == nil)
+            #expect(try status(bad, legacy: "true").realtimeProvider == LiveProviders.raixisRealtime)
+        }
+        #expect(Disclosure.recipient(spec: LiveProviders.raixisSkydive) == Disclosure.raixisSkydiveRecipient)
+        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisSkydive))
+    }
+
     @Test func raixisProviderDefinitionAndOpenRouterCompatibility() {
         let raixis = BrainLaunch.provider(named: RaixisAccount.providerName)
         #expect(raixis.name == "Raixis")

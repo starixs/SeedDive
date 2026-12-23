@@ -356,9 +356,10 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "provider": {"type": ["string", "null"]},
-        "speak": {"type": ["boolean", "null"], "description": "Play the live model's voice. Spoken replies are opt-in: anything but true keeps it silent (transcripts still arrive)."}
+        "speak": {"type": ["boolean", "null"], "description": "Play the live model's voice. Spoken replies are opt-in: anything but true keeps it silent (transcripts still arrive)."},
+        "record_replay": {"type": ["boolean", "null"], "description": "One explicit request from the local owner for a private Skydive replay. Applies to this live stream only. The service acknowledges recording with live.state.replay_id."}
       },
-      "examples": [{}, {"provider": "gemini-live", "speak": true}]
+      "examples": [{}, {"provider": "gemini-live", "speak": true}, {"provider": "qwen-direct:qwen3.8-omni-flash-realtime", "record_replay": true}, {"provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "speak": false}]
     },
     "AXElement": {
       "x-swift": "AXElementInfo", "x-direction": "client-to-brain",
@@ -530,10 +531,14 @@
       "properties": {
         "shape": {"enum": ["circle", "rect", "arrow", "line", "text", "clear"]},
         "params": {"type": "object"},
+        "frame_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Source screenshot. Omit stale marks after a change of shared area. Clear needs no frame."},
         "color": {"type": "string"},
         "ttl_ms": {"type": "integer", "minimum": 0}
       },
-      "examples": [{"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 1200}]
+      "examples": [
+        {"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 1200},
+        {"shape": "arrow", "params": {"x1": 60, "y1": 80, "x2": 210, "y2": 160}, "frame_seq": 12}
+      ]
     },
     "Say": {
       "x-events": ["say"], "x-direction": "brain-to-client", "x-swift": "SayEvent",
@@ -590,9 +595,10 @@
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
+        "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private Skydive recording. Never a file path."},
         "error": {"type": "string"}
       },
-      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}]
+      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}]
     },
     "LiveTranscript": {
       "x-events": ["live.transcript"], "x-direction": "brain-to-client", "x-swift": "LiveTranscript",

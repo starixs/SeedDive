@@ -1,0 +1,111 @@
+name: 故障报错 / Bug report
+description: 报告 StarDive 的程序错误、桌面操作异常或诊断问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请注意：
+        - **切勿在公开 Issue 中粘贴真实 API 密钥、密码、登录凭证、客户文档、录音或真实桌面截图**。复现时请尽量使用随附的 `FixtureApp` 和虚构内容。
+        - 如果问题涉及隐私泄露、权限绕过或输入安全漏洞，请改用 [私密漏洞报告](https://github.com/starixs/StarDive/security/advisories/new)。
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 版本与来源 / Build & edition
+      options:
+        - 开源自编译 / Open-source build
+        - 官方发行版 / Official release
+        - CLI / MCP
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 系统平台 / Platform
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: 应用版本 / App version
+      description: 可在「设置 → 高级与关于」查看，或填写 git commit。
+      placeholder: 例如 0.7.0 或 fa2d609
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: 系统版本 / OS version
+      placeholder: 例如 macOS 15.4 (Apple Silicon) / Windows 11 24H2
+    validations:
+      required: false
+
+  - type: input
+    id: mode
+    attributes:
+      label: 操作模式与模型 / Mode & model
+      placeholder: 例如 后台模式 / 豆包 Seed / 本机 Ollama
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块 / Area
+      options:
+        - 看屏与共享范围 / Screen capture & sharing
+        - 点击与键盘输入 / Clicking & typing
+        - 语音与麦克风 / Voice & microphone
+        - 系统权限与安装 / Permissions & install
+        - 模型连接与回复 / Model connection & replies
+        - 历史与记忆 / History & memory
+        - CLI / MCP
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 发生了什么 & 期望结果 / What happened & expected behavior
+      placeholder: 请简述实际表现，以及你期望发生什么。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 共享范围与模式设置：
+        2. 输入或说出的指令（脱敏）：
+        3. 出现异常的节点：
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostic_report
+    attributes:
+      label: 脱敏诊断报告 / Diagnostic report (redacted)
+      description: 在 macOS 客户端打开「设置 → 高级与关于 → 复制诊断报告」（或运行 `stardive-client doctor`）。粘贴前请先自行核对内容。
+      placeholder: 在此粘贴脱敏诊断报告（可选）
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私核对 / Privacy check
+      options:
+        - label: 我已核对提交内容，确认不包含真实 API 密钥、密码、个人隐私或真实客户桌面截图。
+          required: true

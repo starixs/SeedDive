@@ -239,7 +239,7 @@ struct AgentIsland: View {
             if state.reconnectingVoice { return tr("语音重连中，请稍候", "Reconnecting voice") }
             if !state.liveReady { return tr("正在连接语音", "Starting voice") }
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
-            return tr("正在聆听", "Listening")
+            return state.usesSkydive ? tr("Skydive · 正在聆听", "Skydive · Listening") : tr("正在聆听", "Listening")
         }
         if session.outside { return tr("移回共享范围再松开", "Return to the shared view") }
         if session.pointCount == 2 { return tr("已指两处，松开提问", "Release to ask") }
@@ -342,7 +342,12 @@ struct AgentIsland: View {
                     more
                 }
             case .ready:
-                if state.automaticIslandVoice {
+                if state.usesSkydive && !state.automaticIslandVoice && !state.voiceKeptLocal && !state.voiceStaysLocal {
+                    Button { session.toggleLive() } label: {
+                        Label(tr("启动 Skydive", "Start Skydive"), systemImage: "mic")
+                    }.buttonStyle(SeedActionLink())
+                    Spacer(minLength: 0)
+                } else if state.automaticIslandVoice {
                     wakeHint
                     Spacer(minLength: 0)
                 } else {
@@ -481,7 +486,8 @@ struct AgentIsland: View {
     }
 
     private var pauseListeningButton: some View {
-        Button {
+        let savingReplay = if case .recording = state.replay { true } else { false }
+        return Button {
             if state.live { session.toggleLive() }
         } label: {
             Image(systemName: "pause.fill")
@@ -495,12 +501,20 @@ struct AgentIsland: View {
                         lineWidth: 0.75
                     )
                 )
+                .overlay(alignment: .topTrailing) {
+                    if savingReplay {
+                        Circle().fill(P.danger).frame(width: 7, height: 7).offset(x: 1, y: -1)
+                    }
+                }
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(ListeningGuidance.pauseAccessibility)
-        .accessibilityHint(ListeningGuidance.pauseHelp)
-        .help(ListeningGuidance.pauseHelp)
+        .accessibilityLabel(savingReplay ? tr("暂停聆听并保存回放", "Pause listening and save replay")
+                            : ListeningGuidance.pauseAccessibility)
+        .accessibilityHint(savingReplay ? tr("正在录制本机回放，点此暂停聆听并保存", "Recording locally. Click to pause listening and save.")
+                           : ListeningGuidance.pauseHelp)
+        .help(savingReplay ? tr("正在录制本机回放，点此暂停聆听并保存", "Recording locally. Click to pause listening and save.")
+              : ListeningGuidance.pauseHelp)
     }
 
     private var resumeListeningButton: some View {

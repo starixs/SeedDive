@@ -11,6 +11,7 @@ enum TurnProgress: Equatable {
 extension AppState {
     var automaticIslandVoice: Bool {
         guard !voiceKeptLocal, !voiceStaysLocal, provider != "Demo" else { return false }
+        if usesSkydive { return hostedSkydive || realtimeOnWake == LiveProviders.qwenDirect }
         return usesSeedModel ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
     }
 

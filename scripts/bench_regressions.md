@@ -13,6 +13,8 @@ The default checks the set of published raw files against the sections in
 the report, the planned count within each recorded scenario, run IDs,
 timing values, success flags, endpoint outcomes and a fresh rendering of
 BENCHMARKS.md. It does not execute the printed reproduction commands.
+Those commands preserve custom client execution, rendering and accessibility
+delays (milliseconds) and the per-run timeout (seconds).
 
 A failed task is useful data. It increments recorded_failures without
 failing the integrity check. Removing that row, duplicating a run, losing

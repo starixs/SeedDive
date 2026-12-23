@@ -798,6 +798,276 @@ func islandTalkKeyStillSendsOneUtteranceWithoutStartingLive() {
     #expect(session.connection.sentFrames == 2)
 }
 
+@MainActor @Test(arguments: [false, true])
+func qwenDirectKeepsOpeningAudioOutOfPushToTalk(stopped: Bool) async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.liveProvider = LiveProviders.qwenDirect
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let client = try #require(state.session)
+    state.wire(client)
+    func report(_ on: Bool) {
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "provider": .string(LiveProviders.qwenDirect), "on": .bool(on),
+        ]))
+    }
+    func drain() async {
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    }
+
+    state.setLive(true)
+    defer { state.setLive(false) }
+    try #require(state.live && !state.liveReady)
+    let first = try #require(mic.onChunk)
+    first(Data([2, 3]))
+    await drain()
+    #expect(client.connection.sentFrames == 0)
+    if stopped { state.setLive(false) }
+    report(false)
+    try #require(!state.live && mic.stops == 1)
+    #expect(client.connection.sentFrames == 0)
+
+    state.setLive(true)
+    first(Data([4, 5]))  // A late callback from the first capture.
+    report(true)
+    await drain()
+    #expect(state.liveReady && client.connection.sentFrames == 0)
+    state.setLive(false)
+    report(false)
+
+    state.setLive(true)
+    mic.emit()
+    await drain()
+    #expect(client.connection.sentFrames == 0)
+    report(true)
+    #expect(state.liveReady && client.connection.sentFrames == 1)
+    mic.emit()
+    await drain()
+    #expect(client.connection.sentFrames == 2)
+}
+
+@MainActor @Test(arguments: [false, true])
+func qwenDirectRebindsTheOpenMicOnReconnect(firstReady: Bool) async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.liveProvider = LiveProviders.qwenDirect
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let first = try #require(state.session)
+    state.wire(first)
+    state.setLive(true)
+    defer { state.setLive(false) }
+    try #require(state.live)
+    let ready = Envelope(type: EventType.liveState, ts: 1, data: [
+        "provider": .string(LiveProviders.qwenDirect), "on": true,
+    ])
+    if firstReady { first.handle(ready) }
+    mic.emit()
+    let before = first.connection.sentFrames
+
+    // Changing the shared screen in a local session reconnects with the same mic.
+    state.liveReady = false
+    state.session = nil
+    let next = ClientSession(config: SessionConfig())
+    state.session = next
+    state.wire(next)
+    next.startLive(provider: state.selectedLiveProvider)
+    first.handle(ready)
+    next.handle(ready)
+    #expect(next.connection.sentFrames == 0)
+    mic.emit()
+    #expect(first.connection.sentFrames == before)
+    #expect(next.connection.sentFrames == 1 && mic.starts == 1)
+}
+
+@MainActor @Test
+func skydiveReplayBelongsToOneDisclosureAndOneConnection() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.tasks = []
+    state.liveProvider = LiveProviders.qwenDirect
+    state.onboarded = true
+    state.autoStartBrain = true
+    state.consent = Disclosure.Consent(accepted: [])
+    let old = try #require(state.session)
+    state.wire(old)
+    var cfg = SessionConfig()
+    cfg.ownerToken = "local-fixture"
+    cfg.captureEnabled = false
+    cfg.inputTap = false
+    let client = ClientSession(config: cfg)
+    client.voice = SilentVoiceOutput()
+    client.opened()
+    let proof = try #require(client.expectedBrainProof)
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "fixture", "owner_proof": .string(proof),
+    ]))
+    state.session = client
+    state.wire(client)
+    defer { state.setLive(false); client.close() }
+    var starts: [Envelope] = []
+    client.connection.sentTap = { if $0.type == EventType.liveStart { starts.append($0) } }
+    state.recordSkydive()
+    try #require(state.reviewingReplay && !state.live && mic.starts == 0)
+    state.acceptDisclosure()
+    state.finishReplayDisclosure()
+    let start = try #require(starts.first)
+    #expect(try start.payload(LiveStart.self).record_replay == true)
+    let id = "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"
+    let provider = JSONValue.string(LiveProviders.qwenDirect)
+    let on = Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": provider, "replay_id": .string(id),
+    ])
+    old.handle(on)
+    #expect(state.replay == .requested)
+    client.handle(on)
+    let episode = try #require(SkydiveReplay.Episode(id))
+    #expect(state.replay == .recording(episode))
+    state.pauseListening()
+    #expect(state.replay == .closing(episode))
+    client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false, "provider": provider]))
+    #expect(state.replay == .ready(episode))
+    state.setLive(true)
+    try #require(starts.count == 2)
+    #expect(try starts[1].payload(LiveStart.self).record_replay == nil)
+    client.handle(on)
+    #expect(state.replay == .idle)
+}
+
+@MainActor @Test
+func skydiveStartsFromDoubaoOnlyAfterItsOwnDisclosure() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.provider = Doubao.name
+    state.model = Doubao.model
+    state.doubaoLive = true
+    state.seedRealtime = true
+    state.keyIsSaved = { $0 == Bailian.key }
+    state.onboarded = true
+    state.applyBrainSettings = {}
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let session = try #require(state.session)
+    state.wire(session)
+    SettingsView(state: state).liveEnginePicker.selection = LiveProviders.qwenDirect
+    try #require(!state.automaticIslandVoice && !state.live && mic.starts == 0)
+    var disclosures = 0
+    state.showDisclosure = { disclosures += 1 }
+    state.setLive(true)
+    #expect(disclosures == 1 && state.wantsLive && state.shownRecipients.contains("Alibaba Cloud"))
+    try #require(!state.live && mic.starts == 0)
+    state.acceptDisclosure()
+    defer { state.setLive(false) }
+    try #require(state.live && !state.liveReady && mic.starts == 1)
+    func connected(_ provider: String) {
+        session.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "provider": .string(provider), "on": .bool(true),
+        ]))
+    }
+    connected(LiveProviders.seedRealtime)
+    #expect(!state.liveReady)
+    connected(LiveProviders.qwenDirect)
+    #expect(state.liveReady && state.liveDetail?.contains("Skydive") == true)
+    state.setLive(false)
+    #expect(!state.live && !state.liveReady && mic.stops == 1)
+}
+
+@MainActor @Test(arguments: [Doubao.name, Bailian.name])
+func skydiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
+    let state = watchState(FakeMic())
+    state.provider = provider
+    state.applyBrainSettings = {}
+    SettingsView(state: state).liveEnginePicker.selection = LiveProviders.qwenDirect
+    let old = try #require(state.session)
+    state.wire(old)
+    let client = ClientSession(config: SessionConfig())
+    state.session = client
+    state.wire(client)
+    let blocked = ErrorEvent(code: "accessibility", message: ScreenCapturer.needsAccessibility)
+    client.events.error(blocked)
+    #expect(state.answerIsProblem && state.problemSettingsPane == .privacy)
+    #expect(state.problemDescription?.contains(ControlPermission.displayName()) == true)
+    #expect(state.problemDescription?.contains(tr("密码", "password")) == true)
+    // A successful preflight, a retired session, and a blank frame do not prove recovery.
+    #expect(state.currentPermissions().accessibility)
+    old.noteScreenFrame()
+    deliverWakeFrame(old)
+    deliverWakeFrame(client)
+    #expect(state.answerIsProblem && state.answer != nil)
+    client.noteScreenFrame()
+    deliverWakeFrame(client)
+    #expect(!state.answerIsProblem && state.answer == nil && state.problemPane == nil)
+    #expect(state.barDetail != blocked.message)
+    client.events.error(blocked)
+    state.showProblem("another problem", pane: .voice)
+    client.noteScreenFrame()
+    deliverWakeFrame(client)
+    #expect(state.answer == "another problem" && state.problemSettingsPane == .voice)
+}
+
+@MainActor @Test(arguments: [false, true])
+func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.provider = fromArk ? Doubao.name : Bailian.name
+    state.skydiveForArk = true
+    state.model = fromArk ? Doubao.model : "qwen3-vl-plus"
+    state.applyBrainSettings = {}
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let client = try #require(state.session)
+    state.wire(client)
+    let source = state.selectedLiveProvider
+    state.setLive(true)
+    defer { state.setLive(false) }
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: ["provider": .string(source), "on": true]))
+    try #require(state.liveReady && state.live && mic.starts == 1)
+    state.chooseModel(state.provider)
+    #expect(state.liveReady && state.live && mic.stops == 0)
+    state.chooseModel(fromArk ? Bailian.name : Doubao.name)
+    #expect(state.selectedLiveProvider != source)
+    #expect(!state.live && !state.liveReady && mic.stops == 1)
+    client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["provider": .string(source), "on": true]))
+    #expect(!state.live && !state.liveReady && mic.starts == 1)
+}
+
+@MainActor @Test(arguments: [false, true])
+func aPendingSkydiveStartBelongsToTheSelectedEngine(changeProvider: Bool) throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.provider = changeProvider ? Doubao.name : Bailian.name
+    state.applyBrainSettings = {}
+    state.showDisclosure = {}
+    state.ensureBrain = { _, _ in }
+    state.consent = Disclosure.Consent(accepted: [])
+    let picker = SettingsView(state: state).liveEnginePicker
+    picker.selection = LiveProviders.qwenDirect
+    state.setLive(true)
+    defer { state.setLive(false) }
+    try #require(state.wantsLive && !state.live && mic.starts == 0)
+    if changeProvider { state.chooseModel(Bailian.name) }
+    else { picker.selection = LiveProviders.appDefault }
+    #expect(!state.wantsLive)
+    state.acceptDisclosure()
+    #expect(!state.live && mic.starts == 0)
+}
+
+@MainActor @Test(arguments: [false, true])
+func switchingQwenDirectDoesNotTransferAnOpenMic(fromDirect: Bool) throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.liveProvider = fromDirect ? LiveProviders.qwenDirect : LiveProviders.appDefault
+    state.realtimeOnWake = state.selectedLiveProvider
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    state.brainIsRunning = { false }
+    let client = try #require(state.session)
+    state.wire(client)
+    state.setLive(true)
+    defer { state.setLive(false) }
+    try #require(state.live && mic.starts == 1)
+    state.session = nil
+    SettingsView(state: state).liveEnginePicker.selection = fromDirect ? LiveProviders.appDefault : LiveProviders.qwenDirect
+    #expect(!state.live && mic.stops == 1)
+    #expect(state.realtimeOnWake == state.selectedLiveProvider)
+}
+
 /// The brain answers starts and stops in order, but the user can toggle
 /// Live again before the first run's acknowledgement or stop comes back.
 @MainActor @Test(arguments: [false, true])
@@ -1570,4 +1840,112 @@ func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     #expect(pausedTypingView.fittingSize == island.size)
     island.toggleEditing()
     #expect(island.phase == .listening && state.listeningPaused && !state.live && island.size == listeningSize)
+}
+
+private final class FakeSpeechForSkydive: SpeechEngine {
+    let name = "fake"
+    var spoken: [String] = []
+    func speak(_ text: String) { spoken.append(text) }
+    func stop() {}
+}
+
+@MainActor @Test
+func raixisSkydiveWaitsForFreshOnAndStopsOnAccountChange() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    state.applyBrainSettings = {}
+    let enabled = RaixisAccount.Profile(email: "", displayName: "", credits: 2, realtimeAvailable: true, skydiveAvailable: true)
+    let legacy = RaixisAccount.Profile(email: "", displayName: "", credits: 2, realtimeAvailable: true)
+    state.raixisStatus = .signedIn(enabled)
+    state.consent.accept(["Raixis", Disclosure.raixisRealtimeRecipient, "Alibaba Cloud"])
+    client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
+                                           decider: "local", stt: "off", voice_local: false))
+    client.speakLive = true
+    let speech = FakeSpeechForSkydive()
+    client.speaker = speech
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    func report(_ on: Bool, _ provider: String = LiveProviders.raixisSkydive, error: String? = nil) {
+        var data: [String: JSONValue] = ["on": .bool(on), "provider": .string(provider)]
+        if let error { data["error"] = .string(error) }
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: .object(data)))
+    }
+
+    island.send(.invoke)
+    #expect(state.needsDisclosure && mic.starts == 0 && sent.isEmpty)
+    #expect(state.consent.unaccepted(state.shownRecipients) == [Disclosure.raixisSkydiveRecipient])
+    #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))
+    state.consent.accept(state.shownRecipients)
+    state.needsDisclosure = false
+    state.recordSkydive()
+    #expect(!state.live && !state.reviewingReplay)
+    island.send(.invoke)
+    let start = try #require(sent.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
+    #expect(start.provider == LiveProviders.raixisSkydive && start.speak == false && start.record_replay == nil)
+    mic.emit()
+    report(true, LiveProviders.raixisRealtime)
+    #expect(!state.liveReady && client.connection.sentFrames == 0)
+    report(true)
+    #expect(state.liveReady && client.connection.sentFrames == 1)
+    #expect(state.liveDetail?.contains("Skydive") == true)
+    client.say("synthetic")
+    #expect(speech.spoken.isEmpty)
+    state.raixisStatus = .signedIn(enabled)
+    #expect(state.liveReady && mic.stops == 0)
+    island.send(.stop)
+    #expect(state.live && sent.contains { $0.type == EventType.inputNack })
+    island.toggleLive()
+    #expect(!state.live && mic.stops == 1 && sent.last?.type == EventType.liveStop)
+    island.toggleLive()
+    mic.emit()
+    report(true)
+    client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false]))
+    report(false)
+    #expect(state.live && !state.liveReady && client.connection.sentFrames == 1)
+    report(true)
+    #expect(state.liveReady && client.connection.sentFrames == 2)
+    state.raixisStatus = .signedIn(legacy)
+    #expect(!state.live && mic.stops == 2 && sent.last?.type == EventType.liveStop)
+    report(false)
+    state.raixisStatus = .signedIn(enabled)
+    state.setLive(true)
+    report(false, error: "Access denied")
+    #expect(!state.live && state.answerIsProblem && state.answer == "Access denied")
+    #expect(sent.filter { $0.type == EventType.liveStart }.count == 3)
+    state.setLive(true)
+    report(true)
+    state.raixisStatus = .signedOut
+    #expect(!state.live && mic.stops == 4 && sent.last?.type == EventType.liveStop)
+    report(false)
+    report(true)
+    #expect(!state.liveReady && !state.live)
+}
+
+@MainActor @Test
+func raixisSkydiveRejectsLocalSpeechAndAnUnexpectedPlanner() throws {
+    let mic = FakeMic()
+    let state = doubaoIsland(mic).state
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, skydiveAvailable: true))
+    state.consent.accept(state.recipients(includeLive: true))
+    let client = try #require(state.session)
+    var starts = 0
+    client.connection.sentTap = { if $0.type == EventType.liveStart { starts += 1 } }
+    state.voiceLocal = true
+    #expect(!state.automaticIslandVoice)
+    state.setLive(true)
+    state.voiceLocal = false
+    client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
+                                           decider: "local", stt: "off", voice_local: true))
+    #expect(!state.automaticIslandVoice && !state.shownRecipients.contains(Disclosure.raixisSkydiveRecipient))
+    state.setLive(true)
+    client.events.connected(SessionCreated(session: "local", provider: "raixis:ep-other",
+                                           decider: "local", stt: "off", voice_local: false))
+    state.setLive(true)
+    #expect(!state.live && mic.starts == 0 && starts == 0)
 }

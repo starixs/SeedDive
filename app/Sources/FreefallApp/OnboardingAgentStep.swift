@@ -164,27 +164,8 @@ extension OnboardingView {
                                 SeedInsetDivider()
                                 VStack(alignment: .leading, spacing: 12) {
                                     keyRow
-                                    HStack(spacing: 12) {
-                                        Button {
-                                            showArkModel.toggle()
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
-                                                    .font(.system(size: 10.5, weight: .semibold))
-                                                Text(tr("模型选项", "Model options"))
-                                                if state.model != Doubao.model {
-                                                    Text(state.model).font(T.mono).lineLimit(1).truncationMode(.middle)
-                                                }
-                                            }
-                                            .font(T.callout.weight(.medium))
-                                        }
-                                        .buttonStyle(.plain).foregroundStyle(P.ink2)
-                                        .obControl(tr("模型选项", "Model options"),
-                                                   hint: tr("查看或更改模型 ID", "Show or change the model ID"))
-                                        Spacer()
-                                        ArkKeyHelp()
-                                    }
-                                    if showArkModel { modelRow }
+                                    modelRow
+                                    ArkKeyHelp()
                                 }
                             }
                         }
@@ -492,9 +473,9 @@ extension OnboardingView {
 
     var modelRow: some View {
         HStack(alignment: .top, spacing: 12) {
-            Text(tr("模型", "Model"))
+            Text(tr("桌面模型", "Desktop model"))
                 .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
-                .frame(width: 60, alignment: .leading)
+                .frame(width: 92, alignment: .leading)
                 .padding(.top, 8)
             ModelSelectorControl(
                 state: state,
@@ -529,9 +510,6 @@ extension OnboardingView {
             guard state.provider == provider else { return }
             if saved || (!inspection.verdict.saves && keyDraft.value == key) {
                 keyCheck = .done(inspection.verdict)
-                if saved && provider == Doubao.name && !inspection.models.isEmpty {
-                    showArkModel = true
-                }
             } else if keyDraft.value == key {
                 keyCheck = .idle
             }
@@ -547,9 +525,6 @@ extension OnboardingView {
             guard state.provider == provider else { return }
             if let inspection {
                 keyCheck = .done(inspection.verdict)
-                if inspection.verdict.saves && provider == Doubao.name && !inspection.models.isEmpty {
-                    showArkModel = true
-                }
             } else {
                 keyCheck = .idle
             }

@@ -1,0 +1,57 @@
+name: 功能建议 / Feature request
+description: 提出新能力想法、桌面交互改进或跨端体验建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进想法。描述清楚具体桌面使用场景，能帮助更快评估交互与安全边界。
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 适用版本 / Target edition
+      options:
+        - 全部版本 / All editions
+        - 开源自编译 / Open-source build
+        - 官方发行版 / Official release
+        - CLI / MCP
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 适用平台 / Target platform
+      options:
+        - 全部平台 / All platforms
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么场景或痛点 / Problem or use case
+      placeholder: 你正在用电脑做什么任务？当前在哪一步卡住或不顺手？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的交互或能力 / Proposed behavior
+      placeholder: 你希望 StarDive 提供怎样的入口、反馈或行为？
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充说明或替代方案 / Additional context
+      placeholder: 已有变通做法、参考案例或脱敏截图（可选）。
+    validations:
+      required: false

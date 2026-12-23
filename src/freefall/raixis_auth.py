@@ -42,7 +42,16 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from freefall import __version__
-from freefall.config import RAIXIS_API, RAIXIS_SEED, RAIXIS_TEST, Config, ConfigError, _is_loopback, split_spec
+from freefall.config import (
+    RAIXIS_API,
+    RAIXIS_SEED,
+    RAIXIS_SKYDIVE,
+    RAIXIS_TEST,
+    Config,
+    ConfigError,
+    _is_loopback,
+    split_spec,
+)
 from freefall.edition import is_official_build as is_official_build
 from freefall.redact import error_text, redact_provider_text
 
@@ -819,19 +828,21 @@ def get_access_token(
 
 def fetch_account(
     *,
+    access_token: str | None = None,
     store: CredentialStore | None = None,
     api_base_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
     timeout: float = HTTP_TIMEOUT_S,
     use_env_token: bool = True,
 ) -> dict[str, Any]:
-    cred_store = store or default_store()
     base = api_base(api_base_url)
-    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token else ""
-    if env_token:
-        token = env_token
+    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+    if access_token is not None or env_token:
+        # A capability check must authorize exactly the bearer used for the upgrade.
+        token = access_token if access_token is not None else env_token
         can_retry = False
     else:
+        cred_store = store or default_store()
         token_or_none = get_access_token(
             store=cred_store,
             api_base_url=base,
@@ -1109,7 +1120,7 @@ def is_raixis_stt(spec: object) -> bool:
 def is_raixis_live_provider(spec: object) -> bool:
     if not isinstance(spec, str):
         return False
-    return not spec.strip() or is_raixis_provider(spec)
+    return not spec.strip() or spec == RAIXIS_SKYDIVE or is_raixis_provider(spec)
 
 
 def is_raixis_grounder(spec: object) -> bool:

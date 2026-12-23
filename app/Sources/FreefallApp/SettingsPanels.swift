@@ -60,11 +60,11 @@ extension SettingsView {
                            "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
             return state.liveAudioNote + " " + scope
         }
-        if state.usesSeedRealtime {
+        if state.usesSeedRealtime || state.hostedSkydive {
             let scope = state.captureMode == .app
                 ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
                 : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
-            return state.seedRealtimeNote + " " + scope
+            return state.liveAudioNote + " " + scope
         }
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
@@ -457,6 +457,99 @@ extension SettingsView {
                     .background(P.elevated)
                 }
                 if let reportNote { PreferenceHint(reportNote) }
+            }
+            if state.canAccessSkydiveReplay {
+                SkydiveReplayTools(state: state, busy: voiceBusy)
+            }
+        }
+    }
+}
+
+private struct SkydiveReplayTools: View {
+    @ObservedObject var state: AppState
+    let busy: Bool
+    @ViewState private var expanded = false
+    @ViewState private var replayError: String?
+
+    private func openReplay(folder: Bool) {
+        guard let url = state.replay.destination(folder: folder), NSWorkspace.shared.open(url) else {
+            replayError = folder ? tr("找不到或无法打开本机回放文件夹。", "Could not find or open the local replay folder.")
+                                 : tr("无法打开本次回放，请检查回放文件夹。", "Could not open this replay. Check the replay folder.")
+            return
+        }
+        replayError = nil
+    }
+
+    var body: some View {
+        DisclosureGroup(tr("开发者工具", "Developer tools"), isExpanded: $expanded) {
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) { controls }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+            }
+        }
+        .sheet(isPresented: $state.reviewingReplay) {
+            VStack {
+                DisclosureView(state: state, done: state.finishReplayDisclosure)
+                Button(tr("取消录制", "Cancel recording")) { state.reviewingReplay = false }
+                    .keyboardShortcut(.cancelAction).padding(.bottom)
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        switch state.replay {
+        case .connecting, .requested:
+            PreferenceHint(tr("正在等待本机服务确认录制…", "Waiting for recording confirmation…"))
+        case .recording:
+            PreferenceHint(tr("正在录制本次实测，停止监听后可看回放。", "Recording on this Mac. Stop listening to view the replay."), color: P.hold)
+        case .closing:
+            PreferenceHint(tr("正在等待本机服务保存回放…", "Waiting for the local service to finish saving…"))
+        case .idle, .ready, .unconfirmed:
+            if state.replay == .unconfirmed {
+                PreferenceHint(tr("未能确认本次录制，请检查回放文件夹。", "Recording was not confirmed. Check the replay folder."), color: P.hold)
+            } else if state.live {
+                PreferenceHint(tr("请先停止当前监听，再录制新会话。", "Stop listening before recording a new session."))
+            }
+            if !state.live {
+                HStack {
+                    if case .ready = state.replay {
+                        Button(tr("打开本次回放", "Open this replay")) { openReplay(folder: false) }
+                    }
+                    if state.replay.destination(folder: true) != nil {
+                        Button(tr("在 Finder 显示回放文件夹", "Show replays in Finder")) { openReplay(folder: true) }
+                            .buttonStyle(SeedActionLink())
+                    }
+                }
+                if let replayError { PreferenceHint(replayError, color: P.danger) }
+                start
+            }
+        }
+        if state.live {
+            Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+        }
+    }
+
+    @ViewBuilder private var start: some View {
+        if state.usesSkydive && !state.localSkydive {
+            PreferenceHint(tr("录制仅支持由 StarDive 自动启动的本机服务。", "Recording requires the local service started by StarDive."))
+        } else if state.startingLocalService {
+            PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
+        } else if !state.usesSkydive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
+            PreferenceHint(tr("录制前请先选择 Skydive、保存千问密钥并允许连续语音。",
+                              "To record, select Skydive, save your Qwen key and allow live voice."))
+            Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
+                .buttonStyle(SeedActionLink())
+        } else {
+            PreferenceHint(tr("录制会启动 Skydive，千问会收到语音和共享画面。本机仅保存本次的原音、画面、模型收发和操作。回放可能含敏感内容，复制诊断报告时不会带上。",
+                              "Recording starts Skydive and sends voice and shared images to Qwen. This Mac saves audio, images, model messages and actions for this session only. Replays may contain sensitive data and are excluded from diagnostic reports."))
+            PreferenceRow("Skydive · \(state.effectiveMode.title) · \(state.sharingScope)") {
+                Button {
+                    replayError = nil
+                    state.recordSkydive()
+                } label: {
+                    Label(tr("录制本次实测", "Record this session"), systemImage: "record.circle")
+                }.disabled(busy || state.canStop || !state.onboarded || state.firstLook)
             }
         }
     }

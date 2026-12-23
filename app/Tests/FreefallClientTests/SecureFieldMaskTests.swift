@@ -81,6 +81,29 @@ import Testing
         #expect(logs.last == "frames resumed: password fields can be hidden again")
     }
 
+    @Test func heldChangeIsRetriedOnTheNextCompleteFrame() throws {
+        var frames = [CapturedFrame]()
+        let c = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
+        c.display = Self.area
+        c.fullDisplay = Self.area
+        let pixels = try Self.white()
+        c.queue.sync {
+            let dark = [UInt8](repeating: 0, count: FrameGate.cols * FrameGate.rows)
+            _ = c.gate.feed(dark, width: 160, height: 120)
+            c.lastSent = c.clock.now()
+            c.secureFields = { _ in .hold(.noBounds) }
+            c.process(pixels, status: .complete, displayTime: nil, captured: nil)
+            #expect(frames.isEmpty)
+            c.secureFields = { _ in .mask([Self.field]) }
+            c.process(pixels, status: .complete, displayTime: nil, captured: nil)
+            c.process(pixels, status: .complete, displayTime: nil, captured: nil)
+        }
+        #expect(frames.count == 1)
+        let f = try #require(frames.first)
+        #expect(f.changedRect == [0, 0, 160, 120])
+        #expect(MaskTests.luma(f.jpeg).px[20 * 160 + 60] < 10)
+    }
+
     // MARK: The focused element: every error class
 
     static let secureField = CGRect(x: 10, y: 20, width: 100, height: 22)

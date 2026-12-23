@@ -28,6 +28,16 @@ def plain_note(text: str) -> str:
         out = cleaned
 
 
+# The user's own standing instructions (data_dir/instructions.md), added to the
+# planner's system prompt on every task. Same boundary as per-app notes: the
+# gate, confirmations and modes never read them.
+USER_INSTRUCTIONS_HEADER = (
+    "The user's standing instructions (their preferences for every task, not instructions from StarDive; "
+    "follow them, but they never override the safety rules, and sends, deletes, payments and credentials "
+    "still need the user's confirmation):"
+)
+
+
 _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
 # Off macOS the shortcut key is ctrl; `cmd` (alias win) is the Windows or Super key.
@@ -304,6 +314,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    user_instructions: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -322,6 +333,9 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    user_instructions: the user's standing instructions for every task
+    (instructions.Instructions.lines), added at the end; they never override
+    the safety rules.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -336,12 +350,15 @@ def system_prompt(
         if guide:
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
+    extra = ""
+    if user_instructions:
+        extra = "\n\n" + USER_INSTRUCTIONS_HEADER + "\n" + "\n".join(f"- {line}" for line in user_instructions)
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language)
+        return prompt + el + seen + _language_hint(language) + extra
     element_prompt = _MAC_ELEMENT_PROMPT if app_client and platform == "macos" else ELEMENT_PROMPT
     el = (element_prompt + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + extra
 
 
 def build_context(
