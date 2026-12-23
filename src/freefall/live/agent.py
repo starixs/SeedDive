@@ -503,12 +503,11 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             send, note, screen = update
-            started = time.monotonic()
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 if send is not f:
                     self.metrics.crops_sent += 1
-                last_sent = started
+                last_sent = time.monotonic()
                 prev = screen  # the full source of an accepted crop, never a rejected or gated frame
 
     def _frame_view(self, f: Frame) -> tuple:
