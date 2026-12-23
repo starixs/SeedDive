@@ -51,6 +51,7 @@ from .base import resample_pcm16
 from .seed_context import shared_cursor, shared_frame_bounds
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
+_TurnAuthority = tuple[tuple[Any, ...], int, bool]
 
 _KEY_NORM = {
     "arrowup": "up",
@@ -339,6 +340,7 @@ class QwenDirectLiveAgent:
         self._cancel_event = asyncio.Event()
         self._last_interrupt_ts: float = 0.0
         self._interrupt_reason: str = "nack"
+        self._speech_authority: _TurnAuthority | None = None
         self._latest_frame: Frame | None = None
         self._frame_arrived = asyncio.Event()
         self._closed = False
@@ -462,7 +464,13 @@ class QwenDirectLiveAgent:
             try:
                 if chunk is None:
                     break
-                if isinstance(self.adapter, QwenRealtimeAdapter) and not self._busy and self.s.frame_hold() is None:
+                if (
+                    isinstance(self.adapter, QwenRealtimeAdapter)
+                    and not self._busy
+                    and self.s.frame_hold() is None
+                    and not self._sharing_disabled()
+                    and (self._speech_authority is None or self._authority_block_reason(self._speech_authority) is None)
+                ):
                     self._audio_send = asyncio.create_task(self.adapter.push_live_audio(chunk))
                     (sent,) = await asyncio.gather(self._audio_send, return_exceptions=True)
                     if sent is True:
@@ -530,7 +538,7 @@ class QwenDirectLiveAgent:
 
     def record_frame(self, frame: Frame) -> None:
         now = time.monotonic()
-        if self.s.frame_hold(frame) is not None:
+        if self.s.frame_hold(frame) is not None or self._sharing_disabled():
             return
         initial = self._latest_frame is None or self.s.frame_hold(self._latest_frame) is not None
         self._latest_frame = frame
@@ -593,6 +601,8 @@ class QwenDirectLiveAgent:
             protected = self._busy or queued or self.holding_input()
             was_speaking = self.vad.is_speaking
             onset, utt = self.vad.feed_with_gate(chunk, self.onset_gate, protected=protected)
+            if not was_speaking and self.vad.is_speaking:
+                self._speech_authority = self._capture_authority()
             if onset and protected and not self._barge_recording:
                 if queued or self._speech_checks or not self._cancel_event.is_set():
                     self._begin_interruption()
@@ -601,10 +611,21 @@ class QwenDirectLiveAgent:
                 if not was_speaking:
                     # Without a shared view, keep the utterance local until
                     # normal end-of-speech planning has a frame to use.
-                    self._live_streaming_active = self.s.ring.newest() is not None and self.s.frame_hold() is None
+                    self._live_streaming_active = (
+                        self._speech_authority is not None
+                        and self._authority_block_reason(self._speech_authority) is None
+                        and self.s.ring.newest() is not None
+                        and self.s.frame_hold() is None
+                    )
                     if self._live_streaming_active:
                         self._audio_tx_queue.put_nowait(b"".join(self.vad.preroll))
-                elif self._live_streaming_active and self.s.frame_hold() is not None:
+                elif self._live_streaming_active and (
+                    self.s.frame_hold() is not None
+                    or (
+                        self._speech_authority is not None
+                        and self._authority_block_reason(self._speech_authority) is not None
+                    )
+                ):
                     # Keep the complete utterance locally for a possible resume.
                     self._discard_pending_audio()
                 elif self._live_streaming_active:
@@ -644,18 +665,25 @@ class QwenDirectLiveAgent:
             self.flywheel.record_event("barge_in", {"reason": "voice_barge_in"}, ts=self._last_interrupt_ts)
 
     async def _check_interruption(self, payload: tuple[Any, ...]) -> None:
-        try:
-            recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
-            text = await recognizer.transcribe(payload[0], SAMPLE_RATE)
-        except Exception:
-            # Unavailable recognition is not an empty utterance. Keep the
-            # original PCM and use the normal realtime interruption path.
-            text = None
-            self._trace("local_transcription_unavailable")
+        authority = payload[5] if len(payload) > 5 else None
         task = asyncio.current_task()
-        if task not in self._speech_checks:
+        blocked = self._authority_block_reason(authority) if authority is not None else None
+        text: str | None = None
+        if blocked is None:
+            try:
+                recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
+                text = await recognizer.transcribe(payload[0], SAMPLE_RATE)
+            except Exception:
+                # Unavailable recognition is not an empty utterance. Keep the
+                # original PCM and use the normal realtime interruption path.
+                text = None
+                self._trace("local_transcription_unavailable")
+            if task not in self._speech_checks:
+                return
+            blocked = self._authority_block_reason(authority) if authority is not None else None
+        elif task not in self._speech_checks:
             return
-        if text is None or not is_filler_transcript(text):
+        if blocked is None and (text is None or not is_filler_transcript(text)):
             # A later correction supersedes earlier checks, even if their
             # worker threads finish out of order. A filler supersedes nothing.
             while self._speech_checks[0] is not task:
@@ -665,6 +693,13 @@ class QwenDirectLiveAgent:
         self._speech_checks.remove(task)
         if not self._speech_checks and not self._barge_recording:
             self._speech_ready.set()
+        if (
+            blocked is not None
+            and blocked != "cancelled"
+            and (text is None or not is_filler_transcript(text))
+            and (self._active_turn is None or self._active_turn.done())
+        ):
+            await self._reject_blocked(blocked)
 
     def holding_input(self) -> bool:
         return not self._speech_ready.is_set()
@@ -675,12 +710,17 @@ class QwenDirectLiveAgent:
 
     def _enqueue_utterance(self, utt: VADUtterance, seq: int | None) -> None:
         self._wake_when_settled = False
+        authority, self._speech_authority = self._speech_authority, None
+        if authority is None:
+            authority = self._capture_authority()
         if self.flywheel is not None:
             self.flywheel.record_event("speech_end", {"audio_seq": seq, "duration_ms": round(utt.duration_ms, 1)})
         # Sample before queuing. The user may move while a preceding turn unwinds.
         frame = self.s.ring.newest() or self._latest_frame
-        if self._opening is not None and self.s.frame_hold(frame) is not None:
-            # A held utterance should only wait for a new frame, not the network.
+        if self._opening is not None and (
+            self.s.frame_hold(frame) is not None or self._authority_block_reason(authority) is not None
+        ):
+            # A held or invalidated utterance should not wait on the network.
             self._opening.cancel()
             self._opening = None
         cursor = None
@@ -689,7 +729,7 @@ class QwenDirectLiveAgent:
             norm = logical_to_norm(x, y, frame.width, frame.height)
             cursor = (frame.meta.get("display"), frame.meta.get("region"), norm)
         speech = self.replay.voice(utt.pcm, seq, remaining_bytes=len(self._pcm16_buf)) if self.replay else None
-        payload = (utt.pcm, self._live_streaming_active, seq, cursor, speech)
+        payload = (utt.pcm, self._live_streaming_active, seq, cursor, speech, authority)
         if self._barge_recording:
             self._barge_recording = False
             self._speech_checks.append(asyncio.create_task(self._check_interruption(payload)))
@@ -705,6 +745,8 @@ class QwenDirectLiveAgent:
         utt = self.vad.flush()
         if utt is not None:
             self._enqueue_utterance(utt, None)
+        else:
+            self._speech_authority = None
 
     def record_takeover(self, scope: str) -> None:
         self.stats["takeovers"] += 1
@@ -745,6 +787,7 @@ class QwenDirectLiveAgent:
         self._discard_pending_audio()
         self._cancel_event.set()
         self._pcm16_buf.clear()
+        self._speech_authority = None
         self.vad.reset()
         self.onset_gate.reset()
         self._discard_queued_turns()
@@ -762,10 +805,21 @@ class QwenDirectLiveAgent:
         # A cancelled append can still retire the previous socket. Wait for
         # its owner before opening the next one. VAD keeps the new PCM local.
         await self._audio_tx_queue.join()
+        authority = self._speech_authority
         frame = self.s.ring.newest()
-        if frame is not None and self.vad.is_speaking and self.s.frame_hold(frame) is None:
+        if (
+            frame is not None
+            and self.vad.is_speaking
+            and self.s.frame_hold(frame) is None
+            and not self._sharing_disabled()
+            and (authority is None or self._authority_block_reason(authority) is None)
+        ):
             await self.adapter.open(self.context.system_prompt)
-            if self.s.frame_hold(frame) is not None:
+            if (
+                self.s.frame_hold(frame) is not None
+                or self._sharing_disabled()
+                or (authority is not None and self._authority_block_reason(authority) is not None)
+            ):
                 await self.adapter.close()
 
     async def _loop(self) -> None:
@@ -830,6 +884,7 @@ class QwenDirectLiveAgent:
                         audio_seq=extras[0] if extras else None,
                         speech_cursor=extras[1] if len(extras) > 1 else None,
                         speech=extras[2] if len(extras) > 2 else None,
+                        authority=extras[3] if len(extras) > 3 else None,
                     )
                 )
                 self.turn = self._active_turn
@@ -840,18 +895,94 @@ class QwenDirectLiveAgent:
                 finally:
                     self._busy = False
 
-    async def _get_latest_frame(self, timeout_s: float | None = None) -> Frame | None:
-        try:
-            async with asyncio.timeout(timeout_s or self.heartbeat_s):
-                while True:
-                    frame = self.s.ring.newest() or self._latest_frame
-                    if frame is not None and self.s.frame_hold(frame) is None:
-                        return frame
-                    # Clearing a hold alone does not make the preceding view current.
-                    self._frame_arrived.clear()
-                    await self._frame_arrived.wait()
-        except TimeoutError:
-            return None
+    def _sharing_scope(self) -> tuple[Any, ...]:
+        return (
+            self.s.mode,
+            self.s.consent,
+            self.s.capture_mode,
+            self.s.target_app,
+            self.s.display,
+            tuple((k, dict(v) if isinstance(v, dict) else v) for k, v in sorted(self.s.displays.items())),
+        )
+
+    def _sharing_disabled(self) -> bool:
+        return self.s.capture_mode == "app" and not (isinstance(self.s.target_app, str) and self.s.target_app.strip())
+
+    def _capture_authority(self) -> _TurnAuthority:
+        return (
+            self._sharing_scope(),
+            self.s._frame_generation,
+            self.s.guard_tripped() or self.s.frames_held is not None,
+        )
+
+    def _authority_block_reason(self, authority: _TurnAuthority) -> str | None:
+        scope, start_gen, held_at_start = authority
+        if self._closed or self.s.stopping:
+            return "cancelled"
+        if self._sharing_scope() != scope:
+            return "scope_changed"
+        if self._sharing_disabled():
+            return "sharing_disabled"
+        if (
+            held_at_start
+            or self.s.guard_tripped()
+            or self.s.frames_held is not None
+            or self.s._frame_generation != start_gen
+        ):
+            return "frame_held"
+        return None
+
+    def _turn_block_reason(self, authority: _TurnAuthority) -> str | None:
+        if self._cancel_event.is_set():
+            return "cancelled"
+        return self._authority_block_reason(authority)
+
+    async def _reject_blocked(self, reason: str) -> None:
+        self.stats["last_error"] = reason
+        if self.replay:
+            self.replay.detail("interruption", reason=reason)
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            await self.adapter.close(abort=True)
+        messages = {
+            "frame_held": "屏幕共享已暂停，恢复后请再说一次。",
+            "sharing_disabled": "当前未选择共享应用，请先开启屏幕共享后再说一次。",
+            "scope_changed": "共享范围或权限已变化，请确认当前画面后再说一次。",
+        }
+        await self.s.emit("live.transcript", role="agent", text=messages.get(reason, "未收到屏幕画面"), final=True)
+
+    async def _get_latest_frame(
+        self,
+        timeout_s: float | None = None,
+        *,
+        authority: _TurnAuthority | None = None,
+    ) -> Frame | None:
+        turn_authority = self._capture_authority() if authority is None else authority
+        self._no_frame_reason = ""
+        timeout = self.heartbeat_s if timeout_s is None else timeout_s
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            if reason := self._turn_block_reason(turn_authority):
+                self._no_frame_reason = reason
+                return None
+            frame = self.s.ring.newest() or self._latest_frame
+            if frame is not None and self.s.frame_hold(frame) is None:
+                return frame
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                self._no_frame_reason = "frame_held" if self.s.frame_hold() is not None else "no_frame"
+                return None
+            step = min(remaining, 0.05)
+            # Clearing a hold alone does not make the preceding view current.
+            if self.s.ring.newest() is not None:
+                await self.s.ring.wait_for(
+                    lambda f: self._turn_block_reason(turn_authority) is not None or self.s.frame_hold(f) is None,
+                    step,
+                )
+            else:
+                self._frame_arrived.clear()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(step):
+                        await self._frame_arrived.wait()
 
     async def _draw_overlay(self, cmd: ActionCommand, frame: Frame) -> None:
         """Ink uses screenshot pixels. Only the client maps these into desktop points."""
@@ -940,8 +1071,10 @@ class QwenDirectLiveAgent:
         audio_seq: int | None = None,
         speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
         speech: int | None = None,
+        authority: _TurnAuthority | None = None,
     ) -> None:
         self._busy = True
+        turn_authority = self._capture_authority() if authority is None else authority
         opening, self._opening = self._opening, None
         if self._audio_tx_worker is not None:
             # Finish any append already in flight before reconciling this turn.
@@ -991,17 +1124,15 @@ class QwenDirectLiveAgent:
                 await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
-                raw_frame = await self._get_latest_frame()
+                raw_frame = await self._get_latest_frame(authority=turn_authority)
                 if raw_frame is None:
+                    reason = getattr(self, "_no_frame_reason", "") or (
+                        "frame_held" if self.s.frame_hold() is not None else "no_frame"
+                    )
+                    if reason == "cancelled" or self._cancel_event.is_set() or self._closed:
+                        break
                     outcome = "error"
-                    held = self.s.frame_hold() is not None
-                    self.stats["last_error"] = "frame_held" if held else "no_frame"
-                    if self.replay:
-                        self.replay.detail("interruption", reason=self.stats["last_error"])
-                    if isinstance(self.adapter, QwenRealtimeAdapter):
-                        await self.adapter.close()
-                    message = "屏幕共享已暂停，恢复后请再说一次。" if held else "未收到屏幕画面"
-                    await self.s.emit("live.transcript", role="agent", text=message, final=True)
+                    await self._reject_blocked(reason)
                     break
 
                 review = progress.next_hint(raw_frame.jpeg)
@@ -1097,6 +1228,7 @@ class QwenDirectLiveAgent:
                 # Drain the rest of the response even after a terminal line: the
                 # next utterance must never consume a previous response's deltas.
                 control = "continue"
+                blocked_reason: str | None = None
 
                 # Input can stream on complete lines. A final statement or
                 # question must wait for the provider's completion status.
@@ -1116,10 +1248,14 @@ class QwenDirectLiveAgent:
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, next_tier, recalled_frame, after_click, guide_blocked, last_action
+                    nonlocal control, blocked_reason, next_tier, recalled_frame, after_click, guide_blocked, last_action
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
+                            return
+                        if reason := self._turn_block_reason(turn_authority):
+                            blocked_reason = reason
+                            control = "cancelled"
                             return
                         if ev.kind == "cancelled" and ev.verb == "open":
                             control = "failed"
@@ -1140,7 +1276,13 @@ class QwenDirectLiveAgent:
                             verb=ev.command.verb,
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
-                        rcpt, control = await self._dispatch_dsl(ev.command, raw_frame, frame_ts)
+                        rcpt, control = await self._dispatch_dsl(
+                            ev.command, raw_frame, frame_ts, authority=turn_authority
+                        )
+                        if control == "authority_blocked":
+                            blocked_reason = rcpt
+                            control = "cancelled"
+                            return
                         last_action = ev.command
                         if self.replay:
                             self.replay.detail("decision", action_id=ev.action_id, receipt=rcpt, control=control)
@@ -1196,6 +1338,9 @@ class QwenDirectLiveAgent:
                     async for delta in self.adapter.stream_turn(**stream_kwargs):
                         if self._cancel_event.is_set():
                             break
+                        if control == "continue" and (reason := self._turn_block_reason(turn_authority)):
+                            blocked_reason = reason
+                            break
                         if not raw_chunks:
                             self._trace(
                                 "first_output",
@@ -1211,6 +1356,8 @@ class QwenDirectLiveAgent:
                                 for event in events:
                                     self.replay.parsed(event)
                             await consume(events)
+                            if blocked_reason is not None:
+                                break
                         elif self.replay:
                             self.replay.detail("drained", delta=delta, control=control if not deferred else "deferred")
                     if self._cancel_event.is_set():
@@ -1219,12 +1366,14 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                         break
-                    if self.adapter.last_telemetry.error:
+                    if blocked_reason is None and control == "continue":
+                        blocked_reason = self._turn_block_reason(turn_authority)
+                    if blocked_reason is None and self.adapter.last_telemetry.error:
                         for cev in parser.cancel("model_error"):
                             if self.replay:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
-                    elif control == "continue":
+                    elif blocked_reason is None and control == "continue":
                         if check_speech:
                             tel = self.adapter.last_telemetry
                             heard = tel.transcript or tel.extra.get("transcript_received")
@@ -1241,6 +1390,20 @@ class QwenDirectLiveAgent:
                             for event in final_events:
                                 self.replay.parsed(event)
                         await consume(final_events, final=True)
+                    if blocked_reason is not None:
+                        if blocked_reason in ("frame_held", "sharing_disabled", "scope_changed"):
+                            # Retire ink locally. Do not consume a clear (or any
+                            # other command) from the now invalid model stream.
+                            self._streaming_ink_active = False
+                            await self.s.emit("ink.draw", shape="clear", params={})
+                        for cev in parser.cancel(blocked_reason):
+                            if self.replay:
+                                self.replay.parsed(cev)
+                            await self._handle_stream_event(cev, raw_frame)
+                        if blocked_reason != "cancelled" and not self._cancel_event.is_set() and not self._closed:
+                            outcome = "error"
+                            await self._reject_blocked(blocked_reason)
+                        break
                 except asyncio.CancelledError:
                     if self.replay:
                         for event in parser.cancel(self._interrupt_reason):
@@ -1387,9 +1550,18 @@ class QwenDirectLiveAgent:
         front = self.s.state.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
 
-    async def _dispatch_dsl(self, cmd: ActionCommand, raw_frame: Frame, frame_ts: float) -> tuple[str, str]:
+    async def _dispatch_dsl(
+        self,
+        cmd: ActionCommand,
+        raw_frame: Frame,
+        frame_ts: float,
+        *,
+        authority: _TurnAuthority | None = None,
+    ) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
+        if authority is not None and (reason := self._turn_block_reason(authority)):
+            return reason, "authority_blocked"
 
         if cmd.verb == "inspect":
             return "scheduled_inspect", "inspect"
@@ -1470,8 +1642,12 @@ class QwenDirectLiveAgent:
             from ..server.dispatch import LiveStep
 
             step = LiveStep(raw_frame, mode, after_click=self._clicked_field if parsed.verb == "type" else None)
-            if cmd.verb == "open" or self._opened:
-                step.target_valid = self._target_valid
+            if authority is not None or cmd.verb == "open" or self._opened:
+                check_open = cmd.verb == "open" or bool(self._opened)
+                step.target_valid = lambda: (
+                    (authority is None or self._turn_block_reason(authority) is None)
+                    and (not check_open or self._target_valid())
+                )
             if self.flywheel is not None:
                 step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
             if self.replay:
@@ -1491,6 +1667,8 @@ class QwenDirectLiveAgent:
                     self._unconfirmed = f"{cmd.verb}->effect_unknown"
             acknowledged_at = step.acknowledged_at
             if acknowledged_at is None:
+                if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
+                    return reason, "authority_blocked"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"

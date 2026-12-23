@@ -1508,6 +1508,7 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
         if case == "app":
             s.capture_mode = "app"
+            s.target_app = "FixtureApp"
         agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
@@ -1554,6 +1555,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800)}
         if case == "app":
             s.capture_mode = "app"
+            s.target_app = "FixtureApp"
         agent = s.live = QwenDirectLiveAgent(s, adapter=Model(["click 500 500\n", "done ok\n"]))
 
         async def report(x):
