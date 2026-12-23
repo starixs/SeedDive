@@ -242,7 +242,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         lastRegionCheck = clock.now()
         queue.async { [self] in
             snapshotFilter = filter
-            lastCallback = clock.now()
             if !stopped { startWatchdog() }
         }
         if stopped { stop() }  // stop() raced the asynchronous start
@@ -626,7 +625,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
-        lastCallback = clock.now()
         guard sb.isValid, let pb = sb.imageBuffer else { return }
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
         let displayTime = (info?[.displayTime] as? NSNumber)?.uint64Value
@@ -640,8 +638,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: Quiet streams (public #1307)
 
-    /// When the stream last called back (session clock).
-    var lastCallback: Double = -1
     var snapshotPending = false
     private var lastRecovery: Double?
     var watchdog: DispatchSourceTimer?
@@ -654,13 +650,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in done(sb?.imageBuffer) }
     }
 
-    /// ScreenCaptureKit can stop calling back on a quiet display (a still
-    /// window on a 1x external display sent no idle frames for 8.9 s), and
-    /// the heartbeat only runs inside a callback. When neither a callback nor
-    /// a frame came for a whole heartbeat, ask once for a fresh screenshot
-    /// with the same filter and configuration and handle it like a stream
-    /// frame: same geometry check, Private-mode binding and password mask.
-    /// New pixels, never an old frame with a new time. Runs on the capture queue.
+    /// A quiet stream can go silent or keep delivering empty samples. Only a
+    /// frame actually sent satisfies the heartbeat. Take a fresh snapshot
+    /// through the same filter, geometry checks and mask on the capture queue.
     func quietTick(afterHold: Bool = false) {
         guard !stopped, !snapshotPending, !regionPending else { return }
         let asked = clock.now()
@@ -670,7 +662,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if let lastRecovery, asked - lastRecovery < max(1, options.heartbeat) { return }
             lastRecovery = asked
         } else {
-            guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
+            guard asked - lastSent >= options.heartbeat else { return }
         }
         snapshotPending = true
         let generation = filterGeneration
@@ -678,9 +670,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             self.queue.async {
                 self.snapshotPending = false
-                // A stream callback since speaks for the screen itself; a
-                // filter change since (display move) makes the picture stale.
-                guard let pb, !self.stopped, self.lastCallback < asked, self.filterGeneration == generation else { return }
+                // A newer frame or a changed filter supersedes the snapshot.
+                guard let pb, !self.stopped, self.lastSent < asked, self.filterGeneration == generation else { return }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
                 self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold)
             }
@@ -718,15 +709,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         let grid = CVPixelBufferGetBaseAddress(pb).map {
-            FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: CVPixelBufferGetBytesPerRow(pb))
+            FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: CVPixelBufferGetBytesPerRow(pb), color: true)
         }
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         guard let grid else { return }
-        let changed = gate.feed(grid, width: w, height: h)
+        var candidate = gate
+        let changed = candidate.feed(grid, width: w, height: h)
         if afterHold || changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
+            let before = seq
             let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: w, height: h, samples: grid)
             emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, lumaGrid: lumaGrid)
+            // A held or unencodable frame never became the receiver's baseline.
+            if seq != before { gate = candidate }
         }
     }
 

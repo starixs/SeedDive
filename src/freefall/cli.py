@@ -14,6 +14,7 @@ import textwrap
 import time
 from contextlib import aclosing, suppress
 from pathlib import Path
+from statistics import median
 from typing import Any, TextIO
 
 from freefall import __version__, app_status, raixis_auth
@@ -267,6 +268,7 @@ def _key_vendor(spec: str) -> str | None:
         "realtime": "openai",
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
+        "qwen-direct": "dashscope",
     }.get(vendor, vendor)
 
 
@@ -1554,6 +1556,9 @@ def cmd_bench(args) -> int:
             return asyncio.run(bench_live(args, cfg))
         except KeyboardInterrupt:
             return 130
+    if args.n < 1:
+        raise ConfigError("bench capture: -n must be positive")
+
     from freefall.capture.backends import make_backend
     from freefall.capture.displays import pick_display
     from freefall.capture.gate import encode_jpeg
@@ -1585,10 +1590,9 @@ def cmd_bench(args) -> int:
         grabs.append((t1 - t0) * 1000)
         encs.append((t2 - t1) * 1000)
         sizes.append(len(jpeg))
-    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
     print(
-        f"capture {backend.name}: {img.width}x{img.height}, grab median {med(grabs):.1f} ms, "
-        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {med(sizes) // 1024} KB"
+        f"capture {backend.name}: {img.width}x{img.height}, grab median {median(grabs):.1f} ms, "
+        f"jpeg q{cfg.jpeg_quality} median {median(encs):.1f} ms, {int(median(sizes)) // 1024} KB"
     )
     if args.provider:
         for _ in range(args.provider_n):
@@ -1746,7 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("bench", help="measure capture and model latency, or Live mode vs the planner (bench live)")
     common(b)
     b.add_argument("target", nargs="?", default="capture", choices=["capture", "live"])
-    b.add_argument("-n", type=int, default=10)
+    b.add_argument("-n", type=int, default=10, help="number of capture samples for the medians (positive, default 10)")
     b.add_argument("--provider", help=provider_help)
     b.add_argument("--provider-n", type=int, default=3)
     lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")

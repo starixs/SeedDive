@@ -404,11 +404,7 @@ pub fn run_with_output(
             let start = Instant::now();
             stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
         }
-        Some(text)
-            if desktop
-                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live" | "Raixis-Realtime")
-                && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") =>
-        {
+        Some(text) if desktop && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") => {
             c.start_seed_live(text)?;
             let start = Instant::now();
             let mut last = start;

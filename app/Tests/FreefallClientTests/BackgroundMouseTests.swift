@@ -10,6 +10,100 @@ import FreefallCore
         (43, CGRect(x: -100, y: 100, width: 600, height: 400))
     ]
 
+    @MainActor @Test(arguments: [LiveProviders.raixisSkydive, LiveProviders.qwenDirect],
+                                [InputMode.drive, .background])
+    func sessionLiveOpen(_ provider: String, _ mode: InputMode) async throws {
+        let app = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).app")
+        let contents = app.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: app) }
+        let info = try PropertyListEncoder().encode(["CFBundleIdentifier": "org.test.Finch"])
+        try info.write(to: contents.appendingPathComponent("Info.plist"))
+
+        var config = SessionConfig()
+        config.mode = mode
+        config.driveConsent = true
+        config.captureEnabled = false
+        let poster = RecordingPoster()
+        let session = ClientSession(config: config, overlay: nil, poster: poster)
+        let ex = session.executor
+        ex.resolveOpen = { _ in .app(path: app.path) }
+        ex.performOpen = { _, activate in
+            #expect(activate == (mode == .drive))
+            return nil
+        }
+        let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
+        var owner = ProcessIdentity(pid: 2147483646, startSec: 1, startUsec: 0)
+        var running: pid_t? = target.pid
+        ex.runningPID = { path in mode == .background && path == app.path ? running : nil }
+        var instance = target
+        ex.processIdentity = { $0 == instance.pid ? instance : nil }
+        ex.frontmostPID = { nil }
+        ex.screenClickProcess = { _ in owner }
+        ex.targetAlive = { $0 == owner }
+        ex.preferAX = false
+        session.readAppClickTarget = { _, _ in nil }
+        session.startLive(provider: provider)
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
+
+        func send(_ seq: UInt32, _ line: String) async throws -> ExecOutcome {
+            var result: ExecOutcome?
+            session.events.commandDone = { _, out in result = out }
+            let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
+            session.latest = map
+            session.frames[seq] = map
+            session.history.record(seq: seq, ts: session.clock.now(), changedRect: nil)
+            session.handle(Envelope(type: EventType.commands, ts: 1, data: [
+                "cmds": [["cmd_id": .string(String(seq)), "line": .string(line), "mode": .string(mode.rawValue), "frame_seq": .number(Double(seq))]]
+            ]))
+            let deadline = ContinuousClock.now + .seconds(5)
+            while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
+            return try #require(result)
+        }
+
+        let opened = try await send(1, "open \"Quartz Finch\"")
+        try #require(opened.ok && opened.observed["open"] == "app")
+        if mode == .drive {
+            #expect(opened.observed["opened_bundle"] == "org.test.Finch")
+            #expect(opened.observed["opened_app"] == nil)
+            return
+        }
+        let blocked = try await send(2, "click 10 10")
+        #expect(blocked.error == "opened_app_not_at_target")
+        let covered = try await send(3, "double 10 10")
+        #expect(covered.error == "opened_app_not_at_target")
+        let gestures = ["drag 10 10 20 20", "move 10 10", "scroll 10 10 0 1"]
+        for (index, line) in gestures.enumerated() {
+            let out = try await send(UInt32(4 + index), line)
+            #expect(out.error == "opened_app_not_at_target")
+        }
+        #expect(poster.log.isEmpty)
+        owner = target
+        let clicked = try await send(7, "click 10 10")
+        #expect(clicked.ok)
+        let doubled = try await send(8, "double 10 10")
+        #expect(doubled.ok)
+        #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
+        #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 3)
+        for (index, line) in (gestures + ["type \"test\"", "press enter"]).enumerated() {
+            poster.clear()
+            let out = try await send(UInt32(9 + index), line)
+            #expect(out.ok, "Expected dispatch for \(line)")
+            #expect(!poster.log.isEmpty && poster.log.allSatisfy { $0.1 == .process(target.pid) })
+        }
+        poster.clear()
+        running = 2147483646
+        let typed = try await send(14, "type \"test\"")
+        #expect(typed.error == "opened_app_not_at_target")
+        let pressed = try await send(15, "press enter")
+        #expect(pressed.error == "opened_app_not_at_target")
+        running = target.pid
+        instance.startSec += 1
+        let reused = try await send(16, "type \"test\"")
+        #expect(reused.error == "opened_app_not_at_target")
+        #expect(poster.log.isEmpty)
+    }
+
     @Test func liveBackgroundOpenDoesNotSendInputToAReplacementProcess() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, poster: poster)
@@ -124,6 +218,34 @@ import FreefallCore
         }
     }
 
+    @Test(arguments: [InputMode.drive, .background])
+    func dragReceiptExcludesMotionBeforeRelease(_ mode: InputMode) throws {
+        final class TimingPoster: EventPoster {
+            let clock = SessionClock()
+            var motion: Double?
+            var release: Double?
+            var releases = 0
+            func post(_ e: OSEvent, to target: PostTarget) {
+                if e.kind == .mouseDrag { motion = clock.now() }
+                if e.kind == .mouseUp {
+                    release = clock.now()
+                    releases += 1
+                }
+            }
+        }
+        let poster = TimingPoster()
+        let ex = Executor(mode: mode, targetApp: mode == .background ? "Canvas" : nil, poster: poster, clock: poster.clock)
+        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        ex.targetAlive = { _ in true }
+        let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
+        let out = ex.execute(.drag(x1: 30, y1: 45, x2: 80, y2: 90), mapping: map, directPixels: true)
+        #expect(out.ok && ex.held.isEmpty && poster.releases == 1)
+        let posted = try #require(out.postedAt)
+        let motion = try #require(poster.motion)
+        let release = try #require(poster.release)
+        #expect(posted >= motion && posted <= release)
+    }
+
     @Test func cancellingADragReleasesOnceAtTheStartAndDropsTheRest() {
         final class InterruptingPoster: EventPoster {
             weak var executor: Executor?
@@ -149,7 +271,8 @@ import FreefallCore
         #expect(ex.releaseAll().isEmpty)
     }
 
-    @Test func retinaCropMarkerHitsWindowLocalPoint() throws {
+    // Serialize AppKit event conversion on the main actor.
+    @MainActor @Test func retinaCropMarkerHitsWindowLocalPoint() throws {
         // Source click from test_retina_crop_marker_maps_from_full_canvas_to_capture.
         let crop = DisplayGeometry(id: 7, x: -750, y: 50, widthPt: 800, heightPt: 500, scale: 2)
         let frame = CapturedFrame(jpeg: Data(), seq: 17, ts: 1, width: 1280, height: 800,
@@ -170,7 +293,7 @@ import FreefallCore
         }
     }
 
-    @Test func dragStaysInPressedWindowAcrossBoundary() throws {
+    @MainActor @Test func dragStaysInPressedWindowAcrossBoundary() throws {
         let poster = CGEventPoster()
         var numbers = Set<Int>()
         for (kind, x, localX) in [(OSEvent.Kind.mouseDown, -650, 50), (.mouseDrag, -80, 620), (.mouseUp, -60, 640)] {
@@ -204,7 +327,7 @@ import FreefallCore
         }
     }
 
-    @Test func matchingWindowsIncludesVisiblePopupsInZOrderAndSkipsTransparentOrExtremeLayers() throws {
+    @MainActor @Test func matchingWindowsIncludesVisiblePopupsInZOrderAndSkipsTransparentOrExtremeLayers() throws {
         func entry(id: CGWindowID, pid: pid_t = 888, layer: Int, alpha: Double = 1.0,
                    onscreen: Bool = true, frame: CGRect) -> [String: Any] {
             [

@@ -31,16 +31,18 @@ def sign_choice(listing: str, local_exists: bool, tmp_path: Path) -> str:
     text = BUNDLE.read_text(encoding="utf-8")
     fn = re.search(r"^sign_choice\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
     script = fn + 'sign_choice "$1"\n'
+    # Bytes, not text=True: on Windows text mode would send CRLF, which the
+    # `security find-identity` listing on a Mac never has and the shell
+    # function's line patterns (ending in `$`) would not match.
     out = subprocess.run(
         ["sh", "-c", script, "sh", "1" if local_exists else "0"],
-        input=listing,
+        input=listing.encode("utf-8"),
         capture_output=True,
-        text=True,
         cwd=tmp_path,
         env={"PATH": "/usr/bin:/bin"},
         check=True,
     )
-    return out.stdout.strip()
+    return out.stdout.decode("utf-8").strip()
 
 
 def listing(*lines: str) -> str:

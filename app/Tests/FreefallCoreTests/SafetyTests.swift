@@ -208,4 +208,43 @@ import Testing
                  grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
         #expect(h.isStale(seq: 3, now: 3.5, point: (640, 400)))
     }
+
+    @Test func colorPlaneGridHandlesThreePlanesAndCatchesHueFlip() {
+        var h = FrameHistory(staleMs: 1500)
+        let cols = 256, rows = 160, w = 1280, hPx = 800, cells = cols * rows
+        // 3-plane BGRA-sampled grid matching FrameGate.grid(..., color: true)
+        var base = [UInt8](repeating: 120, count: 3 * cells)
+        var corner = base
+        // Unrelated corners change across color planes
+        corner[1 * cols + 2] = 240
+        corner[2 * cells + 155 * cols + 250] = 20
+        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, w, hPx],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        h.record(seq: 2, ts: 1.0, changedRect: [10, 5, 1245, 775],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: corner))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Single-column caret blink across color planes is still tolerated
+        var caret = base
+        for r in 79...82 {
+            caret[r * cols + 128] = 20
+            caret[cells + r * cols + 128] = 20
+            caret[2 * cells + r * cols + 128] = 20
+        }
+        h.record(seq: 3, ts: 1.2, changedRect: [640, 395, 5, 20],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: caret))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Pure color flip on one plane (e.g. red -> green status button, 3x3 cells) is caught
+        var hueFlip = base
+        for r in 79...81 {
+            for c in 127...129 {
+                hueFlip[cells + r * cols + c] = 220
+                hueFlip[2 * cells + r * cols + c] = 20
+            }
+        }
+        h.record(seq: 4, ts: 1.5, changedRect: [635, 395, 15, 15],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: hueFlip))
+        #expect(h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+    }
 }

@@ -73,6 +73,8 @@ public final class Executor {
     }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
+    /// Optional client-side AX pre-click guard (`ClickPacing` countdown) for zero-server-gate modes.
+    public var localAXGuard: LocalAXGuard?
     public let poster: EventPoster
     public let clock: SessionClock
     private let stateLock = NSLock()
@@ -178,6 +180,23 @@ public final class Executor {
     public var boundTarget: () -> ProcessIdentity? = { nil }
     /// The process instance is still the one running under its pid.
     public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
+
+    lazy var screenClickProcess: (CGPoint) -> ProcessIdentity? = { [unowned self] point in
+        Apps.pidAt(point, excluding: [self.ownPID]).flatMap { ProcessIdentity.of($0) }
+    }
+
+    // Resolve the process before reading any AX attributes. Private capture
+    // never falls back to a name, a previous click or the frontmost window.
+    func clickProcess(at point: CGPoint) -> ProcessIdentity? {
+        let process: ProcessIdentity?
+        if targetApp != nil {
+            process = restrictClicksToTarget ? boundTarget() : keyTarget()
+        } else {
+            process = screenClickProcess(point)
+        }
+        guard let process, process.pid != ownPID, targetAlive(process) else { return nil }
+        return process
+    }
 
     func keyTarget() -> ProcessIdentity? {
         if let bound = boundTarget() { return bound }
@@ -304,7 +323,8 @@ public final class Executor {
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
-                        folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
+                        folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
+                        singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         cancelled = false
         let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
@@ -353,7 +373,8 @@ public final class Executor {
         if let afterClick {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
-                  targetAlive(binding.target), acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
+                  targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
+                  acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
                   targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -379,6 +400,16 @@ public final class Executor {
         }
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
+        }
+        if let guardCheck = localAXGuard, (mode == .drive || mode == .background), cmd.isMutating, let pt = cursor {
+            switch guardCheck.review(point: pt, verb: cmd.verb) {
+            case .proceed:
+                break
+            case .cancelled(let reason):
+                return ExecOutcome(ok: false, error: "local_ax_guard_cancelled:\(reason)", via: "none", planned: planned, cursor: cursor)
+            case .timedOut:
+                return ExecOutcome(ok: false, error: "local_ax_guard_timeout", via: "none", planned: planned, cursor: cursor)
+            }
         }
         switch mode {
         case .guide:
@@ -468,9 +499,9 @@ public final class Executor {
                 keysTo = keyPID.map { .process($0) }
             }
             let sentBefore = postedCount
-            let t = clock.now()
+            var t = clock.now()
             do {
-                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforeDown: beforeDown)
+                t = try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforeDown: beforeDown) ?? t
             } catch is TargetLeftFront {
                 if beforeDown != nil {
                     return ExecOutcome(ok: false, error: "press_unverified", via: "hid-events",
@@ -499,7 +530,7 @@ public final class Executor {
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
-                              folder: folder, singleWindow: singleWindow)
+                              folder: folder, reviewedProcess: reviewedProcess, singleWindow: singleWindow)
         }
     }
 
@@ -507,8 +538,12 @@ public final class Executor {
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
+    /// Returns the drop timestamp for drags. A frame showing motion while
+    /// the button is still down cannot show the result of the drop.
+    @discardableResult
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
-                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws {
+                 beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
+        var droppedAt: Double?
         do {
             for e in evs {
                 // Let the receiver process the first up before the second
@@ -537,6 +572,9 @@ public final class Executor {
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
+                if e.kind == .mouseUp, evs.contains(where: { $0.kind == .mouseDrag }) {
+                    droppedAt = clock.now()
+                }
                 try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
@@ -555,6 +593,7 @@ public final class Executor {
                 }
                 if let at { lastPoint = at }
             }
+            return droppedAt
         } catch {
             releaseAll()
             throw error
@@ -575,7 +614,8 @@ public final class Executor {
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
                     directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
-                    folder: ElementEntry<AXNode>? = nil, singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
+                    folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
+                    singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -594,10 +634,21 @@ public final class Executor {
 
         let pid: pid_t
         var capture: ProcessIdentity?
-        if singleWindow != nil {
+        var reviewedProcess = reviewedProcess
+        if let reviewedProcess {
+            guard let cursor, clickProcess(at: cursor) == reviewedProcess else { return fail("stale_target") }
+            pid = reviewedProcess.pid
+            capture = reviewedProcess
+        } else if singleWindow != nil {
             guard let target = boundTarget(), targetAlive(target) else { return fail("stale_target") }
             pid = target.pid
             capture = target
+        } else if let cursor, commandID != nil, stateLock.withLock({ openedLive != nil }) {
+            // Never fall back to the last keyboard target for a covered or empty point.
+            guard let owner = clickProcess(at: cursor) else { return fail("opened_app_not_at_target") }
+            pid = owner.pid
+            capture = owner
+            reviewedProcess = owner
         } else if directPixels, let cursor {
             // A background pixel belongs to this capture, never the last app
             // used for keyboard input or an AX ancestor of the point.
@@ -621,7 +672,7 @@ public final class Executor {
             pid = target
         }
         if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
-        if commandID != nil, let path = stateLock.withLock({ openedLivePath }), runningPID(path) != pid {
+        if !matchesLiveOpen(pid, commandID: commandID) {
             return fail("opened_app_not_at_target")
         }
         if !held.isEmpty && lastPID != pid {
@@ -651,7 +702,7 @@ public final class Executor {
         // return an error both when it opens and when it does nothing.
         case .click(_, _, .left, 1) where preferAX && held.isEmpty:
             guard let p = cursor else { return fail("no_frame_mapping") }
-            if directPixels, let capture {
+            if directPixels || reviewedProcess != nil, let capture {
                 let hit = pixelHit(capture.pid, p)
                 if let out = axPixelClick(hit, at: p, target: capture, planned: planned) { return out }
                 if let insert = hit?.insert, let id = commandID, !id.isEmpty {
@@ -683,7 +734,10 @@ public final class Executor {
 
         // AX discovery can take time. Revalidate before posting the fallback.
         if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
-        if !directPixels, let capture, boundTarget() != capture { return fail("stale_target") }
+        if let reviewedProcess {
+            guard let cursor, clickProcess(at: cursor) == reviewedProcess else { return fail("stale_target") }
+        } else if !directPixels, let capture, boundTarget() != capture { return fail("stale_target") }
+        guard matchesLiveOpen(pid, commandID: commandID) else { return fail("opened_app_not_at_target") }
         var beforeKey: (() -> Bool)?
         if let directory, case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
             guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
@@ -692,7 +746,7 @@ public final class Executor {
         // Direct pixel receipts stay scoped to the bound process. Only
         // planned input needs the additional dispatch diagnostics.
         var observed = ["pid": String(pid)]
-        if !directPixels { observed["front"] = frontmostPID() == pid ? "1" : "0" }
+        if !directPixels && reviewedProcess == nil && singleWindow == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
         var t = clock.now()
         var windowCheck = WindowCheck.denied
@@ -707,7 +761,7 @@ public final class Executor {
             }
         }
         do {
-            try postAll(planned, to: .process(pid), beforeKey: beforeKey)
+            t = try postAll(planned, to: .process(pid), beforeKey: beforeKey) ?? t
         } catch is TargetLeftFront {
             if singleWindow != nil {
                 // Only a bare arrow can reach this check, before its first OS event.
@@ -726,7 +780,7 @@ public final class Executor {
             clickedField = textTarget
             return true
         }) { observed["text_target"] = "bound" }
-        if !directPixels, singleWindow == nil, let f = app.focused {
+        if !directPixels, reviewedProcess == nil, singleWindow == nil, let f = app.focused {
             observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a })
         }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
@@ -1227,15 +1281,17 @@ public final class Executor {
             launchingPath = nil
             switch target {
             case .app(let path):
-                if bindLive, targetApp == nil {
-                    stateLock.withLock { openedLivePath = path }
-                }
                 // NSWorkspace's list of running apps catches up on the main
                 // run loop, after the launch completes: an app that was not
                 // running can be missing from it here. Keys then went to the
                 // app in front ("open calculator and add 2 and 2" typed into
                 // Finder, public benchmark). Its keys wait for it instead.
-                if let pid = runningPID(path) {
+                let running = runningPID(path)
+                if bindLive, targetApp == nil {
+                    let instance = running.flatMap(processIdentity)
+                    stateLock.withLock { openedLive = (path, instance) }
+                }
+                if let pid = running {
                     lastPID = pid
                 } else {
                     lastPID = nil
@@ -1291,10 +1347,22 @@ public final class Executor {
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
     }
 
+    var processIdentity: (pid_t) -> ProcessIdentity? = ProcessIdentity.of
+    private var openedLive: (path: String, instance: ProcessIdentity?)?
+
+    private func matchesLiveOpen(_ pid: pid_t, commandID: String?) -> Bool {
+        guard commandID != nil, let opened = stateLock.withLock({ openedLive }) else { return true }
+        guard runningPID(opened.path) == pid, let current = processIdentity(pid) else { return false }
+        // A cold launch may first appear on the command following open.
+        return stateLock.withLock {
+            guard openedLive?.path == opened.path else { return false }
+            if openedLive?.instance == nil { openedLive?.instance = current }
+            return openedLive?.instance == current
+        }
+    }
+
     /// The app a Background `open` launched that was not in the running list
     /// yet (bundle path); nil once found, or after a click names another app.
-    // A background launch can leave an unrelated app covering the intended window.
-    private var openedLivePath: String?
     private var _launchingPath: String?
     public var launchingPath: String? {
         get { stateLock.withLock { _launchingPath } }
@@ -1516,7 +1584,7 @@ public final class Executor {
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
             clickedField = nil
             fileRowSelection = nil
-            openedLivePath = nil
+            openedLive = nil
             let names = _held.names
             guard !names.isEmpty else { return ([], [], nil, nil) }
             // Esc twice, a takeover, a closed connection or a crash: the button

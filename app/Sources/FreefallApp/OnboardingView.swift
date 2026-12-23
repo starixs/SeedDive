@@ -11,7 +11,6 @@ struct OnboardingView: View {
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyCheck: KeyCheckPhase = .idle
     @ViewState var manualOpen: Bool?
-    @ViewState var showArkModel = false
     @ViewState var showAccounts = false
     @ViewState var showPointingTip = false
     @ViewState var lastOpenSourceProvider: String?
@@ -278,7 +277,7 @@ struct OnboardingView: View {
         }
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
         if showPointingExample { return nil }
-        if state.usesDoubaoLive && !state.voiceKeptLocal && !state.voiceStaysLocal && grantedCount == 3 {
+        if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingOpenShortcut {
                 return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
             }

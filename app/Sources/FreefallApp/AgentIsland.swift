@@ -202,7 +202,7 @@ struct AgentIsland: View {
             if state.reconnectingVoice { return tr("语音重连中，请稍候", "Reconnecting voice") }
             if !state.liveReady { return tr("正在连接语音", "Starting voice") }
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
-            return tr("正在听", "Listening")
+            return state.usesSkydive ? tr("Skydive · 正在听", "Skydive · Listening") : tr("正在听", "Listening")
         }
         if session.outside { return tr("移回共享范围再松开", "Return to the shared view") }
         if session.pointCount == 2 { return tr("已指两处，松开提问", "Release to ask") }
@@ -277,7 +277,12 @@ struct AgentIsland: View {
                     .accessibilityLabel(tr("发送指令", "Send command"))
                 more
             case .ready:
-                if state.automaticIslandVoice {
+                if state.usesSkydive && !state.automaticIslandVoice && !state.voiceKeptLocal && !state.voiceStaysLocal {
+                    Button { session.toggleLive() } label: {
+                        Label(tr("启动 Skydive", "Start Skydive"), systemImage: "mic")
+                    }.buttonStyle(SeedActionLink())
+                    Spacer(minLength: 0)
+                } else if state.automaticIslandVoice {
                     wakeHint
                     Spacer(minLength: 0)
                 } else {
@@ -385,16 +390,24 @@ struct AgentIsland: View {
     }
 
     private var stopListeningButton: some View {
-        Button {
+        let savingReplay = if case .recording = state.replay { true } else { false }
+        return Button {
             if state.live { session.toggleLive() }
         } label: {
             Image(systemName: state.hostedVoice ? "snowflake" : "mic.fill")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(isCompactPill ? P.signal : P.success)
+                .overlay(alignment: .topTrailing) {
+                    if savingReplay {
+                        Circle().fill(P.danger).frame(width: 7, height: 7).offset(x: 7, y: -2)
+                    }
+                }
         }
         .buttonStyle(SeedIconButton(size: 28))
-        .accessibilityLabel(state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening"))
-        .help(state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
+        .accessibilityLabel(savingReplay ? tr("停止监听并保存回放", "Stop listening and save replay") :
+            (state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening")))
+        .help(savingReplay ? tr("正在录制本机回放，点此停止监听并保存", "Recording locally. Click to stop listening and save.") :
+            (state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice")))
     }
 
     private var reading: some View {

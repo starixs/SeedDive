@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; media-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'">
+<title>Skydive · 实测回放</title>
+<style>
+
+:root{color-scheme:light;--ink:#182824;--muted:#5c706b;--hint:#6b7c78;--teal:#08685c;--leaf:#dff3e9;--line:#dce5e0;--wash:#f5f8f6;--blue:#245b98;--amber:#8d5618;--sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;--mono:"SF Mono",ui-monospace,Menlo,monospace}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#f2f5f2;font:14px/1.65 var(--sans);-webkit-font-smoothing:antialiased;overflow-wrap:anywhere}
+button,input,select{font:inherit;color:inherit}button,select,summary{cursor:pointer}button{border:0;background:none;transition:background .12s;text-align:inherit;padding:0}
+button:disabled{cursor:default;opacity:.4}button:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #87bca9;outline-offset:2px}
+h1,h2,h3,p,figure,dl,dd{margin:0}h1{font-size:clamp(24px,2.5vw,33px);line-height:1.32;letter-spacing:-.7px;font-weight:680}h2{font-size:20px;line-height:1.55}h3{font-size:15px}b,strong{font-weight:620}small{font-size:12px}small,.sub,dt{color:var(--muted)}.sub{font-size:13px}code,time,.mono,pre{font-family:var(--mono);font-size:12px;font-variant-numeric:tabular-nums}.wrap{width:min(1296px,94%);margin:auto}
+header{background:white;border-bottom:1px solid var(--line)}
+.mast,.brand,.privacy,.row,.line,.bar,.flex,.switches,.crumb{display:flex;align-items:center;gap:10px}.mast,.row{justify-content:space-between}.mast{height:64px}.brand{font-size:16px;font-weight:540}.brand b{font-size:19px;letter-spacing:-.55px}.brand svg{width:33px}.brand i{height:20px;border-left:1px solid #d4dfd8;margin:0 5px}.brand span{color:var(--muted);font-weight:450;font-size:14px}.privacy{gap:6px;color:var(--teal);font-weight:530}
+main{padding:28px 0 54px}.top{display:flex;align-items:flex-end;gap:18px;justify-content:space-between;margin-bottom:20px}.top h1{margin:4px 0 6px}.crumb{flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted);font-weight:500}
+.tag{display:inline-flex;align-items:center;gap:6px;font:560 12px/1.55 var(--sans);border-radius:6px;padding:3px 8px;background:#edf1f0;color:#546963;white-space:nowrap}.ok{background:var(--leaf);color:#09614f}.warn{background:#fff0d7;color:var(--amber)}.blue{background:#e8f0f9;color:var(--blue)}.dot:before{content:"";display:block;width:6px;height:6px;border-radius:100%;background:currentColor}
+.button,.ghost,.play{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid transparent;padding:8px 14px;border-radius:9px;font-weight:560;white-space:nowrap;font-size:13px;line-height:1.6}
+.button,.play{background:var(--teal);color:white}.button:hover,.play:hover{background:#094f48}.ghost{background:#fff;border-color:#d4dfd9;color:#21453d}.ghost:hover{background:var(--wash)}.ghost.on{border-color:#70ab98;background:#eef9f4;color:var(--teal)}
+.panel{background:white;border:1px solid var(--line);border-radius:16px;box-shadow:0 2px 3px #25433304;min-width:0}.banner{padding:13px 18px;background:#fff4e1;color:#7e4d19;border:1px solid #f1dfbf;border-radius:11px;margin-bottom:16px}
+.player{padding:14px 20px;display:grid;grid-template-columns:auto 1fr auto;gap:20px;align-items:center;margin-bottom:18px}.player audio{height:38px;width:100%}.player .time{display:flex;gap:20px}.player b.num{font:600 20px var(--mono);margin-right:4px}.player h3{font-size:14px}
+.layout{display:grid;grid-template-columns:276px minmax(0,1fr);gap:18px;align-items:start}.sidebar{padding:17px 11px;position:sticky;top:12px;overflow:auto;max-height:calc(100vh - 24px)}.sidebar h3{padding:0 8px}.sidebar .row{margin:0 5px 12px 0}.sidebar input,.events input,.events select{min-width:0;width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 11px;font-size:13px;background:var(--wash)}.sidebar input{margin:0 2% 13px;width:96%}
+.turn{display:block;padding:13px 12px;border-radius:10px;width:100%;border:1px solid transparent}.turn:hover,.stage:hover,.step:hover,.log:hover{background:#f0f6f2}.turn.set{background:#e6f5ec;border-color:#b3d8c8}.turn strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:6px 0 8px;line-height:1.55;font-size:14px}.turn .row{margin:0}.turn.set strong,.turn.set time,.green{color:var(--teal)}.turn .tag{font-size:11px;padding:2px 6px}.empty{color:var(--muted);padding:22px 14px;text-align:center;font-size:13px}
+.content{min-width:0;display:grid;gap:16px}.utter{padding:20px 23px}.utter h2{font-size:20px;margin:9px 0 5px;white-space:pre-wrap}.quote{display:grid;grid-template-columns:72px 1fr;gap:8px;border-top:1px solid var(--line);margin-top:15px;padding-top:14px;white-space:pre-wrap;color:#263f3a}.quote b{color:var(--teal);font-size:13px}.quote.alert{color:#87531d}
+.panelHead{padding:18px 21px 14px}.panelHead h2{font-size:17px}.steps{display:flex;align-items:stretch;overflow-x:auto;gap:7px;padding:0 20px 16px;scrollbar-width:thin}.step{padding:9px 13px;flex:1 0 auto;min-width:103px;border-radius:10px;border:1px solid var(--line)}.step small,.step time{display:block;margin-top:3px}.step b{font-size:13px}.step.set{background:#144b42;color:#fff;border-color:#144b42}.step.set small,.step.set time{color:#d6efe3}.numidx{color:var(--hint);font:11px var(--mono);margin-right:6px}.set .numidx{color:#a3dbc4}
+.inspector{display:grid;grid-template-columns:232px minmax(0,1fr);border-top:1px solid var(--line);min-height:435px}.rail{padding:15px 10px;border-right:1px solid var(--line);background:#fbfcfb;border-radius:0 0 0 16px}.stage{display:grid;grid-template-columns:24px 1fr;gap:11px;align-items:start;padding:12px 11px;width:100%;border-radius:10px;position:relative}
+.stage .ball{border:1px solid #d5e2db;border-radius:50%;font:500 11px/23px var(--mono);background:white;text-align:center;width:24px;height:24px;color:var(--muted);position:relative;z-index:1}
+.stage:not(:last-child):after{content:"";border-left:1px solid #d3e2da;position:absolute;top:35px;bottom:-14px;left:23px}.stage.set{background:#e1f3e9;color:var(--teal)}.stage.set .ball{background:var(--teal);border-color:var(--teal);color:white}.stage small{display:block;white-space:normal;line-height:1.55;margin-top:4px;font-size:12px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.detail{padding:21px 22px 22px;min-width:0}.detail h3{font-size:16px}.detail>.sub,.detail>p{margin-top:6px}.detail p{line-height:1.75}.detail audio{width:100%;height:38px;margin:12px 0 2px}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:13px}.kv div{padding:11px 13px;background:#fafcfb}.kv dt{font-size:12px}.kv dd{margin-top:2px;font-size:13px;font-weight:560}
+.shot{background:#f2f5f3;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:13px 0 0;text-align:center;position:relative}.shot button{cursor:zoom-in;display:block;width:100%;position:relative}.shot img{display:block;width:100%;height:auto}.shot figcaption{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 11px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);text-align:left}.pin{position:absolute;width:20px;height:20px;background:#e4582b28;border:2px solid #e65022;box-shadow:0 0 0 2px #fff,0 0 0 6px #ec75384d;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}.pin:after{content:"";position:absolute;inset:5px;background:#df461a;border-radius:50%}.analysis{background:#eef6f2;color:#214f45;padding:11px 14px;border-radius:8px;margin:12px 0 0;font-size:13px}
+details{margin-top:12px}summary{font-weight:550;color:#214e43;font-size:13px;padding:7px 0}pre,.cmd{white-space:pre-wrap;word-break:break-word;margin:8px 0 0;padding:13px 15px;line-height:1.72;background:#f4f6f5;border:1px solid var(--line);border-radius:10px;max-height:440px;overflow:auto}.cmd{font:500 15px/1.65 var(--mono);background:#152b2b;color:#c6f0df;border:none;padding:15px 17px;margin:13px 0}.cmd small{color:#a7beb7;display:block;font:11px var(--mono);margin-bottom:7px}
+.delta{display:flex;flex-wrap:wrap;gap:5px;margin:9px 0}.delta code{border-radius:6px;background:#eaf0f8;color:#28537f;white-space:pre-wrap;display:inline-block;padding:2px 7px;max-width:100%}.traceRow{display:grid;grid-template-columns:78px minmax(0,1fr);gap:10px;border-top:1px solid #e6ede8;padding:11px 0}.traceRow time{color:var(--muted)}.traceRow p{margin-top:3px;font-size:13px}.traceRow code{white-space:pre-wrap}.traceRow:first-child{border-top:none}
+.strip{display:flex;gap:4px;align-items:stretch;height:9px;margin:17px 0 9px;border-radius:8px;overflow:hidden}.strip i{min-width:3px}.legend{display:flex;flex-wrap:wrap;gap:10px 16px;font-size:12px;color:var(--muted)}.legend i{display:inline-block;width:7px;height:7px;border-radius:3px;margin-right:5px}
+.events{padding:18px 21px}.events .bar{margin:15px 0}.events select{width:auto;max-width:40%}.log{border-top:1px solid var(--line);margin:0}.log summary{display:flex;align-items:center;gap:10px;padding:10px 3px;min-height:40px;font-weight:450}.log summary:before{content:"›";line-height:1;color:var(--hint);font-weight:600;transition:.15s}.log[open] summary:before{transform:rotate(90deg)}.log summary time{width:79px;flex-shrink:0;color:var(--muted)}.log summary code{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log pre{margin:0 0 10px}.foot{color:#63776e;font-size:12px;margin-top:20px}.foot p+p{margin-top:6px}
+dialog{border:0;border-radius:14px;padding:14px;max-width:96vw;max-height:96vh;background:#e7eee9}dialog::backdrop{background:#0e1e1fcc}dialog img{display:block;max-width:100%;max-height:84vh;margin:10px auto 0}dialog .ghost{float:right;margin-bottom:10px}.bar,.flex,.line,.row{flex-wrap:wrap}
+[hidden]{display:none!important}
+@media(max-width:1050px){.layout{grid-template-columns:220px minmax(0,1fr);gap:12px}.inspector{grid-template-columns:185px minmax(0,1fr)}.detail,.utter,.events{padding:16px}.stage{padding:12px 7px;gap:8px}.stage:not(:last-child):after{left:19px}.player{gap:12px}}
+@media(max-width:840px){.layout{display:block}.sidebar{position:static;max-height:none;margin-bottom:14px;padding:12px}.sidebar input{width:100%;margin:0 0 10px}.turns{display:flex;overflow:auto;gap:6px}.turn{flex:0 0 210px;border:1px solid var(--line)}.top{align-items:flex-start;flex-direction:column;gap:12px}.player{grid-template-columns:1fr auto;gap:11px 16px}.player audio{grid-area:2/1/3/-1}.inspector{grid-template-columns:190px minmax(0,1fr)}.top .sub{font-size:12px}}
+@media(max-width:610px){.mast{height:56px}.brand b{font-size:17px}.brand svg{width:29px}.brand span{display:none}.brand i{margin:0}.privacy{font-size:11px}.brand{gap:8px;font-size:14px}main{padding:19px 0}.inspector{display:block}.rail{display:flex;border-right:none;border-bottom:1px solid var(--line);padding:10px;gap:6px;border-radius:0;overflow:auto}.stage{min-width:110px;display:block;padding:8px 10px}.stage .ball,.stage:after{display:none}.stage b{font-size:13px}.detail{padding:15px}.player{padding:14px}.player .time{gap:12px}.player b.num{font-size:16px}.panelHead{padding:14px}.steps{padding:0 14px 14px}.utter h2{font-size:18px}.quote{grid-template-columns:1fr;gap:5px}.rail small{font-size:11px}.log summary{gap:6px}.log summary time{width:70px;font-size:11px}.events,.utter{padding:15px}.button,.ghost,.play{padding:7px 10px}.log summary code{font-size:11px}.tag{font-size:11px}.traceRow{grid-template-columns:70px 1fr}.crumb{font-size:11px}}
+
+</style>
+</head>
+<body>
+<header><div class="wrap mast"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#133f3c"/><g fill="none" stroke="#b1f3d5" stroke-width="2.3" stroke-linecap="round"><path d="M9 22a12 12 0 0 1 19-12M31 18a12 12 0 0 1-19 12"/><path d="m15 25 5-9 6-1-5 9Z" fill="#b1f3d5"/></g></svg><b>StarDive</b><i></i>Skydive <span>实测回放</span></div><small class="privacy"><svg width="15" height="16" viewBox="0 0 15 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="6" width="11" height="8" rx="2"/><path d="M4 6V4a3.5 3.5 0 0 1 7 0v2M7.5 9v2"/></svg>仅本机 · 只读</small></div></header>
+<main class="wrap" id="main"><noscript>请在浏览器中启用 JavaScript 来查看本机回放。</noscript></main>
+<dialog id="zoom"><button class="ghost" id="exitZoom">关闭</button><img alt="放大查看选中的画面"></dialog>
+<script id="trace" type="application/json">TRACE_DATA_HERE</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), D=JSON.parse($("trace").textContent);
+const esc=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const num=(x,frac=0)=>Number(x).toLocaleString("zh-CN",{maximumFractionDigits:frac});
+const ms=x=>x==null?"未记录":x<1000?num(x,1)+" ms":num(x/1000,2)+" 秒";
+const time=x=>{
+ const s=Math.max(0,Math.floor(x/1000)), pad=i=>String(i).padStart(2,"0");
+ return (s>=3600?pad(Math.floor(s/3600))+":":"")+pad(Math.floor(s/60)%60)+":"+pad(s%60);
+};
+const exact=x=>time(x)+"."+String(Math.max(0,Math.floor(x))%1000).padStart(3,"0");
+const tag=(t,cl="")=>'<span class="tag '+cl+'">'+esc(t)+'</span>';
+const kv=items=>'<dl class="kv">'+items.map(([k,v])=>'<div><dt>'+esc(k)+'</dt><dd>'+esc(v??"未记录")+'</dd></div>').join("")+'</dl>';
+const code=(s,label="")=>'<div class="cmd">'+(label?'<small>'+esc(label)+'</small>':"")+esc(s||"（空）")+'</div>';
+const raw=(label,data,open=false)=>'<details'+(open?" open":"")+'><summary>'+esc(label)+'</summary><pre>'+esc(typeof data==="string"?data:JSON.stringify(data,null,2))+'</pre></details>';
+const advisory=s=>'<div class="analysis">'+esc(s)+'</div>';
+const source=f=>/^(?:frames\/[a-z_0-9]+\.jpg|(?:audio|(?:voice|sent)-\d+)\.wav)$/.test(f)?f:"";
+const scene=(row,label,pin)=>{
+ if(!row||!source(row.file))return "";
+ const point=pin&&+pin.x>=0&&+pin.y>=0&&+pin.x<=1000&&+pin.y<=1000?'<i class="pin" style="left:'+pin.x/10+'%;top:'+pin.y/10+'%"></i>':"";
+ return '<figure class="shot"><button data-zoom="'+source(row.file)+'" title="放大查看原图"><img alt="'+esc(label)+'" src="'+source(row.file)+'">'+point+'</button><figcaption><span>'+esc(label)+(point?" · 橙圈为回放标记":"")+'</span><span>查看原图 ↗</span></figcaption></figure>';
+};
+const audio=f=>source(f)?'<audio preload="metadata" controls src="'+source(f)+'"></audio>':"";
+const play=(f,t="听原音")=>source(f)?'<button class="play" data-play="'+source(f)+'" data-title="'+esc(t)+'">▶ '+esc(t)+'</button>':"";
+const when=timestamp=>new Date(timestamp*1000).toLocaleString("zh-CN",{hour12:false,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const verbs={click:"单击",double_click:"双击",right_click:"右击",type:"输入文字",key:"按键",move:"移动",wait:"等待",inspect:"查看",done:"结束",ask:"追问",draw_circle:"画圈",draw_arrow:"画箭头",draw_ink:"绘制",draw_label:"标注",draw_box:"框选",drag:"拖拽",scroll:"滚动",note:"笔记",load_history:"回看",open:"打开"};
+const statuses={done:"回复结束",asked:"等你回答",blocked:"动作被拦截",failed:"执行中止",error:"出错",cancelled:"被打断",max_steps:"达到步数上限",incomplete:"未形成指令",unknown:"效果未知",verified:"已核验",dispatched:"已派发",recording:"录制中",closed:"已结束",no_ack:"未收到回执"};
+const why={stale_target:"动作目标已经变化。",focus_unverified:"无法确认当前焦点。",type_target_mismatch:"输入目标不匹配。",target_changed:"动作目标发生变化。",invalid_line:"指令无法转换为客户端操作。",local_ax_guard_cancelled:"客户端在执行前取消了操作。",response_incomplete:"模型回复不完整。",response_cancelled:"本次模型输出已取消。",frame_held:"共享已暂停",no_frame:"没有收到可用画面",dispatched_check_new_frame:"客户端已派发，收到了后续画面，目标是否生效仍需核对。",effect_unknown:"未能核实动作效果，运行时停止。没有把这一步算作成功。",no_ack:"未收到客户端回执。动作结果未知。",field_value_verified:"客户端已回读字段值，运行时也取得了后续画面。",done:"模型结束这一轮。最终效果还要看回执和页面。",asked:"模型在等待你的回答。",no_command:"没有形成可执行指令或可用回复。",realtime_timeout:"等待模型返回超时。",response_failed:"模型返回失败。",provider_error:"模型接口返回错误。",voice_barge_in:"检测到新的语音，打断了当前轮。",cancel_tools:"当前操作已被取消。",max_steps:"这一轮已到步数上限。"};
+const E=D.events, kind=(rows,k)=>rows.filter(v=>v.kind===k), first=(rows,k)=>rows.find(v=>v.kind===k);
+const byType=(rows,k)=>rows.filter(v=>v.kind==="wire"&&v.type===k);
+const mode={drive:"前台操作",background:"后台操作",guide:"指导模式","dry-run":"预演"};
+const groupNames={voice:"语音分段",speech_end:"检测到句尾",barge_in:"语音打断",takeover:"用户接管",local_text:"本机转写",utterance:"语音轮次",screen_wake:"画面唤醒",mic:"音频进度",view:"准备画面",recall:"历史画面",context:"上下文",model_start:"请求开始",first_output:"首段输出",parsed:"实时解析",drained:"剩余输出",action:"采用指令",dispatch:"开始派发",command:"客户端命令",client_ack:"客户端回执",ack:"回执状态",decision:"调度结果",receipt:"核验状态",evidence:"操作后画面",model_end:"模型响应结束",dsl:"本步记录",turn_end:"轮次结束",to_client:"交给客户端",interruption:"运行中断",uncommitted:"未提交音频",end:"监听结束"};
+const sound=kind(E,"voice"), requests=kind(E,"model_start"), utter=E.filter(e=>["utterance","screen_wake"].includes(e.kind));
+const views=new Map(), turns=new Map(), speechTurns=new Map(), transcript=new Map(), turnByStep=new Map();
+for(const e of utter){turns.set(e.turn,[]);if(e.speech)speechTurns.set(e.speech,e)}
+for(const e of requests){views.set(e.step,[]);turnByStep.set(e.step,e.turn)}
+for(const e of E){
+ if(e.kind==="local_text")transcript.set(e.speech,e.text);
+ const t=e.turn||turnByStep.get(e.step);
+ if(t)turns.get(t)?.push(e);
+ if(e.step)views.get(e.step)?.push(e);
+}
+function getTurn(u,voice){
+ const rows=turns.get(u?.turn)||[], steps=kind(rows,"model_start");
+ const local=transcript.get(voice?.speech), heard=byType(rows,"conversation.item.input_audio_transcription.completed").map(e=>e.transcript).filter(Boolean).join(" / ");
+ const said=kind(rows,"to_client").filter(e=>e.event==="live.transcript"&&e.data.role==="agent"&&e.data.final!==false).map(e=>e.data.text).filter(Boolean);
+ const state=first(rows,"turn_end")?.status;
+ return {u,voice,rows,steps,local,heard,said,state,at:voice?Math.max(0,voice.at-voice.duration_ms):u.at,
+  title:local||heard||(voice?"未取得转写，可听原音":u.kind==="screen_wake"?"由画面变化发起":"此轮没有可关联的语音片段"),
+  status:statuses[state]||state||(u?"尚未结束":"未进入模型轮次")};
+}
+const all=sound.map(v=>getTurn(speechTurns.get(v.speech),v)).concat(utter.filter(u=>!u.speech||!sound.some(v=>v.speech===u.speech)).map(u=>getTurn(u,null))).sort((a,b)=>a.at-b.at);
+const button=(action,t,cl="ghost")=>'<button class="'+cl+'" data-act="'+action+'">'+esc(t)+'</button>';
+const wireName=e=>e.kind==="wire"?(e.direction==="send"?"↑ ":"↓ ")+e.type:groupNames[e.kind]||e.kind;
+const endEvent=first(E,"end");
+const stopNames={start_failed:"启动未成功",session_closed:"桌面会话结束",frame_guard:"画面保护触发",disconnected:"连接中断",stop_listening:"已停止监听"};
+const wireAudio=byType(E,"input_audio_buffer.append").length;
+const packetCount=byType(E,"response.create").length;
+let ti=0, si=0, pane=1, query="", pg=0, scope="main", stepNow=null;
+const title=(text,tone="")=>'<h3 class="'+tone+'">'+esc(text)+'</h3>';
+const pager=()=>'<div class="row"><h3>全部事件</h3><small>从本机开始记录起计时，精确到毫秒</small></div><div class="bar"><select id="scope" aria-label="筛选事件"><option value="main">主要事件</option><option value="model">API 收发</option><option value="voice">语音与打断</option><option value="runtime">解析与调度</option><option value="native">客户端与核验</option><option value="all">所有记录</option></select><input id="search" type="search" placeholder="搜文本、指令、类型或命令编号" aria-label="搜索本机事件"></div><div id="logs"></div>';
+function render(){
+ $("main").innerHTML='<div class="top"><div><div class="crumb">'+tag((D.state==="closed"&&!D.issue)?(stopNames[endEvent?.reason]||"已停止录制"):"非完整记录",D.state==="closed"&&!D.issue&&(!endEvent||endEvent.reason==="stop_listening")?"ok dot":"warn dot")+'<time>'+esc(when(D.started))+'</time></div><h1>实测回放</h1><div class="sub">'+esc(mode[D.meta.mode]||D.meta.mode)+' · <code>'+esc(D.meta.model)+'</code> · '+time(D.duration)+' · '+esc(D.meta.capture==="screen"?"共享屏幕":"共享范围内的画面")+'</div></div><div class="flex">'+button("eventlist","查看全部事件 ↓")+button("help","如何读这份回放")+'</div></div>'+
+ (D.state!=="closed"||D.issue?'<div class="banner">'+(D.issue==="limit"?"本次录制已到容量上限，后续事件没有保存。":D.issue?"写入未完成，当前仅展示已保存的内容。":"这是录制中的快照，或上次意外退出时保存的部分内容。停止监听后请刷新。")+'</div>':"")+
+ '<div id="help" class="panel utter" hidden>'+title("如何判断问题出在哪一层")+
+ '<p>先听原声，确认当时怎么说、什么时候改口。再听 API 这一步真正提交的音频，看发出的图片和提示。按输出、解析、派发、核验往下对，第一处差异通常最值得查。</p>'+
+ '<p class="sub">本机转写只供回看，不会作为指令送给模型。API 栏按连接记录成功写入和实际读到的消息，媒体拆成原文件，保留正文和关键字段，省略认证、错误原文与无关字段。模型内部推理不可见。回放只展示数据，不能执行指令。</p>'+
+ '<p class="sub">本页和同目录的语音、截图都可能含私人内容。要清除一次记录，请删除对应的整个文件夹。回放编号 <code>'+esc(D.id)+'</code></p></div>'+
+ '<section class="player panel"><div><h3>完整原音</h3><small>含停顿和打断 · '+time(D.mic_ms)+'</small></div>'+
+ (D.mic_ms?'<audio id="full" controls preload="metadata" aria-label="完整麦克风音频" src="audio.wav"></audio>':'<div class="sub">本机服务没有收到麦克风音频</div>')+
+ '<div class="time">'+[[sound.length,"语音段"],[packetCount,"请求"],[kind(E,"command").length,"指令"]].map(([n,t])=>'<span><b class="num">'+n+'</b><small>'+t+'</small></span>').join("")+'</div></section>'+
+ '<div class="layout"><aside class="sidebar panel"><div class="row">'+title("对话时间线")+'<small>'+all.length+' 段</small></div>'+(all.length>3?'<input id="find" type="search" aria-label="搜索语音" placeholder="查找说过的话">':"")+'<div class="turns" id="turns"></div></aside>'+
+ '<div class="content"><div id="turn" class="content"></div><section id="eventlist" class="panel events">'+pager()+'</section></div></div>'+
+ '<div class="foot"><p>画面取自当时选中的共享范围。回放不会重发请求、点击或输入。客户端回执表示是否投递，只有得到进一步证据时才标记已核验。</p>'+
+ '<p>完整原音为服务收到的 16 kHz 单声道录音。语音片段按实时断句保留。时序以本机服务计时为准，客户端自己的计时另列。API 音频分包 '+num(wireAudio)+' 次。文件夹含敏感内容，请勿直接转发。</p></div>';
+ if($("find"))$("find").oninput=turnList;
+ $("scope").onchange=e=>{scope=e.target.value;pg=0;logs()};
+ $("search").oninput=e=>{query=e.target.value.trim().toLowerCase();pg=0;logs()};
+ turnList();displayTurn();logs();
+}
+function turnList(){
+ const q=($("find")?.value||"").toLowerCase();
+ $("turns").innerHTML=all.map((t,i)=>{
+  if(q&&!([t.title,t.heard,...t.said].join(" ").toLowerCase().includes(q)))return "";
+  return '<button class="turn '+(ti===i?"set":"")+'" data-t="'+i+'" aria-pressed="'+(ti===i)+'"><span class="row"><time>'+time(t.at)+'</time><small>'+(t.u?"第 "+t.u.turn+" 轮":"片段 "+t.voice.speech)+'</small></span><strong>'+esc(t.title)+'</strong><span class="row">'+tag(t.status,["failed","error","blocked","cancelled","max_steps"].includes(t.state)?"warn":"")+'<small>'+t.steps.length+' 步</small></span></button>';
+ }).join("")||'<p class="empty">'+(q?"没有匹配的片段":"未检测到完整语句")+'</p>';
+}
+function displayTurn(){
+ const t=all[ti];
+ if(!t){$("turn").innerHTML='<section class="panel utter"><h2>没有可展开的语音轮次</h2><p class="sub">'+(D.mic_ms?"录到了声音，但没有识别到完整语句。可先播放完整原音，检查句尾或停顿。":"没有收到语音。请从下方检查连接与停止事件。")+'</p></section>';return}
+ const textSource=t.local?"本机转写 · 仅供回听":t.heard?"API 转写":"语音片段";
+ const issues=t.rows.filter(e=>e.kind==="interruption"||e.kind==="model_end"&&e.error).map(e=>e.reason||e.error);
+ const steps=t.steps;
+ const note=!t.u?"本段录音没有进入任务轮次。请在全部事件中核对打断、接管和停止。":!steps?"这轮没有发起模型步骤。":"";
+ const a=t.u?.at??t.voice?.at,b=first(t.rows,"turn_end")?.at;
+ const interrupts=E.filter(e=>["barge_in","takeover"].includes(e.kind)&&e.at>=t.at&&e.at<=(b??t.voice?.at??D.duration));
+ $("turn").innerHTML='<section class="panel utter"><div class="row"><div class="crumb">'+tag(textSource,"blue")+'<time>'+exact(t.at)+'</time>'+(t.voice?'<small>'+ms(t.voice.duration_ms)+'</small>':"")+'</div><div class="line">'+play(t.voice?.file)+(t.voice&&D.mic_ms?button("seek","听前后对话"):"")+'</div></div><h2>'+esc(t.title)+'</h2>'+
+ (t.local&&t.heard?'<div class="sub">API 转写　'+esc(t.heard)+'</div>':t.heard?"":'<div class="sub">本轮没有记录到接口转写。'+(t.voice?'可播放原音核对。':'')+'</div>')+
+ (t.said.length?'<div class="quote"><b>发给小岛</b><div>'+esc(t.said.join("\n"))+'<p class="sub">运行时发给客户端的文本。小岛是否呈现需另行核实。</p></div></div>':'<div class="quote"><b>回复</b><div>没有记录到发给客户端的最终文本</div></div>')+
+ (interrupts.length||issues.length||note||t.state==="max_steps"?'<div class="quote alert"><b>中止线索</b><div>'+esc([note,...interrupts.map(e=>exact(e.at)+" "+wireName(e)),...issues.map(x=>why[x]||x),why[t.state]==null?"":t.state==="max_steps"?why[t.state]:""].filter(Boolean).join("\n"))+'</div></div>':"")+
+ '<div style="margin-top:12px" class="crumb">'+tag(t.status,["done","asked"].includes(t.state)?"ok":"warn")+(t.u&&b!=null?' 本轮耗时 '+ms(b-a):"")+'</div></section>'+
+ (steps.length?'<section class="panel"><div class="row panelHead"><h2>逐步透视</h2><small>按请求切换，点各层查看详情</small></div><div id="steps" class="steps"></div><div class="inspector"><div class="rail" id="rail"></div><section class="detail" id="detail"></section></div></section>':"");
+ if(steps.length)displayStep();
+}
+
+const getData=step=>{
+ const rows=views.get(step.step)||[], get=k=>first(rows,k), kinds=k=>kind(rows,k), api=k=>byType(rows,k);
+ const saved=get("view"), image=api("input_image_buffer.append").at(-1), frame=image||saved, context=get("context")||{};
+ const messages=api("conversation.item.create").flatMap(e=>(e.item?.content||[]).map(c=>c.text)).filter(Boolean);
+ const wire=api("response.create")[0], socket=wire?.socket??get("wire")?.socket;
+ const session=byType(E,"session.update").find(e=>e.socket===socket), done=api("response.done")[0];
+ const commit=api("input_audio_buffer.commit")[0], deltas=api("response.text.delta");
+ const output=deltas.map(e=>e.delta).join("")||api("response.text.done")[0]?.text||get("model_end")?.output||"", parser=kinds("parsed");
+ const commands=kinds("command"), acks=kinds("client_ack"), cmd=commands.at(-1);
+ const actions=kinds("action"), chosen=actions.map(e=>verbs[e.verb]||e.verb).join("、");
+ const ready=parser.filter(e=>e.phase==="ready"), evidence=kinds("evidence").at(-1);
+ const deliveries=commands.map(c=>{
+  const a=acks.find(v=>v.cmd_id&&v.cmd_id===c.cmd_id), entry=ready.find(v=>v.action_id===c.action_id);
+  const note=kinds("decision").find(v=>v.action_id===c.action_id);
+  const p=entry?.args;
+  return {c,a,note,point:p?.x!=null&&p?.y!=null?p:null,status:a?.ok===true?"已回执":a?.ok===false?"执行失败":"回执未知"};
+ });
+ const failed=deliveries.filter(r=>r.a?.ok===false), missing=deliveries.filter(r=>r.a?.ok==null);
+ const ack=(failed[0]||missing[0]||deliveries.at(-1))?.a;
+ const counts=[failed.length?failed.length+" 条失败":"",missing.length?missing.length+" 条回执未知":""].filter(Boolean).join(" · ");
+ // A verified field cannot certify other commands in this step. Keep the raw receipts below.
+ const receipt=counts?undefined:kinds("receipt").at(-1);
+ const last=get("dsl")?.receipt, decision=kinds("decision").at(-1), err=get("model_end")?.error||get("interruption")?.reason;
+ const result=err||decision?.receipt||receipt?.status||last;
+ const delay=get("first_output")?.ttft_ms;
+ const point=(failed[0]||missing[0]||deliveries.at(-1))?.point;
+ return {deliveries,counts,rows,context,frame,saved,image,messages,wire,socket,session,done,commit,deltas,output,parser,commands,acks,ack,cmd,actions,chosen,ready,receipt,evidence,last,decision,err,result,delay,point,step};
+};
+const ell=(s,n=36)=>s?.length>n?s.slice(0,n)+"…":s;
+function displayStep(){
+ const t=all[ti], steps=t.steps;
+ if(si>=steps.length)si=0;
+ $("steps").innerHTML=steps.map((step,i)=>{
+  const {chosen,output,err,rows}=getData(step);
+  const name=chosen||(err?"响应中断":first(rows,"dsl")?.receipt==="answer"?"文字回复":output?"未采纳":"未完成");
+  return '<button class="step '+(i===si?"set":"")+'" data-s="'+i+'" aria-pressed="'+(si===i)+'"><span class="numidx">'+String(i+1).padStart(2,"0")+'</span><b>'+esc(ell(name,16))+'</b><time>'+exact(step.at)+'</time></button>';
+ }).join("");
+ stepNow=getData(steps[si]);displayPane();
+}
+function explain(d){
+ if(d.err)return why[d.err]||d.err;
+ if(d.counts)return why[d.ack?.error]||why.effect_unknown;
+ if(d.result&&why[d.result])return why[d.result];
+ if(d.last==="answer")return "运行时把模型文本作为直接答复，没有执行桌面指令。";
+ if(d.ack?.ok===false)return why[d.ack.error]||("客户端未执行此操作。"+(d.ack.error||""));
+ if(d.receipt?.status==="verified")return why.field_value_verified;
+ if(d.receipt?.status==="dispatched")return why.dispatched_check_new_frame;
+ if(d.receipt?.status==="unknown")return why.effect_unknown;
+ if(d.cmd&&!d.ack)return "已记录命令，但没有对应的回执。效果未知。";
+ if(d.last||d.result)return "运行时记录了本步控制结果。请对照下方原始字段与后续画面。";
+ return "本步没有完整的结束记录。请核对下方的打断或停止事件。";
+}
+const ticks=rows=>rows.map(e=>'<div class="traceRow"><time>'+exact(e.at)+'</time><div><b>'+esc(wireName(e))+'</b><p><code>'+esc(e.raw||e.line||e.receipt||e.phase||e.reason||e.status||e.event||"")+'</code></p></div></div>').join("");
+function displayPane(){
+ const d=stepNow;
+ const {cmd,ack,commit,output,parser,ready,context:c,step,chosen,receipt,evidence,wire,image,result,err}=d;
+ const recv=d.counts||(cmd?(d.commands.length>1?d.commands.length+" 条均已回执":"已回执"):"");
+ const summary=[
+  ["输入与上下文",wire?(commit?.silence?"静音":commit?.bytes?ms(commit.bytes/32)+" 音频":"无音频")+(image?" · 画面 #"+step.frame_seq:""):"请求未确认提交"],
+  ["API 原始输出",ell(output)||err||"未收到文本增量"],
+  ["运行时解析",ready.length?ready.map(e=>e.verb).join(" · ")+"  /  "+ready.length+" 条":parser.length?"没有完整命令":d.last==="answer"?"直接答复":"无动作"],
+  ["客户端执行",cmd?(d.commands.length>1?d.commands.length+" 条 · "+cmd.line:cmd.line):chosen?"未派发键鼠":"无键鼠命令"],
+  ["回执与效果",recv?(recv+" · "+(d.counts?"未核验":receipt?.status==="verified"?"已核验":evidence?"有新画面":"未核验")):result||"无回执"],
+  ["时序与写回",d.delay!=null?"首段 "+ms(d.delay):"没有首段计时"]
+ ];
+ $("rail").innerHTML=summary.map(([name,info],i)=>'<button data-pane="'+i+'" aria-pressed="'+(i===pane)+'" class="stage '+(pane===i?"set":"")+'"><span class="ball">'+(i+1)+'</span><span><b>'+name+'</b><small>'+esc(info)+'</small></span></button>').join("");
+ const label=tag("步骤 #"+step.step);
+ let out="";
+ if(pane===0){
+  const headers=d.session?.session;
+  out='<div class="row">'+title("实际送出了什么")+tag(d.socket?"连接 "+d.socket:"无连接记录","blue")+'</div>'+
+   kv([["提交状态",wire?"已写入 response.create":"未记录 response.create"],["本步图像",byType(d.rows,"input_image_buffer.append").length+" 张"],["来源画面","#"+step.frame_seq+(c.display!=null?" · 屏幕 "+c.display:"")]])+
+   (commit?.file?'<p class="sub">'+(commit.silence?"本步提交的音频全为静音。":"本次提交的实际音频，含断句前已预送的片段。")+' '+ms(commit.bytes/32)+' · 16 kHz</p>'+audio(commit.file):'<p class="sub">本步未记录到音频提交。</p>')+
+   scene(d.frame,(image?"API 输入":"运行时备选，未证实送出")+" · 帧 #"+step.frame_seq+(c.width?" · "+c.width+" × "+c.height:""),d.point)+
+   byType(d.rows,"input_image_buffer.append").slice(0,-1).map(e=>scene(e,"同一请求中更早附送的图像")).join("")+
+   (d.messages.length?d.messages.map((v,i)=>raw("本步输入文本"+(d.messages.length>1?" "+(i+1):""),v,true)).join(""):advisory("这一步没有另发 input_text。语音、图片和同一连接已有的上下文会分别进入模型。"))+
+   (headers?raw("本连接的完整系统指令",headers.instructions)+raw("会话配置 · session.update",headers):"")+
+   raw("运行时组装信息",c)+
+   raw("本步发出的消息 · 媒体按文件引用",kind(d.rows,"wire").filter(e=>e.direction==="send"&&e.type!=="input_audio_buffer.append"))+
+   (commit?.bytes?'<p class="sub">逐包时间、大小和偏移见「全部事件 → API 收发」。预送音频可能早于步骤开始。</p>':"");
+ }else if(pane===1){
+  out='<div class="row">'+title("API 返回的文本")+tag(d.done?.status||"未见结束包",d.done?.status==="completed"?"ok":"warn")+'</div>'+
+   '<p class="sub">'+(d.deltas.length?"按接收顺序拼接 response.text.delta，保留空格、标点和换行。":output?"没有文本增量记录，以下为结束事件或适配器保存的文本。":"没有收到可展示的文本增量。")+'</p>'+
+   (output?code(output,"原始输出"):'<div class="analysis">没有可展示的模型文本。</div>')+
+   kv([["首段耗时",ms(d.delay)],["文本增量",d.deltas.length+" 段"],["本步令牌数",d.done?.usage?.input_tokens!=null?num(d.done.usage.input_tokens)+" 入 / "+(d.done.usage.output_tokens==null?"未知":num(d.done.usage.output_tokens))+" 出":"用量未返回"]])+
+   (d.deltas.length?'<h3 style="margin-top:20px">返回分段</h3><div class="delta">'+d.deltas.map(e=>'<code title="'+exact(e.at)+'">'+esc(e.delta?.replaceAll("\n","↵"))+'</code>').join("")+'</div>':"")+
+   (kind(d.rows,"drained").length?advisory("有内容在运行时决定停止解析后才到达。它仍显示在原始输出里，未被当作新指令。"):"")+
+   (d.err?advisory(explain(d)):"")+
+   raw("接收事件和耗时",kind(d.rows,"wire").filter(e=>e.direction==="recv"))+
+   (first(d.rows,"model_end")?raw("适配器汇总",first(d.rows,"model_end")):"")+
+   '<p class="sub">文本取自可见的回复流。事件保留业务字段，省略连接认证和模型内部推理。</p>';
+ }else if(pane===2){
+  out='<div class="row">'+title("运行时读出了什么")+label+'</div>'+
+   (output?code(output,"模型原文"):"")+
+   (ready.length?ready.map(e=>raw("ready · "+e.verb,{raw:e.raw,args:e.args},true)).join(""):advisory(d.last==="answer"?"本步走直接文字答复，没有动作。":"未形成 ready 指令。请查看解析事件和接口结束状态。"))+
+   '<div class="sub" style="margin-top:15px">解析器产出的命令要经过调度。只有下方被采用的部分会进入后续步骤。</div>'+
+   (d.actions.length?'<div style="margin-top:10px">'+ticks(d.rows.filter(e=>["action","decision"].includes(e.kind)))+'</div>':"")+
+   raw("查看解析流 · "+parser.length+" 个事件",parser)+raw("调度选择和未采纳内容",d.rows.filter(e=>["action","decision","drained"].includes(e.kind)));
+ }else if(pane===3){
+  const reply=kind(d.rows,"to_client");
+  out='<div class="row">'+title("交给客户端的命令")+tag(recv||"无键鼠投递",!cmd?"":ack?.ok?"blue":"warn")+'</div>';
+  if(cmd){
+   out+=d.deliveries.map(({c:v,a,point,status})=>{
+    const obs=a?.observed||{};
+    return code(v.line,v.cmd_id+" · "+(mode[v.mode]||v.mode)+" · "+status)+
+     kv([["模型网格 · 0–1000",point?point.x+", "+point.y:"不适用"],["指令落点 · 像素",v.target?.x!=null?v.target.x+", "+v.target.y:"无点坐标"],["客户端落点 · 屏幕点",obs.screen_x!=null?obs.screen_x+", "+obs.screen_y:"未回报"]])+
+     (v.line?.startsWith("type ")?advisory(v.after_click?"这条输入携带了前一次点击的绑定标记。":"这条输入没有携带 after_click。单靠回执无法判断最终落在哪个输入框。"):"")+
+     (obs.via||obs.text_target||a?.error?kv([["执行方式",obs.via],["输入目标",obs.text_target==="bound"?"已绑定":obs.text_target],["错误类别",a?.error||"未回报"]]):"")+
+     raw("客户端指令及对应回执",[v,a||{status:"unknown"}],!d.counts&&d.commands.length===1)+
+     (d.commands.length>1&&point?scene(d.frame,"模型参考图 · "+v.cmd_id,point):"");
+   }).join("");
+   if(d.commands.length===1)out+=scene(d.frame,"模型参考图 · 仅在回放标出预期位置",d.point);
+  }else out+=advisory(reply.length?"本步向客户端发出了文字或标注等消息。":"本步没有下发桌面输入。");
+  if(reply.length)out+=raw("客户端消息",reply,true);
+ }else if(pane===4){
+  const verified=receipt?.status==="verified";
+  out='<div class="row">'+title("动作之后发生了什么")+tag(verified?"字段已核验":cmd?"未证实最终效果":"无输入动作",verified?"ok":cmd?"warn":"")+'</div>'+
+   advisory(explain(d))+
+   (d.deliveries.length>1?d.deliveries.map(({c,a,note,status})=>'<div class="traceRow"><time>'+exact(c.at)+'</time><div>'+tag(status,a?.ok===true?"blue":"warn")+"　<code>"+esc(c.line)+"</code><p>"+esc(a?.error||note?.receipt||(a?.ok===true?"客户端已回执":a?.ok===false?"客户端报告失败":"没有回执记录"))+"</p></div></div>").join(""):"")+
+   kv([["客户端回执",recv||"无"],["核验状态",d.counts?"效果未知":statuses[receipt?.status]||receipt?.status||"没有核验回执"],["结果画面",evidence?"帧 #"+evidence.frame_seq:"未记录"]])+
+   (evidence?scene(evidence,"执行后 · 帧 #"+evidence.frame_seq):"")+
+   (cmd?scene(d.frame,"执行前 · 帧 #"+step.frame_seq,d.point):"")+
+   raw("交付与核验依据",d.rows.filter(e=>["client_ack","ack","receipt","decision","evidence","interruption"].includes(e.kind)));
+ }else{
+  const a=first(d.rows,"first_output"), sent=first(d.rows,"dispatch"), end=first(d.rows,"dsl")||d.done||d.rows.at(-1), ts=e=>e?.at;
+  const parts=[[step.at,ts(a),"等待首段","#276e60"],[ts(a),ts(sent)||ts(end),"输出与解析","#71b299"],[ts(sent),ts(d.acks.at(-1)),"客户端处理","#dba751"],[ts(d.acks.at(-1)),ts(end),"观察与收尾","#719cd0"]].filter(([l,r])=>l!=null&&r!=null&&r>=l);
+  out='<div class="row">'+title("这一轮的等待与写回")+label+'</div><div class="strip">'+parts.map(([a,b,_,c])=>'<i style="flex:'+Math.max(1,b-a)+';background:'+c+'"></i>').join("")+'</div><div class="legend">'+parts.map(([a,b,k,c])=>'<span><i style="background:'+c+'"></i>'+k+" "+ms(b-a)+'</span>').join("")+'</div>'+
+   (d.last?code(d.last,"本步记录的结果"):"")+
+   '<div style="margin-top:12px">'+ticks(d.rows.filter(e=>!["wire","parsed","context","mic","to_client","model_end"].includes(e.kind)))+'</div>';
+  const next=all[ti].steps[si+1], nextTexts=next&&getData(next).messages;
+  out+=nextTexts?.length?raw("下一步实际发出的输入文本",nextTexts.join("\n"),true):advisory("本轮没有记录到下一步的输入文本。");
+ }
+ $("detail").innerHTML=out;
+}
+
+const groups={
+ voice:new Set(["voice","local_text","mic","barge_in","takeover","utterance","speech_end","interruption","end","uncommitted"]),
+ runtime:new Set(["model_start","context","first_output","parsed","drained","dsl","decision","turn_end","interruption","action","model_end","screen_wake","receipt"]),
+ native:new Set(["dispatch","command","client_ack","ack","evidence","receipt","to_client","takeover","view"])
+};
+const pageSize=35;
+function logs(){
+ const rows=E.filter(e=>{
+  if(scope==="main"&&(e.kind==="mic"||e.kind==="parsed"&&e.phase==="delta"||["input_audio_buffer.append","response.text.delta"].includes(e.type)))return false;
+  if(scope==="model"&&e.kind!=="wire")return false;
+  if(groups[scope]&&!groups[scope].has(e.kind))return false;
+  return !query||(wireName(e)+" "+JSON.stringify(e)).toLowerCase().includes(query);
+ });
+ const max=Math.max(1,Math.ceil(rows.length/pageSize));
+ pg=Math.max(0,Math.min(max-1,pg));
+ const nav='<div class="row"><small>'+num(rows.length)+' 个事件 · 第 '+(pg+1)+' / '+max+' 页</small><div class="flex">'+(pg?button("prev","上一页"):"")+(pg+1<max?button("next","下一页"):"")+'</div></div>';
+ $("logs").innerHTML=nav+(rows.slice(pg*pageSize,(pg+1)*pageSize).map(e=>{
+  const id=e.step?"步骤 "+e.step:e.turn?"第 "+e.turn+" 轮":e.socket?"连接 "+e.socket:"";
+  const extra=e.kind==="end"?(stopNames[e.reason]||e.reason):e.phase||e.status||e.reason||e.event||e.verb||"";
+  const media=source(e.file), isImage=media.endsWith(".jpg");
+  return '<details class="log"><summary><time>'+exact(e.at)+'</time><code>'+esc(wireName(e)+(extra?" · "+extra:""))+'</code>'+(id?tag(id):"")+'</summary>'+
+    (media?(isImage?scene(e,"事件画面"):audio(media)):"")+'<pre>'+esc(JSON.stringify(e,null,2))+'</pre></details>';
+ }).join("")||'<p class="empty">没有匹配的事件</p>')+(rows.length>pageSize?nav:"");
+}
+const clip=new Audio();
+let playing=null;
+function clearPlayer(){
+ clip.pause();
+ if(playing)playing.textContent="▶ "+playing.dataset.title;
+ playing=null;
+}
+clip.onended=clearPlayer;
+clip.onerror=()=>{
+ const btn=playing;clearPlayer();
+ if(btn)btn.textContent="未找到音频";
+};
+document.addEventListener("play",e=>{
+ if(e.target.tagName!=="AUDIO")return;
+ clearPlayer();
+ for(const a of document.querySelectorAll("audio"))if(a!==e.target)a.pause();
+},true);
+function reveal(selector){
+ const current=document.querySelector(selector);
+ if(!current)return;
+ const p=current.parentElement;
+ if(p.scrollWidth>p.clientWidth)p.scrollLeft+=current.getBoundingClientRect().left-p.getBoundingClientRect().left-10;
+}
+$("exitZoom").onclick=()=>$("zoom").close();
+$("zoom").onclick=e=>{if(e.target===$("zoom"))$("zoom").close()};
+document.addEventListener("click",e=>{
+ const btn=e.target.closest("button");
+ if(!btn)return;
+ const d=btn.dataset;
+ if("t" in d){
+  clearPlayer();
+  ti=+d.t;si=0;pane=1;
+  turnList();displayTurn();reveal(".turn.set");
+  if($("turn").getBoundingClientRect().top<0)$("turn").scrollIntoView({block:"start"});
+ }else if("s" in d){
+  si=+d.s;displayStep();reveal(".step.set");reveal(".stage.set");
+ }else if("pane" in d){
+  pane=+d.pane;displayPane();reveal(".stage.set");
+ }else if(d.zoom&&source(d.zoom)){
+  $("zoom").querySelector("img").src=source(d.zoom);$("zoom").showModal();
+ }else if(d.play&&source(d.play)){
+  const same=playing===btn;
+  clearPlayer();
+  if(!same){
+   for(const a of document.querySelectorAll("audio"))a.pause();
+   clip.src=source(d.play);
+   playing=btn;btn.textContent="■ 停止播放";
+   clip.play().catch(()=>{if(playing===btn)clip.onerror()});
+  }
+ }else if(d.act==="help"){
+  $("help").hidden=!$("help").hidden;
+  btn.setAttribute("aria-expanded",String(!$("help").hidden));
+ }else if(d.act==="eventlist"){
+  $("eventlist").scrollIntoView({block:"start"});
+ }else if(d.act==="seek"){
+  const v=all[ti]?.voice, full=$("full");
+  if(v&&full){
+   full.currentTime=Math.max(0,(v.mic_end_ms-v.duration_ms)/1000-1);
+   full.play().catch(()=>full.insertAdjacentHTML("afterend",advisory("无法播放。请检查同目录的 audio.wav。")));
+   full.scrollIntoView({block:"nearest"});
+  }
+ }else if(d.act==="next"||d.act==="prev"){
+  pg+=d.act==="next"?1:-1;logs();$("eventlist").scrollIntoView({block:"start"});
+ }
+});
+render();
+
+</script>
+</body></html>

@@ -127,7 +127,7 @@ class AccountTests(unittest.TestCase):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=0):
             self.assertEqual(
                 bridge.run({"op": "whoami"}),
-                dict(signed=True, name="Sample", email="", realtime=False, credits=0, debt=0),
+                dict(signed=True, name="Sample", email="", realtime=False, qwenRealtime=False, credits=0, debt=0),
             )
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
@@ -177,6 +177,28 @@ class AccountTests(unittest.TestCase):
             self.assertRaisesRegex(bridge.Failure, "已取消登录"),
         ):
             bridge.run({"op": "login"})
+
+    def test_qwen_requires_exact_model_in_authenticated_string_array(self):
+        model = "qwen3.8-omni-flash-realtime"
+        for models in (model, {model: True}, [model, None], [model + " "], [model.upper()], ["1.3.0.0"], []):
+            with self.subTest(models=models), self.cli(ok=True, authenticated=True, credits=30, realtime_models=models):
+                self.assertEqual(bridge.live_route("raixis-live", bridge.allowed_account()), "Raixis-Live")
+        for available in (True, False):
+            with self.cli(
+                ok=True,
+                authenticated=True,
+                credits=30,
+                realtime_models=["1.3.0.0", model],
+                realtime_available=available,
+                api_key="private",
+            ):
+                profile = bridge.allowed_account()
+                self.assertTrue(profile["realtime"])
+                self.assertTrue(profile["qwenRealtime"])
+                self.assertNotIn("private", str(profile))
+                self.assertNotIn("realtime_models", profile)
+                self.assertEqual(bridge.live_route("raixis-live", profile), "Raixis-Qwen")
+                self.assertEqual(bridge.live_route("local-live", profile), "Raixis-Live")
 
     def test_realtime_requires_explicit_account_capability(self):
         for available in (False, None, "true", 1):

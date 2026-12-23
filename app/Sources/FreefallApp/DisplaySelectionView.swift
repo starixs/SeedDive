@@ -114,7 +114,7 @@ struct DisplaySelectionView: View {
                     color: state.shownRecipients.isEmpty ? P.success : P.accent,
                     pillFill: state.shownRecipients.isEmpty ? P.positive : P.tint
                 )
-                if state.usesSeedRealtime {
+                if state.usesSeedRealtime || state.usesSkydive {
                     StatusTag(text: tr("含实时音视频", "Live A/V"), color: P.hold, pillFill: P.warning)
                 }
                 Spacer(minLength: 0)

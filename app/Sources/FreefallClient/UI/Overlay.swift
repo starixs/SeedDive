@@ -215,11 +215,24 @@ struct InkLayer: View {
                 }
                 switch ink.shape {
                 case "circle":
-                    c.stroke(Path(ellipseIn: r), with: .color(ink.color), lineWidth: 2.5)
+                    // Thin small circles from the inside to preserve the target and the outside edge.
+                    let width = min(2.5, max(1, min(r.width, r.height) / 16))
+                    let inset = (width - 2.5) / 2
+                    let path = Path(ellipseIn: r.insetBy(dx: inset, dy: inset))
+                    c.stroke(path, with: .color(ink.color), lineWidth: width)
                 case "highlight":
                     let p = Path(roundedRect: r.insetBy(dx: -3, dy: -3), cornerRadius: 10)
                     c.fill(p, with: .color(ink.color.opacity(0.085)))
                     c.stroke(p, with: .color(ink.color), lineWidth: 2.5)
+                case "line":
+                    guard let e = ink.end else { continue }
+                    var path = Path()
+                    path.move(to: r.origin)
+                    for p in ink.intermediatePoints {
+                        path.addLine(to: CGPoint(x: p.x - origin.x, y: p.y - origin.y))
+                    }
+                    path.addLine(to: CGPoint(x: e.x - origin.x, y: e.y - origin.y))
+                    c.stroke(path, with: .color(ink.color), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                 case "arrow":
                     guard let e = ink.end else { continue }
                     Self.arrow(&c, from: r.origin, to: CGPoint(x: e.x - origin.x, y: e.y - origin.y), color: ink.color)
@@ -231,6 +244,10 @@ struct InkLayer: View {
                 default:  // rect (inspect)
                     c.stroke(Path(roundedRect: r, cornerRadius: 10), with: .color(ink.color),
                              style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [10, 5]))
+                }
+                if let text = ink.text, !text.isEmpty, ["rect", "circle", "arrow"].contains(ink.shape) {
+                    let anchor = ink.end.map { CGRect(x: $0.x - origin.x, y: $0.y - origin.y, width: 0, height: 0) } ?? r
+                    Self.label(&c, text, near: anchor, size: size, color: ink.color)
                 }
             }
         }

@@ -317,6 +317,7 @@ impl<T: Transport> Client<T> {
     pub(crate) fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
         // Only explicit desktop-owned routes. Never fall back to direct service.
         let payload = match route {
+            "Raixis-Qwen" => json!({"provider":"raixis-realtime:qwen3.8-omni-flash-realtime","speak":false}),
             "Raixis-Realtime" => json!({"provider":"raixis-realtime:1.3.0.0","speak":true}),
             "Raixis-Live" => json!({"provider":"raixis:doubao-seed-2-2-turbo","speak":false}),
             "Seed-Realtime" => json!({"provider":"seed-realtime:1.3.0.0","speak":true}),
@@ -1213,6 +1214,33 @@ mod tests {
     use super::*;
     use crate::fakes::{self, FakeHandles};
     use crate::transport::{MemTransport, mem_pair};
+
+    #[test]
+    fn desktop_live_routes_send_exact_start_and_stop() {
+        let (mut client, mut peer, _) = background();
+        assert!(client.start_seed_live("qwen-direct").is_err());
+        for (route, provider, speak) in [
+            ("Raixis-Qwen", "raixis-realtime:qwen3.8-omni-flash-realtime", false),
+            ("Raixis-Realtime", "raixis-realtime:1.3.0.0", true),
+            ("Raixis-Live", "raixis:doubao-seed-2-2-turbo", false),
+            ("Seed-Realtime", "seed-realtime:1.3.0.0", true),
+        ] {
+            client.start_seed_live(route).unwrap();
+            client.stop_seed_live().unwrap();
+            for (event, data) in [
+                ("live.start", json!({"provider":provider,"speak":speak})),
+                ("live.stop", json!({})),
+            ] {
+                let Some(Incoming::Text(line)) = peer.recv(Duration::ZERO).unwrap() else {
+                    panic!("missing {event}");
+                };
+                let message: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(message["type"], event);
+                assert_eq!(message["data"], data);
+            }
+        }
+        assert!(peer.recv(Duration::ZERO).unwrap().is_none());
+    }
 
     #[test]
     fn a_close_behind_a_queued_label_still_prevents_capture() {

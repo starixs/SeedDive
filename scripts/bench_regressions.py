@@ -13,14 +13,14 @@ from pathlib import Path
 
 if __package__:
     from . import bench_report
+    from .bench_compare import SPEED_CASES
 else:
     import bench_report
+    from bench_compare import SPEED_CASES
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOCKS = ("endpoint_ms", "feedback_ms", "pointer_ms", "action_ms", "answer_ms", "done_ms")
 
-# Keep the published workload independent of later additions to bench_speed.
-SPEED_CASES = {"search", "answer", "scroll", "find", "click"}
 REPLAY_CASES = SPEED_CASES | {"pause", "trailing", "scroll+fan", "scroll+cough"}
 
 # Language and expected requests in the generated controls. Each tuple

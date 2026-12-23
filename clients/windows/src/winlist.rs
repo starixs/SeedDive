@@ -134,10 +134,23 @@ impl RawWindow {
             && self.bounds[2] > self.bounds[0]
             && self.bounds[3] > self.bounds[1]
     }
+    /// A taskbar-minimized top-level window that can be restored before capture.
+    pub fn minimized_candidate(&self) -> bool {
+        self.visible && !self.cloaked && self.iconic && !self.tool
+    }
     pub fn rect(&self) -> [f64; 4] {
         let [l, t, r, b] = self.bounds;
         [l as f64, t as f64, (r - l) as f64, (b - t) as f64]
     }
+}
+
+/// A matched target window for `--private`, including whether it is minimized
+/// and needs restoration before capture/UIA starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetMatch {
+    pub binding: TargetBinding,
+    pub hwnd: isize,
+    pub iconic: bool,
 }
 
 /// Visible windows (not cloaked, not minimized) with their owning app
@@ -267,7 +280,7 @@ const TERMINAL: &str = "WindowsTerminal";
 
 /// Names Private mode never binds, whatever is on screen: each one draws
 /// windows that belong to other programs.
-fn refusal(name: &str) -> Option<String> {
+pub fn refusal(name: &str) -> Option<String> {
     // Windows Terminal holds many tabs, each running its own program, so
     // binding it could show or type into the wrong tab (public #919).
     if exe_matches(name, TERMINAL) {
@@ -297,6 +310,104 @@ fn refusal(name: &str) -> Option<String> {
 const MAX_CONSIDERED: usize = 40;
 /// The most characters of a window title a no-match report shows.
 const MAX_TITLE: usize = 60;
+
+/// Find the best matching on-screen or taskbar-minimized window for `--private`.
+///
+/// Prefers on-screen windows over minimized ones, and when `expected` is set
+/// (`STARDIVE_BOUND_INSTANCE`), prefers that exact process instance. Refuses
+/// `WindowsTerminal` and `ApplicationFrameHost` both by requested name and by
+/// resolved executable path so localized aliases can never bypass the boundary.
+pub fn find_target_candidate(
+    raws: &[RawWindow],
+    name: &str,
+    expected: Option<TargetBinding>,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    matches: &dyn Fn(u32, &str) -> bool,
+) -> Result<Option<TargetMatch>, String> {
+    if let Some(refused) = refusal(name) {
+        return Err(refused);
+    }
+    let mut best_on_screen: Option<TargetMatch> = None;
+    let mut best_minimized: Option<TargetMatch> = None;
+    for w in raws {
+        if !w.on_screen() && !w.minimized_candidate() {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        let Some(st) = start_time(pid) else { continue };
+        let Some(path) = image(pid) else { continue };
+        if !matches(pid, &path) {
+            continue;
+        }
+        if let Some(refused) = refusal(&path) {
+            return Err(refused);
+        }
+        let binding = TargetBinding { pid, start_time: st };
+        let candidate = TargetMatch {
+            binding,
+            hwnd: w.hwnd,
+            iconic: w.iconic,
+        };
+        if expected == Some(binding) {
+            if !w.iconic {
+                return Ok(Some(candidate));
+            }
+            if best_minimized.is_none_or(|b| b.binding != binding) {
+                best_minimized = Some(candidate);
+            }
+            continue;
+        }
+        if !w.iconic {
+            best_on_screen.get_or_insert(candidate);
+        } else {
+            best_minimized.get_or_insert(candidate);
+        }
+    }
+    if let Some(exp) = expected
+        && let Some(min_match) = best_minimized
+        && min_match.binding == exp
+    {
+        return Ok(Some(min_match));
+    }
+    Ok(best_on_screen.or(best_minimized))
+}
+
+/// Format the diagnostic no-match report for `--private NAME`.
+pub fn format_no_target(
+    raws: &[RawWindow],
+    name: &str,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> String {
+    let missing = format!("no visible window of an app named {name:?}; start it first");
+    let terminal = raws.iter().any(|w| {
+        if !w.on_screen() {
+            return false;
+        }
+        let (pid, _) = owner(w);
+        start_time(pid).is_some() && image(pid).is_some_and(|p| exe_matches(&p, TERMINAL))
+    });
+    let base = if terminal && !exe_matches(name, TERMINAL) {
+        let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        format!(
+            "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+             Terminal shows it inside a window whose tabs can hold other programs. Start it in \
+             a console window of its own (conhost.exe {stem}) and try again"
+        )
+    } else {
+        missing
+    };
+    let lines = considered(raws, start_time, image, title);
+    if lines.is_empty() {
+        return format!("{base}. No visible window was found at all");
+    }
+    format!(
+        "{base}. Windows considered (titles can name your files; edit them before sharing this):\n{}",
+        lines.join("\n")
+    )
+}
 
 /// [`find_target`] over the raw window list. When no window matches, the
 /// error lists the visible top-level windows that were considered (title,
@@ -866,6 +977,66 @@ mod shell_tests {
         let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn find_target_candidate_includes_minimized_and_enforces_refusal() {
+        use super::*;
+        let make_raw = |hwnd: isize, pid: u32, bounds: [i32; 4]| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        };
+        let mut min_notepad = make_raw(10, 100, [-32000, -32000, -31840, -31972]);
+        min_notepad.iconic = true;
+        let vis_other = make_raw(11, 200, [0, 0, 800, 600]);
+        let start = |pid: u32| Some(pid as u64 * 10);
+        let image = |pid: u32| {
+            Some(match pid {
+                100 => r"C:\Windows\System32\notepad.exe".to_string(),
+                200 => r"C:\Program Files\Other\other.exe".to_string(),
+                300 => r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe".to_string(),
+                _ => return None,
+            })
+        };
+        let found = find_target_candidate(
+            &[vis_other.clone(), min_notepad.clone()],
+            "记事本",
+            None,
+            &start,
+            &image,
+            &|_, p| exe_matches(p, "notepad"),
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            Some(TargetMatch {
+                binding: TargetBinding {
+                    pid: 100,
+                    start_time: 1000
+                },
+                hwnd: 10,
+                iconic: true,
+            })
+        );
+        // On-screen window of the same app beats a minimized one.
+        let vis_notepad = make_raw(12, 100, [10, 10, 500, 400]);
+        let found = find_target_candidate(
+            &[min_notepad.clone(), vis_notepad.clone()],
+            "记事本",
+            None,
+            &start,
+            &image,
+            &|_, p| exe_matches(p, "notepad"),
+        )
+        .unwrap();
+        assert_eq!(found.map(|m| (m.hwnd, m.iconic)), Some((12, false)));
+        // Even a localized alias that resolves to WindowsTerminal.exe is refused.
+        let term = make_raw(30, 300, [0, 0, 800, 600]);
+        let err = find_target_candidate(&[term], "终端", None, &start, &image, &|pid, _| pid == 300).unwrap_err();
+        assert!(err.contains("cannot share Windows Terminal"), "{err}");
     }
 }
 

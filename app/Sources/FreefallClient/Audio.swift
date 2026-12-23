@@ -39,6 +39,8 @@ public final class PCMConverter {
         converter = c
     }
 
+    fileprivate func reset() { converter.reset() }
+
     public func convert(_ buffer: AVAudioPCMBuffer) -> [Int16] {
         let ratio = Self.outputFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
@@ -164,10 +166,13 @@ public protocol MicrophoneStreaming: AnyObject {
     var hasInputDevice: Bool { get }
     func start() throws
     func stop()
+    /// Discard any buffered samples before routing this open mic to another session.
+    func discardPendingAudio()
 }
 
 public extension MicrophoneStreaming {
     var hasInputDevice: Bool { true }
+    func discardPendingAudio() {}
 }
 
 /// The audio input calls `MicStreamer` makes, so tests can drive the
@@ -353,6 +358,16 @@ private final class MicRecording {
         }
     }
 
+    func discardPendingAudio() {
+        lock.withLock {
+            chunker = PCMChunker()
+            converter?.reset()
+        }
+        // The previous destination has been detached. Drain its already queued
+        // packets before the owner attaches another one, without holding lock.
+        output.sync {}
+    }
+
     func finish() {
         let tail = lock.withLock {
             converter = nil
@@ -436,6 +451,10 @@ public final class MicStreamer: MicrophoneStreaming {
     /// format stays the fallback when the hardware reports none.
     static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
         hardware.sampleRate > 0 && hardware.channelCount > 0 ? hardware : node
+    }
+
+    public func discardPendingAudio() {
+        state.withLock { recording }?.discardPendingAudio()
     }
 
     public func stop() {

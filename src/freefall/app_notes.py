@@ -68,6 +68,21 @@ def _while_shared(op):
     return op()
 
 
+def _open_lock(path: Path) -> int:
+    """Open (creating if needed) the writer lock file. On Windows several
+    writers creating the lock file at the same moment can see EACCES from the
+    C runtime (errno only, no winerror), so retry briefly; a real permission
+    problem is raised by the last try."""
+    if os.name != "nt":
+        return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    for delay in SHARING_RETRY_S:
+        try:
+            return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        except PermissionError:
+            time.sleep(delay)
+    return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+
+
 class AppNotesError(ValueError):
     """A note or app name the store refuses, or a file it will not overwrite."""
 
@@ -194,7 +209,7 @@ class AppNotes:
         so a reader never sees half a file."""
         # Private like the rest of the data folder (tasks, control endpoint).
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = _open_lock(self.path.with_name(self.path.name + ".lock"))
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)

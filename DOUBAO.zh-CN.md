@@ -85,6 +85,8 @@ make open
 | 会话历史、就绪记录、服务路径 | `~/Library/Application Support/StarDive/` |
 | 服务日志 | `~/Library/Logs/StarDive/` |
 
+可选：跨任务通用的偏好可以写进 `~/.stardive/instructions.md`（或数据目录下的 `instructions.md`），每行一条纯文本或简单 Markdown 规则。每次任务会把它附在规划器的系统提示词末尾，最多 40 行、2000 字；它只代表用户偏好，不会关闭确认或覆盖安全规则。在用户配置顶层设置 `instructions = false` 可停用，客户端也可以在 `session.create` 中发送 `instructions: false`。
+
 从旧版 SeedDive 或更早版本升级时，同意记录、密钥和历史不会自动迁移。请先退出另一份桌面助手及占用相同端口的服务，运行新应用后重新配置。为防止不同版本同时操作键鼠，只有互斥锁继续共用 `~/.freefall/acting.lock`。如果手动指定了自定义目录或外接服务，应另外检查其存储和访问权限。
 
 ## 复盘实时语音操作

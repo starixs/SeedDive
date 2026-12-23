@@ -32,7 +32,10 @@ public enum Theme {
 
     public enum Palette {
         // 10% Single-brightest accent family
-        public static var brand: Color { pair(brand: (0x005D78, 0x007590), paper: (0x0066FF, 0x0D62E6)) }
+        // Successive ink fragments compare their color before joining a stroke.
+        private static let teal = dynamic(0x005D78, 0x007590)
+        private static let blue = dynamic(0x0066FF, 0x0D62E6)
+        public static var brand: Color { variant == .paper ? blue : teal }
         public static var accent: Color { pair(brand: (0x005E78, 0x6AD6F7), paper: (0x0055D4, 0x6BA6FF)) }
         public static var cyan: Color { pair(brand: (0x007D9D, 0x42D4FF), paper: (0x0066FF, 0x4D94FF)) }
         public static var indigo: Color { pair(brand: (0x534B83, 0xB9B5E2), paper: (0x4F46E5, 0xA5B4FC)) }

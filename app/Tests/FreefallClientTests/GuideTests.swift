@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import FreefallClient
 @testable import FreefallCore
@@ -26,6 +27,139 @@ final class FakeSink: PCMSink {
 
 /// Everything offline: no capture, no microphone, no sound, no posted events.
 @Suite struct GuideTests {
+    @MainActor @Test(arguments: [0, 100, 399])
+    func qwenCircleKeepsItsCenterOnAnOffsetDisplay(_ x: Int) throws {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        let display = DisplayGeometry(id: 2, x: -200, y: 50, widthPt: 200, heightPt: 100, scale: 2)
+        let map = Mapping(shotW: 400, shotH: 200, display: display)
+        session.latest = map
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+        let center = map.toGlobal(Double(x), 80)
+        session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "circle", "params": ["x": .number(Double(x)), "y": 80, "r": 20]
+        ]))
+        let ink = try #require(overlay.model.ink.last)
+        #expect(abs(ink.rect.midX - center.x) < 0.001)
+        #expect(abs(ink.rect.midY - center.y) < 0.001)
+        #expect(ink.rect.size == CGSize(width: 20, height: 20))
+        #expect(ink.clip == [ClientSession.area(map)])
+
+        session.ink(InkDraw(shape: "rect", params: ["x": 100, "y": 80, "w": 40, "h": 40]))
+        let box = try #require(overlay.model.ink.last)
+        let corner = map.toGlobal(100, 80)
+        #expect(box.rect.origin == CGPoint(x: corner.x, y: corner.y))
+    }
+
+    @MainActor @Test func smallCircleLeavesRoomForTheButtonTitle() throws {
+        let ink = BuddyModel.Ink(shape: "circle", rect: CGRect(x: 12, y: 12, width: 16, height: 16),
+                                 color: .blue, until: 5)
+        let renderer = ImageRenderer(content: InkLayer(inks: [ink], origin: .zero, time: 1).frame(width: 40, height: 40))
+        renderer.scale = 2
+        let image = try #require(renderer.cgImage)
+        let ctx = try #require(CGContext(data: nil, width: 80, height: 80, bitsPerComponent: 8,
+                                        bytesPerRow: 320, space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 80, height: 80))
+        let pixels = try #require(ctx.data).assumingMemoryBound(to: UInt8.self)
+        func alpha(_ x: Int) -> UInt8 { pixels[(40 * 80 + x) * 4 + 3] }
+        for x in [25, 54] { #expect(alpha(x) == 0) }  // Inside the marked control.
+        for x in [22, 57] { #expect(alpha(x) > 128) }
+        for x in [20, 59] { #expect(alpha(x) == 0) }  // Keep the outside edge.
+    }
+
+    @MainActor @Test func qwenInkRendersAtBothMappedEndpointsAndClears() throws {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        let display = DisplayGeometry(id: 2, x: -320, y: 50, widthPt: 320, heightPt: 200, scale: 2)
+        let map = Mapping(shotW: 640, shotH: 400, display: display)
+        session.latest = map
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+        func draw(_ shape: String, _ params: JSONValue) {
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: ["shape": .string(shape), "params": params]))
+        }
+        for shape in ["arrow", "line"] {
+            draw(shape, ["x1": 576, "y1": 120, "x2": 64, "y2": 120, "label": "target"])
+            let item = try #require(overlay.model.ink.last)
+            let a = map.toGlobal(576, 120), b = map.toGlobal(64, 120)
+            #expect(item.rect.origin == CGPoint(x: a.x, y: a.y))
+            #expect(item.end == CGPoint(x: b.x, y: b.y))
+            #expect(item.text == "target" && item.clip == [ClientSession.area(map)])
+            let layer = InkLayer(inks: [item], origin: CGPoint(x: -320, y: 50), time: BuddyModel.now)
+                .frame(width: 320, height: 200)
+            let image = try #require(ImageRenderer(content: layer).cgImage)
+            let ctx = try #require(CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8,
+                                             bytesPerRow: 1280, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 320, height: 200))
+            let pixels = try #require(ctx.data).assumingMemoryBound(to: UInt8.self)
+            for x in [35, 160, 285] { #expect(pixels[(60 * 320 + x) * 4 + 3] > 0) }
+            draw("clear", [:])
+            #expect(overlay.model.ink.isEmpty)
+        }
+        for text in ["海", "海岛", "海岛收藏"] {
+            draw("text", ["x": 320, "y": 200, "text": .string(text)])
+        }
+        let center = map.toGlobal(320, 200)
+        #expect(overlay.model.ink.count == 1 && overlay.model.ink.last?.text == "海岛收藏")
+        let caption = try #require(overlay.model.ink.last)
+        #expect(CGPoint(x: caption.rect.midX, y: caption.rect.midY) == CGPoint(x: center.x, y: center.y))
+        for n in 0..<32 {
+            draw("line", ["x1": .number(Double(64 + n * 16)), "y1": 240,
+                          "x2": .number(Double(80 + n * 16)), "y2": 240])
+        }
+        #expect(overlay.model.ink.count == 2 && overlay.model.ink.first?.text == "海岛收藏")
+        session.latest = nil
+        draw("clear", [:])
+        #expect(overlay.model.ink.isEmpty)
+    }
+
+    @MainActor @Test func oldInkDoesNotFollowAMovedOrPausedWindow() {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+        func frame(_ seq: UInt32, _ x: Double) {
+            let d = DisplayGeometry(id: 7, x: x, y: 50, widthPt: 320, heightPt: 200, scale: 2)
+            session.recordFrame(CapturedFrame(jpeg: Data(), seq: seq, ts: session.clock.now(),
+                                              width: 640, height: 400, display: d))
+        }
+        func mark(_ seq: Int) {
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+                "shape": "circle", "params": ["x": 320, "y": 200, "r": 40], "frame_seq": .number(Double(seq))
+            ]))
+        }
+        frame(1, -320)
+        frame(2, -320)
+        mark(1)
+        #expect(overlay.model.ink.count == 1)
+        frame(3, -210)
+        #expect(overlay.model.ink.isEmpty)
+        mark(2)
+        #expect(overlay.model.ink.isEmpty)
+        frame(4, -320)
+        mark(1)
+        #expect(overlay.model.ink.isEmpty)
+        mark(4)
+        #expect(overlay.model.ink.count == 1)
+        session.framesHeld = (.noBounds, session.clock.now())
+        #expect(overlay.model.ink.isEmpty)
+        session.framesHeld = nil
+        frame(5, -320)
+        mark(4)
+        #expect(overlay.model.ink.isEmpty)
+        mark(5)
+        #expect(overlay.model.ink.count == 1)
+    }
+
     static let acting: [Command] = [
         .move(x: 5, y: 5), .click(x: 5, y: 5, button: .left, count: 1), .click(x: 5, y: 5, button: .right, count: 2),
         .double(x: 5, y: 5), .drag(x1: 1, y1: 1, x2: 9, y2: 9), .scroll(x: 5, y: 5, dx: 0, dy: 40), .type(text: "hello"),

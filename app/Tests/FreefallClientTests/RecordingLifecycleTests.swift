@@ -133,6 +133,42 @@ import Testing
         #expect(second == [PCMChunker.littleEndian(Array(repeating: -8_192, count: 240))])
     }
 
+    @Test(arguments: [24_000.0, 44_100.0, 48_000.0])
+    func reconnectDropsThePartialPacketWithoutRestartingTheTap(rate: Double) throws {
+        let backend = Input()
+        backend.format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let mic = MicStreamer(backend: backend)
+        func buffer(_ level: Float) throws -> AVAudioPCMBuffer {
+            let n = AVAudioFrameCount(rate / 50)
+            let buf = try #require(AVAudioPCMBuffer(pcmFormat: backend.format, frameCapacity: n))
+            buf.frameLength = n
+            for i in 0..<Int(n) { buf.floatChannelData![0][i] = level }
+            return buf
+        }
+
+        func capture(afterReconnect: Bool) throws -> Data {
+            var received = Data()
+            mic.onChunk = { received.append($0) }
+            try mic.start()
+            defer { if mic.running { mic.stop() } }
+            let tap = try #require(backend.taps.last)
+            if afterReconnect {
+                tap(try buffer(0.5))  // Half of a 40 ms packet belongs to the retired session.
+                mic.discardPendingAudio()
+            }
+            tap(try buffer(-0.25))
+            tap(try buffer(-0.25))
+            mic.stop()
+            return received
+        }
+
+        let fresh = try capture(afterReconnect: false)
+        try #require(!fresh.isEmpty)
+        let resumed = try capture(afterReconnect: true)
+        #expect(resumed == fresh)
+        #expect(backend.taps.count == 2)
+    }
+
     @Test func aSlowConsumerDoesNotHoldTheTapAndStopDrainsInOrder() throws {
         let backend = Input()
         let mic = MicStreamer(backend: backend)

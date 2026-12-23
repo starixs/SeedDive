@@ -219,12 +219,16 @@ public struct FrameLumaGrid: Equatable, Sendable {
 
     /// True when the local patch around `point` (frame pixels) changed
     /// meaningfully compared to `other`, ignoring a 1-column vertical caret
-    /// blink and minor compression/anti-aliasing jitter.
+    /// blink and minor compression/anti-aliasing jitter. Supports both 1-plane
+    /// luma grids and 3-plane color grids (as emitted by `FrameGate.grid`).
     func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
                        patchRadius: Int = 16, lumaThreshold: Int = 16) -> Bool {
+        let cells = cols * rows
         guard cols > 0, rows > 0, width > 0, height > 0,
               cols == other.cols, rows == other.rows, width == other.width, height == other.height,
-              samples.count == cols * rows, other.samples.count == cols * rows else { return true }
+              samples.count == other.samples.count,
+              samples.count == cells || samples.count == 3 * cells else { return true }
+        let planes = samples.count / cells
         let x0 = max(0, point.x - patchRadius), x1 = min(width - 1, point.x + patchRadius)
         let y0 = max(0, point.y - patchRadius), y1 = min(height - 1, point.y + patchRadius)
         let c0 = max(0, min(cols - 1, x0 * cols / width))
@@ -237,7 +241,15 @@ public struct FrameLumaGrid: Equatable, Sendable {
             let rowOffset = r * cols
             for c in c0...c1 {
                 let idx = rowOffset + c
-                if abs(Int(samples[idx]) - Int(other.samples[idx])) > lumaThreshold {
+                var differs = false
+                for p in 0..<planes {
+                    let off = p * cells + idx
+                    if abs(Int(samples[off]) - Int(other.samples[off])) > lumaThreshold {
+                        differs = true
+                        break
+                    }
+                }
+                if differs {
                     changed += 1
                     if c < minC { minC = c }
                     if c > maxC { maxC = c }

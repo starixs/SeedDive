@@ -31,6 +31,8 @@ reconstructed from model prose.
 - A path lists tool names and exact arguments in accepted call order.
   Provide multiple paths for equivalent workflows, or `[[]]` when no
   tool should be called. An optional `value` checks the returned data.
+  A path with `"value": null` requires an explicit null in the reply.
+  Omit `value` from the path to accept any reply payload.
   `after_previous_result` requires all earlier calls to finish first.
 - A call event supplies `id`, `kind: "call"`, `tool` and `args`. Its
   terminal event has the same ID and kind result, cancel, denied or error.
