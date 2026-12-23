@@ -323,7 +323,26 @@ extension OnboardingView {
         if chosen.keyAccount != nil {
             HStack(spacing: 8) {
                 if hasKey && !keyDraft.replacing {
-                    SetupStatus(on: true, onText: keyCheck == .done(.notVerified) ? tr("已保存，未验证", "Key saved, not verified") : tr("已存入钥匙串", "Key saved in Keychain"))
+                    let discovery = state.discoveryState(for: chosen.name)
+                    let statusText: String = {
+                        if case .verified(_, _) = discovery.phase, !discovery.models.isEmpty {
+                            return tr("已验证 · \(discovery.models.count) 个可用模型", "Verified · \(discovery.models.count) models")
+                        }
+                        if keyCheck == .done(.notVerified) {
+                            return tr("已保存，未验证", "Key saved, not verified")
+                        }
+                        return tr("已存入钥匙串", "Key saved in Keychain")
+                    }()
+                    SetupStatus(on: true, onText: statusText)
+                    if !isStatic {
+                        Button(discovery.isChecking ? tr("检测中…", "Checking…") : tr("检测可用模型", "Check models")) {
+                            checkSavedKeyModels()
+                        }
+                        .buttonStyle(SetupTextButton(accent: true))
+                        .disabled(discovery.isChecking || keyCheck == .checking)
+                        .obControl(tr("检测可用模型", "Check available models"),
+                                   hint: tr("检验已存密钥并自动预选可用模型。", "Checks your saved key and preselects an available model."))
+                    }
                     Button(tr("更换", "Replace")) { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(SetupTextButton(accent: true))
                         .obControl(tr("更换密钥", "Replace key"), hint: tr("粘贴新的 \(chosen.name) 密钥", "Paste a new \(chosen.name) key"))
                 } else {
@@ -391,58 +410,90 @@ extension OnboardingView {
     }
 
     var localBaseURLRow: some View {
-        HStack(spacing: 10) {
-            Text(tr("服务地址", "Base URL")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-            Group {
-                if isStatic {
-                    SetupField(text: state.localModelBaseURL.isEmpty ? "http://127.0.0.1:11434/v1" : state.localModelBaseURL, mono: true)
-                } else {
-                    TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL)
-                        .font(.system(.body, design: .monospaced))
-                        .modifier(SeedField())
-                        .onSubmit { state.applyBrainSettings() }
+        HStack(alignment: .top, spacing: 10) {
+            Text(tr("服务地址", "Base URL"))
+                .font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
+                .padding(.top, 7)
+            PresetURLControl(
+                title: tr("本地模型服务地址", "Local server base URL"),
+                presets: ModelCatalog.localEndpointPresets,
+                value: $state.localModelBaseURL,
+                presetSelection: ModelCatalog.localPresetSelection,
+                placeholder: "http://127.0.0.1:11434/v1",
+                accessibilityHint: tr("选择 Ollama、LM Studio 等常用地址，或填写自定义的 /v1 地址。",
+                                      "Pick Ollama, LM Studio or another preset, or enter a custom /v1 URL.")
+            ) {
+                state.applyBrainSettings()
+                if !isStatic {
+                    Task { @MainActor in await state.discoverLocalModels() }
                 }
             }
             .frame(maxWidth: .infinity)
-            .obControl(tr("本地模型服务地址", "Local server base URL"),
-                       hint: tr("留空默认连接本机 Ollama（11434）；可填 llama-server 等 OpenAI 兼容地址。",
-                                "Leave blank for Ollama on 11434, or enter a local OpenAI-compatible URL."))
         }
     }
 
     var modelRow: some View {
-        HStack(spacing: 8) {
-            Text(tr("模型 ID", "Model")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-            Group {
-                if isStatic {
-                    SetupField(text: state.model, mono: true)
-                } else {
-                    TextField(tr("模型 ID", "Model"), text: $state.model).font(.system(.body, design: .monospaced))
-                        .modifier(SeedField())
-                        .onSubmit { state.applyBrainSettings() }  // as in Settings: a running brain picks it up
-                }
-            }
+        HStack(alignment: .top, spacing: 8) {
+            Text(tr("模型", "Model"))
+                .font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
+                .padding(.top, 7)
+            ModelSelectorControl(
+                state: state,
+                provider: chosen.name,
+                accessibilityLabel: tr("模型名称", "Model name"),
+                accessibilityHint: tr("可直接使用默认型号，或从已检测到的可用模型中选择。",
+                                      "Model for \(chosen.name). Pick from discovered models or the default."),
+                onApply: { state.applyBrainSettings() }
+            )
             .frame(maxWidth: .infinity)
-            .obControl(tr("模型名称", "Model name"), hint: tr("可直接使用默认型号。", "Model ID for \(chosen.name). The default is fine."))
         }
     }
 
     /// Asks the provider whether the key works (one free request, no
-    /// screenshot), then saves it. A refused key is not saved; with no answer
-    /// the user may save it anyway.
+    /// screenshot), discovers available models, auto-preselects a valid model,
+    /// and saves the key. A refused key is not saved; with no answer the user
+    /// may save it anyway.
     func checkAndSaveKey() {
-        guard chosen.keyAccount != nil, keyDraft.canSave, keyCheck != .checking else { return }
+        guard let account = chosen.keyAccount, keyDraft.canSave, keyCheck != .checking else { return }
         let provider = chosen.name, key = keyDraft.value
         keyCheck = .checking
         Task { @MainActor in
-            // Where the brain will send this key: a custom base URL (a gateway) when one is set.
-            let base = KeyCheck.vendor(provider: provider).flatMap { state.brainBaseURL(vendor: $0) }
-            let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
-            let verdict = await KeyCheck.check(provider: provider, key: key, baseURL: base, allowCleartext: cleartext,
-                                               send: Self.send)
-            guard state.provider == provider, keyDraft.value == key else { return }  // changed meanwhile
-            keyCheck = .done(verdict)
-            if verdict.saves { saveKey() }
+            let (inspection, saved) = await state.verifyAndSaveKey(
+                provider: provider,
+                keyAccount: account,
+                rawKey: key,
+                save: { _ in
+                    guard state.provider == provider, keyDraft.value == key else { return false }
+                    return keyDraft.save(using: { KeychainStore.save($0, account: account) })
+                }
+            )
+            guard state.provider == provider else { return }
+            if saved || (!inspection.verdict.saves && keyDraft.value == key) {
+                keyCheck = .done(inspection.verdict)
+                if saved && provider == Doubao.name && !inspection.models.isEmpty {
+                    showArkModel = true
+                }
+            } else if keyDraft.value == key {
+                keyCheck = .idle
+            }
+        }
+    }
+
+    func checkSavedKeyModels() {
+        guard chosen.keyAccount != nil, keyCheck != .checking else { return }
+        let provider = chosen.name
+        keyCheck = .checking
+        Task { @MainActor in
+            let inspection = await state.discoverModelsForSavedKey(provider: provider)
+            guard state.provider == provider else { return }
+            if let inspection {
+                keyCheck = .done(inspection.verdict)
+                if inspection.verdict.saves && provider == Doubao.name && !inspection.models.isEmpty {
+                    showArkModel = true
+                }
+            } else {
+                keyCheck = .idle
+            }
         }
     }
 
@@ -451,13 +502,5 @@ extension OnboardingView {
         if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
             state.keySaved(account: account)
         }
-    }
-
-    /// The key check's network: an ephemeral session (no cookies, no cache).
-    static func send(_ request: URLRequest) async -> Int? {
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
-        guard let (_, response) = try? await session.data(for: request) else { return nil }
-        return (response as? HTTPURLResponse)?.statusCode
     }
 }

@@ -904,6 +904,13 @@ final class AppState: ObservableObject {
     var savedKeyAccounts: () -> [String] = { KeychainStore.accounts() }
     /// Is a key saved for this account (existence only); `--shot` answers without the Keychain.
     var keyIsSaved: (String) -> Bool = { AppState.keyPresence.has($0) }
+    /// Reads a saved key in memory for on-demand key verification / model discovery; replaced in tests.
+    var readSavedKey: (String) -> String? = { KeychainStore.read(account: $0) }
+    /// Ephemeral HTTP transport for key checks and model discovery; replaced in tests.
+    var performHTTPCheck: (URLRequest) async -> KeyCheck.HTTPResult = AppState.sendHTTP
+    /// Live key-check and model-discovery status per provider, shared by Onboarding and Settings.
+    @Published var modelDiscovery: [String: ModelDiscoveryState] = [:]
+    var modelDiscoveryGeneration: [String: UUID] = [:]
     /// Remembered for a few seconds: the popover's model card asks on every redraw.
     static let keyPresence = KeyPresence(lookup: { KeychainStore.has(account: $0) })
     /// This app's own grants, read without prompting; replaced in tests.

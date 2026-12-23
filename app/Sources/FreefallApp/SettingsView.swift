@@ -67,6 +67,7 @@ struct SettingsView: View {
     @ViewState var removeNotesApp: String?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
+    @ViewState var keyCheckPhase: KeyCheckPhase = .idle
     @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
@@ -342,8 +343,15 @@ struct SettingsView: View {
         PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
             PreferenceRow(tr("连接地址", "Service address")) {
                 if state.edition == .openSource {
-                    TextField("ws://127.0.0.1:8765/v1/session", text: $state.brainURL).font(T.mono)
-                        .modifier(SeedField()).frame(width: 271).onSubmit { state.connect() }
+                    PresetURLControl(
+                        title: tr("连接地址", "Service address"),
+                        presets: ModelCatalog.brainURLPresets,
+                        value: $state.brainURL,
+                        presetSelection: ModelCatalog.brainPresetSelection,
+                        placeholder: StarDive.defaultBrainURL,
+                        width: 271,
+                        accessibilityHint: tr("选择内置本机服务端口，或切换到自定义地址。", "Choose a local service port or enter a custom WebSocket URL.")
+                    ) { state.connect() }
                 } else {
                     Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
                 }
@@ -363,7 +371,60 @@ struct SettingsView: View {
         let allowed = BrainLaunch.keyAccounts(for: state.edition)
         let key = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount ?? Doubao.key
         let resolved = allowed.contains(key) ? key : Doubao.key
-        if resolved != keyAccount { keyDraft = KeychainDraft(); keyAccount = resolved }
+        if resolved != keyAccount {
+            keyDraft = KeychainDraft()
+            keyCheckPhase = .idle
+            keyAccount = resolved
+        }
+    }
+
+    private var verifiableProviderForKeyAccount: BrainLaunch.Provider? {
+        KeyCheck.provider(forKeyAccount: keyAccount, edition: state.edition)
+    }
+
+    private func verifyAndSaveSettingsKey() {
+        guard keyDraft.canSave, keyCheckPhase != .checking else { return }
+        guard let target = verifiableProviderForKeyAccount else {
+            if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                state.keySaved(account: keyAccount)
+            }
+            return
+        }
+        let account = keyAccount
+        let raw = keyDraft.value
+        keyCheckPhase = .checking
+        Task { @MainActor in
+            let (inspection, saved) = await state.verifyAndSaveKey(
+                provider: target.name,
+                keyAccount: account,
+                rawKey: raw,
+                save: { _ in
+                    guard keyAccount == account, keyDraft.value == raw else { return false }
+                    return keyDraft.save(using: { KeychainStore.save($0, account: account) })
+                }
+            )
+            guard keyAccount == account else { return }
+            if saved || (!inspection.verdict.saves && keyDraft.value == raw) {
+                keyCheckPhase = .done(inspection.verdict)
+            } else if keyDraft.value == raw {
+                keyCheckPhase = .idle
+            }
+        }
+    }
+
+    private func verifySavedSettingsKey() {
+        guard let target = verifiableProviderForKeyAccount, keyCheckPhase != .checking else { return }
+        let account = keyAccount
+        keyCheckPhase = .checking
+        Task { @MainActor in
+            let inspection = await state.discoverModelsForSavedKey(provider: target.name)
+            guard keyAccount == account else { return }
+            if let inspection {
+                keyCheckPhase = .done(inspection.verdict)
+            } else {
+                keyCheckPhase = .idle
+            }
+        }
     }
     private func selectProvider(_ name: String) {
         guard state.edition.allows(providerName: name), state.provider != name else { return }
@@ -466,24 +527,36 @@ struct SettingsView: View {
                     } else if state.missingSeedVoiceKey {
                         PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
                     }
-                    PreferenceRow(tr("模型 ID", "Model ID")) {
-                        TextField(tr("使用默认模型", "Default model"), text: $state.model)
-                            .modifier(SeedField()).frame(width: 326)
-                            .onSubmit { state.brainSettingsChanged() }
-                        Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                    PreferenceRow(tr("模型", "Model")) {
+                        ModelSelectorControl(
+                            state: state,
+                            provider: state.provider,
+                            width: 326,
+                            onApply: { state.brainSettingsChanged() }
+                        )
                     }
                     if state.provider == "Local" {
                         PreferenceRow(tr("服务地址", "Base URL")) {
-                            TextField("http://127.0.0.1:11434/v1", text: $state.localModelBaseURL).font(T.mono)
-                                .modifier(SeedField()).frame(width: 326)
-                                .onSubmit { state.brainSettingsChanged() }
-                            Button(tr("应用", "Apply")) { state.brainSettingsChanged() }
+                            PresetURLControl(
+                                title: tr("本地模型服务地址", "Local server base URL"),
+                                presets: ModelCatalog.localEndpointPresets,
+                                value: $state.localModelBaseURL,
+                                presetSelection: ModelCatalog.localPresetSelection,
+                                placeholder: "http://127.0.0.1:11434/v1",
+                                width: 326,
+                                accessibilityHint: tr("选择常用本地模型服务地址，或填写自定义的 /v1 地址。", "Pick a local server preset or enter a custom /v1 URL.")
+                            ) {
+                                state.brainSettingsChanged()
+                                if !preview {
+                                    Task { @MainActor in await state.discoverLocalModels() }
+                                }
+                            }
                         }
-                        PreferenceHint(tr("留空默认连接本机 Ollama（http://127.0.0.1:11434/v1）。也可填写本机 llama-server、LM Studio 或 vLLM 的 /v1 地址。",
-                                          "Defaults to Ollama at http://127.0.0.1:11434/v1. You can also enter a local llama-server, LM Studio or vLLM /v1 endpoint."))
+                        PreferenceHint(tr("选择常用本机服务后点右侧刷新，可自动检测已加载的模型并预选。",
+                                          "Pick a local runtime and refresh to detect loaded models automatically."))
                     }
                     if state.usesArk {
-                        PreferenceHint(tr("默认模型为 \(Doubao.model)。也可以填写火山方舟推理接入点（ep-*），用于规划与豆包连续语音。", "The default model is \(Doubao.model). Ark endpoints (ep-*) also support planning and Doubao voice clips."))
+                        PreferenceHint(tr("默认模型为 \(Doubao.model)。配置密钥并检测后可直接从下拉列表选择可用模型或推理接入点（ep-*）。", "The default model is \(Doubao.model). Verify your key to choose from available models or Ark endpoints (ep-*)."))
                     } else { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
@@ -497,29 +570,88 @@ struct SettingsView: View {
                             fallbackTitle: keyAccountLabel(keyAccount)
                         )
                         .frame(width: 242)
-                        .onChange(of: keyAccount) { _, _ in keyDraft = KeychainDraft() }
+                        .onChange(of: keyAccount) { _, _ in
+                            keyDraft = KeychainDraft()
+                            keyCheckPhase = .idle
+                        }
                     }
                     let saved = savedKeyStatus
+                    let checkProvider = verifiableProviderForKeyAccount
+                    let discovery = checkProvider.map { state.discoveryState(for: $0.name) }
                     if saved == nil {
                         PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
                     } else if saved == true && !keyDraft.replacing {
-                        HStack {
-                            StatusTag(text: tr("已存密钥，未验证", "Key saved, unverified"),color: P.success,symbol: "checkmark")
+                        HStack(spacing: 10) {
+                            if discovery?.isChecking == true || keyCheckPhase == .checking {
+                                ProgressView().controlSize(.small)
+                                Text(tr("正在检验密钥并获取可用模型…", "Checking key and available models…"))
+                                    .font(T.callout).foregroundStyle(P.ink2)
+                            } else if let discovery, case .verified(let verdict, _) = discovery.phase {
+                                let count = discovery.models.count
+                                let label = count > 0
+                                    ? tr("已验证 · \(count) 个可用模型", "Verified · \(count) models")
+                                    : tr("密钥已验证", "Key verified")
+                                StatusTag(text: label, color: verdict == .limited ? P.hold : P.success, symbol: "checkmark")
+                            } else if let discovery, case .failed(let verdict) = discovery.phase {
+                                StatusTag(text: verdict == .refused ? tr("密钥被拒绝", "Key refused") : tr("验证未通过", "Check failed"),
+                                          color: P.danger, symbol: "exclamationmark.triangle.fill")
+                            } else {
+                                StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"), color: P.success, symbol: "checkmark")
+                            }
                             Spacer()
-                            Button(tr("更换密钥", "Replace")) { keyDraft.beginReplacement() }
+                            if checkProvider != nil {
+                                Button(tr("检测可用模型", "Check & list models")) {
+                                    verifySavedSettingsKey()
+                                }
+                                .disabled(keyCheckPhase == .checking || discovery?.isChecking == true)
+                            }
+                            Button(tr("更换密钥", "Replace")) {
+                                keyDraft.beginReplacement()
+                                keyCheckPhase = .idle
+                            }
                         }
                     } else {
                         HStack(spacing: 9) {
-                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value).modifier(SeedField())
-                            Button(tr("保存", "Save")) {
-                                if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) { state.keySaved(account: keyAccount) }
-                            }.buttonStyle(SeedPrimaryButton()).disabled(!keyDraft.canSave)
+                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value)
+                                .modifier(SeedField())
+                                .disabled(keyCheckPhase == .checking)
+                                .onSubmit { verifyAndSaveSettingsKey() }
+                            Button(keyCheckPhase == .checking
+                                   ? tr("验证中…", "Checking…")
+                                   : checkProvider != nil ? tr("验证并保存", "Check & save") : tr("保存", "Save")) {
+                                verifyAndSaveSettingsKey()
+                            }
+                            .buttonStyle(SeedPrimaryButton())
+                            .disabled(!keyDraft.canSave || keyCheckPhase == .checking)
+                            if keyDraft.replacing {
+                                Button(tr("取消", "Cancel")) {
+                                    keyDraft = KeychainDraft()
+                                    keyCheckPhase = .idle
+                                }
+                            }
+                        }
+                    }
+                    if case .done(let verdict) = keyCheckPhase {
+                        HStack(spacing: 8) {
+                            Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(T.callout)
+                                .foregroundStyle(verdict.saves ? P.success : P.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if verdict == .unreachable && keyDraft.canSave {
+                                Button(tr("不验证，直接保存", "Save without checking")) {
+                                    if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                                        state.keySaved(account: keyAccount)
+                                        keyCheckPhase = .done(.notVerified)
+                                    }
+                                }
+                                .buttonStyle(SeedActionLink())
+                            }
                         }
                     }
                     if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
                     if keyAccount == Doubao.key { ArkKeyHelp() }
-                    PreferenceHint(tr("更换模型或密钥会重启本机服务。密钥不写入项目文件，外接服务不会从本应用取得密钥。",
-                                      "Changing the model or key restarts the local service. Keys stay out of project files and are never sent to an external service process."))
+                    PreferenceHint(tr("配置密钥并验证后会自动检测可用模型并预选。密钥仅保存在系统钥匙串，不写入项目文件。",
+                                      "Verifying a key discovers available models and preselects one automatically. Keys stay in Keychain and never touch project files."))
                 }
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
