@@ -509,6 +509,7 @@ struct PermissionGuideView: View {
     @ViewBuilder private var mainStage: some View {
         if guide.allGranted {
             allGrantedStage
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         } else {
             HStack(alignment: .center, spacing: 16) {
                 if guide.active.supportsAppDrag {
@@ -520,6 +521,7 @@ struct PermissionGuideView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
     }
 

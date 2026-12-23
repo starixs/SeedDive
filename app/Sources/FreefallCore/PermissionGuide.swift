@@ -148,7 +148,7 @@ public struct PermissionGuideCopy: Equatable, Sendable {
                 steps: chinese ? [
                     "按住左侧 StarDive 图标，拖进上方「\(pane)」列表",
                     "打开 StarDive 右侧开关，授权后即可查看共享画面",
-                    "若系统提示「退出并重新打开」，点确认即可，重启后自动回到引导",
+                    "若提示「退出并重新打开」，点确认，重启后自动回到引导",
                 ] : [
                     "Drag the StarDive icon on the left into \(pane) above",
                     "Turn on the switch next to StarDive so it can see the shared view",
@@ -159,12 +159,12 @@ public struct PermissionGuideCopy: Equatable, Sendable {
         case .microphone:
             if microphone == .notAsked {
                 return PermissionGuideCopy(
-                    headline: chinese ? "点击下方按钮允许麦克风访问" : "Allow Microphone access below",
+                    headline: chinese ? "点击左侧按钮允许麦克风访问" : "Click Allow Mic on the left",
                     steps: chinese ? [
-                        "点击「允许麦克风」，系统会弹出权限确认框",
+                        "点击左侧「允许麦克风」，系统会弹出权限确认框",
                         "在系统弹窗中点「允许」，即可按住说话与连续语音",
                     ] : [
-                        "Click Allow Microphone to show the macOS permission prompt",
+                        "Click Allow Mic on the left to show the macOS permission prompt",
                         "Choose Allow so push-to-talk and hands-free voice work",
                     ],
                     dragBadge: nil

@@ -302,10 +302,14 @@ struct ModelSelectorControl: View {
 
             if editingCustom {
                 HStack(spacing: 8) {
-                    TextField(tr("输入模型 ID 或接入点（如 ep-...）", "Enter model ID or endpoint"), text: $customDraft)
-                        .font(T.mono)
-                        .modifier(SeedField())
-                        .onSubmit { commitCustom() }
+                    if isStatic {
+                        SetupField(text: customDraft.isEmpty ? state.model : customDraft, mono: true)
+                    } else {
+                        TextField(tr("输入模型 ID 或接入点（如 ep-...）", "Enter model ID or endpoint"), text: $customDraft)
+                            .font(T.mono)
+                            .modifier(SeedField())
+                            .onSubmit { commitCustom() }
+                    }
                     Button(tr("应用", "Apply")) { commitCustom() }
                         .buttonStyle(SeedPrimaryButton())
                         .disabled(customDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -389,6 +393,7 @@ struct PresetURLControl: View {
     var accessibilityHint: String = ""
     var onApply: () -> Void
 
+    @Environment(\.onboardingStatic) private var isStatic
     @ViewState private var customMode = false
     @ViewState private var draft = ""
 
@@ -438,15 +443,21 @@ struct PresetURLControl: View {
 
             if isCustom {
                 HStack(spacing: 8) {
-                    TextField(placeholder, text: Binding(
-                        get: { customMode ? draft : value },
-                        set: { newValue in
-                            if customMode { draft = newValue } else { value = newValue }
-                        }
-                    ))
-                    .font(T.mono)
-                    .modifier(SeedField())
-                    .onSubmit { applyCustom() }
+                    if isStatic {
+                        SetupField(text: (customMode ? draft : value).isEmpty ? placeholder : (customMode ? draft : value),
+                                   placeholder: (customMode ? draft : value).isEmpty,
+                                   mono: true)
+                    } else {
+                        TextField(placeholder, text: Binding(
+                            get: { customMode ? draft : value },
+                            set: { newValue in
+                                if customMode { draft = newValue } else { value = newValue }
+                            }
+                        ))
+                        .font(T.mono)
+                        .modifier(SeedField())
+                        .onSubmit { applyCustom() }
+                    }
                     Button(tr("应用", "Apply")) { applyCustom() }
                         .buttonStyle(SeedSecondaryButton())
                 }
