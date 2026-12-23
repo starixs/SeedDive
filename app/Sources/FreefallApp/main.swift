@@ -316,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func statusMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        let title = NSMenuItem(title: "StarDive  " + StarDive.version, action: nil, keyEquivalent: "")
+        let title = NSMenuItem(title: "StarDive", action: nil, keyEquivalent: "")
         title.image = SeedMark.menuIcon(active: false)
         title.isEnabled = false
         m.addItem(title)

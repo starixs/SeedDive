@@ -13,6 +13,7 @@ struct OnboardingView: View {
     @ViewState var manualOpen: Bool?
     @ViewState var showArkModel = false
     @ViewState var showAccounts = false
+    @ViewState var showPointingTip = false
     @ViewState var lastOpenSourceProvider: String?
     @ViewState var apps: [String] = []
     @ViewState var openedPanes: Set<String> = []
@@ -114,8 +115,11 @@ struct OnboardingView: View {
         finish()
     }
 
+    private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
+
     var primaryTitle: String {
-        flow.step == .agent ? tr("继续", "Continue") : tr("同意并完成", "Agree and finish")
+        if flow.step == .agent { return tr("继续", "Continue") }
+        return isOfficial ? tr("开始使用", "Start using StarDive") : tr("同意并完成", "Agree and finish")
     }
 
     var modelReady: Bool {
@@ -137,37 +141,41 @@ struct OnboardingView: View {
     var stepPage: some View {
         VStack(spacing: 0) {
             setupToolbar
-            Divider()
+            SeedInsetDivider()
             VStack(spacing: 0) {
-                Text(currentTab.titleForSetup)
+                let pageHeading = currentTab.titleForSetup(edition: state.edition)
+                Text(pageHeading)
                     .font(.system(size: titleSize, weight: .semibold))
+                    .tracking(-0.3)
                     .foregroundStyle(P.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .obLabel(currentTab.titleForSetup)
+                    .obLabel(pageHeading)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.vertical, 24)
+                    .padding(.top, 28)
+                    .padding(.bottom, 20)
                 scrolling {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 20) {
                         if flow.step == .agent {
                             agentStep
+                        } else if isOfficial {
+                            permissionsStep
+                            shareStep
                         } else {
                             shareStep
                             permissionsStep
-                            if showPointingExample {
-                                Divider()
-                                pointingExample
-                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 16)
                 }
                 .id(flow.step)
                 .transition(pageTransition)
-                Divider()
-                footer.padding(.vertical, 18)
+                if !(isOfficial && flow.step == .agent && !state.raixisStatus.isSignedIn) {
+                    SeedInsetDivider()
+                    footer.padding(.vertical, 16)
+                }
             }
-            .frame(maxWidth: 664)
+            .frame(maxWidth: 640)
         }
     }
 
@@ -182,7 +190,8 @@ struct OnboardingView: View {
     var currentTab: OnboardingTab { flow.step.tab ?? .permissions }
 
     var progressLabel: String {
-        tr("第 \(currentTab.number) 步，共 2 步，\(currentTab.titleForSetup)", "\(flow.position): \(currentTab.titleForSetup)")
+        let heading = currentTab.titleForSetup(edition: state.edition)
+        return tr("第 \(currentTab.number) 步，共 2 步，\(heading)", "\(flow.position): \(heading)")
     }
 
     var footer: some View {
@@ -197,19 +206,53 @@ struct OnboardingView: View {
             }
             Spacer()
             if let note = footerNote {
-                Text(note).font(.system(.callout, weight: .medium)).foregroundStyle(P.ink2)
-            }
-            Button(action: primary) {
-                HStack(spacing: 9) {
-                    Text(primaryTitle)
-                    Image(systemName: flow.step == .share ? "checkmark" : "arrow.right")
-                        .font(.system(size: 12, weight: .semibold))
+                Text(note).font(T.callout).foregroundStyle(P.ink2)
+            } else if flow.step == .share && showPointingExample {
+                Button {
+                    guard !isStatic else { return }
+                    showPointingTip.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "scope").font(.system(size: 11.5, weight: .medium))
+                        Text(tr("指向提问技巧…", "Point-and-ask tip…"))
+                    }
+                }
+                .buttonStyle(SetupTextButton())
+                .obControl(tr("指向提问技巧", "Point-and-ask tip"),
+                           hint: tr("查看如何在指导模式下指两处对比提问。", "See how to point to two places in Guide mode."))
+                .popover(isPresented: $showPointingTip, arrowEdge: .top) {
+                    pointingExample
+                        .padding(16)
+                        .frame(width: 380, alignment: .leading)
+                        .background(P.elevated)
                 }
             }
+            let promotePrimary = flow.step == .agent || grantedCount == 3
+            if promotePrimary {
+                Button(action: primary) {
+                    HStack(spacing: 8) {
+                        Text(primaryTitle)
+                        Image(systemName: flow.step == .share ? "checkmark" : "arrow.right")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                }
                 .buttonStyle(SetupPrimaryButton(large: true))
                 .keyboardShortcut(.defaultAction)
                 .disabled(!primaryEnabled)
                 .obControl(primaryTitle, hint: primaryHint + tr("也可以按回车键。", " Return also does this."))
+            } else {
+                Button(action: primary) {
+                    HStack(spacing: 8) {
+                        Text(primaryTitle)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                .buttonStyle(SeedDarkButton(large: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(!primaryEnabled)
+                .obControl(primaryTitle, hint: primaryHint + tr("也可以按回车键。", " Return also does this."))
+            }
         }
     }
 
@@ -234,13 +277,13 @@ struct OnboardingView: View {
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
+        if showPointingExample { return nil }
         if state.usesDoubaoLive && !state.voiceKeptLocal && !state.voiceStaysLocal && grantedCount == 3 {
             if let key = state.workingOpenShortcut {
                 return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
             }
             return tr("点菜单栏的 StarDive 即可开始说话。", "Click StarDive in the menu bar to start talking.")
         }
-        if showPointingExample { return nil }
         if let issue = state.shortcutNote { return issue }
         if state.provider == "Demo" { return tr("离线演示只展示计划", "Offline demo only previews a plan") }
         if micGranted && (!axGranted || !screenGranted) { return nil }
@@ -248,31 +291,54 @@ struct OnboardingView: View {
     }
 
     @ViewBuilder var shareStep: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Text(tr("共享", "Share")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-                SetupSegments(label: tr("共享", "Share"), options: [(CaptureMode.screen, tr("整个屏幕", "Whole screen")), (CaptureMode.app, tr("仅一个应用", "Private mode: one app"))],
-                           selection: $state.captureMode)
-            }
-            if state.captureMode == .app {
-                privateAppRow
-            }
-            // The disclosure itself, word for word (Disclosure.firstRun).
-            Text(state.disclosureText)
-                .font(T.body).lineSpacing(4).foregroundStyle(P.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .obLabel(state.disclosureText)
-            if let new = state.disclosureNewLine {
-                Label(new, systemImage: "exclamationmark.circle.fill")
-                    .font(.system(.body, weight: .semibold)).foregroundStyle(P.ink)
+        SeedCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Text(tr("共享范围", "Sharing scope"))
+                        .font(T.headline)
+                        .foregroundStyle(P.ink)
+                    Spacer(minLength: 12)
+                    SetupSegments(
+                        label: tr("共享", "Share"),
+                        options: [
+                            (CaptureMode.screen, tr("整个屏幕", "Whole screen")),
+                            (CaptureMode.app, tr("仅一个应用", "Private mode: one app")),
+                        ],
+                        selection: $state.captureMode
+                    )
+                    .frame(width: SeedLanguage.chinese ? 248 : 320)
+                }
+                if state.captureMode == .app {
+                    privateAppRow
+                }
+                SeedInsetDivider()
+                // The disclosure itself, word for word (Disclosure.firstRun).
+                Text(state.disclosureText)
+                    .font(T.callout)
+                    .lineSpacing(Theme.Leading.callout)
+                    .foregroundStyle(P.ink2)
+                    .frame(maxWidth: 540, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .obLabel(state.disclosureText)
+                if let new = state.disclosureNewLine {
+                    Label(new, systemImage: "exclamationmark.circle.fill")
+                        .font(T.callout.weight(.semibold))
+                        .foregroundStyle(P.hold)
+                }
             }
         }
     }
 
     var privateAppRow: some View {
         HStack(spacing: 8) {
-            Text(tr("共享应用", "App to share")).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
+            Text(tr("共享应用", "App to share"))
+                .font(T.callout.weight(.medium))
+                .foregroundStyle(P.ink2)
+            if state.sharedApp == nil {
+                StatusTag(text: tr("必选", "Required"), color: P.hold, pillFill: P.warning)
+            }
+            Spacer(minLength: 8)
             let prompt = tr("选择应用", "Pick an app")
             SeedSelect(
                 tr("共享应用", "Shared app"),
@@ -283,7 +349,7 @@ struct OnboardingView: View {
                 emptyText: tr("未检测到正在运行的应用", "No running apps found"),
                 onOpen: { if !isStatic { apps = SettingsView.appChoices(state.privateApp) } }
             )
-            .frame(width: 220)
+            .frame(width: 212)
             .obControl(tr("选择仅共享的应用", "App to share in Private mode"), hint: tr("仅发送这个应用的窗口，其他内容遮黑。", "Only this app's windows are sent. The rest is blacked out."))
             if !isStatic {
                 Button {
@@ -291,7 +357,7 @@ struct OnboardingView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium))
                 }
-                .buttonStyle(SeedIconButton(size: 28))
+                .buttonStyle(SeedIconButton(size: 32))
                 .accessibilityLabel(tr("刷新应用列表", "Refresh running apps"))
                 .help(tr("刷新正在运行的应用列表", "Refresh running apps"))
             }
@@ -322,7 +388,7 @@ struct OnboardingView: View {
             PermissionInfo(icon: "hand.tap.fill", name: ControlPermission.displayName(),
                            why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
             PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
-                           why: tr("查看共享画面（重启后自动回到这里）", "See the screen (resumes here after relaunch)"), pane: "Privacy_ScreenCapture"),
+                           why: tr("查看共享画面", "See the shared screen"), pane: "Privacy_ScreenCapture"),
             PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
                            why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
         ]
@@ -331,27 +397,58 @@ struct OnboardingView: View {
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
         let info = Self.permissionInfo
-        if let resumeNote = permissionResumeBanner {
-            Label(resumeNote, systemImage: "checkmark.circle.fill")
-                .font(.system(.callout, weight: .medium))
-                .foregroundStyle(P.success)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        VStack(spacing: 8) {
-            ForEach(0..<3, id: \.self) { i in
-                if i > 0 { Divider() }
-                if focus[i] == .done {
-                    permissionDone(info[i])
-                } else {
-                    permissionRow(i, info[i], current: focus[i] == .current)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(tr("系统权限", "System permissions"))
+                    .font(T.label)
+                    .foregroundStyle(P.ink2)
+                Spacer()
+                StatusTag(
+                    text: "\(grantedCount)/3",
+                    color: grantedCount == 3 ? P.success : P.ink2,
+                    symbol: grantedCount == 3 ? "checkmark" : nil,
+                    pillFill: grantedCount == 3 ? P.positive : P.quiet
+                )
+            }
+            .padding(.horizontal, 4)
+
+            if let resumeNote = permissionResumeBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(P.success)
+                    Text(resumeNote)
+                        .font(T.callout.weight(.medium))
+                        .foregroundStyle(P.success)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(P.positive, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
+            }
+
+            SeedCard(padding: 0) {
+                VStack(spacing: 0) {
+                    ForEach(0..<3, id: \.self) { i in
+                        if i > 0 { SeedInsetDivider(leading: 60) }
+                        if focus[i] == .done {
+                            permissionDone(info[i])
+                        } else {
+                            permissionRow(i, info[i], current: focus[i] == .current)
+                        }
+                    }
                 }
             }
-        }
-        if !axGranted || !screenGranted {
-            let missing = PermissionRecovery.missingResettablePermissions(from: reportedPermissions).filter {
-                openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
+
+            if !axGranted || !screenGranted {
+                let missing = PermissionRecovery.missingResettablePermissions(from: reportedPermissions).filter {
+                    openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
+                }
+                PermissionRepairControls(state: state, missing: missing)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 4)
             }
-            PermissionRepairControls(state: state, missing: missing)
         }
     }
 
@@ -391,13 +488,20 @@ struct OnboardingView: View {
     /// An allowed permission, folded to one line.
     func permissionDone(_ p: PermissionInfo) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: p.icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink2)
-                .frame(width: 28).accessibilityHidden(true)
-            Text(p.name).font(.system(.body, weight: .semibold)).foregroundStyle(P.ink)
+            Image(systemName: p.icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(P.success)
+                .frame(width: 32, height: 32)
+                .background(P.positive, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .accessibilityHidden(true)
+            Text(p.name)
+                .font(T.headline)
+                .foregroundStyle(P.ink)
             Spacer()
             SetupStatus(on: true, onText: tr("已授权", "Allowed"))
         }
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .accessibilityElement(children: .ignore)
         .obLabel(tr("\(p.name)，已授权", "\(p.name): allowed"))
     }
@@ -420,39 +524,59 @@ struct OnboardingView: View {
         }
         let buttonLabel = isMicNotAsked ? tr("允许\(p.name)", "Allow \(p.name)") : tr("打开\(p.name)系统设置", "Open System Settings for \(p.name)")
         let buttonHint = sawFrame ? tr("在系统设置中核对屏幕录制权限。", "Check Screen Recording in System Settings.") : isMicNotAsked ? tr("系统将询问是否允许。", "macOS asks you once") : tr("在隐私与安全性中的\(p.name)页面允许 StarDive。", "Opens Privacy & Security > \(p.name). Turn on StarDive there.")
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(P.ink)
-                    .frame(width: 28, height: 36)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(p.name).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink)
-                    Text(sawFrame ? tr("已收到画面，但 macOS 尚未确认授权。", "A frame arrived, but macOS hasn’t confirmed access.") : p.why).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
-                    if isMic, let note = micNote { Text(note).font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink) }
-                    if i == 0, let note = ControlPermission.displayNote() {
-                        Text(note).font(.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
-                    }
+        return HStack(spacing: 12) {
+            Image(systemName: p.icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(current ? P.accent : P.ink2)
+                .frame(width: 32, height: 32)
+                .background(current ? P.tint : P.elevated, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .stroke(current ? P.accent.opacity(0.22) : P.hairline, lineWidth: 0.75)
+                )
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(p.name)
+                    .font(T.headline)
+                    .foregroundStyle(P.ink)
+                Text(sawFrame ? tr("已收到画面，但 macOS 尚未确认授权。", "A frame arrived, but macOS hasn’t confirmed access.") : p.why)
+                    .font(T.callout)
+                    .lineSpacing(Theme.Leading.compact)
+                    .foregroundStyle(P.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if isMic, let note = micNote {
+                    Text(note).font(T.callout.weight(.semibold)).foregroundStyle(P.hold)
                 }
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 8)
-                SetupStatus(on: false, onText: tr("已授权", "Allowed"), offText: sawFrame ? tr("收到过画面", "Frame received") : offText)
-                    .accessibilityElement(children: .ignore)
-                    .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : spoken)
-                    .accessibilityAddTraits(.isStaticText)
-                if current {
-                    Button(button, action: buttonAction)
-                        .buttonStyle(SeedPrimaryButton())
-                        .disabled(isMic ? mic.requesting : state.resettingPermission)
-                        .obControl(buttonLabel, hint: buttonHint)
-                } else {
-                    Button(button, action: buttonAction)
-                        .buttonStyle(SeedSecondaryButton())
-                        .disabled(isMic ? mic.requesting : state.resettingPermission)
-                        .obControl(buttonLabel, hint: buttonHint)
+                if i == 0, let note = ControlPermission.displayNote() {
+                    Text(note).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 12)
+            SetupStatus(on: false, onText: tr("已授权", "Allowed"),
+                        offText: sawFrame ? tr("收到过画面", "Frame received") : offText,
+                        accentOff: current && repair == nil && !sawFrame)
+                .accessibilityElement(children: .ignore)
+                .obLabel(sawFrame ? tr("屏幕录制，收到过画面，权限待核实。", "Screen Recording. Frame received. Access unconfirmed.") : spoken)
+                .accessibilityAddTraits(.isStaticText)
+            if current {
+                Button(action: buttonAction) {
+                    Text(button).frame(minWidth: 56)
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .disabled(isMic ? mic.requesting : state.resettingPermission)
+                .obControl(buttonLabel, hint: buttonHint)
+            } else {
+                Button(action: buttonAction) {
+                    Text(button).frame(minWidth: 56)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .disabled(isMic ? mic.requesting : state.resettingPermission)
+                .obControl(buttonLabel, hint: buttonHint)
+            }
         }
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 
     var micNote: String? {
@@ -490,14 +614,16 @@ struct SetupField: View {
     var mono = false
     var menu = false
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         HStack {
-            Text(text).font(mono ? .system(.body, design: .monospaced) : .body)
+            Text(text).font(mono ? T.mono : T.body)
                 .foregroundStyle(placeholder ? P.ink2 : P.ink).lineLimit(1)
             Spacer(minLength: 4)
             if menu { Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(P.ink2) }
         }
-        .padding(.horizontal, 11).frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 8).fill(P.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(P.hairlineStrong, lineWidth: 0.8))
+        .padding(.horizontal, 12).frame(height: 36)
+        .background(P.elevated, in: shape)
+        .overlay(shape.stroke(P.hairlineStrong, lineWidth: 0.75))
+        .shadow(color: P.shadowPaper, radius: 1, y: 1)
     }
 }

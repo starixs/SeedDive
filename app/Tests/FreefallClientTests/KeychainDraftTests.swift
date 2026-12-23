@@ -1,4 +1,5 @@
 import FreefallClient
+import Security
 import Testing
 
 @Test func qwenFirstInstallAcceptsOnlyStdinAndNeverReplaces() {
@@ -51,4 +52,20 @@ import Testing
         Issue.record("Whitespace-only input reached the save operation")
         return true
     })
+}
+
+@Test func keychainReplaceDeletesAndReinsertsOnlyWhenDeleteAllowsIt() {
+    var inserts = 0
+    func insertSuccess() -> OSStatus { inserts += 1; return errSecSuccess }
+
+    #expect(!KeychainWrite.replace(delete: { errSecAuthFailed }, insert: insertSuccess))
+    #expect(inserts == 0)
+
+    #expect(KeychainWrite.replace(delete: { errSecItemNotFound }, insert: insertSuccess))
+    #expect(inserts == 1)
+
+    #expect(KeychainWrite.replace(delete: { errSecSuccess }, insert: insertSuccess))
+    #expect(inserts == 2)
+
+    #expect(!KeychainWrite.replace(delete: { errSecSuccess }, insert: { errSecDuplicateItem }))
 }

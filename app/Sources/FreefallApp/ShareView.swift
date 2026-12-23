@@ -112,27 +112,32 @@ struct DisclosureView: View {
                         SharingControls(state: state, apps: apps) {
                             if !isStatic { apps = SettingsView.appChoices(state.privateApp) }
                         }
-                        Text(state.captureMode == .app || state.linkedDisplays != nil || state.reviewDisplays ? state.sendingText :
-                                tr("会共享当前显示器的可见窗口。要缩小范围，请选「仅一个应用」。",
-                                   "Visible windows on the current display may be included. Choose One app to limit sharing."))
-                            .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                     }
                     PreferenceGroup(tr("数据接收方", "Recipients"), icon: "lock.shield") {
-                        Text(state.shownRecipients.isEmpty ? tr("仅这台 Mac", "Only this Mac") : state.recipientNames)
-                            .font(.system(size: 17, weight: .semibold)).foregroundStyle(P.accent)
-                        Text(state.disclosureText).font(T.body).lineSpacing(4).foregroundStyle(P.ink)
-                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        if let new = state.disclosureNewLine {
-                            Label(new, systemImage: "plus.circle").font(T.label).foregroundStyle(P.hold)
+                        HStack(spacing: 8) {
+                            StatusTag(
+                                text: state.shownRecipients.isEmpty ? tr("仅这台 Mac", "Only this Mac") : state.recipientNames,
+                                color: state.shownRecipients.isEmpty ? P.success : P.accent,
+                                pillFill: state.shownRecipients.isEmpty ? P.positive : P.tint
+                            )
+                            if let new = state.disclosureNewLine {
+                                StatusTag(text: new, color: P.hold, symbol: "plus.circle", pillFill: P.warning)
+                            }
                         }
+                        Text(state.disclosureText).font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
                 }.padding(24)
             }.scrollBounceBehavior(.basedOnSize)
-            Rectangle().fill(P.hairline).frame(height: 1)
+            SeedInsetDivider()
             HStack(spacing: 16) {
-                Text(state.sharingScope).font(T.callout).lineLimit(2).truncationMode(.middle)
-                    .foregroundStyle(state.needsTarget ? P.hold : P.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
+                if state.needsTarget {
+                    StatusTag(text: state.sharingScope, color: P.hold, pillFill: P.warning)
+                } else {
+                    Text(state.sharingScope).font(T.callout).lineLimit(2).truncationMode(.middle)
+                        .foregroundStyle(P.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 0)
                 Button(tr("确认共享并继续", "Confirm sharing")) {
                     state.acceptDisclosure()

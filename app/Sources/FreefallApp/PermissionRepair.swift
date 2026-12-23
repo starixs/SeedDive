@@ -179,21 +179,18 @@ struct PermissionRepairControls: View {
     @Environment(\.onboardingStatic) private var preview
     @ViewState private var showSheet = false
 
-    private var activeSummary: (text: String, color: Color)? {
+    private var activeSummary: (text: String, color: Color, fill: Color)? {
         if state.resettingPermission {
-            return (tr("正在重置权限…", "Resetting permission…"), P.ink2)
-        }
-        if state.screenCaptureRefused {
-            return (tr("录屏权限未生效", "Screen Recording not active"), P.hold)
+            return (tr("正在重置权限…", "Resetting permission…"), P.ink2, P.quiet)
         }
         for kind in missing {
             switch state.permissionRepairs[kind] {
             case .awaitingGrant:
-                return (tr("「\(kind.displayName())」待核实", "\(kind.displayName()) unconfirmed"), P.hold)
+                return (tr("「\(kind.displayName())」待核实", "\(kind.displayName()) unconfirmed"), P.hold, P.warning)
             case .failed:
-                return (tr("「\(kind.displayName())」重置失败", "Couldn’t reset \(kind.displayName())"), P.danger)
+                return (tr("「\(kind.displayName())」重置失败", "Couldn’t reset \(kind.displayName())"), P.danger, P.negative)
             case .manual:
-                return (tr("重启后「\(kind.displayName())」仍未生效", "\(kind.displayName()) still inactive after restart"), P.hold)
+                return (tr("「\(kind.displayName())」仍未生效", "\(kind.displayName()) still inactive"), P.hold, P.warning)
             default:
                 continue
             }
@@ -203,9 +200,9 @@ struct PermissionRepairControls: View {
 
     var body: some View {
         if !missing.isEmpty || state.screenCaptureRefused {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 if let summary = activeSummary {
-                    StatusTag(text: summary.text, color: summary.color)
+                    StatusTag(text: summary.text, color: summary.color, pillFill: summary.fill)
                 }
                 Button(activeSummary == nil
                        ? tr("授权未生效？排查与修复…", "Access not working? Troubleshoot…")
@@ -227,8 +224,8 @@ struct PermissionRepairControls: View {
     }
 }
 
-/// Dedicated sub-window sheet for troubleshooting stale or non-responsive macOS
-/// permissions (version/path check, numbered steps, restart, Finder reveal, reset).
+/// Interactive repair sheet for stale or non-responsive macOS permissions:
+/// per-permission status + reset/open actions, paired with a 3-step actionable checklist.
 struct PermissionRepairSheet: View {
     @ObservedObject var state: AppState
     let missing: [PermissionKind]
@@ -236,117 +233,170 @@ struct PermissionRepairSheet: View {
     @Environment(\.onboardingStatic) private var preview
     @ViewState private var restartFailed = false
 
-    /// One instruction per step, even if both services need that step.
-    private func names(at step: PermissionRepair) -> String? {
-        let names = missing.filter { state.permissionRepairs[$0] == step }.map { $0.displayName() }
-        return names.isEmpty ? nil : names.joined(separator: tr("」和「", " and "))
+    private var affected: [PermissionKind] {
+        if !missing.isEmpty { return missing }
+        return state.screenCaptureRefused ? [.screenRecording] : []
     }
 
-    private var showScreenHelp: Bool {
-        state.screenCaptureRefused || missing.contains(.screenRecording)
+    private var primaryKind: PermissionKind {
+        affected.first ?? .screenRecording
     }
 
-    @ViewBuilder private var guidance: some View {
-        let path = preview ? "/Applications/StarDive.app" : (Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath
-        Text(verbatim: "StarDive \(StarDive.version)  ·  \(path)")
-            .font(T.mono).foregroundStyle(P.ink2).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+    private func repairBadge(for kind: PermissionKind) -> (text: String, color: Color, fill: Color) {
+        switch state.permissionRepairs[kind] {
+        case .resetting:
+            return (tr("正在重置", "Resetting"), P.ink2, P.quiet)
+        case .awaitingGrant:
+            return (tr("待核实", "Unconfirmed"), P.hold, P.warning)
+        case .failed:
+            return (tr("重置失败", "Reset failed"), P.danger, P.negative)
+        case .manual, .checked:
+            return (tr("未生效", "Not active"), P.hold, P.warning)
+        case .cancelled, nil:
+            return (tr("未授权", "Not granted"), P.hold, P.warning)
+        }
+    }
 
-        if showScreenHelp {
-            PreferenceHint(tr("开关已打开但仍提示未授权？通常是列表里保留了旧版本条目，请按以下步骤更新：",
-                              "Switch already on but still prompting? System Settings may hold an older copy:"), color: P.hold)
-            PreferenceHint(tr("1. 退出其他副本并弹出安装镜像，点下方「在访达中显示」确认当前应用位置。\n2. 在系统设置对应列表中选中旧的 StarDive，点「−」移除。\n3. 重新拖入或点「+」添加当前应用，打开开关后按提示重启。",
-                              "1. Quit other copies and eject any installer. Reveal this copy in Finder.\n2. In System Settings, select any older StarDive entry and click −.\n3. Drag or add this copy with +, turn it on and restart if prompted."))
-        } else if missing.contains(where: { state.permissionRepairs[$0] == nil }) {
-            PreferenceHint(tr("开关已打开但未生效？可先重启检查；若是升级后失效，再单独重置对应权限并重新添加。",
-                              "Already switched on? Restart StarDive first, or reset only the affected permission and add this copy again."))
+    private func openSettings(for kind: PermissionKind) {
+        guard !preview else { return }
+        switch kind {
+        case .accessibility:
+            PermissionsModel.open(kind.settingsPane)
+            state.showPermissionGuide(.accessibility, false)
+        case .screenRecording:
+            state.openScreenRecordingSettings()
+            state.showPermissionGuide(.screenRecording, false)
+        case .microphone:
+            PermissionsModel.open(kind.settingsPane)
         }
+    }
 
-        if !showScreenHelp, let name = names(at: .checked) {
-            PreferenceHint(tr("如果「\(name)」开关已打开，请重置旧记录后重新授权。",
-                              "If \(name) is already switched on, reset its stale entry and allow this copy."))
+    private func stepRow<Action: View>(number: String, title: String, @ViewBuilder action: () -> Action) -> some View {
+        HStack(spacing: 12) {
+            Text(number)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(P.accent)
+                .frame(width: 22, height: 22)
+                .background(P.tint, in: Circle())
+                .accessibilityHidden(true)
+            Text(title)
+                .font(T.headline)
+                .foregroundStyle(P.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            action()
         }
-        if let name = names(at: .resetting) {
-            PreferenceHint(tr("正在重置「\(name)」…", "Resetting \(name)…"))
-        }
-        if let name = names(at: .awaitingGrant) {
-            PreferenceHint(tr("已重置「\(name)」。请在系统设置中重新添加并打开开关，必要时重启应用。",
-                              "Cleared the old entry for \(name). Re-add and turn on StarDive in System Settings, then restart if needed."), color: P.hold)
-        }
-        if let name = names(at: .cancelled) {
-            PreferenceHint(tr("已取消重置「\(name)」。", "Cancelled the reset for \(name)."))
-        }
-        let failed = names(at: .failed)
-        let manual = names(at: .manual)
-        if failed != nil || manual != nil {
-            let failure = failed.map { tr("未能重置「\($0)」。", "Couldn’t reset \($0). ") } ?? ""
-            let recheck = manual.map { tr("重启后「\($0)」仍未生效。", "StarDive still can’t use \($0) after restart. ") } ?? ""
-            if !showScreenHelp || state.permissionRepairs[.accessibility] == .manual || state.permissionRepairs[.accessibility] == .failed {
-                PreferenceHint(failure + recheck + tr("请在系统设置中点「−」移除旧条目，再重新拖入当前 StarDive。",
-                                                      "Remove the old entry with − in System Settings, then drag this copy back in."), color: P.hold)
-            } else if failed != nil {
-                PreferenceHint(failure, color: P.danger)
-            }
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
                 Text(tr("权限排查与修复", "Permission troubleshooting"))
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(T.title)
                     .foregroundStyle(P.ink)
-                Spacer()
+                Spacer(minLength: 8)
                 Button(tr("完成", "Done"), action: close)
                     .buttonStyle(SeedSecondaryButton())
                     .keyboardShortcut(.cancelAction)
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                guidance
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Button(tr("重启 StarDive 并检查", "Restart and check")) {
-                        guard !preview else { return }
-                        state.rememberPermissionRepairs(restarting: true)
-                        restartFailed = !AppInstallLifecycle.relaunch(at: Bundle.main.bundleURL)
-                    }
-                    .buttonStyle(SeedPrimaryButton())
-                    .obControl(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions"),
-                               hint: tr("退出并重新打开当前应用，检查权限是否生效。", "Quits and reopens this copy of StarDive to check access."))
-                    Button(tr("在访达中显示 StarDive", "Reveal StarDive in Finder")) {
-                        guard !preview else { return }
-                        PermissionActions.revealAppInFinder()
-                    }
-                    .buttonStyle(SeedSecondaryButton())
-                    .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
-                               hint: tr("打开访达并定位当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
-                }
-                let resettable = missing.filter { state.permissionRepairs[$0]?.canReset != false }
-                if !resettable.isEmpty {
-                    HStack(spacing: 16) {
-                        ForEach(resettable, id: \.self) { kind in
-                            let name = kind.displayName()
-                            Button(tr("重置「\(name)」旧记录", "Reset \(name)")) {
-                                guard !preview else { return }
-                                state.repairPermission(kind)
+            SeedInsetDivider()
+
+            if !affected.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    SeedFormCaption(tr("当前异常权限", "Permissions needing attention")).padding(.leading, 4)
+                    SeedCard(padding: 0) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(affected.enumerated()), id: \.element) { idx, kind in
+                                if idx > 0 { SeedInsetDivider(leading: 16) }
+                                let badge = repairBadge(for: kind)
+                                let name = kind.displayName()
+                                let canReset = state.permissionRepairs[kind]?.canReset != false
+                                HStack(spacing: 10) {
+                                    Text(name).font(T.headline).foregroundStyle(P.ink)
+                                    Spacer(minLength: 8)
+                                    StatusTag(text: badge.text, color: badge.color, pillFill: badge.fill)
+                                    if canReset {
+                                        Button(tr("重置旧记录", "Reset")) {
+                                            guard !preview else { return }
+                                            state.repairPermission(kind)
+                                        }
+                                        .buttonStyle(SeedActionLink())
+                                        .obControl(tr("重置\(name)旧权限", "Reset stale \(name) permission"),
+                                                   hint: tr("清除 StarDive 的旧权限记录并打开系统设置。", "Clears this stale entry and opens System Settings."))
+                                    }
+                                    Button(tr("系统设置", "Settings")) {
+                                        openSettings(for: kind)
+                                    }
+                                    .buttonStyle(SeedSecondaryButton())
+                                    .obControl(tr("打开\(name)系统设置", "Open \(name) System Settings"),
+                                               hint: tr("打开系统设置对应页面并显示拖拽引导。", "Opens the matching System Settings pane with the drag guide."))
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
                             }
-                            .buttonStyle(SeedActionLink())
-                            .obControl(tr("重置\(name)旧权限", "Reset stale \(name) permission"),
-                                       hint: tr("只清除 StarDive 的这项权限记录，并打开对应的系统设置。", "Clears only this StarDive permission and opens its settings."))
                         }
                     }
                 }
-                if restartFailed {
-                    PreferenceHint(tr("无法自动重启，请手动退出并重新打开 StarDive。", "Please quit and reopen StarDive manually."), color: P.danger)
+                .disabled(state.resettingPermission)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                SeedFormCaption(tr("按顺序替换旧条目", "Replace stale entry")).padding(.leading, 4)
+                SeedCard(padding: 0) {
+                    VStack(spacing: 0) {
+                        stepRow(number: "1", title: tr("定位当前应用位置", "Locate this copy")) {
+                            Button {
+                                guard !preview else { return }
+                                PermissionActions.revealAppInFinder()
+                            } label: {
+                                Text(tr("在访达中显示", "Reveal in Finder")).frame(minWidth: 86)
+                            }
+                            .buttonStyle(SeedSecondaryButton())
+                            .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
+                                       hint: tr("打开访达并选中当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
+                        }
+                        SeedInsetDivider(leading: 50)
+                        stepRow(number: "2", title: tr("点「−」移除旧项后拖入当前应用", "Remove old item with − and drag in")) {
+                            Button {
+                                openSettings(for: primaryKind)
+                            } label: {
+                                Text(tr("打开系统设置", "Open Settings")).frame(minWidth: 86)
+                            }
+                            .buttonStyle(SeedSecondaryButton())
+                            .obControl(tr("打开系统设置替换旧权限", "Open System Settings to replace stale entry"),
+                                       hint: tr("打开系统隐私权限列表并弹出拖拽引导条。", "Opens System Settings with the floating drag guide."))
+                        }
+                        SeedInsetDivider(leading: 50)
+                        stepRow(number: "3", title: tr("重启应用刷新系统授权", "Restart to apply access")) {
+                            Button {
+                                guard !preview else { return }
+                                state.rememberPermissionRepairs(restarting: true)
+                                restartFailed = !AppInstallLifecycle.relaunch(at: Bundle.main.bundleURL)
+                            } label: {
+                                Text(tr("重启并检查", "Restart & check")).frame(minWidth: 78)
+                            }
+                            .buttonStyle(SeedPrimaryButton())
+                            .obControl(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions"),
+                                       hint: tr("退出并重新打开当前应用，检查权限是否生效。", "Quits and reopens this copy of StarDive to check access."))
+                        }
+                    }
                 }
             }
             .disabled(state.resettingPermission)
+
+            if restartFailed {
+                SeedCard(padding: 10, fill: P.negative, border: P.danger.opacity(0.32)) {
+                    Label(tr("无法自动重启，请手动退出并重开。", "Restart failed. Quit and reopen StarDive manually."),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(T.callout.weight(.medium))
+                        .foregroundStyle(P.danger)
+                }
+            }
         }
         .padding(20)
-        .frame(width: 470)
+        .frame(width: 480)
         .background(P.surface)
         .font(T.body)
         .foregroundStyle(P.ink)

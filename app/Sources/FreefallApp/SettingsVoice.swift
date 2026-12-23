@@ -9,10 +9,10 @@ extension SettingsView {
             if state.raixisStatus == .signingIn {
                 Button(tr("取消登录", "Cancel sign-in")) { state.cancelRaixisSignIn() }
             } else if state.usesHostedJev {
-                Text(tr("锐识网关", "Raixis gateway")).foregroundStyle(P.accent)
+                StatusTag(text: tr("锐识网关", "Raixis gateway"), color: P.accent, pillFill: P.tint)
                 Button(tr("退出账号", "Sign out")) { state.signOutRaixis() }
             } else if state.raixisStatus.isSignedIn {
-                Text(tr("网关尚未启用", "Gateway unavailable")).foregroundStyle(P.hold)
+                StatusTag(text: tr("网关尚未启用", "Gateway unavailable"), color: P.hold, pillFill: P.warning)
                 Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
             } else {
                 Button(tr("登录锐识网关", "Sign in to Raixis")) { state.signInRaixis(forJev: true) }
@@ -57,7 +57,8 @@ extension SettingsView {
                 microphonesLoaded = true
             }
         }
-        PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
+        let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
+        PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
                 let languageOptions = BrainLaunch.Voice.languages.map { option in
                     let zhName = option.code == "" ? "自动检测"
@@ -75,13 +76,15 @@ extension SettingsView {
                 )
                 .frame(width: 244)
             }
-            PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
-                             tr("音频仅留本机，同时关闭连续语音。",
-                                "Audio stays local and Live stays off."),
-                             Binding(get: { state.voiceLocal }, set: { state.setVoiceLocal($0) }))
-            if let m = LocalSpeechModel.named(state.speechModel) {
-                PreferenceHint(tr("下方已选择 \(m.name)，会优先使用该模型，连续语音仍然关闭。",
-                                  "\(m.name) below takes precedence and keeps Live off even if you turn this switch off."))
+            if !isOfficial {
+                PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
+                                 tr("音频仅留本机，同时关闭连续语音。",
+                                    "Audio stays local and Live stays off."),
+                                 Binding(get: { state.voiceLocal }, set: { state.setVoiceLocal($0) }))
+                if let m = LocalSpeechModel.named(state.speechModel) {
+                    PreferenceHint(tr("下方已选择 \(m.name)，会优先使用该模型，连续语音仍然关闭。",
+                                      "\(m.name) below takes precedence and keeps Live off even if you turn this switch off."))
+                }
             }
         }
         if LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo") {
@@ -90,11 +93,15 @@ extension SettingsView {
             let stream = state.selectedLiveProvider
             PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
-                    PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
-                        StatusTag(text: state.hostedVoice ? tr("星图锐识 · 实时音视频", "Raixis · Live A/V") : tr("星图锐识", "Raixis"), color: P.accent, symbol: "waveform")
+                    PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
+                        StatusTag(text: state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause"),
+                                  color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
-                    PreferenceHint(state.hostedVoice ? state.seedRealtimeNote : tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点「停止监听」或连按两次 Esc 关麦，回复由本机朗读。",
-                                      "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Choose Stop Listening or press Esc twice to mute. Replies use the system voice."))
+                    PreferenceHint(state.hostedVoice
+                                   ? tr("持续传输画面与声音，连按两次 Esc 停止。",
+                                        "Streams screen and audio. Press Esc twice to stop.")
+                                   : tr("停顿后自动发送，连按两次 Esc 关麦。",
+                                        "Sends on pause. Press Esc twice to mute."))
                 } else {
                     if ark {
                         PreferenceRow(tr("传输方式", "Delivery")) {
@@ -108,12 +115,25 @@ extension SettingsView {
                         .disabled(state.listening || state.current != nil || state.status == .connecting)
                         if state.seedRealtime {
                             jevGateway
-                            PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
-                                              "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
+                            let hasVoiceKey = state.keyIsSaved(Doubao.realtimeKey)
+                            PreferenceRow(tr("豆包语音密钥", "Doubao voice key")) {
+                                StatusTag(
+                                    text: hasVoiceKey ? tr("已配置", "Saved") : tr("未配置", "Missing"),
+                                    color: hasVoiceKey ? P.success : P.hold,
+                                    symbol: hasVoiceKey ? "checkmark" : nil,
+                                    pillFill: hasVoiceKey ? P.positive : P.warning
+                                )
+                                Button(hasVoiceKey ? tr("管理", "Manage") : tr("去配置", "Set up")) {
+                                    keyDraft = KeychainDraft()
+                                    keyCheckPhase = .idle
+                                    keyAccount = Doubao.realtimeKey
+                                    state.settingsPane = .models
+                                }
+                            }
                         }
                     }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
-                                     ark && state.seedRealtime ? state.seedRealtimeNote
+                                     ark && state.seedRealtime ? tr("持续传输画面与声音，连按两次 Esc 停止。", "Streams screen and audio. Press Esc twice to stop.")
                                       : clips ? tr("停顿后自动发送，连按两次 Esc 关麦。", "Sends on pause. Press Esc twice to mute.")
                                       : tr("实时传输声音，连按两次 Esc 关麦。", "Streams audio live. Press Esc twice to mute."),
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
@@ -138,7 +158,17 @@ extension SettingsView {
                 }
             }
         }
-        SpeechRecognitionSection(state: state)
+        if isOfficial && state.speechModel.isEmpty {
+            SeedCard(padding: 16) {
+                DisclosureGroup(tr("本机离线转写（可选）", "On-device transcription (optional)"), isExpanded: $showLocalSpeech) {
+                    SpeechRecognitionSection(state: state, embedded: true).padding(.top, 12)
+                }
+                .font(T.headline)
+                .foregroundStyle(P.ink)
+            }
+        } else {
+            SpeechRecognitionSection(state: state)
+        }
         spokenReplies
     }
 
@@ -168,14 +198,16 @@ extension SettingsView {
             }
             if state.usesSeedRealtime { PreferenceHint(cloudSpeechNote) }
             let local = state.speechSettings.engine == .system
-            PreferenceRow(tr("朗读方式", "Voice engine")) {
-                if state.singlePlatform || !state.edition.supportsOpenAI {
-                    StatusTag(text: tr("本机系统语音", "On this Mac"), color: P.accent, symbol: "desktopcomputer")
-                } else {
-                    SetupSegments(label: tr("朗读方式", "Voice engine"), options: [(SpeechSettings.Engine.system, tr("本机系统语音", "On this Mac")), (.openai, "OpenAI")],
-                                  selection: $state.voiceEngine).frame(width: 264)
-                        .disabled(!state.voiceOn)
-                        .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+            if !RaixisAccount.isRaixisOnly(edition: state.edition) {
+                PreferenceRow(tr("朗读方式", "Voice engine")) {
+                    if state.singlePlatform || !state.edition.supportsOpenAI {
+                        StatusTag(text: tr("本机系统语音", "On this Mac"), color: P.accent, symbol: "desktopcomputer", pillFill: P.tint)
+                    } else {
+                        SetupSegments(label: tr("朗读方式", "Voice engine"), options: [(SpeechSettings.Engine.system, tr("本机系统语音", "On this Mac")), (.openai, "OpenAI")],
+                                      selection: $state.voiceEngine).frame(width: 264)
+                            .disabled(!state.voiceOn)
+                            .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+                    }
                 }
             }
             PreferenceRow(tr("声音", "Voice")) {

@@ -10,24 +10,34 @@ import Testing
 @MainActor
 @Test func onboardingTextMeetsAAContrastInLightAndDark() {
     #expect(abs(SetupTheme.contrast(0x000000, 0xFFFFFF) - 21) < 0.01)
-    for p in SetupTheme.textPairs {
-        let light = SetupTheme.contrast(p.text.light, p.on.light)
-        let dark = SetupTheme.contrast(p.text.dark, p.on.dark)
-        #expect(light >= 4.5, "\(p.name), light: \(light)")
-        #expect(dark >= 4.5, "\(p.name), dark: \(dark)")
+    let savedVariant = Theme.variant
+    defer { Theme.variant = savedVariant }
+    for variant in Theme.Variant.allCases {
+        Theme.variant = variant
+        for p in SetupTheme.textPairs {
+            let light = SetupTheme.contrast(p.text.light, p.on.light)
+            let dark = SetupTheme.contrast(p.text.dark, p.on.dark)
+            #expect(light >= 4.5, "\(variant.rawValue) \(p.name), light: \(light)")
+            #expect(dark >= 4.5, "\(variant.rawValue) \(p.name), dark: \(dark)")
+        }
     }
 }
 
 @MainActor
 @Test func heroTextAndControlsStandOut() {
-    // Check the text on the setup index in each appearance.
-    for stop in SetupTheme.skyLight { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.light, stop) >= 4.5) }
-    for stop in SetupTheme.skyDark { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.dark, stop) >= 4.5) }
-    // Buttons and selected borders against the page: 3:1 for non-text (WCAG 1.4.11).
-    #expect(SetupTheme.contrast(SetupTheme.actionHex.light, SetupTheme.surfaceHex.light) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.actionHex.dark, SetupTheme.surfaceHex.dark) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.okHex.light, SetupTheme.cardHex.light) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.okHex.dark, SetupTheme.cardHex.dark) >= 3)
+    let savedVariant = Theme.variant
+    defer { Theme.variant = savedVariant }
+    for variant in Theme.Variant.allCases {
+        Theme.variant = variant
+        // Check the text on the setup index in each appearance.
+        for stop in SetupTheme.skyLight { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.light, stop) >= 4.5) }
+        for stop in SetupTheme.skyDark { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.dark, stop) >= 4.5) }
+        // Buttons and selected borders against the page: 3:1 for non-text (WCAG 1.4.11).
+        #expect(SetupTheme.contrast(SetupTheme.actionHex.light, SetupTheme.surfaceHex.light) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.actionHex.dark, SetupTheme.surfaceHex.dark) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.okHex.light, SetupTheme.cardHex.light) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.okHex.dark, SetupTheme.cardHex.dark) >= 3)
+    }
 }
 
 // MARK: - VoiceOver labels on every screen

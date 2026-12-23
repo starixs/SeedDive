@@ -560,7 +560,12 @@ struct AgentIsland: View {
                 state.copyReport()
             })
         }
-        actionItems.append(SeedMenuItem(id: "models", title: tr("模型与语音…", "Model & voice…"), symbol: "waveform") {
+        let official = RaixisAccount.isRaixisOnly(edition: state.edition)
+        actionItems.append(SeedMenuItem(
+            id: "models",
+            title: official ? tr("账号与语音…", "Account & voice…") : tr("模型与语音…", "Model & voice…"),
+            symbol: official ? "person.crop.circle" : "waveform"
+        ) {
             state.showSettings(.models)
         })
         if state.updateNote != nil {

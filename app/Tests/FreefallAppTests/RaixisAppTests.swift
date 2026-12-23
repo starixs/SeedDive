@@ -310,9 +310,15 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 
     let officialEntries = await spoken(.agent, official)
     let officialLabels = officialEntries.map(\.label)
+    #expect(officialLabels.contains(tr("登录锐识账号", "Sign in to Raixis")))
     #expect(officialLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
+    #expect(!officialLabels.contains(tr("继续", "Continue")))
     #expect(!officialLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(!officialLabels.contains(tr("其他模型", "Configure manually")))
+    #expect(SettingsView.Pane.models.title(edition: .official) == tr("账号与语音", "Account & Voice"))
+    #expect(SettingsView.Pane.about.title(edition: .official) == tr("关于", "About"))
+    #expect(SettingsView.Pane.models.title(edition: .openSource) == tr("模型与语音", "Models & Voice"))
+    #expect(SettingsView.Pane.about.title(edition: .openSource) == tr("高级与关于", "Advanced & About"))
 
     official.settingsPane = .models
     OBAccessibilityLog.entries = []

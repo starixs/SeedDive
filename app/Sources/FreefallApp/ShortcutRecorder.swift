@@ -17,10 +17,11 @@ struct ShortcutRecorder: View {
     @ViewState private var problem: ShortcutRules.Conflict?
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack(spacing: 6) {
+        VStack(alignment: .trailing, spacing: 6) {
+            HStack(spacing: 8) {
                 SeedKeycap(text: recording ? tr("请按键", "Press keys") : current?.display ?? tr("未设置", "None"), lit: recording)
                 Button(recording ? tr("取消", "Cancel") : tr("更改", "Change")) { recording ? stop() : start() }
+                    .buttonStyle(SeedSecondaryButton())
                     .keyboardShortcut(recording ? .cancelAction : nil)
                 if clearable, current != nil, !recording {
                     Button(tr("移除", "Remove")) {
@@ -30,8 +31,12 @@ struct ShortcutRecorder: View {
                 }
             }
             if let p = problem ?? current.flatMap({ ShortcutRules.conflict($0, others: others.compactMap { $0 }) }) {
-                Text(tr(p.blocking ? "组合键有冲突，请更换。" : "此组合键也可能用于切换输入法。", p.message)).help(p.message).font(T.caption).foregroundStyle(p.blocking ? P.danger : P.hold)
-                    .multilineTextAlignment(.trailing).frame(maxWidth: 280, alignment: .trailing)
+                Text(tr(p.blocking ? "组合键有冲突，请更换。" : "此组合键也可能用于切换输入法。", p.message))
+                    .help(p.message)
+                    .font(T.caption)
+                    .foregroundStyle(p.blocking ? P.danger : P.hold)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 280, alignment: .trailing)
             }
         }
         .onDisappear { stop() }

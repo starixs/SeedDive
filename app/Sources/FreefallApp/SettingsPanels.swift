@@ -103,18 +103,19 @@ extension SettingsView {
                 }
                 .buttonStyle(SeedActionLink())
                 .popover(isPresented: $showSharingDetails, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text(tr("数据与共享说明", "Sharing & data details"))
-                            .font(T.headline).foregroundStyle(P.ink)
+                            .font(T.section).foregroundStyle(P.ink)
+                        SeedInsetDivider()
                         PreferenceHint(state.disclosureText)
                         PreferenceHint(captureNote)
                         if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
                             PreferenceHint(appNotesDisclosure)
                         }
                     }
-                    .padding(14)
+                    .padding(16)
                     .frame(width: 380, alignment: .leading)
-                    .background(P.surface)
+                    .background(P.elevated)
                 }
             }
             PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
@@ -151,33 +152,35 @@ extension SettingsView {
             let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
 
             if !preview, case .differentInstall(let peers) = runningConflict {
-                HStack(alignment: .center, spacing: 10) {
-                    PreferenceHint(
-                        tr("检测到另有 \(peers.count) 个其他位置的 StarDive 正在运行，可能导致系统权限开关不生效。",
-                           "Another copy of StarDive is running from a different location, which can stop permissions from taking effect."),
-                        color: P.hold
-                    )
-                    Spacer(minLength: 8)
-                    Button(tr("关闭旧副本", "Quit other copy")) {
-                        AppInstallLifecycle.terminateOtherCopies()
-                        runningConflict = AppInstallLifecycle.currentRunningConflict()
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("另有 \(peers.count) 个其他位置副本正在运行", "\(peers.count) other copy running elsewhere"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("关闭旧副本", "Quit other copy")) {
+                            AppInstallLifecycle.terminateOtherCopies()
+                            runningConflict = AppInstallLifecycle.currentRunningConflict()
+                        }
+                        .buttonStyle(SeedSecondaryButton())
                     }
-                    .buttonStyle(SeedSecondaryButton())
                 }
             }
 
             if !preview, case .needsMoveToApplications(_, let targetPath) = installStatus {
-                HStack(alignment: .center, spacing: 10) {
-                    PreferenceHint(
-                        tr("当前未从「应用程序」文件夹运行，可能导致权限无法持久保存。",
-                           "StarDive is not running from Applications, which can keep macOS permissions from sticking."),
-                        color: P.hold
-                    )
-                    Spacer(minLength: 8)
-                    Button(tr("移到应用程序并重启", "Move to Applications")) {
-                        AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("未从「应用程序」文件夹运行", "Not running from Applications"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("移到应用程序", "Move to Applications")) {
+                            AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                        }
+                        .buttonStyle(SeedSecondaryButton())
                     }
-                    .buttonStyle(SeedSecondaryButton())
                 }
             }
 
@@ -222,7 +225,7 @@ extension SettingsView {
             }
             .disabled(mic.requesting)
             if state.canReconnectCapture(granted) {
-                PreferenceRow(tr("重新验证当前应用能否录屏", "Verify capture for this copy of StarDive")) {
+                PreferenceRow(tr("验证录屏状态", "Verify screen capture")) {
                     Button(tr("验证录屏并连接", "Check and reconnect")) {
                         guard !preview else { return }
                         state.reconnectAfterPermissionCheck()
@@ -286,7 +289,7 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("保存在 ~/.stardive/memory.json。", "Stored locally in ~/.stardive/memory.json."), $state.companion.memoryEnabled)
+                             tr("仅保存在本机", "Stored on this Mac"), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
                     Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
@@ -317,7 +320,7 @@ extension SettingsView {
             }
             HStack(spacing: 8) {
                 TextField(tr("添加一条偏好，例如：默认用中文回复", "Add a preference, e.g. Always reply concisely"), text: $memoryPreferenceDraft)
-                    .textFieldStyle(.roundedBorder)
+                    .modifier(SeedField())
                     .onSubmit { saveMemoryPreference() }
                 Button(tr("添加", "Add")) { saveMemoryPreference() }
                     .disabled(memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -345,7 +348,7 @@ extension SettingsView {
 
     var appNotesSection: some View {
         PreferenceGroup(tr("单个应用的备注", "Notes for one app"), icon: "note.text") {
-            if !appNotes.answer.enabled { PreferenceHint(tr("服务已通过 app_notes = false 停用备注，不会发送。", "Notes are off (app_notes = false). None are sent.")) }
+            if !appNotes.answer.enabled { PreferenceHint(tr("服务已停用备注", "Notes disabled by service")) }
             ForEach(appNotes.answer.appNames, id: \.self) { app in
                 PreferenceRow(app) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -398,19 +401,27 @@ extension SettingsView {
     }
 
     @ViewBuilder var about: some View {
-        HStack(spacing: 14) {
-            SeedMark(size: 90)
-            VStack(alignment: .leading, spacing: 10) {
-                SeedWordmark(size: 23)
-                Text(tr("版本 \(StarDive.version)", "Version \(StarDive.version)")).font(T.mono).foregroundStyle(P.ink2)
-                Text(tr("用语音或文字，和模型一起操作桌面。", "Work on your desktop with voice and text.")).font(T.callout)
+        SeedCard(padding: 20) {
+            HStack(spacing: 16) {
+                SeedMark(size: 64)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("StarDive")
+                        .font(.system(size: 22, weight: .semibold))
+                        .tracking(-0.4)
+                        .foregroundStyle(P.ink)
+                    Text(tr("版本 \(StarDive.version)", "Version \(StarDive.version)"))
+                        .font(T.mono).foregroundStyle(P.ink2)
+                    Text(tr("用语音或文字，和模型一起操作桌面。", "Work on your desktop with voice and text."))
+                        .font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
+                }
+                Spacer()
             }
-            Spacer()
-        }.padding(.horizontal, 32).padding(.vertical, 17).frame(maxWidth: .infinity).seedSurface(fill: P.tint)
+        }
         PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
-            PreferenceHint(tr("StarDive 采用 PolyForm Noncommercial 许可。上游项目及第三方组件遵循各自许可。",
-                              "StarDive uses the PolyForm Noncommercial license. Upstream and third-party components retain their licenses."))
-            HStack(spacing: 22) {
+            PreferenceRow(tr("许可协议", "License")) {
+                Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+            }
+            HStack(spacing: 20) {
                 Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
                 Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
             }.buttonStyle(SeedActionLink())
@@ -426,15 +437,24 @@ extension SettingsView {
                 }
                 .buttonStyle(SeedActionLink())
                 .popover(isPresented: $showDiagnosticDetails, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text(tr("诊断报告内容", "Diagnostic report contents"))
-                            .font(T.headline).foregroundStyle(P.ink)
-                        PreferenceHint(tr("包含应用与系统版本、模式、模型名、权限与密钥配置状态、最近任务状态和错误日志；不包含密钥内容、请求正文与屏幕画面。",
-                                          DiagnosticReport.contents))
+                            .font(T.section).foregroundStyle(P.ink)
+                        SeedInsetDivider()
+                        HStack(alignment: .top, spacing: 10) {
+                            StatusTag(text: tr("包含", "Included"), color: P.success, symbol: "checkmark", pillFill: P.positive)
+                            Text(tr("应用与系统版本、模式、模型名、权限与配置状态、错误日志", "App & OS versions, mode, model, permission status and error logs"))
+                                .font(T.callout).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(alignment: .top, spacing: 10) {
+                            StatusTag(text: tr("不含", "Excluded"), color: P.ink2, symbol: "xmark", pillFill: P.quiet)
+                            Text(tr("API 密钥内容、请求正文、屏幕画面", "API keys, prompt text and screenshots"))
+                                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .padding(14)
-                    .frame(width: 340, alignment: .leading)
-                    .background(P.surface)
+                    .padding(16)
+                    .frame(width: 360, alignment: .leading)
+                    .background(P.elevated)
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
@@ -461,17 +481,26 @@ struct PermissionSettingRow: View {
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
         let value = sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status
         return PreferenceRow(name) {
-            StatusTag(text: status, color: allowed ? P.success : P.hold)
-                .accessibilityHidden(true)
+            StatusTag(
+                text: status,
+                color: allowed ? P.success : P.hold,
+                symbol: allowed ? "checkmark" : nil,
+                pillFill: allowed ? P.positive : P.warning
+            )
+            .accessibilityHidden(true)
             if emphasized && !allowed {
-                Button(title, action: action)
-                    .buttonStyle(SeedPrimaryButton())
-                    .accessibilityLabel(name + " " + title)
-                    .accessibilityValue(value)
+                Button(action: action) {
+                    Text(title).frame(minWidth: 56)
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(value)
             } else {
-                Button(title, action: action)
-                    .accessibilityLabel(name + " " + title)
-                    .accessibilityValue(value)
+                Button(action: action) {
+                    Text(title).frame(minWidth: 56)
+                }
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(value)
             }
         }
     }

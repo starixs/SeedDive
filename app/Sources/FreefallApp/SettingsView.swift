@@ -24,32 +24,36 @@ struct SettingsView: View {
             [section] + Self.allCases.filter { $0 != section && $0.section == section }
         }
 
-        var tabTitle: String {
+        func tabTitle(edition: AppEdition) -> String {
+            let official = RaixisAccount.isRaixisOnly(edition: edition)
             switch self {
-            case .general: tr("通用", "General")
-            case .shortcuts: tr("快捷键", "Shortcuts")
-            case .models: tr("模型与服务", "Models")
-            case .voice: tr("语音", "Voice")
-            case .privacy: tr("隐私与共享", "Privacy")
-            case .safety: tr("安全", "Safety")
-            case .about: tr("高级与关于", "Advanced & About")
+            case .general: return tr("通用", "General")
+            case .shortcuts: return tr("快捷键", "Shortcuts")
+            case .models: return official ? tr("账号与积分", "Account & Credits") : tr("模型与服务", "Models")
+            case .voice: return tr("语音", "Voice")
+            case .privacy: return tr("隐私与共享", "Privacy")
+            case .safety: return tr("安全", "Safety")
+            case .about: return official ? tr("关于", "About") : tr("高级与关于", "Advanced & About")
             }
         }
 
-        var title: String {
+        func title(edition: AppEdition) -> String {
+            let official = RaixisAccount.isRaixisOnly(edition: edition)
             switch self {
-            case .general, .shortcuts: tr("通用与快捷键", "General & Shortcuts")
-            case .models, .voice: tr("模型与语音", "Models & Voice")
-            case .privacy, .safety: tr("隐私与安全", "Privacy & Safety")
-            case .about: tr("高级与关于", "Advanced & About")
+            case .general, .shortcuts: return tr("通用与快捷键", "General & Shortcuts")
+            case .models, .voice: return official ? tr("账号与语音", "Account & Voice") : tr("模型与语音", "Models & Voice")
+            case .privacy, .safety: return tr("隐私与安全", "Privacy & Safety")
+            case .about: return official ? tr("关于", "About") : tr("高级与关于", "Advanced & About")
             }
         }
-        var icon: String {
+
+        func icon(edition: AppEdition) -> String {
+            let official = RaixisAccount.isRaixisOnly(edition: edition)
             switch self {
-            case .general, .shortcuts: "slider.horizontal.3"
-            case .models, .voice: "waveform"
-            case .privacy, .safety: "lock"
-            case .about: "info.circle"
+            case .general, .shortcuts: return "slider.horizontal.3"
+            case .models, .voice: return official ? "person.crop.circle" : "waveform"
+            case .privacy, .safety: return "lock"
+            case .about: return "info.circle"
             }
         }
     }
@@ -79,33 +83,42 @@ struct SettingsView: View {
     @ViewState var pendingLanguage: SeedLanguage.Choice?
     @ViewState var showSharingDetails = false
     @ViewState var showDiagnosticDetails = false
+    @ViewState var showOptionalKeys = false
+    @ViewState var showLocalSpeech = false
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 212)
-            Rectangle().fill(P.hairline).frame(width: 1)
+            sidebar.frame(width: 216)
+            Rectangle().fill(P.hairline).frame(width: 0.75)
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(selected.title).font(.system(size: 20, weight: .semibold))
+                HStack(spacing: 12) {
+                    Text(selected.title(edition: state.edition))
+                        .font(T.pageTitle)
+                        .tracking(-0.2)
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if selected.section == .privacy || selected.section == .general {
                         StopShortcutHint(showsAction: true)
                     }
-                }.frame(height: 56).padding(.top, 16).padding(.horizontal, 28)
-                Rectangle().fill(P.hairline).frame(height: 1)
+                }
+                .frame(height: 56)
+                .padding(.top, 12)
+                .padding(.horizontal, 24)
+                SeedInsetDivider()
                 // Mount only the requested pane. Voice and model controls read device and key state.
                 if selected.destinations.count > 1 {
-                    SetupSegments(label: selected.title,
-                                  options: selected.destinations.map { ($0, $0.tabTitle) },
+                    SetupSegments(label: selected.title(edition: state.edition),
+                                  options: selected.destinations.map { ($0, $0.tabTitle(edition: state.edition)) },
                                   selection: Binding(get: { selected }, set: { state.settingsPane = $0 }))
-                        .padding(.horizontal, 26).padding(.top, 14)
+                        .frame(width: 248)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 16)
                 }
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 20) {
                         switch selected {
                         case .general:
                             overview
@@ -122,7 +135,8 @@ struct SettingsView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 26).padding(.vertical, 22)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
                 }
                 .id(selected)
                 .scrollBounceBehavior(.basedOnSize)
@@ -145,31 +159,56 @@ struct SettingsView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                SeedMark(size: 21)
-                Text(tr("设置", "Settings")).font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                SeedMark(size: 22)
+                Text(tr("设置", "Settings"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .tracking(-0.2)
+                    .accessibilityAddTraits(.isHeader)
             }
-                .padding(.top, 36).padding(.leading, 12).padding(.bottom, 12)
+            .padding(.top, 36)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 16)
             ForEach(Pane.sections) { item in
                 let current = item == selected.section
+                let title = item.title(edition: state.edition)
+                let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                 Button { state.settingsPane = item } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: item.icon).font(.system(size: 14, weight: .medium)).frame(width: 18)
-                        Text(item.title).font(.system(size: 13, weight: current ? .semibold : .regular))
+                    HStack(spacing: 10) {
+                        Image(systemName: item.icon(edition: state.edition))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(current ? P.accent : P.ink2)
+                            .frame(width: 18)
+                        Text(title)
+                            .font(.system(size: 13, weight: current ? .semibold : .medium))
+                            .foregroundStyle(current ? P.ink : P.ink2)
                             .lineLimit(1).minimumScaleFactor(0.92)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 10).frame(height: 36)
-                    .foregroundStyle(current ? P.accent : P.ink2)
-                    .background(current ? P.tint : hover == item ? P.quiet : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background {
+                        if current {
+                            shape.fill(P.elevated)
+                                .shadow(color: P.shadowPaper, radius: 3, y: 1)
+                            shape.stroke(P.hairline, lineWidth: 0.75)
+                        } else if hover == item {
+                            shape.fill(P.quiet)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).accessibilityLabel(item.title)
+                .buttonStyle(.plain).accessibilityLabel(title)
                 .accessibilityAddTraits(current ? .isSelected : [])
                 .onHover { hover = $0 ? item : nil }
             }
             Spacer()
-            VStack(alignment: .leading, spacing: 7) {
-                Text(tr("桌面服务", "Desktop service")).font(T.label).foregroundStyle(P.ink2)
+            VStack(alignment: .leading, spacing: 8) {
+                SeedInsetDivider().padding(.bottom, 4)
+                Text(RaixisAccount.isRaixisOnly(edition: state.edition)
+                     ? tr("运行状态", "Status")
+                     : tr("桌面服务", "Desktop service"))
+                    .font(T.caption)
+                    .foregroundStyle(P.ink3)
                 statusDot
                 Button {
                     state.quitApp()
@@ -179,37 +218,50 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(SeedSecondaryButton())
-                .padding(.top, 6)
+                .padding(.top, 4)
             }
-            .padding(.horizontal, 12).padding(.bottom, 20)
-        }.padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(P.surfaceSunken)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 16)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(P.surfaceSunken)
     }
 
     var statusDot: some View {
-        let status: (String, Color) = {
+        let official = RaixisAccount.isRaixisOnly(edition: state.edition)
+        let status: (String, Color, Color) = {
             switch state.status {
-            case .connected: return (tr("已连接", "Connected"), P.success)
-            case .connecting: return (tr("连接中", "Connecting"), P.hold)
-            case .unreachable: return (tr("连接中断", "Unavailable"), P.danger)
-            case .off: return (tr("未连接", "Offline"), P.ink3)
+            case .connected: return (official ? tr("已就绪", "Ready") : tr("已连接", "Connected"), P.success, P.positive)
+            case .connecting: return (tr("连接中", "Connecting"), P.hold, P.warning)
+            case .unreachable: return (tr("连接中断", "Unavailable"), P.danger, P.negative)
+            case .off: return (tr("未连接", "Offline"), P.ink2, P.quiet)
             }
         }()
-        return StatusTag(text: status.0, color: status.1)
+        return StatusTag(text: status.0, color: status.1, pillFill: status.2)
     }
 
     private func destination(_ title: String, _ detail: String, _ pane: Pane, dot: Color? = nil) -> some View {
         Button { state.settingsPane = pane } label: {
             HStack(spacing: 12) {
-                Text(title).font(T.headline).fixedSize()
-                Spacer(minLength: 0)
+                Text(title).font(T.headline).foregroundStyle(P.ink).fixedSize()
+                Spacer(minLength: 12)
                 if let dot {
                     Circle().fill(dot).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
-                Text(detail).font(T.body).foregroundStyle(P.ink2).multilineTextAlignment(.trailing)
-                    .lineLimit(2).truncationMode(.middle)
-                Image(systemName: "chevron.right").font(T.caption).foregroundStyle(P.ink3)
+                Text(detail)
+                    .font(T.callout)
+                    .foregroundStyle(P.ink2)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(P.ink3)
             }
-            .frame(minHeight: 38).contentShape(Rectangle())
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 
@@ -227,14 +279,26 @@ struct SettingsView: View {
         return item.name
     }
 
-    private var overview: some View {
+    @ViewBuilder private var overview: some View {
         let model = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let raixisOnly = RaixisAccount.isRaixisOnly(edition: state.edition)
+        let lowCreditProfile: RaixisAccount.Profile? = {
+            guard state.usesRaixis, case .signedIn(let p) = state.raixisStatus,
+                  p.credits <= 0 || p.creditDebt > 0 else { return nil }
+            return p
+        }()
+        let showsDirectBanner = raixisOnly && (state.needsRaixisSignIn || lowCreditProfile != nil)
         let firstTitle = raixisOnly ? tr("锐识账号", "Raixis account") : tr("当前模型", "Current model")
         let firstDetail: String = {
             if state.usesRaixis {
                 switch state.raixisStatus {
                 case .signedIn(let p):
+                    let low = p.credits <= 0 || p.creditDebt > 0
+                    if low {
+                        return raixisOnly
+                            ? tr("\(p.label) · 积分不足", "\(p.label) · Out of credits")
+                            : tr("锐识账号 · \(p.label) · 积分不足", "Raixis · \(p.label) · Out of credits")
+                    }
                     return raixisOnly
                         ? tr("\(p.label) · \(p.credits) 积分", "\(p.label) · \(p.credits) credits")
                         : tr("锐识账号 · \(p.label) · \(p.credits) 积分", "Raixis · \(p.label) · \(p.credits) credits")
@@ -244,15 +308,52 @@ struct SettingsView: View {
             }
             return model.isEmpty ? state.provider : model
         }()
-        return VStack(spacing: 3) {
-            destination(firstTitle, firstDetail, .models,
-                        dot: state.needsRaixisSignIn ? P.hold : nil)
-            destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
-                        dot: state.needsTarget ? P.hold : nil)
-            destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
-            destination(tr("打开指令框", "Open the command box"),
-                        state.workingOpenShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
-                        dot: state.openShortcutNote == nil ? nil : P.hold)
+        if raixisOnly && state.needsRaixisSignIn {
+            SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.25)) {
+                HStack(spacing: 12) {
+                    Label(tr("未登录锐识账号", "Not signed in to Raixis"), systemImage: "person.crop.circle")
+                        .font(T.headline)
+                        .foregroundStyle(P.ink)
+                    Spacer(minLength: 8)
+                    Button(tr("立即登录", "Sign in")) {
+                        state.signInRaixis()
+                    }
+                    .buttonStyle(SeedPrimaryButton())
+                }
+            }
+        } else if raixisOnly, let profile = lowCreditProfile {
+            SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+                HStack(spacing: 12) {
+                    Label(profile.creditDebt > 0
+                          ? tr("\(profile.label) · 欠费 \(profile.creditDebt) 积分", "\(profile.label) · Owes \(profile.creditDebt) credits")
+                          : tr("\(profile.label) · 积分余额不足", "\(profile.label) · Out of credits"),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(T.headline)
+                        .foregroundStyle(P.hold)
+                    Spacer(minLength: 8)
+                    Button(tr("立即充值", "Top up now")) {
+                        NSWorkspace.shared.open(profile.rechargeURL)
+                    }
+                    .buttonStyle(SeedPrimaryButton())
+                }
+            }
+        }
+        SeedCard(padding: 0) {
+            VStack(spacing: 0) {
+                if !showsDirectBanner {
+                    destination(firstTitle, firstDetail, .models,
+                                dot: (state.needsRaixisSignIn || lowCreditProfile != nil) ? P.hold : nil)
+                    SeedInsetDivider(leading: 16)
+                }
+                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
+                            dot: state.needsTarget ? P.hold : nil)
+                SeedInsetDivider(leading: 16)
+                destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
+                SeedInsetDivider(leading: 16)
+                destination(tr("打开指令框", "Open the command box"),
+                            state.workingOpenShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
+                            dot: state.openShortcutNote == nil ? nil : P.hold)
+            }
         }
     }
 
@@ -322,7 +423,7 @@ struct SettingsView: View {
                     PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly. Press Esc twice to stop."))
                 }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
-                                 tr("允许操作真实键鼠，开启后仍需手动切换模式。", "Uses real mouse and keyboard; switch mode manually after enabling."),
+                                 tr("允许操控真实键鼠", "Control real mouse and keyboard"),
                                  $state.driveConsent)
                 PreferenceRow(tr("紧急停止", "Stop everything")) {
                     StopShortcutHint()
@@ -337,28 +438,38 @@ struct SettingsView: View {
         }
     }
 
-    var brainSection: some View {
-        PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
-            PreferenceRow(tr("连接地址", "Service address")) {
-                if state.edition == .openSource {
-                    PresetURLControl(
-                        title: tr("连接地址", "Service address"),
-                        presets: ModelCatalog.brainURLPresets,
-                        value: $state.brainURL,
-                        presetSelection: ModelCatalog.brainPresetSelection,
-                        placeholder: StarDive.defaultBrainURL,
-                        width: 271,
-                        accessibilityHint: tr("选择内置本机服务端口，或切换到自定义地址。", "Choose a local service port or enter a custom WebSocket URL.")
-                    ) { state.connect() }
-                } else {
-                    Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
+    @ViewBuilder var brainSection: some View {
+        let isUnreachable: Bool = {
+            if case .unreachable = state.status { return true }
+            return false
+        }()
+        if state.edition == .openSource || isUnreachable || state.brainNote != nil {
+            PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
+                PreferenceRow(tr("连接地址", "Service address")) {
+                    if state.edition == .openSource {
+                        PresetURLControl(
+                            title: tr("连接地址", "Service address"),
+                            presets: ModelCatalog.brainURLPresets,
+                            value: $state.brainURL,
+                            presetSelection: ModelCatalog.brainPresetSelection,
+                            placeholder: StarDive.defaultBrainURL,
+                            width: 271,
+                            accessibilityHint: tr("选择内置本机服务端口，或切换到自定义地址。", "Choose a local service port or enter a custom WebSocket URL.")
+                        ) { state.connect() }
+                    } else {
+                        Text(tr("由 StarDive 自动管理本机服务", "Local service managed by StarDive"))
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                    if isUnreachable {
+                        Button(tr("重试", "Retry")) { state.connect() }
+                            .buttonStyle(SeedPrimaryButton())
+                    }
                 }
-                if case .unreachable = state.status { Button(tr("重试","Retry")) { state.connect() } }
-            }
-            if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
-            if state.edition == .openSource {
-                Toggle(tr("自动启动本机服务", "Start the local service automatically"), isOn: $state.autoStartBrain)
-                    .help(tr("仅向本应用启动的本机服务提供选定密钥。", "Only the local service started by StarDive receives saved keys."))
+                if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
+                if state.edition == .openSource {
+                    Toggle(tr("自动启动本机服务", "Start the local service automatically"), isOn: $state.autoStartBrain)
+                        .help(tr("仅向本应用启动的本机服务提供选定密钥。", "Only the local service started by StarDive receives saved keys."))
+                }
             }
         }
     }
@@ -458,40 +569,46 @@ struct SettingsView: View {
 
     @ViewBuilder var models: some View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
-            PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
+            VStack(alignment: .leading, spacing: 8) {
+                PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
                 RaixisSignInCard(state: state)
             }
         } else {
-            PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
-                SetupSegments(
-                    label: tr("接入方式", "Connection"),
-                    options: [
-                        (true, tr("锐识账号", "Raixis account")),
-                        (false, tr("自有密钥 / 本地模型", "API key / Local model")),
-                    ],
-                    selection: Binding(
-                        get: { state.usesRaixis },
-                        set: { useRaixis in
-                            if useRaixis {
-                                selectProvider(RaixisAccount.providerName)
-                            } else {
-                                selectOpenSourceMode()
+            SeedCard(padding: 12) {
+                PreferenceRow(tr("接入方式", "Connection")) {
+                    SetupSegments(
+                        label: tr("接入方式", "Connection"),
+                        options: [
+                            (true, tr("锐识账号", "Raixis account")),
+                            (false, tr("自有密钥 / 本地模型", "API key / Local model")),
+                        ],
+                        selection: Binding(
+                            get: { state.usesRaixis },
+                            set: { useRaixis in
+                                if useRaixis {
+                                    selectProvider(RaixisAccount.providerName)
+                                } else {
+                                    selectOpenSourceMode()
+                                }
                             }
-                        }
+                        )
                     )
-                )
+                    .frame(width: 296)
+                }
             }
             if state.usesRaixis {
-                PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
+                VStack(alignment: .leading, spacing: 8) {
+                    PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
                     RaixisSignInCard(state: state)
                 }
             } else {
+                let currentNeedsKey = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount != nil
                 PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
-                    HStack(spacing: 13) {
-                        SeedMark(size: 33)
+                    HStack(spacing: 12) {
+                        SeedMark(size: 32)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(currentProviderLabel)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(T.title)
                             Text(state.recipientNames.isEmpty ? tr("仅本机处理", "On this Mac") : state.recipientNames)
                                 .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
                         }
@@ -504,26 +621,41 @@ struct SettingsView: View {
                             },
                             fallbackTitle: state.provider == "Local" ? tr("本地模型 (Ollama)", "Local (Ollama)") : currentProviderLabel
                         )
-                        .frame(width: 196)
+                        .frame(width: 200)
                     }
-                    if let issue = state.seedPlannerIssue {
-                        PreferenceHint(issue.full, color: P.hold)
-                        Button(tr("恢复默认桌面模型并选择实时音视频", "Restore default planner and select Live A/V")) {
-                            state.restoreSeedPlannerForLive()
-                            keyDraft = KeychainDraft()
-                            keyAccount = Doubao.realtimeKey
-                        }.buttonStyle(SeedActionLink())
-                            .disabled(state.listening || state.live || state.current != nil || state.status == .connecting)
+                    if state.seedPlannerIssue != nil {
+                        SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+                            HStack(spacing: 12) {
+                                Label(tr("Seed-Realtime 仅用于实时语音", "Seed-Realtime is for Live A/V"),
+                                      systemImage: "exclamationmark.triangle.fill")
+                                    .font(T.callout.weight(.medium))
+                                    .foregroundStyle(P.hold)
+                                Spacer(minLength: 8)
+                                Button(tr("一键恢复", "Fix now")) {
+                                    state.restoreSeedPlannerForLive()
+                                    keyDraft = KeychainDraft()
+                                    keyAccount = Doubao.realtimeKey
+                                }
+                                .buttonStyle(SeedPrimaryButton())
+                                .disabled(state.listening || state.live || state.current != nil || state.status == .connecting)
+                            }
+                        }
                     } else if state.missingSeedVoiceKey {
-                        PreferenceHint(tr("缺少 Seed-Realtime 语音密钥", "Missing Seed-Realtime voice key"), color: P.hold)
-                    }
-                    PreferenceRow(tr("模型", "Model")) {
-                        ModelSelectorControl(
-                            state: state,
-                            provider: state.provider,
-                            width: 326,
-                            onApply: { state.brainSettingsChanged() }
-                        )
+                        SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+                            HStack(spacing: 12) {
+                                Label(tr("未配置语音密钥", "Missing voice key"),
+                                      systemImage: "exclamationmark.triangle.fill")
+                                    .font(T.callout.weight(.medium))
+                                    .foregroundStyle(P.hold)
+                                Spacer(minLength: 8)
+                                Button(tr("去填写", "Add key")) {
+                                    keyDraft = KeychainDraft()
+                                    keyCheckPhase = .idle
+                                    keyAccount = Doubao.realtimeKey
+                                }
+                                .buttonStyle(SeedSecondaryButton())
+                            }
+                        }
                     }
                     if state.provider == "Local" {
                         PreferenceRow(tr("服务地址", "Base URL")) {
@@ -533,7 +665,7 @@ struct SettingsView: View {
                                 value: $state.localModelBaseURL,
                                 presetSelection: ModelCatalog.localPresetSelection,
                                 placeholder: "http://127.0.0.1:11434/v1",
-                                width: 326,
+                                width: 324,
                                 accessibilityHint: tr("选择常用本地模型服务地址，或填写自定义的 /v1 地址。", "Pick a local server preset or enter a custom /v1 URL.")
                             ) {
                                 state.brainSettingsChanged()
@@ -543,105 +675,145 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    PreferenceRow(tr("模型", "Model")) {
+                        ModelSelectorControl(
+                            state: state,
+                            provider: state.provider,
+                            width: 324,
+                            onApply: { state.brainSettingsChanged() }
+                        )
+                    }
                     if !state.usesArk { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
-                PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
-                    PreferenceRow(tr("密钥归属", "Key for")) {
-                        SeedSelect(
-                            tr("密钥", "Key"),
-                            selection: $keyAccount,
-                            options: BrainLaunch.keyAccounts(for: state.edition).map {
-                                SeedSelectOption($0, title: keyAccountLabel($0), monospaced: $0 != Doubao.realtimeKey)
-                            },
-                            fallbackTitle: keyAccountLabel(keyAccount)
-                        )
-                        .frame(width: 242)
-                        .onChange(of: keyAccount) { _, _ in
-                            keyDraft = KeychainDraft()
-                            keyCheckPhase = .idle
-                        }
+                if currentNeedsKey {
+                    PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
+                        apiKeysContent
                     }
-                    let saved = savedKeyStatus
-                    let checkProvider = verifiableProviderForKeyAccount
-                    let discovery = checkProvider.map { state.discoveryState(for: $0.name) }
-                    if saved == nil {
-                        PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
-                    } else if saved == true && !keyDraft.replacing {
-                        HStack(spacing: 10) {
-                            if discovery?.isChecking == true || keyCheckPhase == .checking {
-                                ProgressView().controlSize(.small)
-                                Text(tr("正在检验密钥并获取可用模型…", "Checking key and available models…"))
-                                    .font(T.callout).foregroundStyle(P.ink2)
-                            } else if let discovery, case .verified(let verdict, _) = discovery.phase {
-                                let count = discovery.models.count
-                                let label = count > 0
-                                    ? tr("已验证 · \(count) 个可用模型", "Verified · \(count) models")
-                                    : tr("密钥已验证", "Key verified")
-                                StatusTag(text: label, color: verdict == .limited ? P.hold : P.success, symbol: "checkmark")
-                            } else if let discovery, case .failed(let verdict) = discovery.phase {
-                                StatusTag(text: verdict == .refused ? tr("密钥被拒绝", "Key refused") : tr("验证未通过", "Check failed"),
-                                          color: P.danger, symbol: "exclamationmark.triangle.fill")
-                            } else {
-                                StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"), color: P.success, symbol: "checkmark")
+                } else {
+                    SeedCard(padding: 16) {
+                        DisclosureGroup(tr("管理其他服务的 API 密钥（可选）", "Manage API keys for other providers (optional)"), isExpanded: $showOptionalKeys) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                apiKeysContent
                             }
-                            Spacer()
-                            if checkProvider != nil {
-                                Button(tr("检测可用模型", "Check & list models")) {
-                                    verifySavedSettingsKey()
-                                }
-                                .disabled(keyCheckPhase == .checking || discovery?.isChecking == true)
-                            }
-                            Button(tr("更换密钥", "Replace")) {
-                                keyDraft.beginReplacement()
-                                keyCheckPhase = .idle
-                            }
+                            .padding(.top, 12)
                         }
-                    } else {
-                        HStack(spacing: 9) {
-                            SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value)
-                                .modifier(SeedField())
-                                .disabled(keyCheckPhase == .checking)
-                                .onSubmit { verifyAndSaveSettingsKey() }
-                            Button(keyCheckPhase == .checking
-                                   ? tr("验证中…", "Checking…")
-                                   : checkProvider != nil ? tr("验证并保存", "Check & save") : tr("保存", "Save")) {
-                                verifyAndSaveSettingsKey()
-                            }
-                            .buttonStyle(SeedPrimaryButton())
-                            .disabled(!keyDraft.canSave || keyCheckPhase == .checking)
-                            if keyDraft.replacing {
-                                Button(tr("取消", "Cancel")) {
-                                    keyDraft = KeychainDraft()
-                                    keyCheckPhase = .idle
-                                }
-                            }
-                        }
+                        .font(T.headline)
+                        .foregroundStyle(P.ink)
                     }
-                    if case .done(let verdict) = keyCheckPhase {
-                        HStack(spacing: 8) {
-                            Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .font(T.callout)
-                                .foregroundStyle(verdict.saves ? P.success : P.danger)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if verdict == .unreachable && keyDraft.canSave {
-                                Button(tr("不验证，直接保存", "Save without checking")) {
-                                    if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
-                                        state.keySaved(account: keyAccount)
-                                        keyCheckPhase = .done(.notVerified)
-                                    }
-                                }
-                                .buttonStyle(SeedActionLink())
-                            }
-                        }
-                    }
-                    if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
-                    if keyAccount == Doubao.key { ArkKeyHelp() }
                 }
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
                 }
             }
         }
+    }
+
+    @ViewBuilder private var apiKeysContent: some View {
+        PreferenceRow(tr("密钥归属", "Key for")) {
+            SeedSelect(
+                tr("密钥", "Key"),
+                selection: $keyAccount,
+                options: BrainLaunch.keyAccounts(for: state.edition).map {
+                    SeedSelectOption($0, title: keyAccountLabel($0), monospaced: $0 != Doubao.realtimeKey)
+                },
+                fallbackTitle: keyAccountLabel(keyAccount)
+            )
+            .frame(width: 244)
+            .onChange(of: keyAccount) { _, _ in
+                keyDraft = KeychainDraft()
+                keyCheckPhase = .idle
+            }
+        }
+        let saved = savedKeyStatus
+        let checkProvider = verifiableProviderForKeyAccount
+        let discovery = checkProvider.map { state.discoveryState(for: $0.name) }
+        if saved == nil {
+            PreferenceHint(tr("连接中，密钥待检查", "Connecting, key check pending"))
+        } else if saved == true && !keyDraft.replacing {
+            HStack(spacing: 10) {
+                if discovery?.isChecking == true || keyCheckPhase == .checking {
+                    ProgressView().controlSize(.small)
+                    Text(tr("正在检验密钥并获取可用模型…", "Checking key and available models…"))
+                        .font(T.callout).foregroundStyle(P.ink2)
+                } else if let discovery, case .verified(let verdict, _) = discovery.phase {
+                    let count = discovery.models.count
+                    let label = count > 0
+                        ? tr("已验证 · \(count) 个可用模型", "Verified · \(count) models")
+                        : tr("密钥已验证", "Key verified")
+                    StatusTag(text: label,
+                              color: verdict == .limited ? P.hold : P.success,
+                              symbol: "checkmark",
+                              pillFill: verdict == .limited ? P.warning : P.positive)
+                } else if let discovery, case .failed(let verdict) = discovery.phase {
+                    StatusTag(text: verdict == .refused ? tr("密钥被拒绝", "Key refused") : tr("验证未通过", "Check failed"),
+                              color: P.danger, symbol: "exclamationmark.triangle.fill", pillFill: P.negative)
+                } else {
+                    StatusTag(text: tr("已存入钥匙串", "Saved in Keychain"),
+                              color: P.success, symbol: "checkmark", pillFill: P.positive)
+                }
+                Spacer()
+                if checkProvider != nil {
+                    Button(tr("检测可用模型", "Check & list models")) {
+                        verifySavedSettingsKey()
+                    }
+                    .disabled(keyCheckPhase == .checking || discovery?.isChecking == true)
+                }
+                Button(tr("更换密钥", "Replace")) {
+                    keyDraft.beginReplacement()
+                    keyCheckPhase = .idle
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                SecureField(tr("粘贴密钥", "Paste an API key"), text: $keyDraft.value)
+                    .modifier(SeedField())
+                    .disabled(keyCheckPhase == .checking)
+                    .onSubmit { verifyAndSaveSettingsKey() }
+                Button(keyCheckPhase == .checking
+                       ? tr("验证中…", "Checking…")
+                       : checkProvider != nil ? tr("验证并保存", "Check & save") : tr("保存", "Save")) {
+                    verifyAndSaveSettingsKey()
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .disabled(!keyDraft.canSave || keyCheckPhase == .checking)
+                if keyDraft.replacing {
+                    Button(tr("取消", "Cancel")) {
+                        keyDraft = KeychainDraft()
+                        keyCheckPhase = .idle
+                    }
+                }
+            }
+        }
+        if case .done(let verdict) = keyCheckPhase {
+            SeedCard(
+                padding: 12,
+                fill: verdict.saves ? P.positive : P.negative,
+                border: (verdict.saves ? P.success : P.danger).opacity(0.32)
+            ) {
+                HStack(spacing: 12) {
+                    Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(T.callout.weight(.medium))
+                        .foregroundStyle(verdict.saves ? P.success : P.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    if verdict == .unreachable && keyDraft.canSave {
+                        Button(tr("不验证，直接保存", "Save without checking")) {
+                            if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                                state.keySaved(account: keyAccount)
+                                keyCheckPhase = .done(.notVerified)
+                            }
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                    }
+                }
+            }
+        }
+        if keyDraft.saveFailed {
+            SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger)
+            }
+        }
+        if keyAccount == Doubao.key { ArkKeyHelp() }
     }
 }
 
@@ -662,6 +834,24 @@ struct StopShortcutHint: View {
     }
 }
 
+struct PreferenceSectionHeader: View {
+    let title: String
+    let icon: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(P.ink2)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            SeedFormCaption(title)
+        }
+        .padding(.leading, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct PreferenceGroup<Content: View>: View {
     let title: String
     let icon: String
@@ -672,14 +862,14 @@ struct PreferenceGroup<Content: View>: View {
         self.content = content()
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 9) {
-                Image(systemName: icon).font(.system(size: 14, weight: .medium)).foregroundStyle(P.accent)
-                    .frame(width: 21).accessibilityHidden(true)
-                SeedFormCaption(title)
-            }.accessibilityElement(children: .combine)
-            Rectangle().fill(P.hairline).frame(height: 1).accessibilityHidden(true)
-            content
+        VStack(alignment: .leading, spacing: 8) {
+            PreferenceSectionHeader(title: title, icon: icon)
+
+            SeedCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 14) {
+                    content
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -690,11 +880,11 @@ struct PreferenceRow<Content: View>: View {
     let content: Content
     init(_ title: String, @ViewBuilder content: () -> Content) { self.title = title; self.content = content() }
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Text(title).font(T.body).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 6)
+            Spacer(minLength: 8)
             content
-        }.frame(minHeight: 28).accessibilityElement(children: .contain)
+        }.frame(minHeight: 32).accessibilityElement(children: .contain)
     }
 }
 
@@ -703,7 +893,11 @@ struct PreferenceHint: View {
     var color: Color
     init(_ text: String, color: Color = P.ink2) { self.text = text; self.color = color }
     var body: some View {
-        Text(text).font(T.callout).lineSpacing(3).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+        Text(text)
+            .font(T.callout)
+            .lineSpacing(Theme.Leading.callout)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -718,8 +912,8 @@ struct PreferenceSwitch: View {
     }
     var body: some View {
         Toggle(isOn: $isOn) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(T.body)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(T.body).foregroundStyle(P.ink)
                 PreferenceHint(detail)
             }
         }.toggleStyle(SeedSwitch()).accessibilityLabel(title).accessibilityHint(detail)

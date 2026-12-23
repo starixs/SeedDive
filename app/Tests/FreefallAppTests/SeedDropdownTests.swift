@@ -263,21 +263,29 @@ import Testing
 
     @MainActor
     @Test func dropdownColorsMeetAAContrastInLightAndDark() {
-        let ink = SetupTheme.Pair(P.ink)
-        let ink2 = SetupTheme.Pair(P.ink2)
-        let accent = SetupTheme.Pair(P.accent)
-        let surface = SetupTheme.Pair(P.surface)
-        let quiet = SetupTheme.Pair(P.quiet)
-        let tint = SetupTheme.Pair(P.tint)
+        let savedVariant = Theme.variant
+        defer { Theme.variant = savedVariant }
+        for variant in Theme.Variant.allCases {
+            Theme.variant = variant
+            let ink = SetupTheme.Pair(P.ink)
+            let ink2 = SetupTheme.Pair(P.ink2)
+            let accent = SetupTheme.Pair(P.accent)
+            let surface = SetupTheme.Pair(P.surface)
+            let elevated = SetupTheme.Pair(P.elevated)
+            let quiet = SetupTheme.Pair(P.quiet)
+            let tint = SetupTheme.Pair(P.tint)
 
-        for (name, fg, bg) in [
-            ("option ink on surface", ink, surface),
-            ("option ink on hover quiet", ink, quiet),
-            ("selected accent on tint", accent, tint),
-            ("placeholder ink2 on surface", ink2, surface),
-        ] {
-            #expect(SetupTheme.contrast(fg.light, bg.light) >= 4.5, "\(name) light contrast too low")
-            #expect(SetupTheme.contrast(fg.dark, bg.dark) >= 4.5, "\(name) dark contrast too low")
+            for (name, fg, bg) in [
+                ("option ink on surface", ink, surface),
+                ("option ink on elevated", ink, elevated),
+                ("option ink on hover quiet", ink, quiet),
+                ("selected accent on tint", accent, tint),
+                ("placeholder ink2 on surface", ink2, surface),
+                ("placeholder ink2 on elevated", ink2, elevated),
+            ] {
+                #expect(SetupTheme.contrast(fg.light, bg.light) >= 4.5, "\(variant.rawValue) \(name) light contrast too low")
+                #expect(SetupTheme.contrast(fg.dark, bg.dark) >= 4.5, "\(variant.rawValue) \(name) dark contrast too low")
+            }
         }
     }
 

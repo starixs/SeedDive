@@ -118,37 +118,50 @@ final class SpeechModels: ObservableObject {
 struct SpeechRecognitionSection: View {
     @ObservedObject var state: AppState
     @ObservedObject var models: SpeechModels
+    var embedded = false
     @Environment(\.onboardingStatic) var preview
 
-    init(state: AppState) {
+    init(state: AppState, embedded: Bool = false) {
         self.state = state
         self.models = state.speechModels
+        self.embedded = embedded
+    }
+
+    @ViewBuilder private var content: some View {
+        PreferenceRow(tr("识别方式", "Transcription")) {
+            let defaultName = state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud")
+            let speechOptions = [SeedSelectOption("", title: defaultName)]
+                + LocalSpeechModel.all
+                    .filter { models.state($0.id).isReady || $0.id == state.speechModel }
+                    .map { SeedSelectOption($0.id, title: $0.name, detail: tr("本机转写", "On this Mac")) }
+            SeedSelect(
+                tr("识别方式", "Transcription"),
+                selection: $state.speechModel,
+                options: speechOptions,
+                fallbackTitle: LocalSpeechModel.named(state.speechModel)?.name ?? defaultName
+            )
+            .frame(width: 245)
+        }
+        PreferenceHint(note)
+        if !models.available || models.needsRuntime {
+            PreferenceHint(tr("需先安装本机转写组件", "Local speech runtime required"), color: P.hold)
+        }
+        ForEach(LocalSpeechModel.all) { m in
+            SeedInsetDivider()
+            row(m)
+        }
     }
 
     var body: some View {
-        PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
-            PreferenceRow(tr("识别方式", "Transcription")) {
-                let defaultName = state.voiceLocal ? tr("本机 Whisper 服务", "Local Whisper server") : tr("云端", "Cloud")
-                let speechOptions = [SeedSelectOption("", title: defaultName)]
-                    + LocalSpeechModel.all
-                        .filter { models.state($0.id).isReady || $0.id == state.speechModel }
-                        .map { SeedSelectOption($0.id, title: $0.name, detail: tr("本机转写", "On this Mac")) }
-                SeedSelect(
-                    tr("识别方式", "Transcription"),
-                    selection: $state.speechModel,
-                    options: speechOptions,
-                    fallbackTitle: LocalSpeechModel.named(state.speechModel)?.name ?? defaultName
-                )
-                .frame(width: 245)
-            }
-            PreferenceHint(note)
-            if !models.available || models.needsRuntime {
-                PreferenceHint(tr("本机转写需安装语音组件（Python 3.12/3.13）",
-                                  "Local speech needs Python 3.12 or 3.13 and the speech runtime."), color: P.hold)
-            }
-            ForEach(LocalSpeechModel.all) { m in
-                Rectangle().fill(P.hairline).frame(height: 0.8)
-                row(m)
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 14) {
+                    content
+                }
+            } else {
+                PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
+                    content
+                }
             }
         }.onAppear {
             if !preview { models.refresh() }
@@ -156,9 +169,9 @@ struct SpeechRecognitionSection: View {
     }
 
     func row(_ m: LocalSpeechModel) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 9) {
-                VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(m.name).font(T.headline)
                         Text(m.size).font(T.mono).foregroundStyle(P.ink2)
@@ -167,12 +180,12 @@ struct SpeechRecognitionSection: View {
                 }
                 Spacer()
                 if !models.available || models.needsRuntime {
-                    StatusTag(text: tr("需要本机转写组件", "Requires local speech"), color: P.hold)
+                    StatusTag(text: tr("需要本机转写组件", "Requires local speech"), color: P.hold, pillFill: P.warning)
                 } else {
                     switch preview ? OnboardingRender.speech(bundled: ["sensevoice:small"]).state(m.id) : models.state(m.id) {
                     case .checking, .unavailable: ProgressView().controlSize(.small)
                     case .unsupported:
-                        StatusTag(text: tr("需 Apple 芯片", "Apple Silicon only"), color: P.ink3)
+                        StatusTag(text: tr("需 Apple 芯片", "Apple Silicon only"), color: P.ink2, pillFill: P.quiet)
                     case .missing, .failed:
                         Button { state.installSpeechModel(m.id) } label: {
                             Label(tr("下载", "Download"), systemImage: "arrow.down")
@@ -184,15 +197,15 @@ struct SpeechRecognitionSection: View {
                         Button(tr("取消", "Cancel")) { models.cancel() }
                     case .bundled:
                         if state.speechModel == m.id {
-                            StatusTag(text: tr("使用中", "Selected"), color: P.success)
+                            StatusTag(text: tr("使用中", "Selected"), color: P.success, symbol: "checkmark", pillFill: P.positive)
                         } else {
-                            StatusTag(text: tr("已内置", "Built-in"), color: P.accent)
+                            StatusTag(text: tr("已内置", "Built-in"), color: P.accent, pillFill: P.tint)
                             Button(tr("使用", "Use")) { state.speechModel = m.id }
                                 .accessibilityLabel(tr("使用", "Use ") + m.name)
                         }
                     case .ready:
                         if state.speechModel == m.id {
-                            StatusTag(text: tr("使用中", "Selected"), color: P.success)
+                            StatusTag(text: tr("使用中", "Selected"), color: P.success, symbol: "checkmark", pillFill: P.positive)
                         } else {
                             Button(tr("使用", "Use")) { state.speechModel = m.id }
                                 .disabled(models.working != nil)

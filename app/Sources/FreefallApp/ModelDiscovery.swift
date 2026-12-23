@@ -319,10 +319,31 @@ struct ModelSelectorControl: View {
             }
 
             if let note = statusSummary {
-                Label(note.text, systemImage: note.symbol)
-                    .font(T.callout)
-                    .foregroundStyle(note.color)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let bannerFill = note.bannerFill {
+                    SeedCard(padding: 10, fill: bannerFill, border: note.color.opacity(0.32)) {
+                        HStack(spacing: 10) {
+                            Label(note.text, systemImage: note.symbol)
+                                .font(T.callout.weight(.medium))
+                                .foregroundStyle(note.color)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if provider == "Local" {
+                                Button(tr("重新检测", "Retry")) {
+                                    guard !isStatic else { return }
+                                    Task { @MainActor in await state.discoverLocalModels() }
+                                }
+                                .buttonStyle(SeedSecondaryButton())
+                                .disabled(discovery.isChecking)
+                            }
+                        }
+                    }
+                    .modifier(OptionalFrameWidth(width: width))
+                } else {
+                    Label(note.text, systemImage: note.symbol)
+                        .font(T.callout)
+                        .foregroundStyle(note.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .onChange(of: provider) { _, _ in
@@ -340,7 +361,7 @@ struct ModelSelectorControl: View {
         }
     }
 
-    private var statusSummary: (text: String, symbol: String, color: Color)? {
+    private var statusSummary: (text: String, symbol: String, color: Color, bannerFill: Color?)? {
         switch discovery.phase {
         case .idle:
             return nil
@@ -348,7 +369,7 @@ struct ModelSelectorControl: View {
             return (provider == "Local"
                     ? tr("正在检测本机模型列表…", "Checking local models…")
                     : tr("正在检测当前密钥可用模型…", "Checking available models…"),
-                    "arrow.triangle.2.circlepath", P.ink2)
+                    "arrow.triangle.2.circlepath", P.ink2, nil)
         case .verified(let verdict, let preselected):
             let count = discovery.models.count
             if count > 0 {
@@ -358,7 +379,7 @@ struct ModelSelectorControl: View {
                          "Key accepted (rate/quota limited) · \(count) models found, preselected \(picked)")
                     : tr("已检测到 \(count) 个可用模型，已预选 \(picked)",
                          "\(count) available models found, preselected \(picked)")
-                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success)
+                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success, nil)
             }
             return nil
         case .failed:
@@ -367,16 +388,15 @@ struct ModelSelectorControl: View {
             let count = discovery.models.count
             if count > 0 {
                 let picked = preselected ?? state.model
-                return (tr("本机服务已连接 · 检测到 \(count) 个模型，已预选 \(picked)",
-                           "Local server ready · \(count) models found, preselected \(picked)"),
-                        "checkmark.circle.fill", P.success)
+                return (tr("已检测 \(count) 个模型 · \(picked)",
+                           "\(count) models ready · \(picked)"),
+                        "checkmark.circle.fill", P.success, nil)
             }
-            return (tr("已连接本机服务，但尚未拉取模型。", "Connected to local server, but no models are pulled yet."),
-                    "info.circle", P.hold)
+            return (tr("尚未拉取本地模型", "No local models pulled"),
+                    "info.circle", P.hold, P.warning)
         case .localUnreachable:
-            return (tr("未检测到运行中的本机服务，请先启动 Ollama / LM Studio 或切换上方服务地址。",
-                       "Could not reach the local server. Start Ollama / LM Studio or pick another address."),
-                    "exclamationmark.triangle.fill", P.hold)
+            return (tr("未连接到本机服务", "Local server unreachable"),
+                    "exclamationmark.triangle.fill", P.hold, P.warning)
         }
     }
 }
