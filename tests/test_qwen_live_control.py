@@ -1618,9 +1618,16 @@ def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, tran
         correction = dict(type="response.text.delta", delta="click 250 500\n")
         event = "conversation.item.input_audio_transcription.completed"
         text = [] if transcript is None else [dict(type=event, item_id="new", transcript=transcript)]
+        # To exercise takeover *during* an input, make the old utterance
+        # eligible for dispatch. The new utterance may still have no ASR.
+        old_input = [
+            dict(type="input_audio_buffer.committed", item_id="old"),
+            dict(type=event, item_id="old", transcript="点一下这里"),
+            click,
+        ]
         batches = iter(
             [
-                [click] if pending else [],
+                old_input if pending else [],
                 [
                     dict(type="conversation.item.created", item=dict(id="new", role="user")),
                     *([] if late else text),

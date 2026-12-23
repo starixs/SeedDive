@@ -539,7 +539,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         seen_item_ids: set[str] = set()
         audio_item = ""
         transcripts: dict[str, str] = {}
-        late_transcript: str | None = None
         # Time spent executing a yielded action is outside the model read budget.
         remaining = self.timeout_s - (time.monotonic() - t0)
 
@@ -634,7 +633,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         self._active_voice_audio_id = None
                         if text and not self._active_voice_goal:
                             self._active_voice_goal = text
-                            late_transcript = text
+                            # Publish before the next delta, just as for a
+                            # transcript delivered in the first response.
+                            tel.transcript = text
+                            tel.extra["transcript_received"] = True
             elif et == "response.done":
                 resp = ev.get("response") or {}
                 for out_item in resp.get("output") or ():
@@ -671,9 +673,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         tel.transcript = transcripts[item_id]
                         tel.extra["transcript_received"] = True
                         break
-        elif late_transcript is not None:
-            tel.transcript = late_transcript
-            tel.extra["transcript_received"] = True
 
         if not tel.cancelled and not tel.error:
             if has_audio:

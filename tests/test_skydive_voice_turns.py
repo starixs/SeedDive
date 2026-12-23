@@ -21,6 +21,8 @@ def test_correction_during_receipt_does_not_wait_for_old_websocket_close(monkeyp
         old = Socket(
             CREATED,
             UPDATED,
+            '{"type":"input_audio_buffer.committed","item_id":"first"}',
+            '{"type":"conversation.item.input_audio_transcription.completed","item_id":"first","transcript":"点击这里"}',
             '{"type":"response.text.delta","delta":"click 500 500\\n"}',
             '{"type":"response.text.delta","delta":"click 100 100\\n"}',
         )

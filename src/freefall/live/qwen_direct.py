@@ -44,6 +44,7 @@ from ..skydive.dsl import (
     resolve_overlay_color,
 )
 from ..skydive.flywheel import FlywheelRecorder
+from ..skydive.intent import is_readonly_intent
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import TaskProgress
 from ..skydive.vision import (
@@ -65,6 +66,8 @@ _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
 )
+_INPUT_VERBS = frozenset({"click", "double_click", "right_click", "move", "drag", "scroll", "type", "key", "open"})
+_READONLY_HINT = "当前为只读请求，请只用标注和文字说明回复，不要发出键鼠或打开应用指令。"
 
 _KEY_NORM = {
     "arrowup": "up",
@@ -716,7 +719,7 @@ class QwenDirectLiveAgent:
                 self._skip_speech(self._speech_check_ids.pop(old, None), "superseded")
                 old.cancel()
             self._interrupt_for_voice(stop=text is not None and is_stop(text))
-            self._queue.put_nowait(("utterance", payload))
+            self._queue.put_nowait(("utterance", (*payload, text or "")))
         else:
             reason = "filler" if is_filler else blocked
             if reason is not None:
@@ -928,6 +931,7 @@ class QwenDirectLiveAgent:
                         speech_cursor=extras[1] if len(extras) > 1 else None,
                         speech=speech,
                         authority=extras[3] if len(extras) > 3 else None,
+                        local_transcript=extras[4] if len(extras) > 4 else "",
                     )
                 )
                 self.turn = self._active_turn
@@ -1137,6 +1141,7 @@ class QwenDirectLiveAgent:
         speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
         speech: int | None = None,
         authority: _TurnAuthority | None = None,
+        local_transcript: str = "",
     ) -> None:
         self._busy = True
         turn_authority = self._capture_authority() if authority is None else authority
@@ -1166,10 +1171,14 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
+        readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
+        readonly_decided = bool(local_transcript and local_transcript.strip())
         if self.s.mode == "guide":
             pending_text = (
                 "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + user_note
             ).rstrip()
+        elif readonly_intent and self.s.mode != "dry-run":
+            pending_text = f"{_READONLY_HINT}\n{user_note}".rstrip()
         if audio_pcm and self._unconfirmed:
             # The warm socket still has the model's proposed lines, including
             # an unexecuted tail. Supply the actual outcome on the next question.
@@ -1178,7 +1187,7 @@ class QwenDirectLiveAgent:
                 f"先核对当前画面，不要自动重试。\n{pending_text}"
             ).rstrip()
         last_receipt = ""
-        guide_blocked = False
+        blocked_by: str | None = None
         after_click = False
         last_compactions = self.context.compactions
         outcome = "incomplete"
@@ -1231,7 +1240,7 @@ class QwenDirectLiveAgent:
                 hint = ""
                 if marker is not None:
                     hint = "青色小圈表示语音结束时用户的鼠标位置，只用于解析指代。"
-                    if self.s.mode in ("drive", "background"):
+                    if self.s.mode in ("drive", "background") and not readonly_intent:
                         hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                     hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
                 turn_rec = self.context.start_turn(
@@ -1275,6 +1284,10 @@ class QwenDirectLiveAgent:
                 pending_text = ""
                 pending_pcm = None
                 pending_prestreamed = False
+                if not step_pcm and readonly_intent and self.s.mode not in ("guide", "dry-run"):
+                    base_text = step_text or turn_rec.user_text
+                    if _READONLY_HINT not in base_text:
+                        step_text = f"{base_text}\n{_READONLY_HINT}" if base_text else _READONLY_HINT
 
                 parser = DSLStreamParser()
                 raw_chunks: list[str] = []
@@ -1299,22 +1312,54 @@ class QwenDirectLiveAgent:
                 # Input can stream on complete lines. A final statement or
                 # question must wait for the provider's completion status.
                 deferred: list[StreamActionEvent] = []
+                terminal_event: StreamActionEvent | None = None
                 # A transcript can follow the last DSL line. Only the first
                 # response to an interruption needs to wait for response.done.
                 check_speech = interrupted and bool(step_pcm)
                 last_action: ActionCommand | None = None
+                prev_tel = self.adapter.last_telemetry
+                asr_gate = (
+                    bool(step_pcm)
+                    and not check_speech
+                    and not readonly_decided
+                    and isinstance(self.adapter, QwenRealtimeAdapter)
+                    and self.s.mode not in ("guide", "dry-run")
+                )
+                awaiting_asr = False
+
+                def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
+                    nonlocal readonly_intent, readonly_decided, awaiting_asr
+                    tel = self.adapter.last_telemetry
+                    if tel is prev_tel:
+                        awaiting_asr = False
+                        return
+                    if tel.transcript:
+                        # Either transcript can narrow this utterance. A later
+                        # disagreement cannot restore input authority.
+                        readonly_intent = readonly_intent or is_readonly_intent(tel.transcript)
+                        readonly_decided = True
+                        awaiting_asr = False
+                    elif tel.extra.get("transcript_received"):
+                        readonly_decided = True
+                        awaiting_asr = False
+                    else:
+                        awaiting_asr = (
+                            asr_gate and not readonly_decided and tel.audio_mode in ("pcm_stream", "pcm_live_prestream")
+                        )
 
                 async def consume(
                     events,
                     *,
                     final=False,
+                    hold=False,
                     raw_frame=raw_frame,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, blocked_reason, next_tier, recalled_frame, after_click, guide_blocked, last_action
+                    nonlocal control, blocked_reason, next_tier, recalled_frame, after_click, blocked_by, last_action
+                    nonlocal terminal_event
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -1323,6 +1368,20 @@ class QwenDirectLiveAgent:
                             blocked_reason = reason
                             control = "cancelled"
                             return
+                        if ev.kind == "ready" and ev.command is not None and ev.command.verb in ("done", "ask"):
+                            # A terminal line seals the response, including
+                            # while earlier inputs are awaiting transcription.
+                            if not final:
+                                terminal_event = ev
+                                return
+                            if blocked_by:
+                                return
+                        if hold and (
+                            deferred
+                            or (ev.kind == "ready" and ev.command is not None and ev.command.verb in _INPUT_VERBS)
+                        ):
+                            deferred.append(ev)
+                            continue
                         if ev.kind == "cancelled" and ev.verb == "open":
                             control = "failed"
                             self.stats["last_error"] = ev.reason
@@ -1330,11 +1389,6 @@ class QwenDirectLiveAgent:
                         if ev.kind != "ready" or ev.command is None:
                             await self._handle_stream_event(ev, raw_frame)
                             continue
-                        if guide_blocked and final and ev.command.verb in ("done", "ask"):
-                            continue
-                        if not final and ev.command.verb in ("done", "ask"):
-                            deferred.append(ev)
-                            return
                         self._trace(
                             "action",
                             step=turn_rec.step_id,
@@ -1343,7 +1397,7 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         rcpt, control = await self._dispatch_dsl(
-                            ev.command, raw_frame, frame_ts, authority=turn_authority
+                            ev.command, raw_frame, frame_ts, authority=turn_authority, readonly=readonly_intent
                         )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -1365,7 +1419,7 @@ class QwenDirectLiveAgent:
                             self.context.remember_action(ev.command.raw, rcpt)
                         if control == "blocked":
                             # Keep the visual guidance and any explicit observation step.
-                            guide_blocked = True
+                            blocked_by = "guide" if rcpt == "blocked_mode:guide" else "readonly"
                             control = "continue"
                         elif control == "inspect":
                             next_tier = "inspect"
@@ -1416,12 +1470,18 @@ class QwenDirectLiveAgent:
                         raw_chunks.append(delta)
                         if check_speech:
                             continue
-                        if control == "continue" and not deferred:
+                        sync_readonly()
+                        if deferred and not awaiting_asr and control == "continue":
+                            pending, deferred[:] = list(deferred), []
+                            await consume(pending)
+                        if blocked_reason is not None:
+                            break
+                        if control == "continue" and terminal_event is None:
                             events = parser.feed(delta)
                             if self.replay:
                                 for event in events:
                                     self.replay.parsed(event)
-                            await consume(events)
+                            await consume(events, hold=awaiting_asr)
                             if blocked_reason is not None:
                                 break
                         elif self.replay:
@@ -1440,6 +1500,7 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                     elif blocked_reason is None and control == "continue":
+                        sync_readonly()
                         if check_speech:
                             tel = self.adapter.last_telemetry
                             heard = tel.transcript or tel.extra.get("transcript_received")
@@ -1450,12 +1511,18 @@ class QwenDirectLiveAgent:
                             ):
                                 break
                             final_events = parser.feed("".join(raw_chunks)) + parser.finish()
+                            if self.replay:
+                                for event in final_events:
+                                    self.replay.parsed(event)
+                            await consume(final_events, final=True)
                         else:
-                            final_events = deferred or parser.finish()
-                        if self.replay and not deferred:
-                            for event in final_events:
-                                self.replay.parsed(event)
-                        await consume(final_events, final=True)
+                            tail = [] if terminal_event is not None else parser.finish()
+                            if self.replay and tail:
+                                for event in tail:
+                                    self.replay.parsed(event)
+                            if terminal_event is not None:
+                                tail.append(terminal_event)
+                            await consume(deferred + tail, final=True)
                     if blocked_reason is not None:
                         if blocked_reason != "cancelled":
                             # A single clear below covers the preview and committed ink.
@@ -1489,13 +1556,20 @@ class QwenDirectLiveAgent:
                 # Only the last action asks for the next view. A note or move
                 # earlier in that response must not reset consecutive observations.
                 progress.observe(last_action, raw_frame.jpeg)
-                if guide_blocked and control == "continue" and not self.adapter.last_telemetry.error:
+                if blocked_by == "readonly" and control == "inspect":
+                    # The next image can answer the question. Keep the
+                    # read-only restriction but accept a fresh explanation.
+                    blocked_by = None
+                if blocked_by and control == "continue" and not self.adapter.last_telemetry.error:
                     control = "blocked"
                     if not executed:
-                        executed.append("blocked_mode:guide")
-                    await self.s.emit(
-                        "live.transcript", role="agent", text="当前为指导模式，未执行键鼠操作。", final=True
+                        executed.append("blocked_mode:guide" if blocked_by == "guide" else "blocked_readonly")
+                    notice = (
+                        "当前为指导模式，未执行键鼠操作。"
+                        if blocked_by == "guide"
+                        else "当前请求仅做说明或标注，未执行键鼠操作。"
                     )
+                    await self.s.emit("live.transcript", role="agent", text=notice, final=True)
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
@@ -1523,6 +1597,7 @@ class QwenDirectLiveAgent:
                     if is_filler_transcript(tel.transcript) and not executed:
                         break
                     voice_goal = tel.transcript
+                    sync_readonly()
                     self.context.queue_goal(voice_goal, "active")
                     await self.s.emit("live.transcript", role="user", text=tel.transcript, final=True)
 
@@ -1621,6 +1696,7 @@ class QwenDirectLiveAgent:
         frame_ts: float,
         *,
         authority: _TurnAuthority | None = None,
+        readonly: bool = False,
     ) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
@@ -1680,7 +1756,12 @@ class QwenDirectLiveAgent:
             return "ok", "continue"
 
         # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
-        if self.enable_roi_guard and cmd.verb in ("click", "double_click", "right_click"):
+        if (
+            self.enable_roi_guard
+            and self.s.mode not in ("guide", "dry-run")
+            and not readonly
+            and cmd.verb in ("click", "double_click", "right_click")
+        ):
             newest = self.s.ring.newest() or self._latest_frame
             if newest is not None and newest.seq > raw_frame.seq:
                 mutated, diff_val = check_roi_mutation(
@@ -1706,6 +1787,8 @@ class QwenDirectLiveAgent:
         mode = self.s.mode
         if mode in ("guide", "dry-run"):
             return f"blocked_mode:{mode}", "blocked" if mode == "guide" else "failed"
+        if readonly:
+            return "blocked_readonly", "blocked"
 
         if cmd.verb == "open" and not self._target_valid():
             return "open_unavailable", "failed"
