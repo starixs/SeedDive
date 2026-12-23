@@ -20,7 +20,7 @@ import Testing
     }
 
     @Test func officialEditionShowsOnlyRaixisWhileOpenSourceRetainsAllProviders() {
-        #expect(RaixisAccount.officialRaixisOnly == true)
+        #expect(!RaixisAccount.officialRaixisOnly)
         #expect(RaixisAccount.isRaixisOnly(edition: .official) == true)
         #expect(RaixisAccount.isRaixisOnly(edition: .openSource) == false)
 
@@ -271,4 +271,13 @@ import Testing
         #expect(!RaixisAccount.Status.failed("boom").isSignedIn)
         #expect(RaixisAccount.Status.signedIn(profile).isSignedIn)
     }
+}
+
+@Test func hostedVoiceRequiresAnExplicitCapabilityAndSeparateConsent() {
+    let old = Data(#"{"ok":true,"authenticated":true}"#.utf8)
+    let hosted = Data(#"{"ok":true,"authenticated":true,"realtime_available":true}"#.utf8)
+    #expect(RaixisAccount.Profile.parse(old)?.realtimeAvailable == false)
+    #expect(RaixisAccount.Profile.parse(hosted)?.realtimeAvailable == true)
+    #expect(Disclosure.recipient(spec: LiveProviders.raixisRealtime) == Disclosure.raixisRealtimeRecipient)
+    #expect(BrainLaunch.brainKeyAccounts(provider: "Raixis", liveProvider: LiveProviders.raixisRealtime).isEmpty)
 }

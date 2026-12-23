@@ -34,7 +34,7 @@ def test_a_usable_spec_still_builds():
     assert get_decider("local").name == "local"
 
 
-def test_the_run_command_reports_a_bad_provider_without_a_traceback(tmp_path, capsys, monkeypatch):
+def test_the_run_command_reports_a_bad_provider_without_a_traceback(official_build, tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
     rc = main(["run", "--text", "hi", "--provider", "raixis:"])
     err = capsys.readouterr().err

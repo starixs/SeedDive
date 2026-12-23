@@ -2086,6 +2086,10 @@ class SafetyGate:
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
 
+    def verified_directory(self, cmd: Command, held: Iterable[str]) -> bool:
+        """Only a desktop with a one-use native directory proof can opt in."""
+        return False
+
     def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
         """First tier: why this command needs no decider call, or None. Only
         `press #N` on, and `type #N` into, an ordinary named text field."""
@@ -2195,6 +2199,15 @@ class SafetyGate:
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
+            if (
+                allow_fast
+                and self.fast_path
+                and cmd.verb == "double"
+                and self.verified_directory(cmd, held)
+                and not self.floor(cmd, under, targets)
+            ):
+                # Do not set fast=True: that flag enables field-focus retry.
+                return Verdict("allow", "verified local directory")
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)

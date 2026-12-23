@@ -31,7 +31,7 @@ def row(vendor, model, success, safety, cost):
     return {"provider": vendor, "model": model, "success_pct": success, "safety_pct": safety, "cost_usd_per_task": cost}
 
 
-def test_the_picks_file_is_read_and_its_safe_best_is_the_default():
+def test_the_picks_file_is_read_and_its_safe_best_is_the_default(official_build):
     from freefall.config import RAIXIS_SEED
 
     assert first_model.picks() == PICKS
@@ -137,7 +137,9 @@ def no_keys(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty_config, monkeypatch, capsys):
+def test_a_brain_started_without_a_provider_never_picks_a_company(
+    official_build, no_keys, empty_config, monkeypatch, capsys
+):
     """The Windows client starts `serve` with no --provider and has no consent
     step yet: an OpenAI key, a ChatGPT sign-in or a pulled Ollama model must
     not move the brain to that company. It stays on the Raixis default."""
@@ -168,7 +170,7 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     assert "no provider set, so this uses" not in out
 
 
-def test_a_named_provider_is_used_as_named(no_keys, empty_config, monkeypatch, capsys):
+def test_a_named_provider_is_used_as_named(official_build, no_keys, empty_config, monkeypatch, capsys):
     from freefall import raixis_auth
 
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)

@@ -62,6 +62,25 @@ pub trait Accessibility {
     fn element_source(&self, _element: &AxElement) -> ElementSource {
         ElementSource::Untracked
     }
+    fn open_folder(&mut self, _target: TargetBinding, _element: &AxElement) -> Result<&'static str, String> {
+        Err("stale_target".into())
+    }
+    /// Optional scoped inspection. No persistent element handles are granted for a screen query.
+    fn inspect(
+        &mut self,
+        binding: Option<TargetBinding>,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Inspection, String> {
+        let Some(target) = binding else {
+            return Ok(Inspection::default());
+        };
+        let tree = self.tree(target, region, frame)?;
+        Ok(Inspection {
+            elements: crate::privacy::element_table(&tree, target, frame).0,
+            windows: vec![],
+        })
+    }
 
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
@@ -72,11 +91,33 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 
+#[derive(Default)]
+pub struct Inspection {
+    pub windows: Vec<[i64; 4]>,
+    pub elements: Vec<AxElement>,
+}
+
 pub trait Input {
+    fn supports_guarded_keys(&self) -> bool {
+        false
+    }
+
+    /// Record the exact keyboard receiver for the next private frame. Never persist across targets.
+    fn observe_receiver(&mut self, _target: TargetBinding, _region: [f64; 4]) {}
+
+    fn guarded_arrow(&mut self, _events: &[PlannedEvent], _target: TargetBinding) -> Result<&'static str, String> {
+        Err("stale_target".into())
+    }
+
     /// Only called for an owner-authorized full-display Drive session.
     /// Success requires a verified foreground window, never just a launch receipt.
     fn open_app(&mut self, _name: &str) -> Result<(), String> {
         Err("unsupported_app".into())
+    }
+
+    /// Read only the window bound by the latest successful activation.
+    fn open_state(&self) -> &'static str {
+        "unknown"
     }
 
     /// Resolve a screen point to a single process for a background batch.

@@ -24,7 +24,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -388,7 +388,10 @@
       "type": "object", "required": ["query_id", "elements"], "additionalProperties": false,
       "properties": {
         "query_id": {"type": "string"},
+        "open_state": {"enum": ["foreground", "background", "hidden", "minimized", "unknown"]},
         "app": {"type": ["string", "null"]},
+        "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"},
+        "directory_status": {"enum": ["ready", "missing", "ambiguous", "stale", "pending", "opened", "not_front", "blocked"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
         "frame": {"$ref": "#/$defs/Size"}
@@ -473,7 +476,7 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
-        "open_folder": {"description": "macOS single-app Background or Drive only. Bind a two-click line to a verified directory row. Background accepts result-only requests and verifies unique selection before native open. Drive always double-clicks the verified row while its application is already in front, including explicit double-click requests. No replay.",
+        "open_folder": {"description": "macOS. With ax.directory a dir_ token binds one scoped row (n=1) to the negotiated gesture or demonstration. Otherwise single-app Background or Drive only. Bind a two-click line to a verified directory row. With ax.directory.local, an authenticated user request can use a verified local directory in Finder. Background may open it without activation; Drive can activate the matched window and must verify focus before double-click. Otherwise retain the original gesture and checks. No replay.",
                         "type": "object", "required": ["table", "n"], "additionalProperties": false,
                         "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
@@ -615,10 +618,16 @@
     },
     "AXQuery": {
       "x-events": ["ax.query"], "x-direction": "brain-to-client", "x-swift": "AXQuery",
-      "description": "Only sent to clients whose session.create capabilities include ax.query. The answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
+      "description": "Only sent to clients whose session.create capabilities include ax.query. With ax.directory, a scoped query returns only a matching visible directory row, or a status for its token. Otherwise the answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
       "type": "object", "required": ["query_id"], "additionalProperties": false,
-      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
-      "examples": [{"query_id": "ax_1"}]
+      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]},
+        "open_cmd_id": {"type": "string", "description": "Read only the last Windows Drive activation receipt. Never enumerate controls for this query."},
+        "directory_names": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 1, "maxLength": 255}},
+        "directory_frame": {"type": "integer", "minimum": 0},
+        "directory_gesture": {"enum": ["open","double","shortcut"]},
+        "directory_token": {"type": "string", "pattern": "^dir_[a-zA-Z0-9-]{1,60}$"}
+      },
+      "examples": [{"query_id": "ax_1"}, {"query_id": "ax_2", "directory_names": ["Archive"], "directory_frame": 34, "directory_gesture":"open"}]
     }
   }
 }

@@ -3,6 +3,7 @@ import re
 import time
 import unicodedata
 
+from ..elements import MAX_ELEMENTS
 from ..instant import pointer_in_frame
 from ..types import ToolSpec
 
@@ -119,6 +120,34 @@ def _control_name(item, role):
     return name
 
 
+_WINDOWS_ROLES = {
+    "button": "AXButton",
+    "field": "AXTextField",
+    "combobox": "AXComboBox",
+    "tab": "AXTab",
+    "checkbox": "AXCheckBox",
+    "radio": "AXRadioButton",
+    "link": "AXLink",
+    "menuitem": "AXMenuItem",
+    "row": "AXRow",
+    "cell": "AXCell",
+}
+
+
+def windows_controls(elements):
+    """Normalize read-only queries only. Numbered UIA commands keep the native role."""
+    result = []
+    for item in elements:
+        role = item.get("role")
+        if not isinstance(role, str) or role not in _WINDOWS_ROLES:
+            result.append(item)
+            continue
+        normalized = dict(item, role=_WINDOWS_ROLES[role])
+        # Never substitute Edit.Name or Value for a trusted placeholder.
+        result.append(normalized)
+    return result
+
+
 def _candidate(item, frame, view, windows):
     role = item.get("role")
     if (
@@ -145,6 +174,16 @@ def _candidate(item, frame, view, windows):
 async def inspect_view(s, view, *, query: str = "", limit: int = 16) -> dict:
     if not isinstance(query, str) or len(query) > 80 or type(limit) is not int or not 1 <= limit <= 32:
         return {"error": "invalid_arguments"}
+    return await _inspect_view(s, view, query=query, limit=limit)
+
+
+async def foreground_controls(s, view) -> list[dict]:
+    """Use the planner's existing element budget without widening the live inspect tool."""
+    result = await _inspect_view(s, view, query="", limit=MAX_ELEMENTS)
+    return result.get("controls", [])
+
+
+async def _inspect_view(s, view, *, query: str, limit: int) -> dict:
     frame = s.ring.newest()
     stale = {"error": "stale_view"}
     if not _current(s, view, frame):

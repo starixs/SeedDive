@@ -297,7 +297,11 @@ enum AppInstallLifecycle {
         p.waitUntilExit()
     }
 
-    private static func relaunch(at url: URL) {
+    /// Wait for this process to exit so the duplicate-install guard does not
+    /// redirect the new instance back to the process with the old grants.
+    @discardableResult
+    static func relaunch(at url: URL) -> Bool {
+        guard url.pathExtension == "app", FileManager.default.fileExists(atPath: url.path) else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [
@@ -307,8 +311,9 @@ enum AppInstallLifecycle {
             String(ProcessInfo.processInfo.processIdentifier),
             url.path,
         ]
-        try? p.run()
+        do { try p.run() } catch { return false }
         NSApp.terminate(nil)
+        return true
     }
 
     @discardableResult

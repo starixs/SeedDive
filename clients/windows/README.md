@@ -219,7 +219,8 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   If the first launch's brain window was closed, `stardive-windows` starts
   its own brain with a fresh token.
 
-- **Sign in with the MSI.** The MSI puts only the Windows client and the
+- **Choose a model.** Self-built MSIs can use a local Ollama model or a provider key through
+  `FREEFALL_PROVIDER` and the matching key environment variable. The official MSI requires Raixis sign-in. The MSI puts only the Windows client and the
   brain launcher on PATH. `stardive-brain.cmd` always runs `serve`. To sign
   in to Raixis, open Command Prompt in the installation folder shown by the
   installer and run this command. Then start StarDive again.

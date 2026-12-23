@@ -1,4 +1,5 @@
 import AppKit
+import FreefallClient
 import FreefallCore
 import SwiftUI
 import Testing
@@ -6,6 +7,161 @@ import Testing
 
 @MainActor
 @Suite struct PermissionRecoveryAppTests {
+    @Test func upgradedInstallWithBothGrantsMissingOffersIndependentRepairsAndRestart() {
+        _ = NSApplication.shared
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: false, microphone: .denied) }
+        OBAccessibilityLog.entries = []
+        OBAccessibilityLog.recording = true
+        defer { OBAccessibilityLog.recording = false }
+        state.settingsPane = .privacy
+        let settings = SettingsView(state: state).environment(\.onboardingStatic, true)
+        #expect(ImageRenderer(content: settings).cgImage != nil)
+        let labels = OBAccessibilityLog.entries.filter(\.control).map(\.label)
+        for kind in [PermissionKind.accessibility, .screenRecording] {
+            let name = kind.displayName()
+            #expect(labels.contains(tr("重置\(name)旧权限", "Reset stale \(name) permission")))
+        }
+        #expect(labels.contains(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions")))
+    }
+
+    @Test func resetReopensOnlyTheRequestedServiceAndDoesNotRepeatWhileWaitingForMacOS() throws {
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: false, microphone: .denied) }
+        var resets: [PermissionKind] = []
+        var panes: [PermissionKind] = []
+        var complete: (@MainActor (PermissionRecovery.ResetOutcome) -> Void)?
+        func click(_ kind: PermissionKind) {
+            state.repairPermission(kind, reset: { service, callback in
+                resets.append(service)
+                complete = callback
+            }, reopen: { service, _ in panes.append(service) })
+        }
+
+        click(.screenRecording)
+        click(.accessibility)
+        click(.screenRecording)
+        #expect(resets == [.screenRecording])
+        #expect(panes.isEmpty)
+        let finishScreen = try #require(complete)
+        finishScreen(.succeeded(usedAdminPrompt: false))
+        complete = nil
+        #expect(state.permissionRepairs[.screenRecording] == .awaitingGrant)
+        #expect(!state.currentPermissions().screenRecordingWorks)
+        click(.screenRecording)
+        click(.accessibility)
+        let finishControl = try #require(complete)
+        finishControl(.succeeded(usedAdminPrompt: true))
+        click(.screenRecording)
+        #expect(resets == [.screenRecording, .accessibility])
+        #expect(panes == resets)
+
+        // The second service becomes effective immediately. The first still
+        // looks off in the freshly launched copy and needs manual replacement.
+        let permissions = PermissionsModel()
+        permissions.poll(state)
+        state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        permissions.refresh()
+        permissions.stopPolling()
+        #expect(state.permissionRepairs == [.screenRecording: .awaitingGrant])
+        let relaunched = AppState(store: state.defaults)
+        relaunched.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        #expect(relaunched.resumePermissionRepairs())
+        #expect(relaunched.permissionRepairs == [.screenRecording: .manual])
+        #expect(!relaunched.resumePermissionRepairs())
+        relaunched.repairPermission(.screenRecording, reset: { _, _ in Issue.record("Repeated a completed reset") })
+    }
+
+    @Test func repairRechecksLiveGrantsAndSkipsMicrophoneAndRecentFrames() {
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .denied) }
+        state.session = ClientSession(config: SessionConfig())
+        state.session?.noteScreenFrame()
+        for kind in PermissionKind.allCases {
+            state.repairPermission(kind, reset: { _, _ in Issue.record("Unexpected reset for \(kind)") })
+        }
+        #expect(state.permissionRepairs.isEmpty)
+        #expect(!state.resumePermissionRepairs())
+    }
+
+    @Test func aFrameCannotFinishARepairButSystemApprovalClearsItAndTheRestartMarker() {
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        state.repairPermission(.screenRecording, reset: { _, finish in finish(.succeeded(usedAdminPrompt: false)) },
+                               reopen: { _, _ in })
+        state.session = ClientSession(config: SessionConfig())
+        state.session?.noteScreenFrame()
+        let permissions = PermissionsModel()
+        permissions.poll(state)
+        defer { permissions.stopPolling() }
+        #expect(permissions.grants?.screenFramesSeen == true)
+        #expect(state.permissionRepairs[.screenRecording]?.status == tr("待核实", "Unconfirmed"))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        permissions.refresh()
+        #expect(state.permissionRepairs.isEmpty)
+        #expect(!state.resumePermissionRepairs())
+    }
+
+    @Test func cancelledOrFailedResetDoesNotPromptOrScheduleARestart() {
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: true, accessibility: false, microphone: .allowed) }
+        for outcome in [PermissionRecovery.ResetOutcome.cancelled, .failed("test failure")] {
+            state.repairPermission(.accessibility, reset: { _, callback in callback(outcome) },
+                                   reopen: { _, _ in Issue.record("Unexpected permission prompt") })
+            #expect(!state.resettingPermission)
+            #expect(state.permissionRepairs[.accessibility] == (outcome == .cancelled ? .cancelled : .failed))
+            #expect(!state.resumePermissionRepairs())
+        }
+    }
+
+    @Test func restartingWithoutResetChecksActualPermissionsOnce() {
+        let state = onboardingState()
+        state.rememberPermissionRepairs(restarting: true)
+        let relaunched = AppState(store: state.defaults)
+        relaunched.readPermissions = { .init(screenRecording: true, accessibility: false, microphone: .denied) }
+        #expect(relaunched.resumePermissionRepairs())
+        #expect(relaunched.permissionRepairs == [.accessibility: .checked])
+        #expect(!relaunched.resumePermissionRepairs())
+    }
+
+    @Test func captureRecoveryNeedsBothGrantsAndAnIdleSessionWithoutFrames() {
+        let state = onboardingState()
+        state.status = .connected
+        var grants = InputReadiness.Permissions(screenRecording: true, accessibility: true, microphone: .denied)
+        #expect(!state.canReconnectCapture(grants))
+        state.arkCaptureIssue = "Check Screen Recording permission"
+        #expect(state.canReconnectCapture(grants))
+        grants.accessibility = false
+        #expect(!state.canReconnectCapture(grants))
+        grants.accessibility = true
+        grants.screenFramesSeen = true
+        #expect(!state.canReconnectCapture(grants))
+        grants.screenFramesSeen = false
+        state.pendingText = ["sample"]
+        #expect(!state.canReconnectCapture(grants))
+    }
+
+    @Test func failedResetStillNeedsManualRepairAfterAnotherServiceIsGranted() {
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: false, microphone: .denied) }
+        state.repairPermission(.screenRecording, reset: { _, callback in callback(.failed("test failure")) })
+        state.rememberPermissionRepairs(restarting: true)
+        let next = AppState(store: state.defaults)
+        next.readPermissions = state.readPermissions
+        #expect(next.resumePermissionRepairs())
+        #expect(next.permissionRepairs[.screenRecording] == .manual)
+        next.repairPermission(.accessibility, reset: { _, callback in callback(.succeeded(usedAdminPrompt: false)) },
+                              reopen: { _, _ in })
+        next.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        let permissions = PermissionsModel()
+        permissions.poll(next)
+        permissions.stopPolling()
+        let last = AppState(store: state.defaults)
+        last.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        #expect(last.resumePermissionRepairs())
+        #expect(last.permissionRepairs == [.screenRecording: .manual])
+    }
+
     @Test func onboardingShowsRecoveryControlsAfterOpeningSettingsWithFullVoiceOverMetadata() async {
         let state = onboardingState()
         _ = NSApplication.shared

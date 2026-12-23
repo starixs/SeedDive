@@ -8,21 +8,22 @@ STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
 
 help:
+	@echo "Source builds accept personal API keys or local models. STARDIVE_EDITION=official requires Raixis."
 	@echo "make app         Python brain + StarDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
 	@echo "make app-cn      same as make app, using China PyPI mirror (mirrors.aliyun.com)"
-	@echo "make app-signed  same, signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
+	@echo "make app-signed  official app signed with Starixs Developer ID Application ($(STARIXS_TEAM_ID))"
 	@echo "make app-debug   same, with a faster debug build of the app"
 	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
 	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/StarDive.app"
-	@echo "make doctor      check Raixis sign-in, permissions and voice setup, with fixes in plain words"
+	@echo "make doctor      check the selected model, permissions and voice setup"
 	@echo "make login       sign in to your Raixis account in the browser"
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/StarDive.dmg with the brain inside (scripts/build_dmg.sh)"
 	@echo "make dmg-fast    fast local ad-hoc DMG using warm cache + UDZO + check_dmg.sh"
 	@echo "make dmg-cn      same as make dmg, using China mirrors (npmmirror/Aliyun PyPI/hf-mirror, SHA-256 verified)"
-	@echo "make dmg-signed  Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
+	@echo "make dmg-signed  official Developer ID signed, notarized & Gatekeeper-verified DMG (scripts/build_signed_dmg.sh)"
 	@echo "make dmg-signed-cn  same as make dmg-signed, using China mirrors for build dependencies"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
 	@echo "make hotfix-pack build pure-Python brain hotfix tarball into dist-hotfix/ (no signing key required for dry pack)"
@@ -60,7 +61,7 @@ app-adhoc:
 	FREEFALL_SIGNING=adhoc scripts/install.sh
 
 app-signed:
-	FREEFALL_SIGN_ID="$(STARIXS_SIGN_ID)" scripts/install.sh
+	STARDIVE_EDITION=official FREEFALL_SIGN_ID="$(STARIXS_SIGN_ID)" scripts/install.sh
 
 # Removes only what app/scripts/local-identity.sh made. macOS then asks for
 # the permissions again after the next build.

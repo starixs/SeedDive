@@ -65,12 +65,15 @@ listen("reset-ink",reset);
 
 // Foreground input is driven by Rust. Animate only sampled Windows pixels.
 // Background/guide projections still use their own visual travel.
+function trace(serial,stage){
+  if(Number.isSafeInteger(serial))Promise.resolve(invoke("ink_trace",{serial,stage})).catch(()=>{});
+}
 function sample(f,pos){
   if(!Array.isArray(pos)||!pos.every(Number.isFinite)||pos.length!==2||
       pos[0]<0||pos[0]>=canvas.width||pos[1]<0||pos[1]>=canvas.height){
     f.sample=null;f.history.length=0;return;
   }
-  f.sample={x:pos[0]+.5,y:pos[1]+.5};
+  f.sample={x:pos[0],y:pos[1]};
 }
 listen("motion",({payload:m})=>{
   const f=flight;
@@ -80,14 +83,16 @@ listen("motion",({payload:m})=>{
 
 listen("arrival",({payload:m})=>{
   const f=flight;
-  if(!f || f.serial!==m.serial || f.done)return;
+  if(!f || f.serial!==m.serial || f.done){trace(m.serial,"ink_late_ack");return;}
   if(!m.ok){
+    trace(m.serial,"ink_rejected");
     reset();invoke("panel",{action:"fade"});return;
   }
   if(f.verb!==m.verb)return;
   f.done=true;
   if(f.live)sample(f,m.pos);
   const landed=!f.live || (f.sample && dist(f.sample,f.to)<=f.pixelSize);
+  trace(m.serial,landed?"ink_landed":f.sample?"ink_off_target":"ink_no_sample");
   f.clicked=landed && ["drive","background"].includes(f.mode) && ["click","double"].includes(m.verb);
 });
 
@@ -96,7 +101,9 @@ function travel(e,current){
   const to={x:(e.args.x+.5)*w/e.width,y:(e.args.y+.5)*h/e.height};
   if(!(to.x>=0&&to.x<w&&to.y>=0&&to.y<h))return;
   const previous=flight;
-  const from=e.origin ? {x:e.origin[0]+.5,y:e.origin[1]+.5}
+  if(previous && !previous.done)trace(previous.serial,"ink_replaced");
+  trace(e.serial,"ink_started");
+  const from=e.origin ? {x:e.origin[0],y:e.origin[1]}
     : anchor ? {x:clamp(anchor.x-left,.5,w-.5),y:clamp(anchor.y-top,.5,h-.5)}
     : {x:w/2,y:h/2};
   if(canvas.width!==w)canvas.width=w;
@@ -115,11 +122,15 @@ function travel(e,current){
     const t=duration ? clamp((now-start)/duration,0,1) : 1;
     const s=t*t*(3-2*t);
     const p=f.live ? f.sample : {x:from.x+(to.x-from.x)*s,y:from.y+(to.y-from.y)*s};
-    if((f.live?f.done:t===1) || now-start>900)arrived??=now;
+    // Native actions own the cursor until receipt, cancellation or the command deadline.
+    if(f.live ? f.done || now-start>30000 : t===1 || now-start>900)arrived??=now;
     if(!p){
       c.clearRect(0,0,w,h);
       if(arrived==null)requestAnimationFrame(draw);
-      else {flight=anchor=null;invoke("panel",{action:"fade"});}
+      else {
+        if(!f.done)trace(f.serial,"ink_expired");
+        flight=anchor=null;invoke("panel",{action:"fade"});
+      }
       return;
     }
     if(f.clicked && arrived!=null)clickedAt??=now;
@@ -137,10 +148,14 @@ function travel(e,current){
       c.beginPath();c.arc(p.x,p.y,dpi*(8+23*(1-(1-u)**2)),0,Math.PI*2);
       c.lineWidth=5*dpi;c.strokeStyle="#2450ab";c.stroke();
       c.lineWidth=2.4*dpi;c.strokeStyle="#89ffff";c.stroke();c.restore();
+      if(!f.rippleLogged){f.rippleLogged=true;trace(f.serial,"ink_ripple_drawn");}
     }
     glass(c,p,dpi,press);c.globalAlpha=1;
     if(age<880)requestAnimationFrame(draw);
-    else {flight=null;invoke("panel",{action:"fade"});}
+    else {
+      if(!f.done)trace(f.serial,"ink_expired");
+      flight=null;invoke("panel",{action:"fade"});
+    }
   }
   requestAnimationFrame(draw);
 }

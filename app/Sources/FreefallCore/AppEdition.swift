@@ -2,22 +2,20 @@ import Foundation
 
 /// Build edition metadata for `StarDive.app`.
 ///
-/// User-facing StarDive builds default to `.official` (Raixis-only): users
-/// register/sign in with a Raixis account and consume Raixis credits without
-/// third-party API keys or other providers. Underlying multi-provider code is
-/// retained in the repository for internal/library tests under `.openSource`.
+/// Self-built applications can use saved keys and local models. Official
+/// releases are explicitly marked and use Raixis account sign-in only.
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
 
-    /// Legacy `Info.plist` key retained for compatibility with older bundles.
+    /// Edition written to `Info.plist` by the packaging scripts.
     public static let infoPlistKey = "StarDiveEdition"
 
     /// Resolves the edition marker from a bundle's `Info.plist` dictionary.
-    /// Defaults to `.official` (Raixis-only) when absent or unrecognised.
+    /// SwiftPM builds have no marker. An explicit but invalid marker stays restricted.
     public static func from(infoDictionary: [String: Any]?) -> AppEdition {
-        guard let raw = (infoDictionary?[infoPlistKey] as? String)
-                ?? (infoDictionary?["SeedDiveEdition"] as? String) else { return .official }
+        guard let marker = infoDictionary?[infoPlistKey] ?? infoDictionary?["SeedDiveEdition"] else { return .openSource }
+        guard let raw = marker as? String else { return .official }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "opensource", "open-source", "oss": return .openSource
         default: return .official
@@ -27,21 +25,21 @@ public enum AppEdition: String, Equatable, Sendable {
     /// Edition of the currently running process bundle.
     public static let current: AppEdition = from(infoDictionary: Bundle.main.infoDictionary)
 
-    /// Official (default) builds are Raixis-only and hide third-party subscriptions.
+    /// Official builds are Raixis-only and hide third-party subscriptions.
     public var supportsChatGPTPlan: Bool { self == .openSource }
 
-    /// Official (default) builds are Raixis-only and hide OpenAI planner/TTS/Realtime.
+    /// Official builds are Raixis-only and hide OpenAI planner/TTS/Realtime.
     public var supportsOpenAI: Bool { self == .openSource }
 
-    /// Official (default) builds are Raixis-only and do not probe local agent CLIs.
+    /// Official builds are Raixis-only and do not probe local agent CLIs.
     public var supportsLocalAgentAccounts: Bool { self == .openSource }
 
-    /// Official (default) builds expose only the Raixis provider.
+    /// Official builds expose only the Raixis provider.
     public func allows(provider: BrainLaunch.Provider) -> Bool {
         self == .openSource || provider.vendor == "raixis"
     }
 
-    /// Official (default) builds expose only the Raixis provider.
+    /// Official builds expose only the Raixis provider.
     public func allows(providerName: String) -> Bool {
         self == .openSource || providerName.lowercased() == RaixisAccount.providerName.lowercased()
     }

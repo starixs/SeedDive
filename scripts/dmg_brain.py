@@ -417,6 +417,8 @@ def _prune_imagemath(site: Path) -> None:
         return
     pil = site / "PIL"
     files = [pil / "ImageMath.py", pil / "_imagingmath.pyi", pil / "_imagingmath.so", *pil.glob("_imagingmath.*.so")]
+    # Windows ships the equivalent extension as a .pyd, including ABI-tagged builds.
+    files.extend([pil / "_imagingmath.pyd", *pil.glob("_imagingmath.*.pyd")])
     removed = {p.relative_to(site).as_posix() for p in files}
     record = dist / "RECORD"
     with record.open(encoding="utf-8", newline="") as src:
@@ -612,6 +614,11 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     strip_install_paths(brain / "python")
 
     prune(brain / "python")
+    with (app / "Contents" / "Info.plist").open("rb") as plist:
+        if plistlib.load(plist).get("StarDiveEdition") != (os.environ.get("STARDIVE_EDITION") or "opensource"):
+            raise SystemExit("error: StarDive.app edition does not match the requested DMG edition")
+    package = brain / "python" / "lib" / f"python{PY_MINOR}" / "site-packages" / "freefall"
+    subprocess.run([py, "-I", "-B", root / "scripts" / "stage_edition.py", package], check=True)
     # Byte-compile once at build time. unchecked-hash: the cache stays valid
     # wherever the app is copied, and the brain runs with -B so it never
     # writes inside the signed bundle. -s/-p: the .pyc files record paths

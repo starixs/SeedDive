@@ -3,27 +3,6 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
-/// Keep Picker as a native list. The surrounding button supplies the current
-/// name even when the menu is closed or its width is constrained.
-extension View {
-    func seedPicker(_ title: String, value: String, monospaced: Bool = false) -> some View {
-        Menu {
-            self.labelsHidden().pickerStyle(.inline)
-        } label: {
-            HStack(spacing: 8) {
-                Text(verbatim: value).font(monospaced ? T.mono : T.body).foregroundStyle(P.ink)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(P.ink2).accessibilityHidden(true)
-            }.frame(maxWidth: .infinity).contentShape(Rectangle())
-        }
-        .menuIndicator(.hidden).menuStyle(.borderlessButton).buttonStyle(.plain)
-        .padding(.horizontal, 12).frame(maxWidth: .infinity).frame(height: 32).seedSurface(radius: 8)
-        .accessibilityLabel(title).accessibilityValue(value).help(value)
-    }
-}
-
 struct SeedCounter: View {
     let label: String
     @Binding var value: Int

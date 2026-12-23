@@ -30,6 +30,19 @@ fn context_scope(req: &Value) -> Value {
 static MOTION: AtomicU64 = AtomicU64::new(0);
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
 
+// Compiled with the shell. A webview or a runtime environment cannot select the edition.
+#[tauri::command]
+fn official_build() -> bool {
+    option_env!("STARDIVE_EDITION").is_some_and(|v| v.trim().eq_ignore_ascii_case("official"))
+}
+
+fn key_operation(op: &str) -> bool {
+    matches!(
+        op.split_once('_'),
+        Some(("ark" | "deepseek", "status" | "save" | "verify" | "remove"))
+    )
+}
+
 // Samples stay in this process. Never substitute a projection edge for a
 // cursor outside the shared region, or expose positions in model requests.
 fn local_cursor(app: &AppHandle, region: &Value) -> Option<[i32; 2]> {
@@ -51,16 +64,19 @@ fn relative_pixel(x: f64, y: f64, region: &Value) -> Option<[i32; 2]> {
 fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(900) {
+        while started.elapsed() < std::time::Duration::from_secs(30) {
             std::thread::sleep(std::time::Duration::from_millis(8));
             if MOTION.load(Ordering::Acquire) != id {
-                break;
+                return;
             }
             let pos = local_cursor(&app, &region);
             if pos != last {
                 let _ = app.emit_to("ink", "motion", json!({"serial":id,"pos":pos}));
                 last = pos;
             }
+        }
+        if MOTION.load(Ordering::Acquire) == id {
+            notify(&app, json!({"ink":"ink_follow_elapsed","serial":id}));
         }
     });
 }
@@ -94,6 +110,7 @@ fn stop(app: &AppHandle) {
 fn panel(app: AppHandle, action: &str) -> Result<(), String> {
     match action {
         "stop" => stop(&app),
+        "cancel-login" => notify(&app, json!({"cancel_login":true})),
         "settings" => show(&app, "main"),
         "voice-settings" => {
             show(&app, "main");
@@ -121,6 +138,13 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         _ => return Err("未知命令".into()),
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn ink_trace(app: AppHandle, window: WebviewWindow, serial: u64, stage: String) {
+    if window.label() == "ink" && stage != "ink_bound" && stage.len() <= 32 {
+        notify(&app, json!({"ink":stage,"serial":serial}));
+    }
 }
 
 #[tauri::command]
@@ -181,6 +205,9 @@ fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
             cmd.env_remove(key);
         }
     }
+    if official_build() {
+        cmd.env("STARDIVE_EDITION", "official");
+    }
     let mut args = vec!["-I", "-B", "-X", "utf8", "-u"];
     if use_boot && root.join("brain/boot.py").is_file() {
         args.push("brain/boot.py");
@@ -210,6 +237,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     }
     let operation = req["op"].clone();
     let op = operation.as_str().ok_or("缺少操作")?;
+    let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
     } else {
@@ -225,6 +253,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "login"
             | "logout"
             | "whoami"
+            | "recharge"
             | "task"
             | "live"
             | "voice"
@@ -233,13 +262,15 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "version_info"
             | "update_check"
             | "update_apply"
-    ) {
+    ) && (!key_op || official_build())
+    {
         return Err("未知操作".into());
     }
     // An automatic account lookup must not occupy the island's task/stop pipe.
     let memory_op = matches!(op, "memory" | "notes");
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !read_memory
+        && !(key_op && op.ends_with("_status"))
         && !(op == "voice_profile" && req["action"] == "status")
         && !matches!(
             op,
@@ -267,7 +298,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     let context = app.state::<Context>();
     let task = matches!(op, "task" | "live");
     let scope = context_scope(&req);
-    if task || (memory_op && !read_memory) || matches!(op, "login" | "logout") {
+    if task || (memory_op && !read_memory) || (key_op && job) || matches!(op, "login" | "logout") {
         let mut cache = context.0.lock().map_err(|_| "记忆状态异常")?;
         if task && let Some((previous_scope, state)) = cache.as_ref() {
             if previous_scope == &scope {
@@ -286,7 +317,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         *lock = Some(pipe);
     }
     drop(lock);
-    let mut active: Option<(u64, Option<Value>)> = None;
+    let mut active: Option<(u64, Value, Option<Value>)> = None;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     for line in BufReader::new(child.stdout.take().unwrap())
         .lines()
@@ -321,20 +352,31 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 }
             }
             Some("pointer_end") => {
-                if let Some((id, region)) = active.take() {
+                if let Some((_, command, _)) = &active
+                    && (msg["ok"] == true || !msg["cmd_id"].is_null())
+                    && (*command != msg["cmd_id"] || !command.is_string())
+                {
+                    continue;
+                }
+                if let Some((id, _, region)) = active.take() {
                     if MOTION
                         .compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         // Direct jumps can finish before the first poll.
                         let pos = region.as_ref().and_then(|r| local_cursor(&app, r));
-                        let _ = app.emit_to(
+                        let sent = app.emit_to(
                             "ink",
                             "arrival",
                             json!({
                                 "serial":id, "ok":msg["ok"], "verb":msg["verb"], "pos":pos
                             }),
                         );
+                        if sent.is_err() {
+                            notify(&app, json!({"ink":"ink_delivery_failed","serial":id}));
+                        }
+                    } else {
+                        notify(&app, json!({"ink":"ink_superseded","serial":id}));
                     }
                 }
             }
@@ -356,11 +398,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                         point["mode"] = req["mode"].clone();
                         point["shape"] = json!("point");
                         point["args"] = msg["point"].clone();
+                        notify(&app, json!({"ink":"ink_bound","serial":id,"cmd_id":msg["cmd_id"]}));
                         if project(&app, &point).is_some() {
-                            active = Some((id, live.then(|| point["region"].clone())));
+                            active = Some((id, msg["cmd_id"].clone(), live.then(|| point["region"].clone())));
                             if live {
                                 follow(app.clone(), point["region"].clone(), id, start);
                             }
+                        } else {
+                            notify(&app, json!({"ink":"ink_projection_failed","serial":id}));
                         }
                     }
                 }
@@ -369,7 +414,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             _ => {}
         }
     }
-    if let Some((id, _)) = active {
+    if let Some((id, _, _)) = active {
         let _ = MOTION.compare_exchange(id, id + 1, Ordering::AcqRel, Ordering::Acquire);
     }
     let status = child.wait().ok().and_then(|s| s.code());
@@ -422,6 +467,7 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 #[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
     if window.label() == "ink"
+        || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
         || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
         || (req["op"] == "task"
             && (window.label() != "island"
@@ -433,6 +479,9 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
             req["op"].as_str(),
             Some(
                 "memory"
+                    | "login"
+                    | "recharge"
+                    | "logout"
                     | "voice_profile"
                     | "notes"
                     | "speaker"
@@ -472,7 +521,9 @@ fn main() {
             panel,
             island::island_shape,
             painted,
+            ink_trace,
             confirmation_default,
+            official_build,
             live_pcm,
             voice_played
         ])

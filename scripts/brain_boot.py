@@ -13,6 +13,7 @@ failure falls back automatically to the bundled ``site-packages/freefall``.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -214,6 +215,13 @@ def main(argv: list[str] | None = None) -> int:
         overlay, active = select_overlay(root, bundled_version, deps_sha256)
 
     if overlay is not None and active is not None:
+        # A signed code update replaces the entire freefall package. Preserve
+        # the distribution policy of this interpreter before changing sys.path.
+        spec = importlib.util.find_spec("freefall")
+        if spec and spec.origin:
+            marker = Path(spec.origin).with_name("build-edition.txt")
+            if marker.is_file() and marker.read_text(encoding="ascii").strip() != "opensource":
+                os.environ["STARDIVE_EDITION"] = "official"
         overlay_str = str(overlay)
         sys.path.insert(0, overlay_str)
         os.environ["STARDIVE_PATCH_VERSION"] = str(active["patch_version"])

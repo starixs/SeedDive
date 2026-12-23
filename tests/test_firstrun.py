@@ -54,7 +54,7 @@ def _clear_keys(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_doctor_all_good(monkeypatch):
+def test_doctor_all_good(official_build, monkeypatch):
     from freefall import raixis_auth
 
     _clear_keys(monkeypatch)
@@ -63,7 +63,7 @@ def test_doctor_all_good(monkeypatch):
     assert doctor_notes(Config()) == []
 
 
-def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
+def test_doctor_explains_missing_permissions_and_keys(official_build, monkeypatch):
     from freefall import raixis_auth
 
     _clear_keys(monkeypatch)
@@ -84,21 +84,21 @@ def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
     assert "gemini-decision has no key" in note and "set GEMINI_API_KEY" in note and "OPENAI" not in note
 
 
-def test_doctor_flags_non_raixis_provider_even_when_third_party_keys_exist(monkeypatch):
+def test_doctor_flags_non_raixis_provider_even_when_third_party_keys_exist(official_build, monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     fixes = doctor_fixes(ALL_OK, {"gemini"}, set(), Config(provider="anthropic:claude-haiku-5-5"))
     assert any("no longer supported" in f and "stardive login" in f for f in fixes)
 
 
-def test_doctor_flags_local_server_override_in_raixis_only_mode(monkeypatch):
+def test_doctor_flags_local_server_override_in_raixis_only_mode(official_build, monkeypatch):
     _clear_keys(monkeypatch)
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, Config(provider="ollama:llama3", decider="local"))
     assert len(fixes) == 1 and "no longer supported" in fixes[0]
 
 
 @pytest.mark.parametrize("local_voice", [False, True])
-def test_serve_skips_inapplicable_fallback_login_checks(monkeypatch, local_voice):
+def test_serve_skips_inapplicable_fallback_login_checks(official_build, monkeypatch, local_voice):
     from unittest.mock import Mock
 
     from freefall import raixis_auth
@@ -113,7 +113,7 @@ def test_serve_skips_inapplicable_fallback_login_checks(monkeypatch, local_voice
     assert signed_in.call_count == (2 if local_voice else 3)
 
 
-def test_serve_checks_each_hosted_role_again_if_login_changes(monkeypatch):
+def test_serve_checks_each_hosted_role_again_if_login_changes(official_build, monkeypatch):
     from freefall import raixis_auth
 
     states = iter([True, False, True])  # checker, speech, planner
@@ -126,7 +126,7 @@ def test_serve_checks_each_hosted_role_again_if_login_changes(monkeypatch):
     assert f"model {cfg.provider} uses saved Raixis session" in notes
 
 
-def test_serve_falls_back_to_local_decider(monkeypatch):
+def test_serve_falls_back_to_local_decider(official_build, monkeypatch):
     _clear_keys(monkeypatch)
     cfg = Config(provider="fake:demo", decider="openai:gpt-6-luna")
     notes = serve_notes(cfg)
@@ -158,7 +158,7 @@ def test_openai_responses_key(monkeypatch, env):
         assert "NOT set" in report and "needs OPENAI_API_KEY" in notes
 
 
-def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
+def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(official_build, monkeypatch):
     from freefall import raixis_auth
 
     _clear_keys(monkeypatch)
@@ -178,7 +178,7 @@ def test_serve_says_where_the_key_came_from(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
     monkeypatch.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
-    notes = serve_notes(Config(provider="openrouter:x/y", decider="local"))
+    notes = serve_notes(Config(provider="openrouter:x/y", decider="local", stt="openai:gpt-4o-mini-transcribe"))
     assert notes[-1] == "model openrouter:x/y uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"
     assert len(notes) == 2 and "push to talk is off" in notes[0]  # no OpenAI key for speech (public #1250)
     assert not any("sk-or" in n for n in notes)
@@ -419,7 +419,7 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
     assert "brain listening" not in captured.out
 
 
-def test_cli_refuses_live_with_scripted_model(capsys):
+def test_cli_refuses_live_with_scripted_model(official_build, capsys):
     assert main(["run", "--live", "--yes-live", "--provider", "fake:demo", "--text", "hi", "--no-tap"]) == 2
     assert "raixis:*" in capsys.readouterr().err
 
@@ -456,7 +456,7 @@ def test_voice_that_stays_on_this_mac_is_never_moved_to_deepseek(monkeypatch):
     assert cfg.stt == "off"  # nor OpenAI without its key (public #1250)
 
 
-def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(monkeypatch):
+def test_ark_push_to_talk_requires_selected_planner_and_unconfigured_default(official_build, monkeypatch):
     _clear_keys(monkeypatch)
     seed = "ark:coze-2-2-turbo-261215"
     cfg = Config(provider=seed)
@@ -513,7 +513,7 @@ def test_an_ark_key_preserves_disabled_speech_for_a_local_planner(tmp_path, monk
 
 @pytest.mark.parametrize("source", ["config", "env", "flag"])
 @pytest.mark.parametrize("with_key", [False, True])
-def test_ark_does_not_reroute_an_explicit_default_stt(tmp_path, monkeypatch, source, with_key):
+def test_ark_does_not_reroute_an_explicit_default_stt(official_build, tmp_path, monkeypatch, source, with_key):
     from freefall import raixis_auth
     from freefall.config import load_config
 

@@ -13,9 +13,11 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 
 from ..windows_pipe import lines
+from ..windows_timing import mark as timeline_mark
 
 _enabled = False
 _loop = None
@@ -23,6 +25,57 @@ _session = None
 _pending = {}
 _previous = None
 _prepared_mic = None
+_prepared_asr = None
+
+
+async def prepare_planner(cfg):
+    from ..providers._http import client
+
+    timeline_mark("planner_pool_start")
+    try:
+        await client(cfg.base_url("raixis")).prepare()
+    except Exception:
+        # Optional warmup only. A real request still uses the configured proxy,
+        # certificate checks and the normal error reporting path.
+        timeline_mark("planner_pool_failed")
+    else:
+        timeline_mark("planner_pool_ready")
+
+
+def prepare_asr():
+    """Overlap local model initialization with mic and gateway setup. No audio here."""
+    global _prepared_asr
+    spec = os.environ.get("STARDIVE_WINDOWS_ASR")
+    if not spec or os.environ.get("STARDIVE_LIVE") != "1":
+        return
+    from ..audio.windows_asr import recognizer
+    from ..windows_timing import mark
+
+    language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+    model = recognizer(spec, language)
+    _prepared_asr = (spec, language, model)
+
+    def load():
+        mark("local_asr_warm_start")
+        try:
+            asyncio.run(model.warm())
+        except Exception:
+            # Recognition retries locally under the same model lock.
+            mark("local_asr_warm_failed")
+        else:
+            mark("local_asr_warm_ready")
+
+    threading.Thread(target=load, name="windows-asr", daemon=True).start()
+
+
+def take_asr(spec, language):
+    global _prepared_asr
+    prepared, _prepared_asr = _prepared_asr, None
+    if prepared and prepared[:2] == (spec, language):
+        return prepared[2]
+    from ..audio.windows_asr import recognizer
+
+    return recognizer(spec, language)
 
 
 def take_microphone():
@@ -39,6 +92,7 @@ def take_microphone():
 def start():
     global _enabled, _previous, _prepared_mic
     _enabled = True
+    prepare_asr()
     if os.environ.get("STARDIVE_FILTER_MIC") == "1":
         # No dependency on the UI sending PCM: the island waits for live_on.
         send("mic_loading")
@@ -137,13 +191,73 @@ def save_context(session):
     send("private_context", value=dict(tasks=tasks, guide=guide))
 
 
+# A 2048-byte PCM16 packet spans 42.7 ms at 24 kHz. The UI pipe can
+# deliver several together after a scheduling pause. Bound both count
+# and age, and never drop a prefix to make room for a later command.
+_MIC_BURST = 8
+_MIC_LIMIT = 24
+
+
+def _stop_backlog(session, agent, reason, arrived, **clocks):
+    if agent.mic_overflow or session.live is not agent or session._closed:
+        return
+    clocks["queue_age"] = (time.monotonic() - arrived) * 1000
+    timeline_mark("mic_overflow", reason=reason, clocks=clocks)
+    agent.mic_overflow = True
+    agent.mic_packets.clear()
+    send("problem", code="audio", text="本机处理积压，已停止通话。")
+
+    async def stop_current():
+        if session.live is agent:
+            await session.live_stop()
+
+    asyncio.create_task(stop_current())
+
+
 async def _filter_packets(session, agent):
     # Keep stop requests and screen acknowledgements independent of CPU inference.
     try:
         while agent.mic_packets and session.live is agent and not session._closed:
-            pcm = await asyncio.to_thread(agent.windows_input.push, agent.mic_packets.popleft())
-            if session.live is agent and not session._closed and not agent.mic_overflow:
+            arrived, packet, generation = agent.mic_packets.popleft()
+            if generation != getattr(agent, "_generation", None):
+                continue
+            if time.monotonic() - arrived > 1.0:
+                _stop_backlog(session, agent, "queue_expired", arrived)
+                return
+            filtering = time.monotonic()
+            pcm = await asyncio.to_thread(agent.windows_input.push, packet)
+            filtered = time.monotonic()
+            blocked = getattr(agent, "audio_backpressured", None)
+            waiting = False
+            while session.live is agent and not session._closed and not agent.mic_overflow:
+                if generation != getattr(agent, "_generation", None):
+                    break
+                if time.monotonic() - arrived > 1.0:
+                    _stop_backlog(
+                        session,
+                        agent,
+                        "sender_timeout" if waiting else "filter_timeout",
+                        arrived,
+                        filter=(filtered - filtering) * 1000,
+                        send_wait=(time.monotonic() - filtered) * 1000,
+                    )
+                    return
+                if blocked and blocked(len(pcm)):
+                    if not waiting:
+                        timeline_mark("seed_send_wait")
+                        waiting = True
+                    await asyncio.sleep(0.01)
+                    continue
+                if waiting:
+                    timeline_mark("seed_send_resume")
+                if getattr(agent, "_mic_delayed", False) and not agent.mic_packets:
+                    agent._mic_delayed = False
+                    timeline_mark("mic_recovered")
+                if not getattr(agent, "_first_filtered", False) and any(pcm):
+                    agent._first_filtered = True
+                    timeline_mark("mic_first_voice")
                 agent.feed_audio(pcm)
+                break
     except Exception:
         if session.live is agent:
             send("problem", code="audio", text="本地语音过滤异常，已停止通话。")
@@ -167,18 +281,21 @@ def _receive(msg):
             except ValueError:
                 return
             if len(pcm) == 2048:
+                if not getattr(session.live, "_first_packet", False):
+                    session.live._first_packet = True
+                    timeline_mark("mic_first_packet")
                 stream = getattr(session.live, "windows_input", None)
                 if stream is not None:
                     agent = session.live
                     if agent.mic_overflow:
                         return
-                    if len(agent.mic_packets) >= 8:
-                        agent.mic_overflow = True
-                        agent.mic_packets.clear()
-                        send("problem", code="audio", text="本机处理积压，已停止通话。")
-                        asyncio.create_task(session.live_stop())
+                    if len(agent.mic_packets) >= _MIC_LIMIT:
+                        _stop_backlog(session, agent, "queue_full", agent.mic_packets[0][0])
                         return
-                    agent.mic_packets.append(pcm)
+                    if len(agent.mic_packets) >= _MIC_BURST and not getattr(agent, "_mic_delayed", False):
+                        agent._mic_delayed = True
+                        timeline_mark("mic_delayed")
+                    agent.mic_packets.append((time.monotonic(), pcm, getattr(agent, "_generation", None)))
                     if agent.mic_task is None or agent.mic_task.done():
                         agent.mic_task = asyncio.create_task(_filter_packets(session, agent))
                     return
@@ -201,12 +318,22 @@ async def ask_ui(session, event, timeout, **data):
     key = uuid.uuid4().hex
     future = asyncio.get_running_loop().create_future()
     _pending[key] = session, future
+    if event == "approve":
+        timeline_mark("confirmation_wait")
     try:
         send(event, id=key, **data)
         async with asyncio.timeout(timeout):
-            return await future
+            result = await future
+            if event == "approve":
+                timeline_mark("confirmation_end", reason="accepted" if result is True else "denied")
+            return result
+    except asyncio.CancelledError:
+        if event == "approve":
+            timeline_mark("confirmation_end", reason="cancelled")
+        raise
     except TimeoutError:
         if event == "approve":
+            timeline_mark("confirmation_end", reason="timeout")
             send("approval_timeout", id=key)
         return False
     finally:

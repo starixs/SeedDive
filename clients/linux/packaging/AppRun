@@ -4,9 +4,9 @@
 #   StarDive.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
 #                                      none is running, then the client
 #   StarDive.AppImage login|logout|whoami  sign in to / inspect your Raixis account
-#   StarDive.AppImage doctor           check permissions and Raixis setup
-#   StarDive.AppImage mcp [flags]      run the bundled MCP server (stdio by default; requires Raixis login)
-#   StarDive.AppImage brain [flags]    run only the brain (loopback; requires Raixis login)
+#   StarDive.AppImage doctor           check permissions and model setup
+#   StarDive.AppImage mcp [flags]      run the bundled MCP server (stdio by default)
+#   StarDive.AppImage brain [flags]    run only the brain (loopback)
 #   StarDive.AppImage client [flags]   run only the client
 #
 # Client flags: stardive-linux --help. Dry-run is the default mode; full

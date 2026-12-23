@@ -36,8 +36,8 @@ struct StopControl: View {
             .padding(.horizontal, 10).frame(height: 28).foregroundStyle(P.danger)
             .background(P.negative, in: RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain).help(tr("停止任务并关麦，也可以连按两次 Esc", "Stop the task and microphone. Esc twice also stops."))
-        .accessibilityLabel(tr("停止任务并关麦", "Stop the task and microphone"))
+        .buttonStyle(.plain).help(tr("停止当前任务。连按两次 Esc 可同时关麦", "Stop this task. Press Esc twice to also stop listening."))
+        .accessibilityLabel(tr("停止任务", "Stop task"))
     }
 }
 
@@ -54,7 +54,7 @@ final class IslandPanel: NSPanel {
 
     init(session: IslandSession) {
         self.session = session
-        let host = NSHostingView(rootView: AgentIsland(session: session))
+        let host = FirstMouseHostingView(rootView: AgentIsland(session: session))
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

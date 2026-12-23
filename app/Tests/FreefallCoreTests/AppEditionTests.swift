@@ -2,9 +2,9 @@ import FreefallCore
 import Testing
 
 @Suite struct AppEditionTests {
-    @Test func editionMarkerParsingDefaultsToOfficialRaixisOnly() {
-        #expect(AppEdition.from(infoDictionary: nil) == .official)
-        #expect(AppEdition.from(infoDictionary: [:]) == .official)
+    @Test func unmarkedBuildUsesSourceEditionAndInvalidMarkerStaysRestricted() {
+        #expect(AppEdition.from(infoDictionary: nil) == .openSource)
+        #expect(AppEdition.from(infoDictionary: [:]) == .openSource)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "unknown"]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "official"]) == .official)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: " OFFICIAL "]) == .official)
@@ -13,7 +13,25 @@ import Testing
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "opensource"]) == .openSource)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "open-source"]) == .openSource)
         #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: "oss"]) == .openSource)
-        #expect(AppEdition.current == .official)
+        #expect(AppEdition.from(infoDictionary: ["SeedDiveEdition": "official"]) == .official)
+        #expect(AppEdition.from(infoDictionary: [AppEdition.infoPlistKey: 1, "SeedDiveEdition": "oss"]) == .official)
+        #expect(AppEdition.current == .openSource)
+    }
+
+    @Test func childServiceUsesTheBundleEditionEvenWhenLaunchedFromAShell() {
+        let key = "OPENAI_API_KEY"
+        let stale = ["STARDIVE_EDITION": "opensource", key: "inherited"]
+        let official = BrainLaunch.childEnvironment(base: stale, keys: [key: "saved"], providerSpec: "openai:fixture",
+                                                    extraEnv: stale, edition: .official)
+        #expect(official["STARDIVE_EDITION"] == "official")
+        #expect(official[key] == nil && official["FREEFALL_APP_KEYS"] == "")
+
+        let source = BrainLaunch.childEnvironment(base: ["STARDIVE_EDITION": "official"], keys: [key: "saved"],
+                                                  providerSpec: "openai:fixture")
+        #expect(source["STARDIVE_EDITION"] == "opensource")
+        #expect(source[key] == "saved")
+        let raixis = BrainLaunch.childEnvironment(base: stale, keys: [key: "saved"], providerSpec: "raixis:fixture")
+        #expect(raixis[key] == nil && raixis["FREEFALL_APP_KEYS"] == "")
     }
 
     @Test func officialEditionIsRaixisOnlyWhileOpenSourceRetainsAllProviders() {

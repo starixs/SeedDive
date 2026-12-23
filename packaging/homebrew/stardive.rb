@@ -29,9 +29,4 @@ cask "stardive" do
     "~/Library/Logs/StarDive",
     "~/Library/Preferences/com.starixs.StarDive.plist",
   ]
-
-  caveats <<~EOS
-    StarDive is not notarized yet. The first time you open it, macOS blocks it:
-    open System Settings > Privacy & Security and click Open Anyway.
-  EOS
 end

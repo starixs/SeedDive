@@ -79,11 +79,11 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
-    .agent: ["第 1 步，共 2 步，模型与接入方式", "接入方式，锐识账号", "接入方式，自有密钥或开源方式", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
+    .agent: ["第 1 步，共 2 步，模型与接入方式", "接入方式，锐识账号", "接入方式，自有密钥或本地模型", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
     .share: ["第 2 步，共 2 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并完成"],
 ] : [
-    .agent: ["Step 1 of 2: Model & connection", "Connection: Raixis account", "Connection: Own key or open-source", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 2: Model & connection", "Connection: Raixis account", "Connection: API key or local model", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
     .share: ["Step 2 of 2: Permissions & sharing", "StarDive sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",
@@ -138,7 +138,7 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
     state.model = BrainLaunch.provider(named: state.provider).defaultModel
     state.keyIsSaved = { $0 == "ARK_API_KEY" }
     let entries = await spoken(.agent, state)
-    #expect(entries.contains { $0.control && $0.label == tr("模型服务商，锐识 Dive", "Provider: Raixis Dive") })
+    #expect(entries.contains { $0.control && $0.label == tr("模型服务商，火山方舟", "Provider: Volcengine Ark") })
     #expect(entries.contains { $0.control && $0.label == tr("管理方舟密钥", "Manage Ark keys") })
     #expect(ArkKeyHelp.destination.scheme == "https")
     #expect(ArkKeyHelp.destination.host == "ark.volcengine.com")

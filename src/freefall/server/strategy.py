@@ -37,7 +37,15 @@ def eligible(session, brain, text: str) -> dict[str, Strategy]:
     if (
         session.local
         or session.mode in ("dry-run", "guide")
-        or resolve_platform(session.platform) != "macos"
+        or not (
+            resolve_platform(session.platform) == "macos"
+            or (
+                resolve_platform(session.platform) == "windows"
+                and session.mode == "background"
+                and session.private_capture
+                and "input.single_window" in session.capabilities
+            )
+        )
         or not isinstance(brain.provider, RaixisProvider)
         or len(text) > 512
     ):

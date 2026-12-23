@@ -596,3 +596,207 @@ def test_early_audio_deltas_above_64_do_not_crash_before_asr_completed(peer):
         assert sum(e.kind == "audio_out" for e in events) == 80
 
     asyncio.run(run())
+
+
+def test_repeated_scheduler_jitter_does_not_accumulate_a_half_second_backlog(peer, monkeypatch):
+    async def run():
+        b = backend()
+        peer.push("session.created")
+        await b.connect("", [])
+        clock = SimpleNamespace(now=10.0, sleeps=0)
+        monkeypatch.setattr(seed, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+        async def sleep(delay):
+            clock.sleeps += 1
+            clock.now += delay + (0.008 if clock.sleeps % 10 == 0 else 0)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(seed, "asyncio", SimpleNamespace(sleep=sleep))
+            for _ in range(1001):
+                await b.send_audio(bytes(960), 24000)
+            assert clock.now == pytest.approx(30, abs=0.012)
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
+    from freefall import raixis_auth
+    from freefall.live import make_backend
+
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "local-bearer")
+
+    async def run():
+        b = make_backend("raixis-realtime:1.3.0.0", SimpleNamespace(), session_id="s_localvoice")
+        peer.push("session.created")
+        await b.connect("system", [])
+        args, kw = seed._Connect.await_args
+        assert args == ("wss://gateway.example/api/seeddive/v1/realtime",)
+        assert kw["additional_headers"] == {
+            "Authorization": "Bearer local-bearer",
+            "X-SeedDive-Session-Id": "s_localvoice",
+        }
+        assert b.name == "raixis-realtime:1.3.0.0"
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_reconnect_rejects_replayed_replies():
+    b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
+    assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]
+
+
+@pytest.mark.parametrize("code,terminal", [(4401, False), (4402, True), (4503, False), (4403, True)])
+def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal):
+    from websockets.frames import Close
+
+    async def run():
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
+        b._ws = peer
+        peer.recv = AsyncMock(side_effect=seed.ConnectionClosed(Close(code, ""), None))
+        with pytest.raises(seed.ConnectionClosed):
+            await b._receive(peer)
+        assert bool(b.terminal_error) is terminal
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["drive", "guide", "background", "dry-run"])
+def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch, mode):
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
+    from freefall.live.seed_agent import SeedRealtimeAgent
+    from freefall.server.session import Session
+
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run():
+        emitted = []
+
+        async def send(raw):
+            emitted.append(json.loads(raw))
+
+        s = Session(
+            Config(provider=RAIXIS_SEED, live_provider=RAIXIS_REALTIME, stt="off", decider="fake"),
+            ws=SimpleNamespace(send=send),
+        )
+        s.mode = mode
+        s.modes.add(mode)
+        s.owner = True
+        s.consent = mode == "drive"
+        try:
+            peer.push("session.created")
+            await s.live_start(RAIXIS_REALTIME)
+            assert isinstance(s.live, SeedRealtimeAgent)
+            assert s.live.backend.name == RAIXIS_REALTIME
+            s.live.feed_audio(bytes(4800))
+            await asyncio.sleep(0)
+            seed._Connect.assert_not_awaited()
+            s.live.feed_audio(struct.pack("<h", 4000) * 1920)
+            async with asyncio.timeout(2):
+                while not peer.sent:
+                    await asyncio.sleep(0)
+            tools = {tool["name"] for tool in peer.sent[0]["session"]["tools"]}
+            assert tools == {"submit_task"}
+            assert s.live.backend.playing is not None
+            assert seed._Connect.await_args.kwargs["additional_headers"]["X-SeedDive-Session-Id"] == s.id
+            assert any(e["type"] == "live.state" and e["data"]["on"] for e in emitted)
+            peer.push("session.closed")
+            await s.live_stop()
+            assert s.live is None and not s._closed
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_early_audio_before_created_does_not_block_sleep(peer):
+    async def run():
+        b = backend()
+        b.require_user_turns()
+        peer.push("session.created")
+        await b.connect("", [])
+        peer.push(ASR + "started")
+        peer.push("response.output_audio.started", response_id="r", question_id="q")
+        peer.push("response.output_audio.delta", delta="AAE=")
+        peer.push("response.created", question_id="q")
+        peer.push("response.output_text.done", response_id="r", question_id="q", text="好的")
+        peer.push(ASR + "completed", text="请回答")
+        peer.push("response.done", response={"id": "r"})
+        peer.push("session.closed")
+        kinds = [e.kind async for e in b.events()]
+        assert kinds[:5] == ["transcript_in", "response_started", "audio_out", "transcript_out", "turn_complete"]
+
+    asyncio.run(run())
+
+
+def test_local_wake_keeps_first_packets_through_delayed_handshake(peer, monkeypatch):
+    from freefall import raixis_auth
+    from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
+    from freefall.server.session import Session
+
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run():
+        s = Session(
+            Config(provider=RAIXIS_SEED, live_provider=RAIXIS_REALTIME, stt="off", decider="fake"),
+            ws=SimpleNamespace(send=AsyncMock()),
+        )
+        try:
+            await s.live_start(RAIXIS_REALTIME)
+            agent = s.live
+            first = [struct.pack("<h", level) * 480 for level in [10, 25, 600, 1200, 1800]]
+            prefix = b"".join(first)
+            agent.feed_audio(prefix[:777])
+            agent.feed_audio(prefix[777:])
+            async with asyncio.timeout(2):
+                while not peer.sent:
+                    await asyncio.sleep(0)
+            # More than the original half-second backlog while the peer is still opening.
+            during = [struct.pack("<h", n) * 480 for n in range(2000, 2030)]
+            for packet in during:
+                agent.feed_audio(packet)
+            peer.push("session.created")
+            async with asyncio.timeout(2):
+                while len(peer.sent) < 1 + len(first) + len(during):
+                    await asyncio.sleep(0.01)
+            sent = [base64.b64decode(e["audio"]) for e in peer.sent if e["type"] == "input_audio_buffer.append"]
+            assert sent == [seed.resample_pcm16(packet, 24000, 16000) for packet in first + during]
+            assert s.live is agent
+        finally:
+            peer.push("session.closed")
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_rejected_resume_restores_text_before_any_audio(peer, monkeypatch):
+    from freefall import raixis_auth
+    from freefall.live.local_wake import VoiceContext
+
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run():
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
+        b.voice_context = VoiceContext()
+        b.voice_context.restore("owner", False)
+        b.voice_context.remember("user", "蓝色风筝")
+        peer.subprotocol = "raixis.context.v1"
+        peer.push("raixis.context", owner="owner", resuming=True)
+        peer.push("raixis.context", owner="owner", resuming=False)
+        peer.push("session.created")
+        await b.connect("system", [])
+        assert [e["type"] for e in peer.sent] == ["session.create", "session.create"]
+        assert peer.sent[0]["session"]["instructions"] == "system"
+        assert "蓝色风筝" in peer.sent[1]["session"]["instructions"]
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run())
