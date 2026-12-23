@@ -111,6 +111,49 @@ fn fixture() -> Fixture {
     launch_fixture(&[])
 }
 
+/// Win32 can give an inactive thread a local focus while UI Automation still
+/// reports no keyboard focus. Only these tests need an active fixture window.
+fn foreground_fixture(fx: &Fixture, focused_control: Option<i32>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetDlgCtrlID, GetForegroundWindow, GetGUIThreadInfo, SetForegroundWindow,
+    };
+
+    let window = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == fx.pid && w.visible && w.class == "FreefallFixture")
+        .expect("the test window was not created");
+    let root = win::probe::hwnd(window.hwnd);
+    // SAFETY: only the fixture launched for this test can be brought forward.
+    // Do not try to force activation if Windows denies the request.
+    unsafe {
+        assert_eq!(win::probe::pid_of(root), fx.pid);
+        let activated = GetForegroundWindow() == root || SetForegroundWindow(root).as_bool();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetForegroundWindow() == root
+                && focused_control.is_none_or(|id| {
+                    GetGUIThreadInfo(0, &mut info).is_ok()
+                        && info.hwndActive == root
+                        && win::probe::pid_of(info.hwndFocus) == fx.pid
+                        && GetDlgCtrlID(info.hwndFocus) == id
+                })
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not receive foreground focus (requested={activated}, foreground={}, control={focused_control:?})",
+                GetForegroundWindow() == root
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+}
+
 fn launch_fixture(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_stardive-fixture"))
         .args(args)
@@ -490,7 +533,7 @@ fn guarded_arrow_requires_non_editable_focus() {
             },
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        foreground_fixture(&fx, Some(if flag == "--arrow-button" { 3 } else { 1 }));
         b.input.observe_receiver(target, region);
         let reply = b.input.guarded_arrow(&keys, target);
         eprintln!("receiver={flag} result={reply:?}");
@@ -529,9 +572,9 @@ fn inspect_visible_native_controls() {
             pid: fx.pid,
             start_time: win::probe::start_time(fx.pid).unwrap(),
         };
-        std::thread::sleep(Duration::from_millis(250));
         for scope in [Some(target), None] {
             if scope.is_none() {
+                foreground_fixture(&fx, None);
                 let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
                 assert_eq!(win::probe::pid_of(foreground), fx.pid, "fixture not foreground");
             }

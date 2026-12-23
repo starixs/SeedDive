@@ -63,6 +63,85 @@ pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
 /// The process that draws every Store app frame.
 pub const FRAME_HOST_IMAGE: &str = "ApplicationFrameHost.exe";
 
+/// Extended window style bits used to distinguish floating tool windows from
+/// taskbar-owning app windows (`WS_EX_TOOLWINDOW` without `WS_EX_APPWINDOW`).
+/// Verified against the Windows SDK constants in `win/probe.rs`.
+pub const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+pub const WS_EX_APPWINDOW_BIT: u32 = 0x0004_0000;
+
+/// True when `ex_style` marks a floating tool window that is not an app window.
+pub fn is_tool_ex_style(ex_style: u32) -> bool {
+    ex_style & WS_EX_TOOLWINDOW_BIT != 0 && ex_style & WS_EX_APPWINDOW_BIT == 0
+}
+
+/// Known auxiliary IME tool overlay classes observed in WinLab that can share
+/// a target app's PID while visible, uncloaked, non-minimized and marked as a
+/// tool window (`WS_EX_TOOLWINDOW` without `WS_EX_APPWINDOW`).
+pub const IME_TOOL_OVERLAY_CLASSES: [&str; 5] =
+    ["SoPY_Status", "MSCTFIME UI", "IME", "Default IME", "CiceroUIWndFrame"];
+
+/// True when `w` is a provable non-interactive auxiliary IME tool overlay
+/// rather than a business UIA/Proof window root.
+pub fn is_ime_tool_overlay(w: &RawWindow) -> bool {
+    w.on_screen() && w.tool && IME_TOOL_OVERLAY_CLASSES.contains(&w.class.as_str())
+}
+
+/// The target's on-screen candidate windows for UIA inspection and guarded-key
+/// receiver proof, bottom first (paint order), excluding provable auxiliary IME
+/// tool overlays.
+///
+/// Physical occlusion, pixel capture and sharing-scope checks still use
+/// [`window_infos`] and [`paint_order`] so no visible pixels are hidden.
+pub fn uia_candidate_windows<'a>(
+    raws: &'a [RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<&'a RawWindow> {
+    raws.iter()
+        .rev()
+        .filter(|w| w.on_screen() && !is_ime_tool_overlay(w))
+        .filter(|w| {
+            let (pid, _) = owner(w);
+            pid == binding.pid && start_time(pid) == Some(binding.start_time)
+        })
+        .collect()
+}
+
+/// The unique on-screen business root for guarded background key delivery,
+/// returning `(hwnd, rect)` only when exactly one non-IME, non-shell window
+/// of `binding` exists on screen.
+pub fn unique_proof_window(
+    raws: &[RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<(isize, [f64; 4])> {
+    let candidates = uia_candidate_windows(raws, binding, start_time);
+    let [win] = candidates.as_slice() else {
+        return None;
+    };
+    if is_shell_window(&win.class) {
+        return None;
+    }
+    Some((win.hwnd, win.rect()))
+}
+
+/// Resolve the foreground target for full-screen `inspect`, ignoring provable
+/// auxiliary IME tool overlays.
+pub fn inspect_foreground_target(
+    raws: &[RawWindow],
+    foreground: isize,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<TargetBinding> {
+    let w = raws
+        .iter()
+        .find(|w| w.hwnd == foreground && w.on_screen() && !is_ime_tool_overlay(w))?;
+    let (pid, _) = owner(w);
+    Some(TargetBinding {
+        pid,
+        start_time: start_time(pid)?,
+    })
+}
+
 /// Top-level windows of the Windows shell that explorer.exe owns besides its
 /// folder windows: the desktop (Progman, WorkerW), the taskbars, and the
 /// desktop window's own class.
@@ -1068,5 +1147,231 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+}
+
+#[cfg(test)]
+mod ime_overlay_tests {
+    use super::*;
+
+    fn fixture_win(hwnd: isize, pid: u32, class: &str, tool: bool, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            cloaked: false,
+            iconic: false,
+            tool,
+            bounds,
+            class: class.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn known_ime_tool_overlay_is_excluded_from_uia_and_proof_but_kept_for_capture() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        // WinLab observation: FreefallFixture + same-PID SoPY_Status visible tool window.
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        for class in IME_TOOL_OVERLAY_CLASSES {
+            let ime = fixture_win(200, 42, class, true, [2363, 1312, 2561, 1393]);
+            assert!(is_ime_tool_overlay(&ime), "{class} should be an IME tool overlay");
+            let raws = [ime.clone(), main.clone()];
+
+            // UIA / Proof candidate list sees only the business root.
+            let candidates = uia_candidate_windows(&raws, target, &start);
+            assert_eq!(
+                candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                vec![100],
+                "{class}: UIA candidates must exclude IME overlay"
+            );
+            assert_eq!(
+                unique_proof_window(&raws, target, &start),
+                Some((100, [120.0, 120.0, 440.0, 200.0])),
+                "{class}: receiver proof must keep unique business root"
+            );
+
+            // Physical occlusion, pixel capture and sharing scope MUST keep both windows.
+            let infos = window_infos(&raws, &start);
+            let painted: Vec<isize> = paint_order(&infos, target).into_iter().map(|(h, _)| h).collect();
+            assert_eq!(
+                painted,
+                vec![100, 200],
+                "{class}: capture/occlusion paint_order must still keep the IME overlay"
+            );
+        }
+
+        // An IME overlay alone is never a business root or foreground inspect target.
+        let ime_only = [fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393])];
+        assert!(uia_candidate_windows(&ime_only, target, &start).is_empty());
+        assert_eq!(unique_proof_window(&ime_only, target, &start), None);
+        assert_eq!(inspect_foreground_target(&ime_only, 200, &start), None);
+
+        // Non-visible, cloaked, iconic or empty-bounds windows do not match the
+        // visible IME tool overlay predicate, nor do case/prefix variants.
+        let mut hidden = ime_only[0].clone();
+        hidden.visible = false;
+        assert!(!is_ime_tool_overlay(&hidden));
+        let mut cloaked = ime_only[0].clone();
+        cloaked.cloaked = true;
+        assert!(!is_ime_tool_overlay(&cloaked));
+        let mut iconic = ime_only[0].clone();
+        iconic.iconic = true;
+        assert!(!is_ime_tool_overlay(&iconic));
+        let mut empty = ime_only[0].clone();
+        empty.bounds = [10, 10, 10, 10];
+        assert!(!is_ime_tool_overlay(&empty));
+        let mut wrong_case = ime_only[0].clone();
+        wrong_case.class = "sopy_status".into();
+        assert!(!is_ime_tool_overlay(&wrong_case));
+    }
+
+    #[test]
+    fn real_popup_coexisting_with_main_and_ime_stays_ambiguous() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let popup = fixture_win(101, 42, "#32770", false, [200, 160, 480, 300]);
+        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
+        let raws = [ime, popup, main];
+
+        let candidates = uia_candidate_windows(&raws, target, &start);
+        assert_eq!(
+            candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            vec![100, 101],
+            "real popup must remain in UIA candidates while IME overlay is dropped"
+        );
+        assert_eq!(
+            unique_proof_window(&raws, target, &start),
+            None,
+            "real popup alongside main window must still reject guarded-key uniqueness"
+        );
+    }
+
+    #[test]
+    fn unknown_floating_tool_window_is_never_excluded() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let palette = fixture_win(201, 42, "FloatingToolPalette", true, [600, 120, 760, 320]);
+        assert!(!is_ime_tool_overlay(&palette));
+        let raws = [palette, main];
+
+        let candidates = uia_candidate_windows(&raws, target, &start);
+        assert_eq!(candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(), vec![100, 201]);
+        assert_eq!(unique_proof_window(&raws, target, &start), None);
+    }
+
+    #[test]
+    fn ordinary_or_appwindow_with_ime_class_name_is_never_excluded() {
+        assert!(is_tool_ex_style(WS_EX_TOOLWINDOW_BIT));
+        assert!(!is_tool_ex_style(0));
+        assert!(!is_tool_ex_style(WS_EX_APPWINDOW_BIT));
+        assert!(!is_tool_ex_style(WS_EX_TOOLWINDOW_BIT | WS_EX_APPWINDOW_BIT));
+
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+
+        for (label, ex_style) in [
+            ("ordinary window", 0),
+            ("WS_EX_APPWINDOW only", WS_EX_APPWINDOW_BIT),
+            (
+                "WS_EX_TOOLWINDOW + WS_EX_APPWINDOW",
+                WS_EX_TOOLWINDOW_BIT | WS_EX_APPWINDOW_BIT,
+            ),
+        ] {
+            for class in IME_TOOL_OVERLAY_CLASSES {
+                let same_class = fixture_win(202, 42, class, is_tool_ex_style(ex_style), [700, 120, 960, 320]);
+                assert!(
+                    !is_ime_tool_overlay(&same_class),
+                    "{label} with class {class} must not be excluded"
+                );
+                let raws = [same_class, main.clone()];
+                let candidates = uia_candidate_windows(&raws, target, &start);
+                assert_eq!(
+                    candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                    vec![100, 202],
+                    "{label} with class {class} must stay in UIA candidates"
+                );
+                assert_eq!(
+                    unique_proof_window(&raws, target, &start),
+                    None,
+                    "{label} with class {class} must preserve multi-window refusal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_business_windows_and_shell_only_remain_rejected() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let win1 = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let win2 = fixture_win(102, 42, "FreefallFixture", false, [600, 120, 1040, 320]);
+        let raws = [win2, win1];
+
+        assert_eq!(
+            uia_candidate_windows(&raws, target, &start)
+                .iter()
+                .map(|w| w.hwnd)
+                .collect::<Vec<_>>(),
+            vec![100, 102]
+        );
+        assert_eq!(unique_proof_window(&raws, target, &start), None);
+
+        // A shell window alone is still rejected by receiver proof.
+        let shell_only = [fixture_win(300, 42, "Progman", false, [0, 0, 1920, 1080])];
+        assert_eq!(unique_proof_window(&shell_only, target, &start), None);
+    }
+
+    #[test]
+    fn store_app_frame_plus_ime_overlay_keeps_frame_unique() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| Some(pid as u64 * 100);
+        let frame = RawWindow {
+            hwnd: 500,
+            pid: 900,
+            visible: true,
+            bounds: [100, 100, 600, 500],
+            class: FRAME_HOST_CLASS.into(),
+            frame_host: true,
+            hosted: vec![(CORE_WINDOW_CLASS.into(), 42, 501)],
+            ..Default::default()
+        };
+        let ime = fixture_win(200, 42, "MSCTFIME UI", true, [2363, 1312, 2561, 1393]);
+        let raws = [ime, frame];
+
+        assert_eq!(
+            unique_proof_window(&raws, target, &start),
+            Some((500, [100.0, 100.0, 500.0, 400.0]))
+        );
+        let infos = window_infos(&raws, &start);
+        assert_eq!(
+            paint_order(&infos, target)
+                .into_iter()
+                .map(|(h, _)| h)
+                .collect::<Vec<_>>(),
+            vec![500, 200]
+        );
     }
 }

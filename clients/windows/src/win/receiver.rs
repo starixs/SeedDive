@@ -24,11 +24,10 @@ pub(super) struct Proof {
 impl Proof {
     pub(super) fn read(target: TargetBinding, region: [f64; 4]) -> Option<Self> {
         let epoch = monitor::motion_epoch()?;
-        let windows = winlist::paint_order(&probe::windows(), target);
-        let [(top, frame)] = windows.as_slice() else {
-            return None;
-        };
-        let [x, y, w, h] = *frame;
+        let raws = probe::raw_windows();
+        let start = probe::memo_start_time();
+        let (top, frame) = winlist::unique_proof_window(&raws, target, &start)?;
+        let [x, y, w, h] = frame;
         if w <= 0.
             || h <= 0.
             || x >= region[0] + region[2]
@@ -38,7 +37,7 @@ impl Proof {
         {
             return None;
         }
-        let root = probe::hwnd(*top);
+        let root = probe::hwnd(top);
         if winlist::is_shell_window(&probe::class_name(root)) {
             return None;
         }
@@ -92,9 +91,9 @@ impl Proof {
                 if client.CompareElements(&current, &host).ok()?.as_bool() {
                     return Some(Self {
                         target,
-                        top: *top,
+                        top,
                         focus: h.0 as isize,
-                        frame: *frame,
+                        frame,
                         node,
                         epoch,
                     });

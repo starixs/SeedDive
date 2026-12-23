@@ -233,16 +233,17 @@ impl WinAx {
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
-        // Only the target's own top-level windows: no other process is read.
-        // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
-        let windows = probe::windows();
-        let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
+        // Only the target's own top-level business roots: no other process is
+        // read, provable IME tool overlays are skipped, and File Explorer's
+        // desktop and taskbars are left out (winlist::ax_windows).
+        let raws = probe::raw_windows();
+        let start = probe::memo_start_time();
+        let classes: Vec<(isize, &str)> = winlist::uia_candidate_windows(&raws, target, &start)
             .into_iter()
             .rev()
-            .filter(|(hwnd, _)| only.is_none_or(|h| h == *hwnd))
-            .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
+            .filter(|w| only.is_none_or(|h| h == w.hwnd))
+            .map(|w| (w.hwnd, w.class.as_str()))
             .collect();
-        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -275,29 +276,27 @@ impl Accessibility for WinAx {
     ) -> Result<Inspection, String> {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let only = binding.is_none().then(front);
-        let candidates = probe::windows();
+        let candidates = probe::raw_windows();
         let Some(target) = binding.or_else(|| {
-            candidates
-                .iter()
-                .find(|(h, w)| Some(*h) == only && w.on_screen)
-                .map(|(_, w)| w.owner)
+            let start = probe::memo_start_time();
+            winlist::inspect_foreground_target(&candidates, only?, &start)
         }) else {
             return Ok(Inspection::default());
         };
         if target.pid == std::process::id() {
             return Ok(Inspection::default());
         }
-        let rects = |windows: &[(isize, freefall_client_core::privacy::WindowInfo)]| {
-            winlist::paint_order(windows, target)
+        let rects = |raws: &[winlist::RawWindow]| {
+            let start = probe::memo_start_time();
+            winlist::uia_candidate_windows(raws, target, &start)
                 .into_iter()
-                .filter(|(h, _)| only.is_none_or(|id| id == *h))
-                .filter_map(|(h, r)| {
-                    let [x, y, w, hgt] = uia::frame_rect(r, region, frame);
+                .filter(|w| only.is_none_or(|id| id == w.hwnd) && !winlist::is_shell_window(&w.class))
+                .filter_map(|w| {
+                    let [x, y, wgt, hgt] = uia::frame_rect(w.rect(), region, frame);
                     let (l, t) = (x.max(0), y.max(0));
-                    let width = (x + w).min(i64::from(frame[0])) - l;
+                    let width = (x + wgt).min(i64::from(frame[0])) - l;
                     let height = (y + hgt).min(i64::from(frame[1])) - t;
-                    (width > 0 && height > 0 && !winlist::is_shell_window(&probe::class_name(probe::hwnd(h))))
-                        .then_some((h, [l, t, width, height]))
+                    (width > 0 && height > 0).then_some((w.hwnd, [l, t, width, height]))
                 })
                 .collect::<Vec<_>>()
         };
@@ -306,7 +305,7 @@ impl Accessibility for WinAx {
             return Ok(Inspection::default());
         }
         let nodes = self.read_windows(target, region, frame, only, false)?;
-        if only.is_some_and(|id| front() != id) || before != rects(&probe::windows()) {
+        if only.is_some_and(|id| front() != id) || before != rects(&probe::raw_windows()) {
             return Ok(Inspection::default());
         }
         let mut elements = freefall_client_core::privacy::element_table(&nodes, target, frame).0;

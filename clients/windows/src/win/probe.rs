@@ -19,6 +19,12 @@ use windows::core::{BOOL, PWSTR};
 
 use crate::winlist::{self, RawWindow};
 
+// The pure module's ex-style bits are the SDK's: checked when this compiles for Windows.
+const _: () = {
+    assert!(WS_EX_TOOLWINDOW.0 == winlist::WS_EX_TOOLWINDOW_BIT);
+    assert!(WS_EX_APPWINDOW.0 == winlist::WS_EX_APPWINDOW_BIT);
+};
+
 struct Process(HANDLE);
 
 impl Drop for Process {
@@ -206,7 +212,7 @@ fn raw_window(h: HWND) -> RawWindow {
             visible: IsWindowVisible(h).as_bool(),
             cloaked,
             iconic: IsIconic(h).as_bool(),
-            tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
+            tool: winlist::is_tool_ex_style(ex),
             bounds: [r.left, r.top, r.right, r.bottom],
         }
     }
