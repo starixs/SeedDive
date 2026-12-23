@@ -1340,8 +1340,10 @@ class QwenDirectLiveAgent:
                 self._ink_preview = None
                 self._streaming_ink_active = False
                 if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
-                    # Discard unread deltas before accepting another turn.
-                    await self.adapter.close()
+                    # Cancellation while awaiting a desktop receipt happens
+                    # outside the adapter's read loop. Retire the socket just
+                    # as promptly so a correction cannot stall on peer close.
+                    await self.adapter.close(abort=True)
 
     def _can_open(self) -> bool:
         return (
