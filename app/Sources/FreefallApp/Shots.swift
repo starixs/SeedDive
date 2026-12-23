@@ -38,6 +38,21 @@ enum Shots {
             let session = IslandSession(state: state, preview: .ready)
             w = IslandPanel(session: session)
             w.setContentSize(session.size)
+        case "permission-guide":
+            let guideState = PermissionGuideState(
+                focus: .accessibility,
+                grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)
+            )
+            let vm = PermissionGuideViewModel(
+                guide: guideState,
+                dragBundleURL: URL(fileURLWithPath: "/Applications/StarDive.app")
+            )
+            let host = NSHostingView(rootView: PermissionGuideView(model: vm).environment(\.onboardingStatic, true))
+            let size = PermissionGuideController.panelSize
+            w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.contentView = host
         case "settings", "privacy":
             if name == "privacy" { state.settingsPane = .privacy }
             w = AppWindows.window(SettingsView(state: state).environment(\.onboardingStatic, true),

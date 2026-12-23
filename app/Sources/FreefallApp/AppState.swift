@@ -693,6 +693,8 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showPermissionGuide: @MainActor (PermissionKind?, Bool) -> Void = { _, _ in }
+    var dismissPermissionGuide: @MainActor () -> Void = {}
     var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}

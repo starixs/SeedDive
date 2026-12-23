@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     private lazy var island = IslandSession(state: state)
     private lazy var islandPanel = IslandPanel(session: island)
+    private var permissionGuide: PermissionGuideController?
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
     var stopHotkey: Hotkey?
@@ -110,6 +111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        let guide = MainActor.assumeIsolated { PermissionGuideController(state: state) }
+        permissionGuide = guide
+        state.showPermissionGuide = { [weak guide] kind, fromSetup in
+            guide?.present(focus: kind, fromSetup: fromSetup)
+        }
+        state.dismissPermissionGuide = { [weak guide] in guide?.dismiss() }
         state.quitApp = { NSApp.terminate(nil) }
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
@@ -223,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        permissionGuide?.dismiss()
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.cancelRaixisSignIn()  // a `stardive login` still waiting stops with the app

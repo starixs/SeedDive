@@ -74,6 +74,38 @@ enum CatalogRender {
                 state.localModelBaseURL = "http://127.0.0.1:18080/v1"
                 state.settingsPane = .models
                 try save("settings-models-local", SettingsView(state: state))
+                state.provider = "OpenAI"
+                state.model = "gpt-6-luna"
+                state.keyIsSaved = { $0 == "OPENAI_API_KEY" }
+                state.modelDiscovery["OpenAI"] = ModelDiscoveryState(
+                    phase: .verified(verdict: .valid, preselected: "gpt-6-luna"),
+                    models: [
+                        DiscoveredModel(id: "gpt-6-luna", supportsVision: true, supportsTools: true, isRecommended: true),
+                        DiscoveredModel(id: "gpt-6.1-terra", supportsVision: true, supportsTools: true),
+                    ]
+                )
+                try save("settings-models-verified", SettingsView(state: state))
+                state.modelDiscovery = [:]
+                let sampleAppURL = URL(fileURLWithPath: "/Applications/StarDive.app")
+                let guideAX = PermissionGuideViewModel(
+                    guide: PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)),
+                    dragBundleURL: sampleAppURL
+                )
+                try save("permission-guide-ax", PermissionGuideView(model: guideAX))
+                var guideScreenState = PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked))
+                guideScreenState.update(grants: .init(screenRecording: false, accessibility: true, microphone: .notAsked))
+                let guideScreen = PermissionGuideViewModel(guide: guideScreenState, dragBundleURL: sampleAppURL)
+                try save("permission-guide-screen", PermissionGuideView(model: guideScreen))
+                let guideMic = PermissionGuideViewModel(
+                    guide: PermissionGuideState(focus: .microphone, grants: .init(screenRecording: true, accessibility: true, microphone: .notAsked)),
+                    dragBundleURL: sampleAppURL
+                )
+                try save("permission-guide-mic", PermissionGuideView(model: guideMic))
+                let guideDone = PermissionGuideViewModel(
+                    guide: PermissionGuideState(focus: .microphone, grants: .init(screenRecording: true, accessibility: true, microphone: .allowed)),
+                    dragBundleURL: sampleAppURL
+                )
+                try save("permission-guide-done", PermissionGuideView(model: guideDone))
                 OnboardingRender.reset(state)
                 state.status = .connected
                 state.label = .idle

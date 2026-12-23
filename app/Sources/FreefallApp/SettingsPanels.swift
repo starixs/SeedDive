@@ -162,16 +162,39 @@ extension SettingsView {
             }
 
             let refused = state.screenCaptureRefused
+            let screenOK = granted.screenRecording && !refused
+            let micOK = preview ? granted.microphone == .allowed : mic.status == .authorized
+            let firstMissing: PermissionKind? = !granted.accessibility ? .accessibility : !screenOK ? .screenRecording : !micOK ? .microphone : nil
+            if let firstMissing {
+                HStack(spacing: 10) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(P.accent)
+                        .accessibilityHidden(true)
+                    PreferenceHint(tr("点下方「系统设置」或右侧按钮，会在系统设置下方显示拖拽授权浮窗，实时检测进度。",
+                                      "Opening System Settings shows a floating drag-and-drop guide underneath to walk you through all 3 permissions."))
+                    Spacer(minLength: 8)
+                    Button(tr("悬浮引导", "Floating guide")) {
+                        guard !preview else { return }
+                        openSettingsPermissionWithGuide(firstMissing)
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                    .disabled(state.resettingPermission)
+                }
+                .padding(10)
+                .background(P.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
             PermissionSettingRow(name: PermissionKind.screenRecording.displayName(),
-                                 allowed: granted.screenRecording && !refused, request: false,
+                                 allowed: screenOK, request: false,
                                  sawFrame: !granted.screenRecording && InputReadiness.framesSeen(lastFrame: state.permissionFrame),
                                  repair: refused ? .manual : state.permissionRepairs[.screenRecording]) {
                 guard !preview else { return }
-                state.openScreenRecordingSettings()
+                openSettingsPermissionWithGuide(.screenRecording)
             }
             .disabled(state.resettingPermission)
             permissionRow(.accessibility, granted.accessibility) {
-                PermissionsModel.open("Privacy_Accessibility")
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.accessibility)
             }
             .disabled(state.resettingPermission)
             if !preview, let note = ControlPermission.displayNote() {
@@ -186,9 +209,10 @@ extension SettingsView {
                 }
             }
             PermissionRepairControls(state: state, missing: missingResettable)
-            permissionRow(.microphone, preview ? granted.microphone == .allowed : mic.status == .authorized,
+            permissionRow(.microphone, micOK,
                           request: preview ? granted.microphone == .notAsked : mic.status == .notDetermined) {
-                Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
+                guard !preview else { return }
+                openSettingsPermissionWithGuide(.microphone)
             }
             .disabled(mic.requesting)
         }
@@ -207,6 +231,24 @@ extension SettingsView {
             perms.refresh()
             mic.refresh()
             refreshInstallState()
+        }
+    }
+
+    private func openSettingsPermissionWithGuide(_ kind: PermissionKind) {
+        switch kind {
+        case .screenRecording:
+            state.openScreenRecordingSettings()
+            state.showPermissionGuide(.screenRecording, false)
+        case .accessibility:
+            PermissionsModel.open(kind.settingsPane)
+            state.showPermissionGuide(.accessibility, false)
+        case .microphone:
+            if mic.status == .notDetermined {
+                Task { await mic.resolve { PermissionsModel.open(kind.settingsPane) } }
+            } else {
+                PermissionsModel.open(kind.settingsPane)
+                state.showPermissionGuide(.microphone, false)
+            }
         }
     }
 
