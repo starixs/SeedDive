@@ -201,7 +201,7 @@ struct AgentIsland: View {
                     VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
                 }
                 if phase != .invitation {
-                    Text(ListeningGuidance.pausedCaption)
+                    Text(pausedCaption)
                         .font(T.caption).foregroundStyle(P.ink2)
                         .lineLimit(1).minimumScaleFactor(0.85)
                 }
@@ -372,7 +372,7 @@ struct AgentIsland: View {
                         }
                     }
                     if paused {
-                        Text(ListeningGuidance.pausedCaption)
+                        Text(pausedCaption)
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     } else if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
@@ -486,7 +486,10 @@ struct AgentIsland: View {
     }
 
     private var pauseListeningButton: some View {
-        let savingReplay = if case .recording = state.replay { true } else { false }
+        let savingReplay = state.testRun != nil
+        let help = savingReplay
+            ? tr("仅暂停聆听。本机继续录制，点菜单栏红色计时器停止录制。", "Pause listening only. To stop local recording, click the red menu bar timer.")
+            : ListeningGuidance.pauseHelp
         return Button {
             if state.live { session.toggleLive() }
         } label: {
@@ -509,12 +512,20 @@ struct AgentIsland: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(savingReplay ? tr("暂停聆听并保存回放", "Pause listening and save replay")
+        .accessibilityLabel(savingReplay ? tr("暂停聆听，本机继续录制", "Pause listening and keep recording locally")
                             : ListeningGuidance.pauseAccessibility)
-        .accessibilityHint(savingReplay ? tr("正在录制本机回放，点此暂停聆听并保存", "Recording locally. Click to pause listening and save.")
-                           : ListeningGuidance.pauseHelp)
-        .help(savingReplay ? tr("正在录制本机回放，点此暂停聆听并保存", "Recording locally. Click to pause listening and save.")
-              : ListeningGuidance.pauseHelp)
+        .accessibilityHint(help)
+        .help(help)
+    }
+
+    private var pausedCaption: String {
+        state.testRun == nil ? ListeningGuidance.pausedCaption
+            : tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
+    }
+
+    private var resumeHelp: String {
+        state.testRun == nil ? ListeningGuidance.resumeHelp
+            : tr("继续聆听并恢复传输。本机仍在录制。", "Resume listening and streaming. Local recording is still on.")
     }
 
     private var resumeListeningButton: some View {
@@ -536,8 +547,8 @@ struct AgentIsland: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(ListeningGuidance.resumeAccessibility)
-        .accessibilityHint(ListeningGuidance.resumeHelp)
-        .help(ListeningGuidance.resumeHelp)
+        .accessibilityHint(resumeHelp)
+        .help(resumeHelp)
     }
 
     private var stopTaskButton: some View {

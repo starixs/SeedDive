@@ -479,7 +479,7 @@ private struct SkydiveReplayTools: View {
     @ViewState private var replayError: String?
 
     private func openReplay(folder: Bool) {
-        guard let url = state.replay.destination(folder: folder), NSWorkspace.shared.open(url) else {
+        guard let url = state.replay.destination(folder: folder, root: state.testRoot, saved: state.savedTest), NSWorkspace.shared.open(url) else {
             replayError = folder ? tr("找不到或无法打开本机回放文件夹。", "Could not find or open the local replay folder.")
                                  : tr("无法打开本次回放，请检查回放文件夹。", "Could not open this replay. Check the replay folder.")
             return
@@ -505,35 +505,49 @@ private struct SkydiveReplayTools: View {
     }
 
     @ViewBuilder private var controls: some View {
-        switch state.replay {
-        case .connecting, .requested:
-            PreferenceHint(tr("正在等待本机服务确认录制…", "Waiting for recording confirmation…"))
-        case .recording:
-            PreferenceHint(tr("正在录制本次实测，停止监听后可看回放。", "Recording on this Mac. Stop listening to view the replay."), color: P.hold)
-        case .closing:
-            PreferenceHint(tr("正在等待本机服务保存回放…", "Waiting for the local service to finish saving…"))
-        case .idle, .ready, .unconfirmed:
-            if state.replay == .unconfirmed {
-                PreferenceHint(tr("未能确认本次录制，请检查回放文件夹。", "Recording was not confirmed. Check the replay folder."), color: P.hold)
-            } else if state.live {
-                PreferenceHint(tr("请先停止当前监听，再录制新会话。", "Stop listening before recording a new session."))
+        if let issue = state.testIssue { PreferenceHint(issue, color: P.danger) }
+        if let run = state.testRun {
+            TimelineView(.periodic(from: run.started, by: 1)) { tick in
+                Label(tr("本机录制中", "Recording locally") + "  " + run.elapsed(at: tick.date), systemImage: "record.circle.fill")
+                    .monospacedDigit().foregroundStyle(P.danger)
             }
-            if !state.live {
-                HStack {
-                    if case .ready = state.replay {
-                        Button(tr("打开本次回放", "Open this replay")) { openReplay(folder: false) }
-                    }
-                    if state.replay.destination(folder: true) != nil {
-                        Button(tr("在 Finder 显示回放文件夹", "Show replays in Finder")) { openReplay(folder: true) }
-                            .buttonStyle(SeedActionLink())
-                    }
+            if state.testScope == nil {
+                PreferenceHint(tr("画面已暂停。请选择一个屏幕或应用。麦克风仍在本机录制。",
+                                  "Screen paused. Select one display or app. The local microphone recording continues."), color: P.hold)
+            } else {
+                PreferenceHint(state.live
+                    ? tr("停止监听后，本机仍会录下麦克风和共享画面。", "Stopping listening keeps recording your microphone and shared screen locally.")
+                    : tr("监听已关闭。本机仍在录制麦克风和共享画面。", "Listening is off. Your microphone and shared screen are still being recorded locally."))
+            }
+            HStack {
+                Button(tr("停止录制", "Stop recording")) { state.stopTestRecording() }
+                    .tint(P.danger)
+                if state.live {
+                    Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+                } else if state.localSkydive {
+                    Button(tr("恢复监听", "Resume listening")) { state.setLive(true) }
+                        .disabled(state.testScope == nil)
                 }
-                if let replayError { PreferenceHint(replayError, color: P.danger) }
+            }
+        } else if state.testSave != nil {
+            PreferenceHint(tr("正在保存整场回放…", "Saving your recording…"))
+        } else {
+            HStack {
+                if state.savedTest != nil {
+                    Button(tr("打开整场回放", "Open full replay")) { openReplay(folder: false) }
+                }
+                if state.replay.destination(folder: true, root: state.testRoot) != nil {
+                    Button(tr("在 Finder 显示回放文件夹", "Show replays in Finder")) { openReplay(folder: true) }
+                        .buttonStyle(SeedActionLink())
+                }
+            }
+            if let replayError { PreferenceHint(replayError, color: P.danger) }
+            if state.live {
+                PreferenceHint(tr("请先停止当前监听，再录制新会话。", "Stop listening before recording a new session."))
+                Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+            } else {
                 start
             }
-        }
-        if state.live {
-            Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
         }
     }
 
@@ -548,8 +562,8 @@ private struct SkydiveReplayTools: View {
             Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
                 .buttonStyle(SeedActionLink())
         } else {
-            PreferenceHint(tr("录制会启动 Skydive，千问会收到语音和共享画面。本机仅保存本次的原音、画面、模型收发和操作。回放可能含敏感内容，复制诊断报告时不会带上。",
-                              "Recording starts Skydive and sends voice and shared images to Qwen. This Mac saves audio, images, model messages and actions for this session only. Replays may contain sensitive data and are excluded from diagnostic reports."))
+            PreferenceHint(tr("开始录制会启动 Skydive，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
+                              "Recording starts Skydive. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
             PreferenceRow("Skydive · \(state.effectiveMode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil

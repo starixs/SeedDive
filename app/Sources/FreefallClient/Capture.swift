@@ -52,6 +52,8 @@ public struct CaptureOptions: Sendable {
     /// The app input is aimed at (name, bundle id or pid). In `app` mode
     /// only its windows are captured, at their screen positions.
     public var targetApp: String?
+    /// A local recording recovery must not bind to a reused PID.
+    var requiredProcess: ProcessIdentity?
     /// Private mode with a target app: mask, crop and bind to its process.
     public var guardsFrames: Bool { mode.guardsFrames(targetApp: targetApp) }
     /// How long a just-launched target app gets to appear on screen.
@@ -216,6 +218,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // Bind to this process instance (pid + start time) for the whole
             // capture; a later owner of the same pid is never captured.
             guard let app = targetApp, let id = ProcessIdentity.of(app.processID) else { throw Self.stoppedError }
+            if let required = options.requiredProcess, required != id { throw Self.stoppedError }
             filter = Self.appFilter(scDisplay, app: app)
             bound = id
             // Crop only here, to the process matched and bound above.

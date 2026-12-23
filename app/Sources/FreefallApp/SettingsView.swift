@@ -550,6 +550,7 @@ struct SettingsView: View {
     }
     private func selectProvider(_ name: String) {
         guard state.edition.allows(providerName: name), state.provider != name else { return }
+        guard name != RaixisAccount.providerName || state.testRun == nil else { return }
         state.providerPickedForMe = false
         state.provider = name
         state.model = ModelChoice.preselectedModel(provider: name, edition: state.edition)
@@ -610,6 +611,9 @@ struct SettingsView: View {
                         )
                     )
                     .frame(width: 296)
+                    .disabled(state.testRun != nil)
+                    .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
+                          : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
                 }
             }
             if state.usesRaixis {

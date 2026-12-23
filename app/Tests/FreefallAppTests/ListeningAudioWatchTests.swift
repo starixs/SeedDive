@@ -879,10 +879,162 @@ func qwenDirectRebindsTheOpenMicOnReconnect(firstReady: Bool) async throws {
     #expect(next.connection.sentFrames == 1 && mic.starts == 1)
 }
 
+@MainActor
+private final class TestRunCapture: TestCaptureSource {
+    var starts = 0
+    var stops = 0
+    var pauses = 0
+    var scopes = 0
+    var recordingConfig: SessionConfig?
+    var archive: LocalTestArchive?
+    func start(config: SessionConfig, deviceID: UInt32?) async throws {
+        recordingConfig = config
+        #expect(config.captureEnabled && config.ownerToken == nil)
+        starts += 1
+        archive?.recordAudio(Data(repeating: 35, count: 1920))
+    }
+    func changeScope(_ config: SessionConfig) async { recordingConfig = config; scopes += 1 }
+    func pauseFrames() { pauses += 1 }
+    func stop() { stops += 1 }
+}
+
 @MainActor @Test
-func skydiveReplayBelongsToOneDisclosureAndOneConnection() throws {
+func manualRecordingTracksScopeAndStopsBothInputs() async throws {
+    enum Change: CaseIterable { case disconnected, recipients, account, service, address, ordinaryStop, queueFull }
+    for change in Change.allCases {
+        let mic = FakeMic()
+        let source = TestRunCapture()
+        let state = watchState(mic)
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        state.session = nil
+        state.onboarded = true
+        state.quietSessions = true
+        state.tasks = []
+        state.autoStartBrain = true
+        state.sharedDisplayID = 7
+        state.letModelSeeFreefall = true
+        state.liveProvider = LiveProviders.qwenDirect
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.testRoot = root
+        state.makeTestCapture = { archive, _ in source.archive = archive; return source }
+        var config = SessionConfig()
+        config.ownerToken = "synthetic-owner"
+        config.captureEnabled = false
+        config.inputTap = false
+        let client = ClientSession(config: config)
+        client.voice = SilentVoiceOutput()
+        client.opened()
+        client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+            "session": "local", "owner_proof": .string(try #require(client.expectedBrainProof)),
+        ]))
+        state.session = client
+        state.wire(client)
+        defer { state.setLive(false); client.close() }
+        state.recordSkydive()
+        let run = try #require(state.testRun)
+        await run.preparation?.value
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect),
+            "replay_id": .string("ep-20261223T043615Z-0123456789abcdef0123456789abcdef"),
+        ]))
+        try #require(state.live && mic.starts == 1)
+        switch change {
+        case .disconnected:
+            state.session = nil
+            state.letModelSeeFreefall = false
+            #expect(source.pauses == 1)
+            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+            #expect(source.recordingConfig?.capture.includeOwnWindows == false)
+        case .recipients:
+            let created = try JSONDecoder().decode(SessionCreated.self, from:
+                Data(#"{"session":"s2","provider":"anthropic:claude-sonnet-4-6"}"#.utf8))
+            client.events.connected(created)
+            #expect(!state.disclosureAccepted && source.pauses == 1)
+        case .account:
+            let selected = state.provider
+            let model = state.model
+            var applied = 0
+            state.applyBrainSettings = { applied += 1 }
+            state.chooseModel(RaixisAccount.providerName)
+            #expect(state.model == model && applied == 0)
+            state.provider = RaixisAccount.providerName
+            #expect(state.provider == selected && state.canAccessSkydiveReplay)
+        case .service: state.autoStartBrain = false
+        case .address: state.brainURL = "ws://example.invalid/v1/session"
+        case .ordinaryStop: break
+        case .queueFull:
+            run.archive.recordAudio(Data(count: 33 * 1024 * 1024))
+            _ = try? await run.archive.finish()
+            await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+            await state.testSave?.value
+            #expect(state.testRun == nil && state.testIssue == "本机录制写入队列已满")
+            continue
+        }
+        #expect(state.testRun === run && source.stops == 0)
+        state.stopTestRecording()
+        await state.testSave?.value
+        #expect(!state.live && mic.stops > 0 && source.stops == 1)
+        if change == .account {
+            state.provider = RaixisAccount.providerName
+            #expect(state.usesRaixis)
+        }
+        if change == .ordinaryStop {
+            let events = try String(contentsOf: run.archive.directory.appending(path: "part-0001.js"), encoding: .utf8)
+            #expect(!events.contains("本机继续录制"))
+        }
+    }
+}
+
+@MainActor @Test
+func localRecordingUsesTheAlreadySharedDisplayAcrossReconnects() async throws {
+    let state = watchState(FakeMic())
+    state.quietSessions = true
+    state.onboarded = true
+    state.autoStartBrain = true
+    state.tasks = []
+    state.liveProvider = LiveProviders.qwenDirect
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = TestRunCapture()
+    state.testRoot = root
+    state.makeTestCapture = { archive, _ in source.archive = archive; return source }
+    var config = SessionConfig()
+    config.captureMode = .screen
+    let session = ClientSession(config: config)
+    defer { session.close() }
+    state.session = session
+    let original = session.configCapture { 7 }
+    session.capturer = ScreenCapturer(options: original, clock: session.clock) { _ in }
+    #expect(state.sharedDisplayID == nil)
+    state.recordSkydive()
+    let run = try #require(state.testRun)
+    state.pauseListening()
+    await run.preparation?.value
+    let recording = try #require(source.recordingConfig)
+    #expect(recording.sharedDisplayID == 7)
+    state.session = nil
+    var next = SessionConfig()
+    state.configureShare(&next)
+    let client = ClientSession(config: next)
+    defer { client.close() }
+    #expect(client.configCapture { 8 }.displayID == 7)
+    state.stopTestRecording()
+    await state.testSave?.value
+    state.configureShare(&next)
+    #expect(next.sharedDisplayID == nil)
+}
+
+@MainActor @Test
+func skydiveReplaySurvivesListeningUntilManualStop() async throws {
     let mic = FakeMic()
     let state = watchState(mic)
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = TestRunCapture()
+    state.testRoot = root
+    state.makeTestCapture = { archive, _ in source.archive = archive; return source }
     state.tasks = []
     state.liveProvider = LiveProviders.qwenDirect
     state.onboarded = true
@@ -909,7 +1061,11 @@ func skydiveReplayBelongsToOneDisclosureAndOneConnection() throws {
     state.recordSkydive()
     try #require(state.reviewingReplay && !state.live && mic.starts == 0)
     state.acceptDisclosure()
+    #expect(source.starts == 0 && !FileManager.default.fileExists(atPath: root.path))
     state.finishReplayDisclosure()
+    let run = try #require(state.testRun)
+    await run.preparation?.value
+    #expect(source.starts == 1)
     let start = try #require(starts.first)
     #expect(try start.payload(LiveStart.self).record_replay == true)
     let id = "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"
@@ -926,11 +1082,31 @@ func skydiveReplayBelongsToOneDisclosureAndOneConnection() throws {
     #expect(state.replay == .closing(episode))
     client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false, "provider": provider]))
     #expect(state.replay == .ready(episode))
+    #expect(state.testRun === run && source.stops == 0 && !state.live)
+    source.archive?.recordAudio(Data(repeating: 65, count: 1920))
     state.setLive(true)
     try #require(starts.count == 2)
-    #expect(try starts[1].payload(LiveStart.self).record_replay == nil)
-    client.handle(on)
-    #expect(state.replay == .idle)
+    #expect(try starts[1].payload(LiveStart.self).record_replay == true)
+    let second = "ep-20261223T043617Z-1123456789abcdef0123456789abcdef"
+    client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+        "on": true, "provider": provider, "replay_id": .string(second),
+    ]))
+    #expect(state.testRun === run && source.starts == 1)
+    state.stopTestRecording()
+    state.stopTestRecording()
+    await state.testSave?.value
+    #expect(source.stops == 1 && !state.live && state.testRun == nil)
+    let index = try #require(state.savedTest)
+    #expect(state.replay.destination(folder: false, root: root, saved: index) == index)
+    let part = try String(contentsOf: run.archive.directory.appending(path: "part-0001.js"), encoding: .utf8)
+    #expect(part.contains(id) && part.contains(second) && part.contains("stop"))
+    let wav = try Data(contentsOf: run.archive.directory.appending(path: "part-0001.wav"))
+    #expect(wav.range(of: Data(repeating: 65, count: 1920)) != nil)
+    client.handle(Envelope(type: EventType.liveState, ts: 4, data: ["on": false, "provider": provider]))
+    state.setLive(true)
+    try #require(starts.count == 3)
+    #expect(try starts[2].payload(LiveStart.self).record_replay == nil)
+    #expect(state.testRun == nil && source.starts == 1)
 }
 
 @MainActor @Test

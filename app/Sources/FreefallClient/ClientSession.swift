@@ -950,6 +950,16 @@ public final class ClientSession {
         ]
     }
 
+    private var recordingDisplay: UInt32?
+
+    /// A manual recorder and this session must make a single pointer-screen
+    /// choice, including when the recorder starts before the first frame.
+    public func pinDisplayForRecording() -> UInt32? {
+        guard config.captureEnabled, config.captureMode == .screen, config.linkedDisplays == nil else { return nil }
+        recordingDisplay = configCapture().displayID
+        return recordingDisplay
+    }
+
     func configCapture(pointerDisplay: () -> UInt32? = { Displays.containing(Displays.pointer)?.id }) -> CaptureOptions {
         var o = config.capture
         if o.targetApp == nil { o.targetApp = config.targetApp }
@@ -957,7 +967,7 @@ public final class ClientSession {
         if o.mode == .screen {
             // “Pointer screen at start” selects once. A restart must wait for
             // that display if missing, even if the pointer moved during sleep.
-            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? pointerDisplay() ?? o.displayID
+            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? recordingDisplay ?? pointerDisplay() ?? o.displayID
         }
         return o
     }

@@ -220,7 +220,16 @@ final class AppState: ObservableObject {
             if edition == .openSource { defaults.set(brainURL, forKey: "brainURL") }
         }
     }
-    @Published var provider: String {
+    // An account switch would hide the only settings control for a running
+    // local test. Keep the recording and its current owner until manual stop.
+    var provider: String {
+        get { storedProviderName }
+        set {
+            guard testRun == nil || newValue != RaixisAccount.providerName else { return }
+            storedProviderName = newValue
+        }
+    }
+    @Published private var storedProviderName: String {
         willSet {
             guard provider != newValue else { return }
             // A pending browser sign-in may finish after the user has picked
@@ -230,6 +239,7 @@ final class AppState: ObservableObject {
         }
         didSet {
             guard edition == .openSource else { return }
+            refreshTestScope()
             defaults.set(provider, forKey: "provider")
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
         }
@@ -278,7 +288,10 @@ final class AppState: ObservableObject {
     @Published var letModelSeeFreefall: Bool {
         didSet {
             defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
-            captureChanged(captureMode == .screen && session != nil && oldValue != letModelSeeFreefall)
+            if captureMode == .screen && oldValue != letModelSeeFreefall {
+                if session == nil { refreshTestScope() }
+                else { captureChanged(true) }
+            }
         }
     }
     /// Drawings (Settings > General): the model may draw on screen and
@@ -353,6 +366,7 @@ final class AppState: ObservableObject {
     @Published var consent: Disclosure.Consent {
         didSet {
             if consent != oldValue {
+                refreshTestScope()
                 cancelLiveStart()
                 if live && (usesSeedRealtime || usesSkydive) && !disclosureAccepted { endLive(notify: true) }
             }
@@ -592,36 +606,122 @@ final class AppState: ObservableObject {
     }
     @Published var liveDetail: String?
     @Published var reviewingReplay = false
-    @Published private(set) var replay = SkydiveReplay.idle
+    @Published private(set) var replay = SkydiveReplay.idle {
+        didSet { testRun?.changed(from: oldValue, to: replay) }
+    }
+    @Published private(set) var testRun: LocalTestRun?
+    @Published private(set) var testSave: Task<Void, Never>?
+    @Published private(set) var savedTest: URL?
+    @Published private(set) var testIssue: String?
+    var testRoot = SkydiveReplay.root
+    var makeTestCapture: @MainActor (LocalTestArchive, @escaping @Sendable (String) -> Void) -> any TestCaptureSource = { archive, issue in
+        LocalTestCapture(onPCM: { archive.recordAudio($0) }, onFrame: { archive.recordFrame($0) }, onIssue: issue)
+    }
     var canAccessSkydiveReplay: Bool { edition == .openSource && !usesRaixis }
     var localSkydive: Bool { canChooseSkydive && usesSkydive && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil }
 
-    func recordSkydive() {
-        guard localSkydive, onboarded, !firstLook, !canStop else { return }
+    @MainActor func recordSkydive() {
+        guard localSkydive, onboarded, !firstLook, !canStop, testRun == nil, testSave == nil else { return }
         guard consent.covers(recipients(includeLive: true)) else {
             reviewingReplay = true
             return
         }
-        setLive(true, silentWhenNoMicrophone: false, recordReplay: true)
+        guard testScope != nil else {
+            testIssue = tr("请先确认要录制的一个屏幕或应用。", "Select one display or app to record first.")
+            return
+        }
+        if let problem = checkReadiness(for: .spoken) {
+            testIssue = problem.full
+            return
+        }
+        let run: LocalTestRun
+        do {
+            let id = UUID()
+            let archive = try LocalTestArchive(root: testRoot, page: LocalTestPage.html) { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.testRun?.id == id else { return }
+                    self.stopTestRecording(archiveFailure: message)
+                }
+            }
+            let source = makeTestCapture(archive) { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.testRun?.id == id else { return }
+                    self.testIssue = message
+                    archive.event("issue", detail: message)
+                }
+            }
+            run = LocalTestRun(id: id, archive: archive, capture: source)
+        } catch {
+            testIssue = tr("无法创建本机回放，请检查磁盘空间和写入权限。", "Could not create the replay. Check disk space and write access.")
+            return
+        }
+        testIssue = nil
+        savedTest = nil
+        replay = .idle
+        run.lastScope = testScope
+        testRun = run
+        run.preparation = Task { @MainActor [weak self] in
+            guard let self, self.testRun === run else { return }
+            var config = SessionConfig()
+            self.configureShare(&config)
+            config.captureEnabled = self.testScope != nil
+            do {
+                try await run.capture.start(config: config, deviceID: self.chosenMicrophone)
+            } catch {
+                guard self.testRun === run else { return }
+                self.testIssue = tr("无法开始本机录制。", "Could not start local recording. ") + error.localizedDescription
+                run.archive.event("issue", detail: self.testIssue ?? "")
+                self.stopTestRecording()
+                return
+            }
+            guard self.testRun === run, run.wantsFirstStream, self.localSkydive, self.testScope != nil else { return }
+            run.wantsFirstStream = false
+            if self.setLive(true, silentWhenNoMicrophone: false) == .failed {
+                run.archive.event("issue", detail: "未能开始监听，本机仍在录制")
+            }
+        }
+    }
+
+    @MainActor func stopTestRecording(archiveFailure: String? = nil) {
+        guard let run = testRun else { return }
+        run.preparation?.cancel()
+        run.capture.stop()
+        testRun = nil
+        // Stop the active input even when settings have changed since start.
+        // Detach the archive first so a final stop isn't logged as a pause.
+        cancelLiveStart()
+        wantsLive = false
+        pauseListening()
+        testSave = Task { @MainActor [weak self] in
+            do {
+                let index = try await run.archive.finish()
+                self?.savedTest = index
+            } catch {
+                self?.testIssue = archiveFailure ?? tr("回放写入不完整，请检查已保存的分段。", "Replay incomplete. Check the saved parts.")
+            }
+            self?.testSave = nil
+        }
     }
 
     // Only the sheet opened by the recording button continues this request.
-    func finishReplayDisclosure() {
+    @MainActor func finishReplayDisclosure() {
         guard reviewingReplay else { return }
         reviewingReplay = false
         recordSkydive()
     }
 
-    private func startStream(_ client: ClientSession, recordReplay: Bool) {
+    private func startStream(_ client: ClientSession) {
         // The shared target can disappear while the local service is connecting.
         if usesSkydive && needsTarget {
             endLive(notify: false)
             return
         }
+        let recordReplay = testRun != nil && localSkydive
         if recordReplay {
-            guard localSkydive, disclosureAccepted, client.canRecordSkydive else {
+            guard disclosureAccepted, client.canRecordSkydive else {
                 endLive(notify: false)
                 replay = .unconfirmed
+                testIssue = tr("未能确认本机服务，已停止监听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
                 return
             }
             replay = .requested
@@ -631,6 +731,7 @@ final class AppState: ObservableObject {
     @Published private(set) var listeningPaused = false
 
     func pauseListening() {
+        testRun?.wantsFirstStream = false
         guard live else { return }
         listeningPaused = true
         setLive(false)
@@ -914,6 +1015,7 @@ final class AppState: ObservableObject {
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
+        if !keepingLive { testRun?.wantsFirstStream = false }
         progress(.idle)
         cancelLiveStart()
         if let decision = pendingDecision { decline(decision) }
@@ -1159,7 +1261,7 @@ final class AppState: ObservableObject {
             d.set(first.model, forKey: "model")
             d.set(true, forKey: "providerPickedForMe")
         }
-        provider = initialProvider
+        storedProviderName = initialProvider
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
@@ -1249,7 +1351,9 @@ final class AppState: ObservableObject {
     /// reported (`session.created`; speech-to-text only when it leaves the
     /// Mac). A brain the app did not start can use other companies than the
     /// settings say, so the disclosure names these too (public #1250).
-    @Published var brainReportsSpecs: [String] = []
+    @Published var brainReportsSpecs: [String] = [] {
+        didSet { refreshTestScope() }
+    }
 
     /// True only when the connected brain reported that the voice stays on
     /// this Mac: what the disclosure says, and what drops the Live model's
@@ -1462,6 +1566,7 @@ final class AppState: ObservableObject {
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed else { return }
+        refreshTestScope()
         if singlePlatform || usesSkydive { cancelCaptureInput() }
         endDoubaoLive()
         guard session != nil || (usesSeedModel && onboarded && !quietSessions) else { return }
@@ -1584,9 +1689,7 @@ final class AppState: ObservableObject {
     private var connectionAttempt = UUID()
 
     /// Start the local brain if needed (and allowed), then open the session.
-    func connect() { connect(recordReplay: false) }
-
-    private func connect(recordReplay: Bool) {
+    func connect() {
         if captureMode == .screen, reviewDisplays, !firstLook { return }
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
@@ -1607,8 +1710,7 @@ final class AppState: ObservableObject {
         retireCurrentSession()
         session?.close()
         session = nil
-        // A replacement connection never inherits the original click.
-        if recordReplay { replay = .connecting }
+        if testRun != nil && live && localSkydive { replay = .connecting }
         else if replay == .connecting { replay.disconnected() }
         reportedPlanner = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
@@ -1762,6 +1864,7 @@ final class AppState: ObservableObject {
     /// ChatGPT plan restarts through `setUseChatGPTPlan`.
     func chooseModel(_ name: String) {
         guard edition.allows(providerName: name) else { return }
+        guard testRun == nil || name != RaixisAccount.providerName else { return }
         providerPickedForMe = false  // the user chose, even the card the app had picked
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
         guard provider != name else { return }
@@ -1822,16 +1925,11 @@ final class AppState: ObservableObject {
         }
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
-        cfg.captureMode = captureMode
-        cfg.sharedDisplayID = sharedDisplayID
-        cfg.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
-        cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
+        configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
-        cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
-        cfg.capture.includeOwnWindows = letModelSeeFreefall
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -1928,7 +2026,7 @@ final class AppState: ObservableObject {
                 self.endLive(notify: false)
                 self.notify(refusal, state: .error)
             } else if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
-                self.startStream(s, recordReplay: self.replay == .connecting)
+                self.startStream(s)
             } else if self.live {
                 self.endLive(notify: false)
             }
@@ -1993,6 +2091,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.linkedDisplays = nil
             self.reviewDisplays = true
+            self.refreshTestScope()
             if reason == "screen_recording" || reason == "sharing_stopped" {
                 self.pauseForScreenAccess(reason == "screen_recording" ? .permission : .stopped)
                 return
@@ -2066,7 +2165,12 @@ final class AppState: ObservableObject {
                 self.audioWatchLock.unlock()
             }
             if matched && self.usesSkydive {
-                if self.localSkydive { self.replay.acknowledge(l.replay_id) }
+                if self.localSkydive, self.replay == .requested {
+                    self.replay.acknowledge(l.replay_id)
+                    if self.replay == .unconfirmed {
+                        self.testIssue = tr("本机服务未确认模型记录，原音与画面仍在本机录制。", "No model trace confirmed. Local audio and screen recording continues.")
+                    }
+                }
                 self.liveDetail = tr("Skydive · 千问实时语音", "Skydive · Qwen Live")
             } else if matched && self.usesSeedRealtime {
                 self.liveDetail = self.hostedVoice
@@ -2863,7 +2967,8 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    private func setLive(_ on: Bool, silentWhenNoMicrophone: Bool, recordReplay: Bool = false) -> LiveStartResult {
+    private func setLive(_ on: Bool, silentWhenNoMicrophone: Bool) -> LiveStartResult {
+        testRun?.wantsFirstStream = false
         cancelLiveStart()
         reviewingReplay = false
         if on == live { return .unchanged }
@@ -2919,13 +3024,13 @@ final class AppState: ObservableObject {
         liveDetail = tr("正在启动…", "Starting")
         replay = .idle
         if let session, status == .connected {
-            startStream(session, recordReplay: recordReplay)
+            startStream(session)
         } else if status != .connecting {
-            connect(recordReplay: recordReplay)
-        } else if recordReplay {
+            connect()
+        } else if testRun != nil && localSkydive {
             replay = .connecting
         }
-        if recordReplay && !live { return .failed }
+        if !live { return .failed }
         overlay.model.set(state: .listening)
         return .started
     }
@@ -3263,6 +3368,14 @@ final class AppState: ObservableObject {
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
+        if let run = testRun, localSkydive {
+            // Never copy typing contents or free-form error messages here.
+            let verb = String(c.line.prefix { $0.isLetter || $0 == "_" })
+            let label = ["click": "点击", "type": "输入", "open": "打开应用", "scroll": "滚动",
+                         "key": "按键", "drag": "拖动", "move": "移动"][verb] ?? "操作"
+            let result = !out.ok ? "执行失败" : c.mode == InputMode.dryRun.rawValue ? "预演" : "客户端已回执"
+            run.archive.event("action", detail: "\(label) · \(result)")
+        }
         if !out.ok {
             progress(.failedStep)
         } else if turnProgress == .working {
@@ -3340,7 +3453,7 @@ final class AppState: ObservableObject {
 
     /// Starts browser PKCE login via `stardive login --json`.
     func signInRaixis(forJev: Bool = false) {
-        guard raixisStatus != .signingIn, !raixisSigningOut else { return }
+        guard forJev || testRun == nil, raixisStatus != .signingIn, !raixisSigningOut else { return }
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
         let token = UUID()
@@ -3354,7 +3467,7 @@ final class AppState: ObservableObject {
             if let profile = RaixisAccount.Profile.parse(stdout) {
                 self.raixisStatus = .signedIn(profile)
                 self.defaults.set(profile.jevAvailable, forKey: RaixisAccount.jevPreference)
-                if !forJev {
+                if !forJev && self.testRun == nil {
                     self.providerPickedForMe = false
                     self.provider = RaixisAccount.providerName
                     self.model = RaixisAccount.defaultModel

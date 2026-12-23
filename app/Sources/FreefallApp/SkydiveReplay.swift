@@ -41,7 +41,7 @@ enum SkydiveReplay: Equatable {
     static let root = URL.applicationSupportDirectory.appending(path: "StarDive/Skydive Replays")
 
     // Recheck on click. The service replaces index.html when the stream closes.
-    func destination(folder: Bool, root: URL = Self.root) -> URL? {
+    func destination(folder: Bool, root: URL = Self.root, saved: URL? = nil) -> URL? {
         guard root.isFileURL else { return nil }
         var url = root.deletingLastPathComponent()
         func valid(_ type: URLFileResourceType) -> Bool {
@@ -52,8 +52,15 @@ enum SkydiveReplay: Equatable {
         url = root
         guard valid(.directory) else { return nil }
         if folder { return url }
-        guard case .ready(let episode) = self else { return nil }
-        url.append(path: episode.id)
+        if let saved {
+            let name = saved.deletingLastPathComponent().lastPathComponent
+            guard saved.isFileURL, name.wholeMatch(of: #/run-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}/#) != nil,
+                  saved.path == root.appending(path: name).appending(path: "index.html").path else { return nil }
+            url.append(path: name)
+        } else {
+            guard case .ready(let episode) = self else { return nil }
+            url.append(path: episode.id)
+        }
         guard valid(.directory) else { return nil }
         url.append(path: "index.html")
         return valid(.regular) ? url : nil
