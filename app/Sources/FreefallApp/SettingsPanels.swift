@@ -144,8 +144,8 @@ extension SettingsView {
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
             let granted = perms.grants ?? state.currentPermissions()
-            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
             let refused = state.screenCaptureRefused
+            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted, screenCaptureRefused: refused)
             let screenOK = granted.screenRecording && !refused
             let micOK = granted.microphone == .allowed || (!preview && mic.status == .authorized)
             let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
@@ -184,22 +184,25 @@ extension SettingsView {
                 }
             }
 
-            if !preview, let resumed = state.resumedPermissionFlow,
-               resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
-                let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
-                let resumeText: String = {
-                    if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
-                        return tr(
-                            "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
-                            "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
-                        )
-                    }
-                    return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
-                }()
-                Label(resumeText, systemImage: "checkmark.circle.fill")
-                    .font(.system(.callout, weight: .medium))
-                    .foregroundStyle(P.success)
-                    .fixedSize(horizontal: false, vertical: true)
+            if !preview, let resumed = state.resumedPermissionFlow {
+                if resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
+                    let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
+                    let resumeText: String = {
+                        if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
+                            return tr(
+                                "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
+                                "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
+                            )
+                        }
+                        return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
+                    }()
+                    Label(resumeText, systemImage: "checkmark.circle.fill")
+                        .font(.system(.callout, weight: .medium))
+                        .foregroundStyle(P.success)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    PermissionRelaunchStaleBanner(state: state, kind: resumed.pendingKind)
+                }
             }
 
             permissionRow(.accessibility, granted.accessibility, emphasized: focus[0] == .current) {

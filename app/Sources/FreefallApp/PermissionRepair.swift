@@ -72,23 +72,41 @@ extension AppState {
         connect()
     }
 
+    /// Once macOS preflight itself reports Screen Recording as off (e.g. after
+    /// removing a stale entry with − or resetting TCC), the earlier "refused
+    /// despite positive preflight" latch is obsolete and must not block a fresh grant.
+    func clearScreenCaptureRefusalIfPreflightCleared(_ grants: InputReadiness.Permissions) {
+        guard !grants.screenRecording, screenCaptureRefused else { return }
+        defaults.removeObject(forKey: PermissionRepair.refusedKey)
+        if arkCaptureIssue == ScreenCapturer.needsScreenRecording {
+            arkCaptureIssue = nil
+        }
+    }
+
     @MainActor
     func repairPermission(
         _ kind: PermissionKind,
         reset: (PermissionKind, @escaping @MainActor (PermissionRecovery.ResetOutcome) -> Void) -> Void = PermissionActions.resetPermission,
         reopen: @escaping @MainActor (PermissionKind, Date?) -> Void = { kind, frame in
-            PermissionActions.openSettings(for: kind.settingsPane, forcePrompt: true, lastScreenFrame: frame)
+            PermissionActions.openSettings(for: kind.settingsPane, forcePrompt: true, lastScreenFrame: frame,
+                                           requestScreenRecording: kind == .screenRecording)
         }
     ) {
         // A poll or another window may have changed the result since the button was drawn.
         guard !resettingPermission, permissionRepairs[kind]?.canReset != false,
-              PermissionRecovery.missingResettablePermissions(from: currentPermissions()).contains(kind) else { return }
+              PermissionRecovery.missingResettablePermissions(
+                from: currentPermissions(),
+                screenCaptureRefused: screenCaptureRefused
+              ).contains(kind) else { return }
         permissionRepairs[kind] = .resetting
         reset(kind) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
             case .succeeded:
                 self.permissionRepairs[kind] = .awaitingGrant
+                if kind == .screenRecording {
+                    self.defaults.removeObject(forKey: PermissionRepair.refusedKey)
+                }
                 let current = self.currentPermissions()
                 if kind == .accessibility ? current.accessibility : current.screenRecording {
                     self.finishPermissionRepair(kind)
@@ -96,6 +114,7 @@ extension AppState {
                 }
                 // macOS can ask the user to quit and reopen from its own dialog.
                 self.rememberPermissionRepairs()
+                self.rememberPermissionFlowResume(surface: self.onboarded ? .settings : .onboarding, kind: kind)
                 reopen(kind, self.permissionFrame)
             case .cancelled:
                 self.permissionRepairs[kind] = .cancelled
@@ -129,7 +148,8 @@ extension AppState {
     func resumePermissionRepairs() -> Bool {
         guard let saved = defaults.stringArray(forKey: PermissionRepair.resumeKey) else { return false }
         defaults.removeObject(forKey: PermissionRepair.resumeKey)
-        for kind in PermissionRecovery.missingResettablePermissions(from: currentPermissions()) {
+        for kind in PermissionRecovery.missingResettablePermissions(from: currentPermissions(),
+                                                                    screenCaptureRefused: screenCaptureRefused) {
             permissionRepairs[kind] = saved.contains(kind.rawValue) ? .manual : .checked
         }
         return true
@@ -167,6 +187,78 @@ extension AppState {
         let decoded = PermissionFlowResume.decode(from: raw, now: now)
         resumedPermissionFlow = decoded
         return decoded
+    }
+}
+
+/// Shown immediately after macOS "Quit & Reopen" when the permission the user
+/// just visited in System Settings is still inactive. Explains why toggling an
+/// already-on switch off/on loops forever after replacing an older StarDive.app,
+/// and surfaces a direct one-click reset action.
+struct PermissionRelaunchStaleBanner: View {
+    @ObservedObject var state: AppState
+    let kind: PermissionKind
+    @Environment(\.onboardingStatic) private var preview
+
+    private var canResetDirectly: Bool {
+        kind != .microphone && state.permissionRepairs[kind]?.canReset != false
+    }
+
+    private var message: String {
+        let name = kind.displayName()
+        if kind == .microphone {
+            return tr(
+                "「\(name)」重启后仍未生效，请在系统设置的「隐私与安全性 → 麦克风」中允许当前 StarDive。",
+                "\(name) is still inactive after relaunch. Allow this copy of StarDive in Privacy & Security > Microphone."
+            )
+        }
+        if canResetDirectly {
+            return tr(
+                "「\(name)」重启后仍未生效。覆盖安装旧版后，反复开关并重启无法替换旧授权；请先点击「重置旧记录」，或选中旧项点「−」移除后再重新添加。",
+                "\(name) is still inactive after relaunch. After replacing an older install, toggling an existing switch off and on will not update it. Click “Reset stale entry” or remove the old item with − first."
+            )
+        }
+        return tr(
+            "「\(name)」仍未生效。请打开系统设置，选中旧的 StarDive 点「−」移除，再拖入当前「应用程序」中的 StarDive 并重启。",
+            "\(name) is still inactive. In System Settings, select the old StarDive entry, remove it with −, drag in this copy from Applications, then restart."
+        )
+    }
+
+    var body: some View {
+        let name = kind.displayName()
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(P.hold)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(T.callout.weight(.medium))
+                .foregroundStyle(P.hold)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if canResetDirectly {
+                Button(state.resettingPermission
+                       ? tr("重置中…", "Resetting…")
+                       : tr("重置旧记录", "Reset stale entry")) {
+                    guard !preview else { return }
+                    state.repairPermission(kind)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .disabled(state.resettingPermission)
+                .obControl(
+                    tr("一键重置\(name)旧权限", "Reset stale \(name) permission"),
+                    hint: tr("清除旧版 StarDive 残留的\(name)授权记录并重新打开系统设置。", "Clears the stale \(name) entry from an older install and reopens System Settings.")
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(P.warning, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous)
+                .stroke(P.hold.opacity(0.32), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        )
     }
 }
 
@@ -259,11 +351,14 @@ struct PermissionRepairSheet: View {
 
     private func openSettings(for kind: PermissionKind) {
         guard !preview else { return }
+        let surface: PermissionFlowResume.Surface = state.onboarded ? .settings : .onboarding
         switch kind {
         case .accessibility:
+            state.rememberPermissionFlowResume(surface: surface, kind: .accessibility)
             PermissionsModel.open(kind.settingsPane)
             state.showPermissionGuide(.accessibility, false)
         case .screenRecording:
+            state.rememberPermissionFlowResume(surface: surface, kind: .screenRecording)
             state.openScreenRecordingSettings()
             state.showPermissionGuide(.screenRecording, false)
         case .microphone:

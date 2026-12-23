@@ -207,6 +207,7 @@ final class PermissionGuideController {
 
         // 1. Live non-prompting permission check synced immediately with Onboarding / Settings.
         let grants = state.currentPermissions()
+        state.clearScreenCaptureRefusalIfPreflightCleared(grants)
         if grants != lastGrants {
             lastGrants = grants
             NotificationCenter.default.post(name: PermissionsModel.didChangeNotification, object: nil)

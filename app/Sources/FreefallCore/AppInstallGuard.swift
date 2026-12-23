@@ -114,6 +114,24 @@ public enum AppInstallGuard {
         return .needsMoveToApplications(reason: .outsideApplications, targetPath: target)
     }
 
+    /// True when launching from `bundlePath` should force-refresh LaunchServices
+    /// registration so macOS drops stale Info.plist metadata (such as an older
+    /// version's `LSUIElement` or superseded DMG/dev bundle records) and binds
+    /// Dock/Applications visibility and TCC to the installed copy.
+    public static func shouldRegisterRunningBundle(
+        bundlePath: String,
+        applicationsDir: String = "/Applications",
+        userApplicationsDir: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if environment[skipEnvKey] == "1" || environment["XCTestConfigurationFilePath"] != nil {
+            return false
+        }
+        let p = normalizedPath(bundlePath)
+        guard p.lowercased().hasSuffix(".app") else { return false }
+        return isInApplications(p, applicationsDir: applicationsDir, userApplicationsDir: userApplicationsDir)
+    }
+
     /// True when the original bundle should be moved to Trash after being copied to Applications.
     public static func shouldTrashSourceAfterInstall(sourcePath: String,
                                                      targetPath: String,

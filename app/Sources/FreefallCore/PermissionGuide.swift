@@ -73,6 +73,14 @@ public struct PermissionFlowResume: Equatable, Sendable {
     public func nextMissing(in grants: InputReadiness.Permissions, screenCaptureRefused: Bool = false) -> PermissionKind? {
         PermissionKind.guideOrder.first { !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }
     }
+
+    /// True when StarDive relaunched from System Settings ("Quit & Reopen") and the
+    /// permission the user was trying to grant is still inactive — the signature
+    /// symptom of a stale TCC entry left behind by a replaced older install.
+    public func stillMissingAfterRelaunch(in grants: InputReadiness.Permissions,
+                                          screenCaptureRefused: Bool = false) -> Bool {
+        !pendingKind.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
+    }
 }
 
 /// Pure state for the slim UU-style floating drag bar attached below macOS System Settings.
@@ -203,8 +211,8 @@ public enum PermissionGuideCopy {
         switch kind {
         case .screenRecording:
             return chinese
-                ? "打开开关后点「退出并重新打开」，重启自动继续"
-                : "Turn on switch & click Quit & Reopen — resumes here"
+                ? "若已有旧项先点「−」移除再拖；开启后点「退出并重新打开」"
+                : "Remove old entry with − first if present, then Quit & Reopen"
         case .accessibility:
             return chinese
                 ? "请打开右侧开关；若已有旧项，先点「−」移除再拖"

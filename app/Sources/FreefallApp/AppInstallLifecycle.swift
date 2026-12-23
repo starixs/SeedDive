@@ -130,7 +130,24 @@ enum AppInstallLifecycle {
             }
         }
 
+        // 3. Refresh LaunchServices when running from Applications so replacing an
+        // older build (including pre-0.0.15 LSUIElement builds or a mounted DMG)
+        // updates Dock/Applications visibility and TCC's canonical bundle record.
+        registerRunningBundleIfInstalled()
+
         return .continueLaunch
+    }
+
+    static func registerRunningBundleIfInstalled() {
+        let bundleURL = Bundle.main.bundleURL
+        guard AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: bundleURL.path,
+            applicationsDir: applicationsDir,
+            userApplicationsDir: userApplicationsDir
+        ) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            LSRegisterURL(bundleURL as CFURL, true)
+        }
     }
 
     @discardableResult
@@ -302,6 +319,7 @@ enum AppInstallLifecycle {
     @discardableResult
     static func relaunch(at url: URL) -> Bool {
         guard url.pathExtension == "app", FileManager.default.fileExists(atPath: url.path) else { return false }
+        LSRegisterURL(url as CFURL, true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [

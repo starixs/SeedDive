@@ -425,6 +425,8 @@ struct OnboardingView: View {
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(P.positive, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
+            } else if let staleKind = resumedStalePermissionKind {
+                PermissionRelaunchStaleBanner(state: state, kind: staleKind)
             }
 
             SeedCard(padding: 0) {
@@ -441,14 +443,29 @@ struct OnboardingView: View {
             }
 
             if !axGranted || !screenGranted {
-                let missing = PermissionRecovery.missingResettablePermissions(from: reportedPermissions).filter {
-                    openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
+                let resumedKind = state.resumedPermissionFlow?.pendingKind
+                let missing = PermissionRecovery.missingResettablePermissions(
+                    from: reportedPermissions,
+                    screenCaptureRefused: previewGrants == nil && state.screenCaptureRefused
+                ).filter {
+                    openedPanes.contains($0.settingsPane)
+                        || state.permissionRepairs[$0] != nil
+                        || resumedKind == $0
                 }
                 PermissionRepairControls(state: state, missing: missing)
                     .padding(.top, 4)
                     .padding(.horizontal, 4)
             }
         }
+    }
+
+    var resumedStalePermissionKind: PermissionKind? {
+        guard let resumed = state.resumedPermissionFlow else { return nil }
+        let refused = previewGrants == nil && state.screenCaptureRefused
+        guard resumed.stillMissingAfterRelaunch(in: reportedPermissions, screenCaptureRefused: refused) else {
+            return nil
+        }
+        return resumed.pendingKind
     }
 
     var permissionResumeBanner: String? {

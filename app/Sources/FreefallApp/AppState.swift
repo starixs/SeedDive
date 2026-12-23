@@ -3843,6 +3843,7 @@ final class PermissionsModel: ObservableObject {
     func refresh() {
         guard let state else { return }
         let current = state.currentPermissions()
+        state.clearScreenCaptureRefusalIfPreflightCleared(current)
         // Only a system grant retires the pending repair. A recent frame
         // suppresses repeat requests but never confirms a saved switch.
         if current.screenRecording && !state.screenCaptureRefused { state.finishPermissionRepair(.screenRecording) }
