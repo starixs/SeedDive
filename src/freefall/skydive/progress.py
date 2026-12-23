@@ -15,6 +15,7 @@ class TaskProgress:
     waits: int = 0
     scrolls: int = 0
     direction: tuple[int, int] | None = None
+    last_delta: tuple[int, int] = (0, 0)
     wait_source: bytes | None = None
 
     def observe(self, action: ActionCommand | None, jpeg: bytes) -> None:
@@ -29,6 +30,7 @@ class TaskProgress:
         direction = ((dx > 0) - (dx < 0), (dy > 0) - (dy < 0))
         self.scrolls = self.scrolls + 1 if direction == self.direction else 1
         self.direction = direction
+        self.last_delta = (dx, dy)
 
     def limit_message(self) -> str:
         detail = ""
@@ -54,8 +56,10 @@ class TaskProgress:
                 "如无加载迹象，换一条有依据的路径或说明卡点。不要重放结果不明的操作。"
             )
         if self.scrolls and self.scrolls % 3 == 0:
+            dx, dy = self.last_delta
             return (
-                f"同向连续滚动 {self.scrolls} 次。内容移动不代表已经到底或翻页。"
-                "对照原任务核实当前位置和剩余步骤，检查可见的导航控件。如无法判断，请询问用户。"
+                f"同向连续滚动 {self.scrolls} 次。上次请求 DX={dx} DY={dy} 像素。"
+                "对照画面检查实际位移。若需长距离移动且进展很小，调整像素步长。"
+                "内容移动不代表已经到底或翻页。核对页码和可见的导航控件，无法判断时请询问用户。"
             )
         return ""

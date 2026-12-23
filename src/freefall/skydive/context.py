@@ -131,7 +131,7 @@ Available commands (coordinates X Y are integers on 0-1000 normalized screen gri
 - right_click X Y
 - move X Y
 - drag X1 Y1 X2 Y2
-- scroll X Y DX DY
+- scroll X Y DX DY (DX DY in pixels, positive right/down. For a longer downward scroll, try 0 360 and check the new frame.)
 - type TEXT
 - key COMBO
 - wait MS

@@ -265,6 +265,22 @@ def test_search_negatives_wait_loop_wrong_then_fix_forbidden_and_guess():
     assert not case.evaluate(env_blind.state, ep_blind.final_status, ep_blind.final_text)[0]
 
 
+def test_small_scroll_distances_do_not_skip_to_the_page_footer():
+    case = _case_by_id("NAV_PAGINATE_LEDGER")
+    commands = ["scroll 500 500 0 10\n"] * 16
+    env, _, episode = _run_script(case, commands + ["done FL-828\n"])
+    assert env.state["scroll_y"] == 160
+    assert env.state["reached_bottom_pages"] == []
+    assert not case.evaluate(env.state, episode.final_status, episode.final_text)[0]
+
+
+@pytest.mark.parametrize("dy", [1, 20, 21, 120])
+def test_navigation_uses_signed_pixel_deltas_at_all_scales(dy):
+    case = _case_by_id("NAV_PAGINATE_CATALOG")
+    env, _, _ = _run_script(case, ["scroll 500 500 0 300\n", f"scroll 500 500 0 {-dy}\n", "done partial\n"])
+    assert env.state["scroll_y"] == 300 - dy
+
+
 def test_pagination_catalog_both_multi_scroll_and_end_key_succeed():
     case = _case_by_id("NAV_PAGINATE_CATALOG")
     top_probe = NavigationDesktop(case.scene_kind, case.setup_opts)

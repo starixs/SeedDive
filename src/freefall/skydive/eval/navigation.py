@@ -20,7 +20,7 @@ from .grounding_bench import _load_cjk_font
 
 _VP_L, _VP_T, _VP_R, _VP_B = 56, 128, 1204, 672
 _VP_W, _VP_H = _VP_R - _VP_L, _VP_B - _VP_T
-_ROW_H, _ROW_STRIDE, _FOOTER_H, _NOTCH_PX = 64, 76, 68, 45
+_ROW_H, _ROW_STRIDE, _FOOTER_H = 64, 76, 68
 
 _END_KEYS = {"end", "fn+right", "cmd+down", "command+down", "ctrl+end", "control+end", "meta+down"}
 _HOME_KEYS = {"home", "fn+left", "cmd+up", "command+up", "ctrl+home", "control+home", "meta+up"}
@@ -385,7 +385,9 @@ class NavigationDesktop(InteractiveMockDesktop):
             px, py = sx * self.width / 1000.0, sy * self.height / 1000.0
             if is_search or dy == 0 or not (_VP_L <= px <= _VP_R and _VP_T <= py <= _VP_B):
                 return _ok("scroll_ignored")
-            return self._scroll(dy * _NOTCH_PX if abs(dy) <= 20 else dy)
+            # The virtual viewport takes pixel deltas directly. Native wheel
+            # quantization belongs to the platform executor.
+            return self._scroll(dy)
 
         if cmd.verb in ("click", "double_click") and x_norm is not None and y_norm is not None:
             self.cursor = (x_norm, y_norm)

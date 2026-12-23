@@ -47,6 +47,8 @@ async def exercise(monkeypatch, replies, *, limit=16, outcome="success", utteran
         if direction != "send":
             continue
         msg = json.loads(raw)
+        if msg["type"] == "session.update":
+            messages.append(msg["session"]["instructions"])
         if msg["type"] == "conversation.item.create":
             messages.extend(part["text"] for part in msg["item"]["content"] if part.get("text"))
         if msg["type"] == "response.create":
@@ -102,6 +104,18 @@ def test_moving_content_is_not_evidence_of_reaching_the_requested_page(monkeypat
     assert "prev_receipt: scroll->dispatched_check_new_frame" in requests[6]
     assert client.commands == [f"scroll 320 200 {direction}"] * 6
     assert client.answers == ["请确认要找的章节"]
+
+
+def test_scroll_advice_uses_the_requested_pixel_delta_without_rescaling_input(monkeypatch):
+    replies = ["scroll 250 750 0 10"] * 3 + ["scroll 250 750 0 360"] * 3 + ["done ok"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies))
+    assert client.commands == ["scroll 160 300 0 10"] * 3 + ["scroll 160 300 0 360"] * 3
+    assert len(requests) == len(replies)
+    assert "DX DY in pixels, positive right/down" in requests[0]
+    assert "请求 DX=0 DY=10 像素" in requests[3]
+    assert "请求 DX=0 DY=360 像素" in requests[6]
+    assert "实际位移" in requests[3] and "翻页" in requests[3]
+    assert all("请求 DX=" not in requests[i] for i in (0, 1, 2, 4, 5))
 
 
 def test_reversal_and_new_utterance_reset_progress(monkeypatch):
