@@ -542,15 +542,8 @@ import Testing
             cgEsc.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
             if let nsEsc = NSEvent(cgEvent: cgEsc) {
                 #expect(InjectedInput.isOurs(nsEsc.cgEvent))
-                NSApplication.shared.postEvent(nsEsc, atStart: true)
-                if let dequeued = NSApplication.shared.nextEvent(
-                    matching: .keyDown,
-                    until: Date(timeIntervalSinceNow: 0.1),
-                    inMode: .default,
-                    dequeue: true
-                ) {
-                    NSApplication.shared.sendEvent(dequeued)
-                }
+                // Dispatch directly via sendEvent so local monitors run without postEvent calling CFRunLoopStop on the main run loop.
+                NSApplication.shared.sendEvent(nsEsc)
             }
         }
         if let cgScroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -5, wheel2: 0, wheel3: 0) {
