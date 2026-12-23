@@ -811,7 +811,9 @@ def test_p0_p1_p2_encrypted_memory_spectral_vad_roi_load_history_streaming_ink_s
         assert (circle["x"], circle["y"], circle["r"]) == (640, 400, 48)
         assert agent.stats["history_recalls"] == 1
         assert agent.stats["async_writes_completed"] >= 1
-        assert "sei_cursor_pt=(320,240)" in agent.context.latest_turn_text()
+        assert "cursor=(250,300)" in agent.context.latest_turn_text()
+        assert "sei_cursor_pt" not in agent.context.latest_turn_text()
+        assert "pt_per_px" not in agent.context.latest_turn_text()
 
         # Verify ROI mutation guard blocks stale click when bright popup appears on newer frame!
         s.media(HEADER.pack(1, 0.5, 2) + _jpeg(1280, 800, color=(240, 240, 240)))

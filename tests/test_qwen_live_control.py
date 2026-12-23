@@ -1485,8 +1485,8 @@ def test_replay_pins_actual_model_view_and_evidence_when_diff_skips_both(tmp_pat
     assert (episode / "frames/evidence_000001.jpg").read_bytes() == evidence
 
 
-@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid"])
-def test_sei_uses_current_shared_frame_bounds(case):
+@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid", "outside"])
+def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry(case):
     views = []
 
     class Model(_StubAdapter):
@@ -1508,17 +1508,21 @@ def test_sei_uses_current_shared_frame_bounds(case):
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
         if case == "app":
             s.capture_mode = "app"
-        agent.update_pointer(500, 200, display_size=(800, 600))
+        agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
             assert len(adapter.turn_texts) == len(views) == 2
-            for text, view in zip(adapter.turn_texts, views, strict=True):
-                assert "sei_cursor_pt=" not in text
-                if case in ("unknown", "invalid", "app"):
-                    assert "display_origin" not in text
-                    continue
-                x, y, w, h = (-1500, 50, 960, 600) if case == "cropped" else (-1920, -40, 1920, 1080)
-                assert f"display_origin=({x},{y}) pt_per_px=({w / view.width:.2f},{h / view.height:.2f})" in text
+            assert [view.tier for view in views] == ["cruise", "inspect"]
+            assert all(view.frame_ts == frame.t for view in views)
+            for text in adapter.turn_texts:
+                assert "grid=0..1000" in text
+                assert not any(key in text for key in ("sei_cursor_pt", "display_origin", "pt_per_px", "vel=", "-1440"))
+                if case == "whole":
+                    assert "cursor=(250,222)" in text
+                elif case == "cropped":
+                    assert "cursor=(62,250)" in text
+                else:
+                    assert "cursor=" not in text
         finally:
             await agent.close()
 
@@ -1584,7 +1588,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
-                assert "display_origin=(-1600,0)" in sent[0]
+                assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
                 assert "指代" in sent[0] and "click" in sent[0]
                 assert "cursor=" not in sent[1]
             else:

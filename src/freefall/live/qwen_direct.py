@@ -314,7 +314,6 @@ class QwenDirectLiveAgent:
         self._display_origin: tuple[int, int] = (0, 0)
         self._display_size: tuple[int, int] = (0, 0)
         self._cursor_pt: tuple[float, float] | None = None
-        self._cursor_vel: tuple[float, float] = (0.0, 0.0)
 
         # Actions and memory writes drain independently.
         self._pcm16_buf = bytearray()
@@ -495,7 +494,6 @@ class QwenDirectLiveAgent:
     ) -> None:
         """Ingest client SEI desktop-logical cursor position, velocity, and display layout."""
         self._cursor_pt = (float(x_pt), float(y_pt))
-        self._cursor_vel = (float(vx), float(vy))
         if display_origin is not None:
             self._display_origin = (int(display_origin[0]), int(display_origin[1]))
         if display_size is not None:
@@ -511,29 +509,23 @@ class QwenDirectLiveAgent:
                 },
             )
 
-    def _current_sei(self, frame: Frame, scaled: ScaledFrame) -> tuple[tuple[int, int] | None, str]:
-        if self.s.capture_mode != "screen":
-            return None, ""
+    def _normalized_pointer(self, frame: Frame) -> tuple[int, int] | None:
+        """Keep the desktop layout and velocity local, including on inspect turns."""
+        if self.s.capture_mode != "screen" or self._cursor_pt is None:
+            return None
         bounds = shared_frame_bounds(self.s, frame)
         if bounds is not None:
             ox, oy, dw, dh = bounds
         elif not self.s.displays and frame.meta.get("region") is None and min(self._display_size) > 0:
-            # Explicit layout from legacy pointer reports without session.create metadata.
+            # Legacy pointer reports can carry an explicit layout without session.create.
             ox, oy = self._display_origin
             dw, dh = self._display_size
         else:
-            return None, ""
-        cursor_norm = None
-        parts = []
-        if self._cursor_pt is not None:
-            x, y = self._cursor_pt
-            if ox <= x < ox + dw and oy <= y < oy + dh:
-                cursor_norm = logical_to_norm(x, y, dw, dh, ox, oy)
-                parts.append(
-                    f"sei_cursor_pt=({x:.0f},{y:.0f}) vel=({self._cursor_vel[0]:.0f},{self._cursor_vel[1]:.0f})"
-                )
-        parts.append(f"display_origin=({ox:g},{oy:g}) pt_per_px=({dw / scaled.width:.2f},{dh / scaled.height:.2f})")
-        return cursor_norm, " ".join(parts)
+            return None
+        x, y = self._cursor_pt
+        if ox <= x < ox + dw and oy <= y < oy + dh:
+            return logical_to_norm(x, y, dw, dh, ox, oy)
+        return None
 
     def record_frame(self, frame: Frame) -> None:
         now = time.monotonic()
@@ -1020,25 +1012,26 @@ class QwenDirectLiveAgent:
                 scaled: ScaledFrame = scale_frame(
                     raw_frame.jpeg,
                     cursor_norm=marker,
-                    frame_ts=frame_ts,
+                    # The session clock timestamps receipt of this exact image.
+                    # Keep wait credit and interruption ordering on the monotonic clock.
+                    frame_ts=raw_frame.t,
                     seq=raw_frame.seq,
                     tier=next_tier,
                     budget_tokens=budget,
                 )
                 next_tier = "cruise"
-                cursor_norm, sei_note = self._current_sei(raw_frame, scaled)
+                cursor_norm = marker if marker is not None else self._normalized_pointer(raw_frame)
+                hint = ""
                 if marker is not None:
-                    cursor_norm = marker
                     hint = "青色小圈表示语音结束时用户的鼠标位置，只用于解析指代。"
                     if self.s.mode in ("drive", "background"):
                         hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                     hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
-                    sei_note = (sei_note + "\n" if sei_note else "") + hint
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note=sei_note,
+                    sei_note=hint,
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                 )
