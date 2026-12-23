@@ -200,8 +200,10 @@ def _thumb_size(size: tuple[int, int]) -> tuple[int, int]:
     return 160, max(1, round(height * 160 / width))
 
 
-def _thumbnail(img: Image.Image, size: tuple[int, int] | None = None) -> Image.Image:
-    return img.convert("L").resize(size or _thumb_size(img.size))
+def _thumbnail(
+    img: Image.Image, size: tuple[int, int] | None = None, box: tuple[float, float, float, float] | None = None
+) -> Image.Image:
+    return img.convert("L").resize(size or _thumb_size(img.size), box=box)
 
 
 def diff_box(
@@ -556,27 +558,24 @@ class LiveAgent:
     def _prepare_frame(
         self, f: Frame, baseline: Image.Image | None, crops: bool
     ) -> tuple[Image.Image, bool, tuple[Frame, str] | None]:
+        # Always build the comparison thumbnail from the same reduced decode,
+        # even if the backend just toggled crop support: mixing draft and full
+        # thumbnails would shift the diff box onto an unchanged region.
         with Image.open(BytesIO(f.jpeg)) as im:
             original = im.size
             size = _thumb_size(original)
-            if crops and baseline is not None:
-                # A crop may need the full preview pixels, so decode once at
-                # full size instead of twice (thumbnail plus crop).
-                img = im if im.mode == "RGB" else im.convert("RGB")
-                thumb = _thumbnail(img, size)
-                frac, box = _diff_thumbs(baseline, thumb, original)
-                if box is None:
-                    return thumb, False, None
-                if frac < self.crop_below:
-                    return thumb, True, self._crop(f, img, box)
-                return thumb, True, None
-            draft(im, size)
+            valid = draft(im, size)
             img = im if im.mode == "RGB" else im.convert("RGB")
-            thumb = _thumbnail(img, size)
+            thumb = _thumbnail(img, size, valid)
         if baseline is not None:
             frac, box = _diff_thumbs(baseline, thumb, original)
             if box is None:
                 return thumb, False, None
+            if crops and frac < self.crop_below:
+                # A crop needs the full preview pixels, not the reduced thumbnail decode.
+                with Image.open(BytesIO(f.jpeg)) as full:
+                    img = full if full.mode == "RGB" else full.convert("RGB")
+                    return thumb, True, self._crop(f, img, box)
         return thumb, True, None
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:

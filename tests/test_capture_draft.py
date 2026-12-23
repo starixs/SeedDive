@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from freefall.capture.gate import draft
+from freefall.live import seed_realtime
 from freefall.live.seed_view import encode_view, same_scene
 from freefall.types import Frame
 
@@ -110,3 +111,38 @@ def test_same_scene_keeps_full_decode_decisions_in_both_directions():
     plain, marked = frame(False), frame(True)
     assert not same_scene(plain, marked)
     assert not same_scene(marked, plain)
+
+
+def test_draft_preserves_the_valid_source_box_for_odd_dimensions():
+    image = Image.new("RGB", (2881, 2881), "white")
+    ImageDraw.Draw(image).rectangle((2800, 1440, 2804, 1600), fill="black")
+    with Image.open(io.BytesIO(jpeg(image)), formats=["JPEG"]) as decoded:
+        box = draft(decoded, (720, 720))
+        assert box == (0, 0, 720.25, 720.25)
+
+
+def test_large_odd_view_keeps_its_edge_coordinates():
+    image = Image.new("RGB", (2881, 2881), "white")
+    ImageDraw.Draw(image).rectangle((2800, 1440, 2804, 1600), fill="black")
+    frame = Frame(jpeg(image), 2881, 2881, 1.0, seq=1, meta={"display": 1, "windows": 1})
+    view = encode_view(frame, {}, private=True)
+    assert (view.width, view.height) == (720, 720)
+    with Image.open(io.BytesIO(base64.b64decode(view.image)), formats=["JPEG"]) as decoded:
+        row = 380
+        values = [decoded.getpixel((x, row))[0] for x in range(decoded.width)]
+        darkest = min(range(decoded.width), key=values.__getitem__)
+        source_x, _ = view.to_source(darkest, row)
+    assert 2800 <= source_x < 2804
+
+
+def test_realtime_jpeg_odd_size_keeps_its_edge_coordinates():
+    image = Image.new("RGB", (2881, 2881), "white")
+    ImageDraw.Draw(image).rectangle((2800, 1440, 2804, 1600), fill="black")
+    encoded = seed_realtime._jpeg(jpeg(image))
+    with Image.open(io.BytesIO(base64.b64decode(encoded)), formats=["JPEG"]) as decoded:
+        assert (decoded.width, decoded.height) == (720, 720)
+        row = round(1520 * decoded.height / 2881)
+        values = [decoded.getpixel((x, row))[0] for x in range(decoded.width)]
+        darkest = min(range(decoded.width), key=values.__getitem__)
+    source_x = (darkest + 0.5) * 2881 / 720
+    assert 2800 <= source_x < 2804

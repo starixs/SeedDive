@@ -5,7 +5,7 @@ import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from freefall.capture.gate import encode_jpeg
 from freefall.config import Config
@@ -79,6 +79,35 @@ def test_full_keepalive_after_rejected_crop_replaces_the_baseline():
     a, sent = pump([*frames[:2], None, *frames[2:]], crops=True, replies=[True, False, True, True], idle_s=61)
     assert [(f.seq, bool(note)) for f, note in sent] == [(1, False), (2, True), (2, False), (4, True)]
     assert a.metrics.frames_sent == 3 and a.metrics.crops_sent == 1 and a.metrics.frames_skipped == 1
+
+
+def test_crop_region_stays_on_the_changed_area_after_backend_enables_crops():
+    def frame(left):
+        image = Image.new("RGB", (1280, 720), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((900, 400, 904, 480), fill="black")
+        draw.rectangle((left, 80, left + 8, 160), fill="black")
+        return encode_jpeg(image)
+
+    agent = live.LiveAgent.__new__(live.LiveAgent)
+    agent.crop_below = 0.3
+    agent.backend = Mock(prefers_crops=False, reconnects=0)
+    first = Frame(frame(98), 1280, 720, 0.0, seq=1)
+    second = Frame(frame(97), 1280, 720, 1.0, seq=2)
+
+    async def run():
+        accepted = await agent._frame_update(first, None, False)
+        assert accepted is not None
+        agent.backend.prefers_crops = True
+        return await agent._frame_update(second, accepted[2], False)
+
+    result = asyncio.run(run())
+    assert result is not None
+    sent, _, _ = result
+    assert sent is not second
+    x, y, w, h = sent.meta["crop"]
+    assert x <= 97 and x + w >= 105 and y <= 80 and y + h >= 160
+    assert x + w < 900
 
 
 def test_large_frame_thumbnail_keeps_its_exact_size_and_crop_sees_full_pixels(monkeypatch):

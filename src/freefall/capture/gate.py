@@ -25,16 +25,22 @@ def downscale(img: Image.Image, max_edge: int) -> Image.Image:
     return img.resize(size, Image.Resampling.BILINEAR)
 
 
-def draft(img: Image.Image, size: tuple[int, int]) -> None:
+def draft(img: Image.Image, size: tuple[int, int]) -> tuple[float, float, float, float] | None:
     """Decode a JPEG at the smallest power-of-two reduction that still covers
     `size`, before the caller resizes it down to `size`.
 
     libjpeg can skip DCT coefficients (1/2, 1/4, 1/8), so decoding a large
     capture for a small copy costs a fraction of the pixels. The reduced image
     is never smaller than `size`, leaving the resize at least as many pixels
-    as it returns. Other formats ignore the request; an image already within
-    the requested size is left as it is."""
-    img.draft(img.mode, size)
+    as it returns. Pillow reports the valid source box of the reduced decode
+    (it can extend past an integer pixel for odd sizes); pass it to
+    `resize(..., box=...)` so edge coordinates keep their full-image position.
+    Returns None when no reduced decode was configured. Other formats ignore
+    the request; an image already within the requested size is left as it is."""
+    result = img.draft(img.mode, size)
+    if isinstance(result, tuple) and len(result) == 2 and result[1] is not None:
+        return result[1]
+    return None
 
 
 def encode_jpeg(img: Image.Image, quality: int = 70) -> bytes:

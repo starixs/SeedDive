@@ -83,8 +83,8 @@ def _jpeg(data: bytes) -> str:
         scale = min(1, 720 / min(image.size))
         if scale < 1:
             size = round(image.width * scale), round(image.height * scale)
-            draft(image, size)
-            image = image.resize(size, Image.Resampling.LANCZOS)
+            box = draft(image, size)
+            image = image.copy() if image.size == size else image.resize(size, Image.Resampling.LANCZOS, box=box)
         out = io.BytesIO()
         image.convert("RGB").save(out, "JPEG", quality=75)
         return base64.b64encode(out.getvalue()).decode("ascii")
