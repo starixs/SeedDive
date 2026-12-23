@@ -698,7 +698,9 @@ class SeedRealtimeAgent(LiveAgent):
         for task in pumps:
             task.cancel()
         await asyncio.gather(*pumps, return_exceptions=True)
-        if stalled:
+        # response.done can precede the end of playback on the desktop.
+        if stalled or (self._memory_revoked and self.s.clock.now() < self.playing_until):
+            self.playing_until = NOT_PLAYING
             self._record("voice_context_reset" if self._memory_revoked else "voice_reply_timeout")
             await self.s.emit("live.activity", who="agent", active=False, interrupted=True, cancel_actions=False)
         self._pending_limit = WAKE_PENDING_PCM
@@ -723,12 +725,14 @@ class SeedRealtimeAgent(LiveAgent):
             if not chunk or self._pending_bytes > self._pending_limit:
                 raise RuntimeError("Voice wake backlog")
             self._pending_bytes -= len(chunk)
-            if active and self._memory_revoked:
-                await self._sleep_voice()
-                active = False
             if generation != self._generation:
                 partial.clear()
                 generation = self._generation
+            if active and self._memory_revoked:
+                await self._sleep_voice()
+                active = False
+                if generation != self._generation:
+                    continue  # Takeover cleared the queue, but this chunk was already in hand.
             partial.extend(chunk)
             while len(partial) >= PACKET:
                 packet = bytes(partial[:PACKET])
