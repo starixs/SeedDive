@@ -113,6 +113,20 @@ import Testing
         #expect(BrainLaunch.redact("plain https://example.com/a", secrets: []) == "plain https://example.com/a")
     }
 
+    @Test func redactionUsesTheUpdatedUTF16RangeForEachRule() {
+        let prefix = "👩🏽‍💻 项目 e\u{301} "
+        let tail = String(repeating: "z", count: 15)
+        let sample = prefix + "bEaReR abcdef ?KeY=one&v=1 sk-" + tail
+        let expected = prefix + "bEaReR [redacted] ?KeY=[redacted]&v=1 [redacted]"
+        #expect(BrainLaunch.redact(sample, secrets: []).utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func redactionSecretsStayLocalToEachCall() {
+        let sample = "synthetic example"
+        #expect(BrainLaunch.redact(sample, secrets: [sample]) == "[redacted]")
+        #expect(BrainLaunch.redact(sample, secrets: []) == sample)
+    }
+
     @Test func demoModelAlwaysGetsADryRun() {
         // Demo picked with Drive allowed: the scripted click and typing must stay a dry run
         // (or Guide, which never acts and refuses those lines in the executor).
