@@ -1007,3 +1007,32 @@ def test_flywheel_streams_audio_to_disk_before_close(tmp_path):
             assert f.readframes(f.getnframes()) == pcm * 8
 
     asyncio.run(record())
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["grounding", "eval", "chrome-eval --html fixture.html", "advanced-eval", "play-2048", "osworld-bench"],
+)
+def test_online_eval_requires_consent_before_loading_keys(command, monkeypatch, capsys):
+    from freefall.skydive import __main__ as cli
+
+    monkeypatch.setattr(cli, "load_env_file", lambda _: pytest.fail("requested credentials"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(command.split())
+    assert exc.value.code == 2
+    assert "--allow-paid" in capsys.readouterr().err
+    assert cli.build_parser().parse_args([*command.split(), "--allow-paid"]).allow_paid
+
+
+def test_winlab_requires_explicit_mode_before_host_lookup(monkeypatch):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_skydive_winlab.py"
+    main = runpy.run_path(str(script))["main"]
+    monkeypatch.setitem(main.__globals__, "_load_host_cfg", lambda _: pytest.fail("looked up host"))
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
