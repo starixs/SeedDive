@@ -35,7 +35,7 @@ extension IslandSession {
         case .hidden, .invitation, .ready: return .idle
         case .approval: return .waiting
         case .problem: return .error
-        case .typing: return state.live ? microphoneSignal : .idle
+        case .typing: return (state.live || (state.listeningPaused && state.automaticIslandVoice)) ? microphoneSignal : .idle
         default: break
         }
         if state.waitingForDecision { return .waiting }

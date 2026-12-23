@@ -217,8 +217,9 @@ final class IslandSession: ObservableObject {
             let mode = (state.effectiveMode.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
             let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
-        } else if phase == .listening && (state.live || (state.listeningPaused && state.automaticIslandVoice)) {
-            result.width = max(result.width, 412)
+        } else if (phase == .listening || (phase == .typing && pointCount == 0))
+            && (state.live || (state.listeningPaused && state.automaticIslandVoice)) {
+            result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         let text: String
         switch content {
@@ -432,6 +433,16 @@ final class IslandSession: ObservableObject {
             return
         }
         refresh()
+    }
+
+    func toggleEditing() {
+        if editing {
+            editing = false
+            finishEditing()
+            refresh()
+        } else {
+            send(.edit)
+        }
     }
 
     func toggleLive() {

@@ -99,7 +99,7 @@ struct AgentIsland: View {
                                     lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
-            if phase != .hidden && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
+            if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
                 let pausedMark = phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart
                 IslandMark(signal: session.signal, level: pausedMark ? nil : state.micBars,
                            background: isCompactPill ? P.midnight : P.surface,
@@ -125,6 +125,7 @@ struct AgentIsland: View {
         }
         .onExitCommand {
             if case .approval(let c) = session.content { state.decline(c) }
+            else if inPlaceTyping { session.toggleEditing() }
             else { session.send(state.canStop ? .stop : .dismiss) }
         }
         .onChange(of: phase, initial: true) { _, new in
@@ -172,6 +173,14 @@ struct AgentIsland: View {
 
     private var isPausedListening: Bool {
         !state.live && state.listeningPaused && state.automaticIslandVoice
+    }
+
+    private var isListeningBarContext: Bool {
+        state.live || (isPausedListening && !state.listening && !state.awaitingLiveStart)
+    }
+
+    private var inPlaceTyping: Bool {
+        phase == .typing && session.pointCount == 0 && isListeningBarContext
     }
 
     @MainActor static func showsTaskStop(phase: IslandPhase, state: AppState) -> Bool {
@@ -283,28 +292,56 @@ struct AgentIsland: View {
 
     private var headline: some View {
         HStack(spacing: 9) {
-            wing
+            if !inPlaceTyping { wing }
             switch phase {
             case .typing:
-                if session.pointCount > 0 {
-                    Button { session.removePoint() } label: {
-                        HStack(spacing: 4) {
-                            pointKey(0)
-                            if session.pointCount == 2 { pointKey(1) }
-                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                if inPlaceTyping {
+                    let empty = state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    HStack(spacing: 6) {
+                        TextField(placeholder, text: $state.draft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14))
+                            .focused($typing)
+                            .onSubmit { session.submit() }
+                        Button { session.submit() } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(empty ? P.ink3 : P.signal)
                         }
-                    }.buttonStyle(.plain).accessibilityLabel(tr("移除最后一个位置", "Remove last point"))
-                        .help(tr("移除最后一个位置", "Remove last point"))
+                        .buttonStyle(.plain)
+                        .disabled(empty)
+                        .accessibilityLabel(tr("发送指令", "Send command"))
+                    }
+                    .padding(.leading, 12).padding(.trailing, 7)
+                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    )
+                    typeButton
+                    more
+                } else {
+                    if session.pointCount > 0 {
+                        Button { session.removePoint() } label: {
+                            HStack(spacing: 4) {
+                                pointKey(0)
+                                if session.pointCount == 2 { pointKey(1) }
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                            }
+                        }.buttonStyle(.plain).accessibilityLabel(tr("移除最后一个位置", "Remove last point"))
+                            .help(tr("移除最后一个位置", "Remove last point"))
+                    }
+                    TextField(placeholder, text: $state.draft, axis: .vertical)
+                        .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
+                        .focused($typing).onSubmit { session.submit() }
+                    Button { session.submit() } label: {
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
+                            .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
+                    }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel(tr("发送指令", "Send command"))
+                    more
                 }
-                TextField(placeholder, text: $state.draft, axis: .vertical)
-                    .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
-                    .focused($typing).onSubmit { session.submit() }
-                Button { session.submit() } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
-                        .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
-                }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel(tr("发送指令", "Send command"))
-                more
             case .ready:
                 if state.automaticIslandVoice {
                     wakeHint
@@ -427,9 +464,9 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
-            let pausedInPlace = phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart
+            let pausedInPlace = (phase == .listening || inPlaceTyping) && isPausedListening && !state.listening && !state.awaitingLiveStart
             let showResume = !state.live && state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart
-                && !state.needsRaixisSignIn && (phase == .listening || phase == .ready || phase == .reply)
+                && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready || phase == .reply)
             if taskStop {
                 if state.live { pauseListeningButton }
                 stopTaskButton
@@ -602,7 +639,7 @@ struct AgentIsland: View {
     private var more: some View {
         SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
                  verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
-            if phase == .ready || phase == .typing {
+            if phase == .ready || (phase == .typing && !inPlaceTyping) {
                 HStack(spacing: 3) {
                     Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
                     Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
@@ -700,8 +737,22 @@ struct AgentIsland: View {
         return [SeedMenuSection(modeItems), scopeSection, SeedMenuSection(actionItems), navSection, quitSection]
     }
 
-    private var typeButton: some View {
-        icon("keyboard", tr("打字", "Type instead")) { session.send(.edit) }
+    @ViewBuilder private var typeButton: some View {
+        if inPlaceTyping {
+            Button { session.toggleEditing() } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(P.signal)
+                    .frame(width: 28, height: 28)
+                    .background(P.signal.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tr("返回聆听状态", "Back to listening"))
+            .help(tr("返回聆听状态（Esc）", "Return to listening (Esc)"))
+        } else {
+            icon("keyboard", tr("打字", "Type instead")) { session.toggleEditing() }
+        }
     }
 
     private var dismiss: some View {
