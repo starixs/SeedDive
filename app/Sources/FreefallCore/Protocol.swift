@@ -239,7 +239,7 @@ public enum SpeechModelState: Equatable, Sendable {
         case "progress":
             guard parts.count == 2, let p = Double(parts[1]) else { return nil }
             self = .downloading(min(1, max(0, p)))
-        case "error": self = .failed(parts.count == 2 ? parts[1] : "The speech model could not be installed.")
+        case "error": self = .failed(parts.count == 2 ? parts[1] : tr("语音模型安装失败，请重试。", "The speech model could not be installed."))
         default: return nil
         }
     }
@@ -252,7 +252,7 @@ public enum SpeechModelState: Equatable, Sendable {
         for line in output.reversed() where line.hasPrefix("error ") {
             if case .failed(let why)? = SpeechModelState(line: line), !why.isEmpty { return why }
         }
-        return "The speech model could not be removed."
+        return tr("未能移除该语音模型，请重试。", "The speech model could not be removed.")
     }
 }
 

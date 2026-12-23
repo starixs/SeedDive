@@ -7,7 +7,7 @@ import Testing
 
 @MainActor
 @Suite struct PermissionRecoveryAppTests {
-    @Test func upgradedInstallWithBothGrantsMissingOffersIndependentRepairsAndRestart() {
+    @Test func upgradedInstallWithBothGrantsMissingOffersCleanTriggerAndRepairSheetControls() {
         _ = NSApplication.shared
         let state = onboardingState()
         state.readPermissions = { .init(screenRecording: false, accessibility: false, microphone: .denied) }
@@ -17,12 +17,21 @@ import Testing
         state.settingsPane = .privacy
         let settings = SettingsView(state: state).environment(\.onboardingStatic, true)
         #expect(ImageRenderer(content: settings).cgImage != nil)
-        let labels = OBAccessibilityLog.entries.filter(\.control).map(\.label)
+        let primaryLabels = OBAccessibilityLog.entries.filter(\.control).map(\.label)
+        #expect(primaryLabels.contains(tr("排查与修复系统权限", "Troubleshoot and repair permissions")))
+
+        // The troubleshooting sheet exposes independent resets, Finder reveal and restart.
+        OBAccessibilityLog.entries = []
+        let sheet = PermissionRepairSheet(state: state, missing: [.accessibility, .screenRecording])
+            .environment(\.onboardingStatic, true)
+        #expect(ImageRenderer(content: sheet).cgImage != nil)
+        let sheetLabels = OBAccessibilityLog.entries.filter(\.control).map(\.label)
         for kind in [PermissionKind.accessibility, .screenRecording] {
             let name = kind.displayName()
-            #expect(labels.contains(tr("重置\(name)旧权限", "Reset stale \(name) permission")))
+            #expect(sheetLabels.contains(tr("重置\(name)旧权限", "Reset stale \(name) permission")))
         }
-        #expect(labels.contains(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions")))
+        #expect(sheetLabels.contains(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions")))
+        #expect(sheetLabels.contains(tr("在访达中显示 StarDive", "Reveal StarDive in Finder")))
     }
 
     @Test func resetReopensOnlyTheRequestedServiceAndDoesNotRepeatWhileWaitingForMacOS() throws {
@@ -185,12 +194,26 @@ import Testing
         #expect(renderer.cgImage != nil)
 
         let entries = OBAccessibilityLog.entries
-        let resetLabel = tr("重置\(ControlPermission.displayName())旧权限", "Reset stale \(ControlPermission.displayName()) permission")
-        let revealLabel = tr("在访达中显示 StarDive", "Reveal StarDive in Finder")
-        #expect(entries.contains { $0.control && $0.label == resetLabel && !($0.hint ?? "").isEmpty })
-        #expect(entries.contains { $0.control && $0.label == revealLabel && !($0.hint ?? "").isEmpty })
+        let repairTrigger = tr("排查与修复系统权限", "Troubleshoot and repair permissions")
+        #expect(entries.contains { $0.control && $0.label == repairTrigger && !($0.hint ?? "").isEmpty })
         for e in entries where e.control {
             #expect(!(e.hint ?? "").isEmpty, "Control \"\(e.label)\" missing VoiceOver hint")
+        }
+
+        // Verify the sub-sheet itself keeps full VoiceOver metadata for every repair action.
+        OBAccessibilityLog.entries = []
+        let sheet = PermissionRepairSheet(state: state, missing: [.accessibility])
+            .environment(\.onboardingStatic, true)
+        let sheetRenderer = ImageRenderer(content: sheet)
+        sheetRenderer.scale = 0.25
+        #expect(sheetRenderer.cgImage != nil)
+        let sheetEntries = OBAccessibilityLog.entries
+        let resetLabel = tr("重置\(ControlPermission.displayName())旧权限", "Reset stale \(ControlPermission.displayName()) permission")
+        let revealLabel = tr("在访达中显示 StarDive", "Reveal StarDive in Finder")
+        #expect(sheetEntries.contains { $0.control && $0.label == resetLabel && !($0.hint ?? "").isEmpty })
+        #expect(sheetEntries.contains { $0.control && $0.label == revealLabel && !($0.hint ?? "").isEmpty })
+        for e in sheetEntries where e.control {
+            #expect(!(e.hint ?? "").isEmpty, "Sheet control \"\(e.label)\" missing VoiceOver hint")
         }
     }
 

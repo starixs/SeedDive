@@ -76,8 +76,8 @@ extension SettingsView {
                 .frame(width: 244)
             }
             PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
-                             tr("连接 \(BrainLaunch.Voice.localURL)，音频仅留本机并关闭连续语音",
-                                "Connects to \(BrainLaunch.Voice.localURL); audio stays local and Live stays off."),
+                             tr("音频仅留本机，同时关闭连续语音。",
+                                "Audio stays local and Live stays off."),
                              Binding(get: { state.voiceLocal }, set: { state.setVoiceLocal($0) }))
             if let m = LocalSpeechModel.named(state.speechModel) {
                 PreferenceHint(tr("下方已选择 \(m.name)，会优先使用该模型，连续语音仍然关闭。",
@@ -114,8 +114,8 @@ extension SettingsView {
                     }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
                                      ark && state.seedRealtime ? state.seedRealtimeNote
-                                      : clips ? tr("停顿后按句发给火山方舟。点「停止监听」或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Choose Stop Listening or press Esc twice to mute.")
-                                      : tr("向 \(stream) 实时传输声音。点「停止监听」或连按两次 Esc 关麦。", "Streams audio to \(stream). Choose Stop Listening or press Esc twice to mute."),
+                                      : clips ? tr("停顿后自动发送，连按两次 Esc 关麦。", "Sends on pause. Press Esc twice to mute.")
+                                      : tr("实时传输声音，连按两次 Esc 关麦。", "Streams audio live. Press Esc twice to mute."),
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
                                          if clips {
                                              state.doubaoLive = $0
@@ -201,8 +201,6 @@ extension SettingsView {
             }.disabled(!state.voiceOn)
             if !local && !state.startingLocalService && !state.keyIsSaved("OPENAI_API_KEY") {
                 PreferenceHint(tr("添加 OpenAI 密钥前由本机朗读", "Add an OpenAI key in Models; using local speech until then"))
-            } else if state.voiceOn {
-                PreferenceHint(tr("按 Esc 停止朗读", "Press Esc to stop speaking"))
             }
         }
     }

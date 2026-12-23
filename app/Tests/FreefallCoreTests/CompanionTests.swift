@@ -62,15 +62,16 @@ import Testing
             let s = Shortcut(combo)!
             let c = ShortcutRules.conflict(s)
             #expect(c?.blocking == true, "\(combo)")
-            #expect(c?.message.contains("macOS") == true, "\(combo)")
+            #expect(c?.message.contains(tr("系统占用", "macOS")) == true, "\(combo)")
             #expect(!ShortcutRules.allowed(s))
         }
-        #expect(ShortcutRules.conflict(Shortcut("cmd+space")!)?.message == "⌘Space is used by macOS for Spotlight.")
+        #expect(ShortcutRules.conflict(Shortcut("cmd+space")!)?.message
+            == tr("⌘Space 已被系统占用，请更换组合键。", "⌘Space is used by macOS for Spotlight."))
     }
 
     @Test func escapeAndPlainKeysAreRefused() {
         #expect(ShortcutRules.conflict(Shortcut("escape")!)?.blocking == true)
-        #expect(ShortcutRules.conflict(Shortcut("control+escape")!)?.message.contains("Esc twice") == true)
+        #expect(ShortcutRules.conflict(Shortcut("control+escape")!)?.message.contains(tr("连按两次", "Esc twice")) == true)
         #expect(ShortcutRules.conflict(Shortcut("k")!)?.blocking == true)
         #expect(ShortcutRules.conflict(Shortcut("shift+k")!)?.blocking == true)
         #expect(ShortcutRules.allowed(Shortcut(keyCode: 105, modifiers: [])))  // F13: function keys need no modifier
@@ -79,14 +80,15 @@ import Testing
 
     @Test func talkAndStopMustDiffer() {
         let k = Shortcut("option+cmd+k")!
-        #expect(ShortcutRules.conflict(k, other: k)?.message == "Talk and stop need different shortcuts.")
+        #expect(ShortcutRules.conflict(k, other: k)?.message
+            == tr("说话和停止不能使用同一个快捷键。", "Talk and stop need different shortcuts."))
         #expect(ShortcutRules.allowed(k, other: Shortcut.defaultTalk))
     }
 
     @Test func theDefaultIsKeptWithAWarning() {
         let c = ShortcutRules.conflict(.defaultTalk)
         #expect(c?.blocking == false)
-        #expect(c?.message.contains("input source") == true)
+        #expect(c?.message.contains(tr("系统占用", "input source")) == true)
         #expect(ShortcutRules.allowed(.defaultTalk))
         #expect(ShortcutRules.conflict(Shortcut("control+option+cmd+.")!) == nil)
     }

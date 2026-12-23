@@ -87,9 +87,9 @@ import Testing
 
     @Test func externalBrainNoteSaysKeysStayInTheApp() {
         let n = BrainLaunch.externalBrainNote(brainURL: "ws://127.0.0.1:8765/v1/session", provider: "OpenRouter", keySaved: true)
-        #expect(n.contains("already running") && n.contains("started outside the app") && n.contains("OPENROUTER_API_KEY"))
-        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains("outside the app"))
-        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains("key"))
+        #expect(n.contains(tr("外部服务", "already running")) && n.contains(tr("不会同步给外部服务", "started outside the app")) && n.contains("OPENROUTER_API_KEY"))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains(tr("不会同步给外部服务", "outside the app")))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains(tr("密钥", "key")))
     }
 
     @Test func redactScrubsKeysAndTokenShapes() {
@@ -190,11 +190,11 @@ import Testing
 
     @Test func aDamagedBundledBrainAsksForAFreshDownload() {
         let tail = "ModuleNotFoundError: No module named 'websockets'"
-        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("Download StarDive again"))
+        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains(tr("重新下载", "Download StarDive again")))
         #expect(BrainLaunch.explain(logTail: "dyld: Library not loaded: @executable_path/../lib/libpython3.13.dylib",
-                                    port: 8765, bundled: true).contains("Download StarDive again"))
+                                    port: 8765, bundled: true).contains(tr("重新下载", "Download StarDive again")))
         #expect(BrainLaunch.explain(logTail: tail, port: 8765).contains("make app"))  // source builds keep their fix
-        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765, bundled: true).hasPrefix("Port 8765"))
+        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765, bundled: true).hasPrefix(tr("端口 8765", "Port 8765")))
     }
 
     @Test func theBundledBrainGetsTheVoiceArgumentsToo() throws {
@@ -257,9 +257,10 @@ import Testing
 
     @Test func explainsCommonFailuresInPlainWords() {
         #expect(BrainLaunch.explain(logTail: "ModuleNotFoundError: No module named 'websockets'", port: 8765).contains("make app"))
-        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765).hasPrefix("Port 8765 is taken"))
+        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765).hasPrefix(tr("端口 8765 已被", "Port 8765 is taken")))
         #expect(BrainLaunch.explain(logTail: "PermissionError: ~/.stardive must be private (0700)", port: 1).contains("chmod 700"))
-        #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1) == "The brain stopped: ValueError: bad provider")
+        #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1)
+            == tr("本机服务已退出，请查看 ~/Library/Logs/StarDive/brain.log。", "The brain stopped: ValueError: bad provider"))
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
     }
 }

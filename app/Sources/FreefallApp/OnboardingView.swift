@@ -322,7 +322,7 @@ struct OnboardingView: View {
             PermissionInfo(icon: "hand.tap.fill", name: ControlPermission.displayName(),
                            why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
             PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
-                           why: tr("查看共享画面，重启后会回到这一步", "See the screen; setup resumes here after relaunch"), pane: "Privacy_ScreenCapture"),
+                           why: tr("查看共享画面（重启后自动回到这里）", "See the screen (resumes here after relaunch)"), pane: "Privacy_ScreenCapture"),
             PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
                            why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
         ]
@@ -352,9 +352,6 @@ struct OnboardingView: View {
                 openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
             }
             PermissionRepairControls(state: state, missing: missing)
-            Text(tr("看屏需要\(ControlPermission.chineseName())和屏幕录制权限，可稍后在设置中开启。",
-                    "StarDive needs \(ControlPermission.name()) and Screen Recording to see your screen. You can allow both later in Settings."))
-                .font(.callout).foregroundStyle(P.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
         }
     }
 

@@ -170,9 +170,69 @@ extension AppState {
     }
 }
 
+/// Compact entry on the primary permissions view. All troubleshooting copy and
+/// repair actions live inside `PermissionRepairSheet` so the first-time setup
+/// screen stays clean.
 struct PermissionRepairControls: View {
     @ObservedObject var state: AppState
     let missing: [PermissionKind]
+    @Environment(\.onboardingStatic) private var preview
+    @ViewState private var showSheet = false
+
+    private var activeSummary: (text: String, color: Color)? {
+        if state.resettingPermission {
+            return (tr("正在重置权限…", "Resetting permission…"), P.ink2)
+        }
+        if state.screenCaptureRefused {
+            return (tr("录屏权限未生效", "Screen Recording not active"), P.hold)
+        }
+        for kind in missing {
+            switch state.permissionRepairs[kind] {
+            case .awaitingGrant:
+                return (tr("「\(kind.displayName())」待核实", "\(kind.displayName()) unconfirmed"), P.hold)
+            case .failed:
+                return (tr("「\(kind.displayName())」重置失败", "Couldn’t reset \(kind.displayName())"), P.danger)
+            case .manual:
+                return (tr("重启后「\(kind.displayName())」仍未生效", "\(kind.displayName()) still inactive after restart"), P.hold)
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        if !missing.isEmpty || state.screenCaptureRefused {
+            HStack(spacing: 10) {
+                if let summary = activeSummary {
+                    StatusTag(text: summary.text, color: summary.color)
+                }
+                Button(activeSummary == nil
+                       ? tr("授权未生效？排查与修复…", "Access not working? Troubleshoot…")
+                       : tr("查看排查与修复…", "Troubleshoot & repair…")) {
+                    guard !preview else { return }
+                    showSheet = true
+                }
+                .buttonStyle(SeedActionLink())
+                .obControl(tr("排查与修复系统权限", "Troubleshoot and repair permissions"),
+                           hint: tr("打开排查窗口，查看当前应用路径、重启检查或重置旧权限。", "Opens troubleshooting steps to restart, reveal this app or reset stale permissions."))
+                Spacer(minLength: 0)
+            }
+            .sheet(isPresented: $showSheet) {
+                PermissionRepairSheet(state: state, missing: missing) {
+                    showSheet = false
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated sub-window sheet for troubleshooting stale or non-responsive macOS
+/// permissions (version/path check, numbered steps, restart, Finder reveal, reset).
+struct PermissionRepairSheet: View {
+    @ObservedObject var state: AppState
+    let missing: [PermissionKind]
+    var close: () -> Void = {}
     @Environment(\.onboardingStatic) private var preview
     @ViewState private var restartFailed = false
 
@@ -187,30 +247,31 @@ struct PermissionRepairControls: View {
     }
 
     @ViewBuilder private var guidance: some View {
+        let path = preview ? "/Applications/StarDive.app" : (Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath
+        Text(verbatim: "StarDive \(StarDive.version)  ·  \(path)")
+            .font(T.mono).foregroundStyle(P.ink2).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+
         if showScreenHelp {
-            let path = preview ? "/Applications/StarDive.app" : (Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath
-            Text(verbatim: "StarDive \(StarDive.version)  ·  \(path)")
-                .font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            PreferenceHint(tr("请在「录屏与系统录音」中打开 StarDive。开关已打开却仍弹窗？请重新添加当前应用。",
-                              "Turn on StarDive in Screen & System Audio Recording. If it’s already on and the prompt returns, add this copy again."), color: P.hold)
-            PreferenceHint(tr("1. 退出其他副本，弹出安装镜像。在访达中核对当前应用。\n2. 打开录屏的系统设置。如果有旧的 StarDive，选中后点「−」移除。\n3. 点「+」添加访达中显示的这份应用，打开开关，按系统提示重启。",
-                              "1. Quit other copies and eject the installer. Reveal this copy in Finder.\n2. In Screen Recording settings, select the old StarDive entry if present and click −.\n3. Click + to add this copy, turn it on and restart if prompted."))
+            PreferenceHint(tr("开关已打开但仍提示未授权？通常是列表里保留了旧版本条目，请按以下步骤更新：",
+                              "Switch already on but still prompting? System Settings may hold an older copy:"), color: P.hold)
+            PreferenceHint(tr("1. 退出其他副本并弹出安装镜像，点下方「在访达中显示」确认当前应用位置。\n2. 在系统设置对应列表中选中旧的 StarDive，点「−」移除。\n3. 重新拖入或点「+」添加当前应用，打开开关后按提示重启。",
+                              "1. Quit other copies and eject any installer. Reveal this copy in Finder.\n2. In System Settings, select any older StarDive entry and click −.\n3. Drag or add this copy with +, turn it on and restart if prompted."))
+        } else if missing.contains(where: { state.permissionRepairs[$0] == nil }) {
+            PreferenceHint(tr("开关已打开但未生效？可先重启检查；若是升级后失效，再单独重置对应权限并重新添加。",
+                              "Already switched on? Restart StarDive first, or reset only the affected permission and add this copy again."))
         }
-        if !showScreenHelp && missing.contains(where: { state.permissionRepairs[$0] == nil }) {
-            PreferenceHint(tr("开关已打开？请先重启 StarDive 检查权限。升级后仍未生效时，再单独重置对应权限。",
-                              "Already switched on? Restart StarDive first. If access still fails after an update, reset only the affected permission."))
-        }
+
         if !showScreenHelp, let name = names(at: .checked) {
-            PreferenceHint(tr("如果「\(name)」开关已打开，请重置对应的旧记录，再为当前版本授权。",
-                              "If StarDive is already enabled under \(name), reset that entry and allow this copy of StarDive."))
+            PreferenceHint(tr("如果「\(name)」开关已打开，请重置旧记录后重新授权。",
+                              "If \(name) is already switched on, reset its stale entry and allow this copy."))
         }
         if let name = names(at: .resetting) {
             PreferenceHint(tr("正在重置「\(name)」…", "Resetting \(name)…"))
         }
         if let name = names(at: .awaitingGrant) {
-            PreferenceHint(tr("已重置「\(name)」。请在系统设置中打开 StarDive 开关，再重启应用。若列表中没有 StarDive，用「+」添加访达中显示的这份应用。",
-                              "Cleared the old entry for \(name). Turn on StarDive in System Settings, then restart the app. If it’s missing, use + to add the copy shown in Finder."), color: P.hold)
+            PreferenceHint(tr("已重置「\(name)」。请在系统设置中重新添加并打开开关，必要时重启应用。",
+                              "Cleared the old entry for \(name). Re-add and turn on StarDive in System Settings, then restart if needed."), color: P.hold)
         }
         if let name = names(at: .cancelled) {
             PreferenceHint(tr("已取消重置「\(name)」。", "Cancelled the reset for \(name)."))
@@ -221,8 +282,8 @@ struct PermissionRepairControls: View {
             let failure = failed.map { tr("未能重置「\($0)」。", "Couldn’t reset \($0). ") } ?? ""
             let recheck = manual.map { tr("重启后「\($0)」仍未生效。", "StarDive still can’t use \($0) after restart. ") } ?? ""
             if !showScreenHelp || state.permissionRepairs[.accessibility] == .manual || state.permissionRepairs[.accessibility] == .failed {
-                PreferenceHint(failure + recheck + tr("请在系统设置中用「−」移除旧条目，再用「+」添加访达中显示的这份 StarDive，开启后重启。",
-                                                      "Remove the old entry with − in System Settings. Use + to add the copy shown in Finder, turn it on and restart StarDive."), color: P.hold)
+                PreferenceHint(failure + recheck + tr("请在系统设置中点「−」移除旧条目，再重新拖入当前 StarDive。",
+                                                      "Remove the old entry with − in System Settings, then drag this copy back in."), color: P.hold)
             } else if failed != nil {
                 PreferenceHint(failure, color: P.danger)
             }
@@ -230,23 +291,36 @@ struct PermissionRepairControls: View {
     }
 
     var body: some View {
-        if !missing.isEmpty || state.screenCaptureRefused {
-            VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(tr("权限排查与修复", "Permission troubleshooting"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(P.ink)
+                Spacer()
+                Button(tr("完成", "Done"), action: close)
+                    .buttonStyle(SeedSecondaryButton())
+                    .keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
                 guidance
-                HStack(spacing: 14) {
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
                     Button(tr("重启 StarDive 并检查", "Restart and check")) {
                         guard !preview else { return }
                         state.rememberPermissionRepairs(restarting: true)
                         restartFailed = !AppInstallLifecycle.relaunch(at: Bundle.main.bundleURL)
                     }
-                    .buttonStyle(SeedSecondaryButton())
+                    .buttonStyle(SeedPrimaryButton())
                     .obControl(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions"),
                                hint: tr("退出并重新打开当前应用，检查权限是否生效。", "Quits and reopens this copy of StarDive to check access."))
                     Button(tr("在访达中显示 StarDive", "Reveal StarDive in Finder")) {
                         guard !preview else { return }
                         PermissionActions.revealAppInFinder()
                     }
-                    .buttonStyle(SeedActionLink())
+                    .buttonStyle(SeedSecondaryButton())
                     .obControl(tr("在访达中显示 StarDive", "Reveal StarDive in Finder"),
                                hint: tr("打开访达并定位当前运行的 StarDive 应用。", "Opens Finder with the running StarDive app selected."))
                 }
@@ -255,7 +329,7 @@ struct PermissionRepairControls: View {
                     HStack(spacing: 16) {
                         ForEach(resettable, id: \.self) { kind in
                             let name = kind.displayName()
-                            Button(tr("重置「\(name)」", "Reset \(name)")) {
+                            Button(tr("重置「\(name)」旧记录", "Reset \(name)")) {
                                 guard !preview else { return }
                                 state.repairPermission(kind)
                             }
@@ -266,10 +340,15 @@ struct PermissionRepairControls: View {
                     }
                 }
                 if restartFailed {
-                    PreferenceHint(tr("无法自动重启，请退出并重新打开 StarDive。", "Please quit and reopen StarDive manually."), color: P.danger)
+                    PreferenceHint(tr("无法自动重启，请手动退出并重新打开 StarDive。", "Please quit and reopen StarDive manually."), color: P.danger)
                 }
             }
             .disabled(state.resettingPermission)
         }
+        .padding(20)
+        .frame(width: 470)
+        .background(P.surface)
+        .font(T.body)
+        .foregroundStyle(P.ink)
     }
 }

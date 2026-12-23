@@ -77,6 +77,8 @@ struct SettingsView: View {
     @ViewState var memoryPreferenceDraft = ""
     @ViewState var memoryDraftError: String?
     @ViewState var pendingLanguage: SeedLanguage.Choice?
+    @ViewState var showSharingDetails = false
+    @ViewState var showDiagnosticDetails = false
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
@@ -265,7 +267,6 @@ struct SettingsView: View {
                     .accessibilityLabel(tr("执行速度", "Speed"))
                 Text(tr("快速", "Fast")).font(T.caption).foregroundStyle(P.ink3)
             }
-            PreferenceHint(tr("稳妥模式会在每一步后等待画面稳定。", "Careful waits for each screen change to settle."))
         }
         PreferenceGroup(tr("界面语言", "Interface language"), icon: "globe") {
             let choice = Binding<SeedLanguage.Choice>(
@@ -274,18 +275,18 @@ struct SettingsView: View {
             )
             SetupSegments(label: tr("界面语言", "Interface language"),
                           options: SeedLanguage.Choice.allCases.map { ($0, $0.title) }, selection: choice)
-            PreferenceHint(tr("下次打开 StarDive 时生效。不会更改语音识别语言或模型设置。",
-                              "Applies at next launch. Your spoken language and model settings stay as they are."))
+            if pendingLanguage != nil {
+                PreferenceHint(tr("下次打开 StarDive 时生效。", "Applies at next launch."), color: P.accent)
+            }
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {
             Toggle(tr("指导和预览时显示指针", "Show pointer for guidance and previews"), isOn: $state.showBuddy)
         }
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
-                             tr("可显示方框、箭头、序号和答案。按 Esc 清除，点击单个标注可关闭。",
-                                "Show boxes, arrows, steps and answers. Esc clears all. Click a mark to dismiss it."), $state.drawingOn)
+                             tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
             PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                             tr("有助于模型检查位置。单应用共享始终排除标注。", "Helps it verify the position. One-app sharing always excludes annotations."),
+                             tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
                              $state.drawingsVisible)
         }
         startupSection
@@ -305,23 +306,22 @@ struct SettingsView: View {
             if !state.directRealtimeActions {
                 PreferenceGroup(tr("操作确认", "Action approval"), icon: "checkmark.shield") {
                     PreferenceSwitch(tr("执行敏感操作前询问", "Ask before sensitive actions"),
-                                     tr("包括发送、删除、购买、付款和输入密码。关闭后仍会在退出应用、关闭窗口或标签页前询问。",
-                                        "Covers sends, deletes, purchases, payments and passwords. Quitting apps and closing windows or tabs still ask when off."),
+                                     tr("发送、删除、付款、输入密码等操作。", "Covers sends, deletes, payments and passwords."),
                                      $state.confirmRisky)
                     PreferenceRow(tr("等待确认", "Confirmation timeout")) {
                         Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
                             .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
                         SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
                     }
-                    PreferenceHint(tr("连续语音单独等待 \(AppState.liveConfirmationSeconds) 秒。超时自动拒绝，悬停可暂停本地倒计时。", "Live voice waits \(AppState.liveConfirmationSeconds) seconds. Timeout declines. Hover pauses the local timer."))
+                    PreferenceHint(tr("超时自动拒绝，悬停可暂停倒计时。", "Timeout declines. Hover pauses the timer."))
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
                 if state.directRealtimeActions {
-                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，包括发送消息。连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly, including sending messages. Press Esc twice to stop."))
+                    PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly. Press Esc twice to stop."))
                 }
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
-                                 tr("此模式会操作真实键盘和鼠标。授权后仍需手动切换模式。", "Drive uses the real mouse and keyboard. Select it separately after allowing it."),
+                                 tr("允许操作真实键鼠，开启后仍需手动切换模式。", "Uses real mouse and keyboard; switch mode manually after enabling."),
                                  $state.driveConsent)
                 PreferenceRow(tr("紧急停止", "Stop everything")) {
                     StopShortcutHint()
@@ -332,9 +332,6 @@ struct SettingsView: View {
                                             (.assistive, tr("辅助","Assistive"))], selection: $state.pointerTolerance)
                         .frame(width: 275)
                 }
-                PreferenceHint(tr(state.pointerTolerance == .assistive ? "忽略辅助设备的轻微漂移。仅对前台与预演生效。"
-                                  : state.pointerTolerance == .sensitive ? "轻微移动鼠标就会停止前台操作和预演。" : "短距离移动鼠标可停止前台操作和预演。",
-                                  state.pointerTolerance.note + " Applies to Drive and Dry run."))
             }
         }
     }
@@ -359,10 +356,8 @@ struct SettingsView: View {
             }
             if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
             if state.edition == .openSource {
-                PreferenceSwitch(tr("自动启动本机服务", "Start the local service automatically"),
-                                 tr("仅向本应用启动的本机服务提供选定的密钥。自行启动的服务需单独配置。",
-                                    "Only the local service started by this app receives the selected keys. Other services need their own credentials."),
-                                 $state.autoStartBrain)
+                Toggle(tr("自动启动本机服务", "Start the local service automatically"), isOn: $state.autoStartBrain)
+                    .help(tr("仅向本应用启动的本机服务提供选定密钥。", "Only the local service started by StarDive receives saved keys."))
             }
         }
     }
@@ -464,8 +459,6 @@ struct SettingsView: View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
             PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                 RaixisSignInCard(state: state)
-                PreferenceHint(tr("StarDive 统一通过星图锐识账号提供视觉规划、中文语音与桌面操作，按锐识积分计费，无需配置 API 密钥。",
-                                  "StarDive uses your Raixis account and credits for vision planning, Chinese voice and desktop actions — no API keys needed."))
             }
         } else {
             PreferenceGroup(tr("接入方式", "Connection"), icon: "square.grid.2x2") {
@@ -486,14 +479,10 @@ struct SettingsView: View {
                         }
                     )
                 )
-                PreferenceHint(tr("可在锐识账号（按积分计费，免配密钥）与自有 API 密钥 / 本地模型之间随时切换。",
-                                  "Switch freely between your Raixis account (credits, no API key) and your own API keys or local models."))
             }
             if state.usesRaixis {
                 PreferenceGroup(tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle") {
                     RaixisSignInCard(state: state)
-                    PreferenceHint(tr("通过星图锐识账号提供视觉规划、中文语音与桌面操作，无需单独配置 API 密钥。",
-                                      "Uses your Raixis account for vision planning, Chinese voice and desktop actions — no API key needed."))
                 }
             } else {
                 PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
@@ -552,12 +541,8 @@ struct SettingsView: View {
                                 }
                             }
                         }
-                        PreferenceHint(tr("选择常用本机服务后点右侧刷新，可自动检测已加载的模型并预选。",
-                                          "Pick a local runtime and refresh to detect loaded models automatically."))
                     }
-                    if state.usesArk {
-                        PreferenceHint(tr("默认模型为 \(Doubao.model)。配置密钥并检测后可直接从下拉列表选择可用模型或推理接入点（ep-*）。", "The default model is \(Doubao.model). Verify your key to choose from available models or Ark endpoints (ep-*)."))
-                    } else { ModelPicksNote(provider: state.provider, model: state.model) }
+                    if !state.usesArk { ModelPicksNote(provider: state.provider, model: state.model) }
                 }
                 PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
                     PreferenceRow(tr("密钥归属", "Key for")) {
@@ -650,8 +635,6 @@ struct SettingsView: View {
                     }
                     if keyDraft.saveFailed { PreferenceHint(tr("保存失败，请重试。", "Could not save the key. Try again."), color: P.danger) }
                     if keyAccount == Doubao.key { ArkKeyHelp() }
-                    PreferenceHint(tr("配置密钥并验证后会自动检测可用模型并预选。密钥仅保存在系统钥匙串，不写入项目文件。",
-                                      "Verifying a key discovers available models and preselects one automatically. Keys stay in Keychain and never touch project files."))
                 }
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }

@@ -185,6 +185,6 @@ final class MemoryDefaults: UserDefaults {
         #expect(ShortcutRules.allowed(talk))
         #expect(ShortcutRules.conflict(talk) == nil)
         #expect(!SystemShortcuts.holds(talk, symbolicHotKeys: nil, keyboardSources: 2))
-        #expect(SystemShortcuts.note(controlSpace).contains("switches the keyboard input source"))
+        #expect(SystemShortcuts.note(controlSpace).contains(tr("切换输入法", "switches the keyboard input source")))
     }
 }

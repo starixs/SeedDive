@@ -249,7 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.openShortcutNote = openProblem
         let held = systemHolds(talk)
         state.shortcutNote = !taken.isEmpty
-            ? "\(taken.joined(separator: " and ")) is already used by another app. Pick another shortcut."
+            ? tr("\(taken.joined(separator: "、")) 已被其他应用占用，请更换快捷键。",
+                 "\(taken.joined(separator: " and ")) is already used by another app. Pick another shortcut.")
             : (held ? SystemShortcuts.note(talk) : nil)
     }
 

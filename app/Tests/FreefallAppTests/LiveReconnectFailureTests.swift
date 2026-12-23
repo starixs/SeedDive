@@ -212,7 +212,7 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     stopped(reason)
     #expect(!state.live && !state.liveReady && state.liveDetail == nil)
     #expect(state.overlay.model.state == .error)
-    #expect(state.answerIsProblem && state.answer == reason && state.problemSettingsPane == .models)
+    #expect(state.answerIsProblem && state.answer == AppState.localizeLiveError(reason) && state.problemSettingsPane == .models)
 
     state.showAnswer("Keep this reply")
     state.live = true

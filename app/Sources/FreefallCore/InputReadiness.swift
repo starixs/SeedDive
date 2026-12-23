@@ -62,13 +62,15 @@ public enum InputReadiness {
         public let full: String
     }
 
-    static let settings = "System Settings > Privacy & Security"
+    static let settings = tr("系统设置 → 隐私与安全性", "System Settings > Privacy & Security")
 
     public static func screenRecording() -> Problem {
-        Problem(id: "screen-recording", short: "Allow Screen Recording for StarDive",
-                full: "StarDive cannot see the screen: Screen Recording is off for StarDive. Open \(settings) > "
-                    + "Screen & System Audio Recording, turn on StarDive (not your terminal), then quit and reopen StarDive. "
-                    + "If it is already on, remove StarDive with - and add this copy with +.")
+        Problem(id: "screen-recording",
+                short: tr("请先开启「屏幕录制」权限", "Allow Screen Recording for StarDive"),
+                full: tr("请先在「\(settings) → 录屏与系统录音」中允许 StarDive，然后重启应用。",
+                         "StarDive cannot see the screen: Screen Recording is off for StarDive. Open \(settings) > "
+                            + "Screen & System Audio Recording, turn on StarDive (not your terminal), then quit and reopen StarDive. "
+                            + "If it is already on, remove StarDive with - and add this copy with +."))
     }
 
     /// Settings note for a switch that is on in System Settings but does not
@@ -76,30 +78,36 @@ public enum InputReadiness {
     /// (an update or a rebuild changes the signature). Nil when nothing is off.
     public static func staleGrantNote(_ p: Permissions, controlName: String = ControlPermission.name()) -> String? {
         var off: [String] = []
-        if !p.screenRecordingWorks { off.append("Screen Recording") }
-        if !p.accessibility { off.append(controlName) }
+        if !p.screenRecordingWorks { off.append(tr("屏幕录制", "Screen Recording")) }
+        if !p.accessibility { off.append(SeedLanguage.chinese ? ControlPermission.chineseName() : controlName) }
         guard !off.isEmpty else { return nil }
-        return "Already on for StarDive in System Settings? macOS can keep the entry of an older copy after an "
-            + "update or a rebuild. In \(off.joined(separator: " and ")), select StarDive, remove it with -, "
-            + "add this copy with +, then quit and reopen StarDive."
+        return tr("开关已打开但未生效？请在「\(off.joined(separator: "、"))」中点「−」移除旧的 StarDive 条目，再重新添加当前版本并重启。",
+                  "Already on for StarDive in System Settings? macOS can keep the entry of an older copy after an "
+                    + "update or a rebuild. In \(off.joined(separator: " and ")), select StarDive, remove it with -, "
+                    + "add this copy with +, then quit and reopen StarDive.")
     }
 
     public static func accessibility(controlName: String = ControlPermission.name()) -> Problem {
         let short: String
-        switch controlName {
-        case "Accessibility":
-            short = "Allow Accessibility for StarDive"
-        case ControlPermission.overrideName:
-            short = "Allow StarDive in Protection Override"
-        default:
-            short = "Allow StarDive in \(controlName)"
+        if SeedLanguage.chinese {
+            short = "请先开启「\(ControlPermission.chineseName())」权限"
+        } else {
+            switch controlName {
+            case "Accessibility":
+                short = "Allow Accessibility for StarDive"
+            case ControlPermission.overrideName:
+                short = "Allow StarDive in Protection Override"
+            default:
+                short = "Allow StarDive in \(controlName)"
+            }
         }
         return Problem(id: "accessibility",
                 short: short,
-                full: "StarDive cannot read or use other apps: \(controlName) is off for StarDive, so no screen is sent "
-                    + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on StarDive "
-                    + "(not your terminal). If it is already on, turn it off and on again, or remove StarDive with - "
-                    + "and add this copy with +.")
+                full: tr("请在「\(settings) → \(ControlPermission.chineseName())」中允许 StarDive。未开启前不会发送画面或执行操作。",
+                         "StarDive cannot read or use other apps: \(controlName) is off for StarDive, so no screen is sent "
+                            + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on StarDive "
+                            + "(not your terminal). If it is already on, turn it off and on again, or remove StarDive with - "
+                            + "and add this copy with +."))
     }
 
     public static func microphone(_ state: Microphone) -> Problem? {
@@ -107,13 +115,17 @@ public enum InputReadiness {
         case .allowed, .notAsked:
             return nil  // not asked yet: starting the mic asks macOS
         case .denied:
-            return Problem(id: "microphone", short: "Allow the microphone for StarDive",
-                           full: "StarDive cannot hear you: the microphone is off for StarDive. Open \(settings) > "
-                               + "Microphone and turn on StarDive, or type your request instead.")
+            return Problem(id: "microphone",
+                           short: tr("请先开启「麦克风」权限", "Allow the microphone for StarDive"),
+                           full: tr("请在「\(settings) → 麦克风」中允许 StarDive，或直接打字输入。",
+                                    "StarDive cannot hear you: the microphone is off for StarDive. Open \(settings) > "
+                                        + "Microphone and turn on StarDive, or type your request instead."))
         case .restricted:
-            return Problem(id: "microphone", short: "The microphone is blocked here",
-                           full: "StarDive cannot hear you: the microphone is restricted on this Mac (by a profile "
-                               + "or Screen Time). Type your request instead.")
+            return Problem(id: "microphone",
+                           short: tr("麦克风访问受限", "The microphone is blocked here"),
+                           full: tr("当前设备限制了麦克风访问，请直接打字输入。",
+                                    "StarDive cannot hear you: the microphone is restricted on this Mac (by a profile "
+                                        + "or Screen Time). Type your request instead."))
         }
     }
 

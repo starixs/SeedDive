@@ -36,14 +36,15 @@ import Testing
 
     @Test func eachWayItCanEndSaysWhatHappened() {
         #expect(ChatGPTPlan.signInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .chatgpt) == nil)
-        #expect(ChatGPTPlan.signInFailure(exitCode: 15, timedOut: false, cancelled: true, after: .signedOut) == "Sign-in cancelled.")
+        #expect(ChatGPTPlan.signInFailure(exitCode: 15, timedOut: false, cancelled: true, after: .signedOut)
+            == tr("已取消登录。", "Sign-in cancelled."))
         #expect(ChatGPTPlan.signInFailure(exitCode: 15, timedOut: true, cancelled: false, after: .signedOut)?
-            .contains("longer than 3 minutes") == true)
+            .contains(tr("超过 3 分钟", "longer than 3 minutes")) == true)
         #expect(ChatGPTPlan.signInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .apiKey)?
-            .contains("still signed in with an API key") == true)
+            .contains(tr("仍使用 API 密钥", "still signed in with an API key")) == true)
         #expect(ChatGPTPlan.signInFailure(exitCode: 1, timedOut: false, cancelled: false, after: .signedOut)
-            == "Codex could not finish signing in (exit 1). Try again.")
+            == tr("Codex 登录未完成（退出码 1），请重试。", "Codex could not finish signing in (exit 1). Try again."))
         #expect(ChatGPTPlan.signInFailure(exitCode: 0, timedOut: false, cancelled: false, after: .unknown)?
-            .contains("did not report a ChatGPT sign-in") == true)
+            .contains(tr("未能确认 ChatGPT 登录状态", "did not report a ChatGPT sign-in")) == true)
     }
 }

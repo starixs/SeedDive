@@ -399,14 +399,8 @@ extension OnboardingView {
     }
 
     var localSetupHint: String {
-        guard SeedLanguage.chinese else {
-            return BrainLaunch.localPullHint(model: state.model)
-                + " Or point Base URL to any local OpenAI-compatible server (llama-server, LM Studio, vLLM)."
-        }
-        let m = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = m.isEmpty ? BrainLaunch.provider(named: "Local").defaultModel : m
-        let size = name == BrainLaunch.provider(named: "Local").defaultModel ? "（约 3.3 GB）" : ""
-        return "本机运行无需密钥。使用 Ollama 时请先在终端运行 ollama pull \(name)\(size)。也可填写 llama-server 或 LM Studio 的地址。请核对服务地址，模型请求会发往该地址。"
+        tr("本机运行无需密钥，启动 Ollama 或 LM Studio 后点右侧刷新即可检测模型。",
+           "Runs locally with no API key. Start Ollama or LM Studio and refresh to detect models.")
     }
 
     var localBaseURLRow: some View {

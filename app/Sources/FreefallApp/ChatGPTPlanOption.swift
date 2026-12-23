@@ -117,7 +117,7 @@ extension AppState {
         if case .waiting = chatgptSigningIn { return }
         guard let launch = findCodex() else {
             chatgptSignIn = .missing
-            chatgptSigningIn = .failed("The Codex CLI is not installed. Install it (github.com/openai/codex), then sign in here.")
+            chatgptSigningIn = .failed(tr("未安装 Codex CLI，请先安装后再登录。", "The Codex CLI is not installed. Install it (github.com/openai/codex), then sign in here."))
             return
         }
         chatgptSigningIn = .waiting(page: nil)
@@ -150,7 +150,7 @@ extension AppState {
             // hang: stop waiting for it now and ignore its late answer.
             abandoned = true
             self?.cancelChatGPTSignIn = nil
-            self?.chatgptSigningIn = .failed("Sign-in cancelled.")
+            self?.chatgptSigningIn = .failed(tr("已取消登录。", "Sign-in cancelled."))
         }
     }
 

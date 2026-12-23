@@ -259,9 +259,10 @@ public enum BrainLaunch {
     /// in the app are not pushed to it.
     public static func externalBrainNote(brainURL: String, provider name: String, keySaved: Bool) -> String {
         let p = provider(named: name)
-        var note = "Using the brain already running at \(brainURL)."
+        var note = tr("正在连接外部服务 \(brainURL)。", "Using the brain already running at \(brainURL).")
         if let account = p.keyAccount, keySaved {
-            note += " Your \(p.name) key is saved in StarDive, but this brain was started outside the app and uses its own environment (\(account))."
+            note += tr("应用内保存的 \(p.name) 密钥不会同步给外部服务，外部服务需自行配置 \(account)。",
+                       " Your \(p.name) key is saved in StarDive, but this brain was started outside the app and uses its own environment (\(account)).")
         }
         return note
     }
@@ -553,8 +554,10 @@ public enum BrainLaunch {
         throw LaunchError.notInstalled
     }
 
-    public static let notInstalledMessage =
+    public static let notInstalledMessage = tr(
+        "未找到 StarDive 内置运行服务，请重新下载安装包或执行 make app。",
         "StarDive could not find its brain. In the StarDive folder, run: make app"
+    )
 
     /// Turn the tail of the brain's log into one plain sentence. `bundled`:
     /// the brain shipped inside the app, so the fix is a fresh download, not
@@ -563,24 +566,31 @@ public enum BrainLaunch {
         let t = logTail
         if bundled && (t.contains("No module named") || t.contains("ModuleNotFoundError")
             || t.contains("Library not loaded") || t.contains("code signature")) {
-            return "StarDive's built-in brain is damaged. Download StarDive again and replace the app."
+            return tr("StarDive 内置服务已损坏，请重新下载并替换应用。",
+                      "StarDive's built-in brain is damaged. Download StarDive again and replace the app.")
         }
         if t.contains("No module named") || t.contains("ModuleNotFoundError") {
-            return "The brain's Python setup is incomplete. In the StarDive folder, run: make app"
+            return tr("运行服务的 Python 环境不完整，请在项目目录运行 make app。",
+                      "The brain's Python setup is incomplete. In the StarDive folder, run: make app")
         }
         if t.contains("already in use") || t.contains("Address already in use") || t.contains("Errno 48") {
-            return "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings."
+            return tr("端口 \(port) 已被其他程序占用，请退出占用程序或在「\(serviceSettingsPath)」切换端口。",
+                      "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings.")
         }
         if t.contains("must be private") {
-            return "The folder ~/.stardive is shared with other users. Run: chmod 700 ~/.stardive"
+            return tr("目录 ~/.stardive 权限过宽，请运行 chmod 700 ~/.stardive。",
+                      "The folder ~/.stardive is shared with other users. Run: chmod 700 ~/.stardive")
         }
         if t.contains("requires a different Python") || t.contains("SyntaxError") {
-            return "The brain needs Python 3.11 or newer. Run: make app"
+            return tr("运行服务需要 Python 3.11 或更高版本，请运行 make app。",
+                      "The brain needs Python 3.11 or newer. Run: make app")
         }
         let last = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
         if let last, !last.isEmpty {
-            return "The brain stopped: \(last.prefix(160))"
+            return tr("本机服务已退出，请查看 ~/Library/Logs/StarDive/brain.log。",
+                      "The brain stopped: \(last.prefix(160))")
         }
-        return "The brain did not start. See ~/Library/Logs/StarDive/brain.log"
+        return tr("本机服务未能启动，请查看 ~/Library/Logs/StarDive/brain.log。",
+                  "The brain did not start. See ~/Library/Logs/StarDive/brain.log")
     }
 }

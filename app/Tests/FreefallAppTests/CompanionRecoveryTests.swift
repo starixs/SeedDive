@@ -54,7 +54,9 @@ struct CompanionRecoveryTests {
         #expect(state.overlay.model.labelText == tr("无法连接运行服务", "Can't reach the desktop service"))
         #expect(state.answerIsProblem)
         #expect(state.answer?.contains(tr("尝试 5 次后", "after 5 tries")) == true)
-        #expect(state.answer?.contains("The brain could not start.") == true)
+        if !SeedLanguage.chinese {
+            #expect(state.answer?.contains("The brain could not start.") == true)
+        }
     }
 
     @Test func comingBackSaysSo() {
@@ -64,14 +66,14 @@ struct CompanionRecoveryTests {
         state.status = .connected
         s.events.disconnected("The network connection was lost.")
         #expect(state.reconnectAttempt == 1)
-        #expect(state.overlay.model.labelText == "Lost the brain. Reconnecting")
-        #expect(state.answer?.contains("The network connection was lost.") == true)
+        #expect(state.overlay.model.labelText == tr("连接已断开，正在重连", "Lost the brain. Reconnecting"))
+        #expect(state.answer?.contains(tr("正在自动重连", "The network connection was lost.")) == true)
 
         let back = session(state)  // the retry's session opens
         back.events.connected(SessionCreated(session: "s2"))
         #expect(state.status == .connected && state.reconnectAttempt == 0)
-        #expect(state.overlay.model.state == .done && state.overlay.model.labelText == "Back online")
-        #expect(state.answerIsProblem && state.answer?.contains("connected to the brain again") == true)
+        #expect(state.overlay.model.state == .done && state.overlay.model.labelText == tr("已重新连接", "Back online"))
+        #expect(state.answerIsProblem && state.answer?.contains(tr("已重新连接到桌面服务", "connected to the brain again")) == true)
     }
 
     @Test func aSessionRefusedBeforeItOpenedDoesNotLoop() {
@@ -99,7 +101,9 @@ struct CompanionRecoveryTests {
         #expect(!state.answerIsProblem)
         let message = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests per minute"
         s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message))))
-        #expect(state.answer == message + ". Wait a minute or pick another model." && state.answerIsProblem)
+        #expect(state.answerIsProblem)
+        #expect(state.answer?.contains("429") == true)
+        #expect(state.answer?.contains(tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")) == true)
         // A short error is all on the companion: the answer stays.
         state.showAnswer("The invoice total is 120 EUR.")
         s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys"))))

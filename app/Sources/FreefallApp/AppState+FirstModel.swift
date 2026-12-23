@@ -104,31 +104,48 @@ extension AppState {
     }
 }
 
-/// The planner benchmark's picks for a provider, one line each: best
-/// overall, best value and best local, with the numbers and why; or "not
-/// measured yet". Settings > Models and onboarding's model page.
+/// Compact link that opens measured planner benchmark numbers in a popover,
+/// staying completely hidden when no benchmark data exists for the provider.
 struct ModelPicksNote: View {
     let provider: String
     /// The model in use; a provider with no picks shows its measured result.
     var model: String?
     var picks: ModelPicks = .shared
+    @Environment(\.onboardingStatic) private var preview
+    @ViewState private var showBenchmarks = false
 
     var lines: [String] {
         let p = BrainLaunch.provider(named: provider)
-        guard !p.scripted, provider != "Local" || picks.providers["ollama"] != nil else { return [] }
+        guard !p.scripted, picks.providers[p.vendor] != nil else { return [] }
         let displayName = p.name == "Local" ? tr("本地模型", "Local") : p.name
         return picks.lines(vendor: p.vendor, providerName: displayName, model: model ?? p.defaultModel, chinese: SeedLanguage.chinese)
     }
 
     var body: some View {
         if !lines.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(tr("模型评测", "Model benchmarks"), systemImage: "chart.bar").font(T.label).foregroundStyle(P.accent)
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in Text(line) }
+            Button {
+                guard !preview else { return }
+                showBenchmarks.toggle()
+            } label: {
+                Label(tr("查看模型评测…", "Model benchmarks…"), systemImage: "chart.bar")
             }
-            .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(P.quiet, in: RoundedRectangle(cornerRadius: 10))
-            .accessibilityElement(children: .combine)
+            .buttonStyle(SeedActionLink())
+            .popover(isPresented: $showBenchmarks, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(tr("模型评测", "Model benchmarks"), systemImage: "chart.bar")
+                        .font(T.headline)
+                        .foregroundStyle(P.ink)
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(T.callout)
+                            .foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(14)
+                .frame(width: 360, alignment: .leading)
+                .background(P.surface)
+            }
         }
     }
 }

@@ -152,7 +152,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     s.stop()
     #expect(!s.firstLook)
     #expect(s.forcedMode == nil)
-    #expect(s.firstLookState == .failed("Stopped before it finished."))
+    #expect(s.firstLookState == .failed(tr("任务在完成前已停止。", "Stopped before it finished.")))
 
     s.runFirstLook()
     #expect(s.firstLook)
@@ -160,7 +160,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     s.mode = s.mode == .guide ? .background : .guide
     #expect(!s.firstLook)
     #expect(s.session == nil)
-    #expect(s.firstLookState == .failed("Stopped: the mode changed."))
+    #expect(s.firstLookState == .failed(tr("已停止：操作模式已切换。", "Stopped: the mode changed.")))
 }
 
 @MainActor @Test func noFirstLookWithAUserRunBrain() {
