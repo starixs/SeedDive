@@ -57,7 +57,7 @@ from freefall.redact import error_text, redact_provider_text
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
-RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=stardive"
 
 RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
@@ -890,7 +890,10 @@ def fetch_account(
     if not isinstance(data, dict):
         raise RaixisAuthError("account lookup failed: unexpected response shape")
     account = {k: v for k, v in data.items() if k not in {"access_token", "refresh_token"}}
-    if not account.get("recharge_url"):
+    if (
+        not account.get("recharge_url")
+        or account["recharge_url"] == "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+    ):
         account["recharge_url"] = RECHARGE_URL
     return account
 

@@ -59,7 +59,7 @@ struct QwenDirectEntryTests {
         #expect(settings.liveStreamNote.contains(provider == Bailian.name ? qwen : "Google"))
         #expect(state.brainEnvironment["FREEFALL_BAILIAN_PLATFORM"] == nil)
         #expect(settings.liveEnginePicker.options.first?.title == tr("标准", "Standard"))
-        #expect(settings.liveEnginePicker.options.last?.title == "Skydive")
+        #expect(settings.liveEnginePicker.options.last?.title == tr("多步任务", "Multi-step tasks"))
         settings.liveEnginePicker.selection = LiveProviders.qwenDirect
         #expect(state.automaticIslandVoice)
     }

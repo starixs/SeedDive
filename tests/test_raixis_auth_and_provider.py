@@ -410,7 +410,8 @@ def test_get_access_token_logged_out_env_override_and_auto_refresh(tmp_path, mon
 # -------------------------------------------------------------- fetch_account
 
 
-def test_fetch_account_retries_once_on_401_after_refresh(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_link", [False, True])
+def test_fetch_account_retries_once_on_401_after_refresh(tmp_path, monkeypatch, legacy_link):
     monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
     store = FileCredentialStore(tmp_path / "raixis_session.json")
     store.save(
@@ -429,7 +430,10 @@ def test_fetch_account_retries_once_on_401_after_refresh(tmp_path, monkeypatch):
                 return httpx.Response(401, json={"detail": "token expired"})
             if request.headers.get("authorization") == "Bearer fresh-access-token-2":
                 acct = _sample_account()
-                acct.pop("recharge_url")
+                if legacy_link:
+                    acct["recharge_url"] = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+                else:
+                    acct.pop("recharge_url")
                 return httpx.Response(200, json=acct)
         if request.url.path == "/api/auth/refresh":
             return httpx.Response(
@@ -447,6 +451,7 @@ def test_fetch_account_retries_once_on_401_after_refresh(tmp_path, monkeypatch):
     assert account["email"] == "user@example.com"
     assert account["credits"] == 1250
     assert account["recharge_url"] == RECHARGE_URL
+    assert RECHARGE_URL == "https://www.raixis.com/recharge?tab=credits&from=stardive"
     assert calls == [
         ("GET", "/api/seeddive/v1/account", "Bearer stale-access-token-1"),
         ("POST", "/api/auth/refresh", None),

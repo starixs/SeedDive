@@ -89,7 +89,7 @@ struct SkydiveReplayTests {
         }
         let voice = labels(settings.voice)
         let about = labels(settings.about)
-        #expect(voice.contains(tr("启动 Skydive", "Start Skydive")) == (edition == .openSource))
+        #expect(voice.contains(tr("开始监听", "Start listening")) == (edition == .openSource))
         #expect(!voice.contains(record))
         #expect(!voice.contains(tools))
         #expect(about.contains(tr("复制诊断报告", "Copy diagnostic report")))
@@ -109,9 +109,22 @@ struct SkydiveReplayTests {
         state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, skydiveAvailable: true))
         state.keyIsSaved = { _ in Issue.record("Hosted voice checked a local key"); return false }
         let hosted = labels(settings.voice)
-        #expect(hosted.contains(tr("星图锐识 · Skydive", "Raixis · Skydive")))
+        #expect(hosted.contains(tr("千问实时语音", "Qwen Live")))
+        #expect(hosted.contains(state.liveAudioNote))
+        #expect(hosted.contains(settings.cloudSpeechNote))
+        state.wantsLive = true
+        #expect(state.shownRecipients.contains(Disclosure.raixisSkydiveRecipient))
+        #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))
+        #expect(state.shownRecipients.contains("Raixis"))
+        #expect(state.recipientNames == tr("星图锐识、阿里云千问", "Raixis and Alibaba Cloud Qwen"))
+        let disclosure = labels(DisclosureView(state: state))
+        state.wantsLive = false
+        for label in voice.union(about).union(hosted).union(disclosure) {
+            #expect(!label.localizedCaseInsensitiveContains("Skydive"))
+            #expect(!label.localizedCaseInsensitiveContains("SeedDive"))
+        }
         #expect(!hosted.contains(tr("千问 API 密钥", "Qwen API key")))
-        #expect(!hosted.contains(tr("启动 Skydive", "Start Skydive")))
+        #expect(!hosted.contains(tr("开始监听", "Start listening")))
         #expect(!labels(settings.about).contains(tools))
         state.recordSkydive()
         #expect(!state.reviewingReplay && !state.live && state.replay == .idle)

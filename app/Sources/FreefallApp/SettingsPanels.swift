@@ -563,14 +563,14 @@ private struct SkydiveReplayTools: View {
         } else if state.startingLocalService {
             PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
         } else if !state.usesSkydive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
-            PreferenceHint(tr("录制前请先选择 Skydive、保存千问密钥并允许连续语音。",
-                              "To record, select Skydive, save your Qwen key and allow live voice."))
+            PreferenceHint(tr("录制前请先选择「多步任务」、保存千问密钥并允许连续语音。",
+                              "To record, select Multi-step tasks, save your Qwen key and allow live voice."))
             Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
                 .buttonStyle(SeedActionLink())
         } else {
-            PreferenceHint(tr("开始录制会启动 Skydive，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
-                              "Recording starts Skydive. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
-            PreferenceRow("Skydive · \(state.effectiveMode.title) · \(state.sharingScope)") {
+            PreferenceHint(tr("开始录制会同时开启监听，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
+                              "Recording starts live voice. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
+            PreferenceRow("\(state.effectiveMode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil
                     state.recordSkydive()

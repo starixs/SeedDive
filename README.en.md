@@ -91,7 +91,7 @@ Voice recognition does not identify the speaker. On macOS, Stop cancels the curr
 
 **Linked displays on macOS.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
 
-**Raixis Skydive on macOS.** Open Account & Voice → Voice in the official app or Models & Voice → Voice in a self-built app. If you see Raixis · Skydive, Raixis forwards your voice and shared view to Alibaba Cloud Qwen once you confirm sharing and start listening. You can interrupt a task to correct it. Replies appear in Agent Island. Available voice services depend on your account.
+**Live voice with Raixis on macOS.** Open Account & Voice → Voice in the official app or Models & Voice → Voice in a self-built app. If you see Qwen Live, Raixis forwards your voice and shared view to Alibaba Cloud Qwen once you confirm sharing and start listening. You can interrupt a task to correct it. Replies appear in Agent Island. Available voice services depend on your account.
 
 **Raixis live audio and video with Doubao on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
 

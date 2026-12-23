@@ -113,7 +113,7 @@ struct SettingsView: View {
                     SetupSegments(label: selected.title(edition: state.edition),
                                   options: selected.destinations.map { ($0, $0.tabTitle(edition: state.edition)) },
                                   selection: Binding(get: { selected }, set: { state.settingsPane = $0 }))
-                        .frame(width: 248)
+                        .frame(width: selected.section == .models && !SeedLanguage.chinese ? 320 : 248)
                         .padding(.horizontal, 24)
                         .padding(.top, 16)
                 }
@@ -356,8 +356,9 @@ struct SettingsView: View {
                     SeedInsetDivider(leading: 16)
                 }
                 if state.edition == .openSource {
-                    destination(tr("连续语音", "Live voice"),
-                                state.usesSkydive ? "Skydive" : tr("标准 · 可切换到 Skydive", "Standard · Switch to Skydive"), .voice)
+                    let detail = state.usesRaixis ? accountVoiceTitle
+                        : state.usesSkydive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
+                    destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
                 destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
@@ -705,10 +706,10 @@ struct SettingsView: View {
                         )
                     }
                     if let id = qwenVoiceModel {
-                        PreferenceRow(state.usesSkydive ? tr("实时语音 · Skydive", "Live voice · Skydive")
+                        PreferenceRow(state.usesSkydive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
                                                         : tr("实时语音 · 标准", "Live voice · Standard")) {
                             Text(verbatim: id).font(T.mono)
-                            Button(tr("设置 Skydive", "Set up Skydive")) { state.settingsPane = .voice }
+                            Button(tr("语音设置", "Voice settings")) { state.settingsPane = .voice }
                                 .buttonStyle(SeedActionLink()).fixedSize()
                         }
                     } else if !state.usesArk {

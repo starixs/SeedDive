@@ -1158,7 +1158,7 @@ func skydiveStartsFromDoubaoOnlyAfterItsOwnDisclosure() throws {
     connected(LiveProviders.seedRealtime)
     #expect(!state.liveReady)
     connected(LiveProviders.qwenDirect)
-    #expect(state.liveReady && state.liveDetail?.contains("Skydive") == true)
+    #expect(state.liveReady && state.liveDetail == tr("千问实时语音", "Qwen Live"))
     state.setLive(false)
     #expect(!state.live && !state.liveReady && mic.stops == 1)
 }
@@ -2084,7 +2084,7 @@ func raixisSkydiveWaitsForFreshOnAndStopsOnAccountChange() throws {
     #expect(!state.liveReady && client.connection.sentFrames == 0)
     report(true)
     #expect(state.liveReady && client.connection.sentFrames == 1)
-    #expect(state.liveDetail?.contains("Skydive") == true)
+    #expect(state.liveDetail == tr("千问实时语音", "Qwen Live"))
     client.say("synthetic")
     #expect(speech.spoken.isEmpty)
     state.raixisStatus = .signedIn(enabled)

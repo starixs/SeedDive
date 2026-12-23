@@ -78,10 +78,10 @@ def hosted_error(exc: Exception) -> str:
         code = exc.status_code or 0
     return {
         401: "锐识登录已过期，请重新登录。",
-        403: "请确认锐识账号已开通 Skydive。",
+        403: "请确认锐识账号已开通千问实时语音。",
         4401: "锐识登录已过期，请重新登录。",
         4402: "锐识积分不足，请充值后恢复监听。",
-        4403: "请确认锐识账号已开通 Skydive。",
+        4403: "请确认锐识账号已开通千问实时语音。",
         4429: "锐识实时连接过多，请关闭其他监听后重试。",
         4503: "锐识实时服务暂不可用，请稍后重试。",
         4510: "锐识实时服务拒绝了请求，请检查模型权限。",
@@ -95,7 +95,7 @@ def _authorize(base: str, model: str) -> str:
     account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
     models = account.get("realtime_models")
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
-        raise HostedError("锐识账号未开通 Skydive，请检查实时模型权限。")
+        raise HostedError("当前锐识账号未开通千问实时语音。")
     return token
 
 

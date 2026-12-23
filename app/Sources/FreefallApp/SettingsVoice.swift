@@ -39,7 +39,7 @@ extension SettingsView {
     var liveEnginePicker: SetupSegments<String> {
         SetupSegments(
             label: tr("连续语音模式", "Voice mode"),
-            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, "Skydive")],
+            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, tr("多步任务", "Multi-step tasks"))],
             selection: Binding(
                 get: { state.usesSkydive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
                 set: { next in
@@ -63,6 +63,11 @@ extension SettingsView {
             || state.waitingForDecision || state.status == .connecting
     }
 
+    var accountVoiceTitle: String {
+        if state.hostedSkydive { return tr("千问实时语音", "Qwen Live") }
+        return state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
+    }
+
     @ViewBuilder private var voiceMode: some View {
         PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
             if state.canChooseSkydive {
@@ -73,20 +78,20 @@ extension SettingsView {
                     }
                 }
                 if state.usesSkydive {
-                    PreferenceHint(tr("千问会接收语音和共享画面。Skydive 会跟踪任务，逐步检查操作结果。你可以随时打断或改口。",
-                                      "Qwen receives your voice and shared screen. Skydive tracks the task, follows your chosen control mode and checks each step. Speak to interrupt."))
+                    PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
+                                      "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
                     SkydiveControls(state: state, busy: voiceBusy)
                 } else {
                     PreferenceHint(state.provider == Bailian.name
-                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。Skydive 会跟踪多步任务、检查结果，支持中途改口。",
-                             "Both modes use this voice model. Standard calls desktop tools. Skydive tracks multi-step tasks, checks results and handles interruptions.")
-                        : tr("标准模式沿用当前的语音设置。选 Skydive 可用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
-                             "Standard keeps your voice settings. Skydive uses Qwen for multi-step tasks, checks results and handles interruptions. Your desktop model stays the same."))
+                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。「多步任务」会逐步检查操作结果，支持中途改口。",
+                             "Both modes use this voice model. Standard uses desktop tools. For multi-step tasks, StarDive checks each result and lets you change your request.")
+                        : tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
+                             "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
                 }
             } else {
-                PreferenceHint(tr("Skydive 使用千问实时语音，可在多步操作中打断或改口。当前服务不支持此模式。",
-                                  "Skydive uses Qwen for interruptible, multi-step voice tasks. Your current service does not support this mode."))
-                Button(tr("切换到千问并选择 Skydive", "Switch to Qwen and select Skydive")) {
+                PreferenceHint(tr("当前服务不支持「多步任务」。切换到千问后，可以用语音连续操作，随时打断或改口。",
+                                  "Your current service does not support multi-step voice tasks. Switch to Qwen to use this mode."))
+                Button(tr("切换到千问并选择「多步任务」", "Use Qwen for multi-step tasks")) {
                     state.chooseModel(Bailian.name)
                     liveEnginePicker.selection = LiveProviders.qwenDirect
                 }.disabled(voiceBusy)
@@ -167,9 +172,7 @@ extension SettingsView {
             PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
                     PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
-                        let name = state.hostedSkydive ? tr("星图锐识 · Skydive", "Raixis · Skydive")
-                            : state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
-                        StatusTag(text: name, color: P.accent, symbol: "waveform", pillFill: P.tint)
+                        StatusTag(text: accountVoiceTitle, color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
                     PreferenceHint(state.hostedSkydive ? state.liveAudioNote
                                    : state.hostedVoice
@@ -248,8 +251,8 @@ extension SettingsView {
 
     var cloudSpeechNote: String {
         if state.hostedSkydive {
-            return tr("Skydive 不朗读回复。下方设置仅用于其他回复。",
-                      "Skydive does not read replies aloud. These settings apply to other replies.")
+            return tr("千问实时语音的回复在小岛显示。下方朗读设置仅适用于其他回复。",
+                      "Qwen Live shows replies in the island. Read-aloud settings apply only to other replies.")
         }
         if state.usesSeedRealtime {
             return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",
@@ -327,8 +330,8 @@ private struct SkydiveControls: View {
         let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
         let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
         if state.live {
-            PreferenceRow(state.liveReady ? tr("Skydive 正在监听", "Skydive is listening")
-                                            : tr("正在连接 Skydive…", "Connecting to Skydive…")) {
+            PreferenceRow(state.liveReady ? tr("正在监听", "Listening")
+                                            : tr("正在连接实时语音…", "Connecting to live voice…")) {
                 Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
             }
         } else if state.startingLocalService || state.status == .connecting {
@@ -356,7 +359,7 @@ private struct SkydiveControls: View {
                     Button(tr("更换密钥", "Replace key")) { draft.beginReplacement() }
                         .buttonStyle(SeedActionLink()).disabled(busy)
                 }
-                Button(tr("启动 Skydive", "Start Skydive")) {
+                Button(tr("开始监听", "Start listening")) {
                     if state.onboarded { state.setLive(true) } else { state.runOnboarding() }
                 }.buttonStyle(SeedPrimaryButton()).disabled(busy || localVoice)
             }
@@ -374,7 +377,7 @@ private struct SkydiveControls: View {
             PreferenceHint(tr("当前仅允许本机转写。关闭下方的本机转写后，才能开启连续语音。",
                               "Local transcription is on. Turn it off below before starting live voice."), color: P.hold)
         } else if saved {
-            PreferenceSwitch(tr("唤起小岛时自动开启 Skydive", "Start Skydive when summoned"),
+            PreferenceSwitch(tr("唤起小岛时自动开启监听", "Start listening when summoned"),
                              tr("连按两次 Esc 或点「停止监听」关麦。", "Press Esc twice or choose Stop listening to mute."),
                              Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
                                      set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))

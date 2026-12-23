@@ -2859,7 +2859,7 @@ class Session:
             and isinstance(spec, str)
             and split_spec(spec)[0] == "qwen-direct"
         ):
-            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并选择 Skydive 模式。"
+            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并在语音设置中选择「多步任务」。"
             await self.emit("live.state", on=False, error=reason)
             raise LiveStartError(reason)
         if not spec or (
@@ -2882,7 +2882,7 @@ class Session:
         if spec == RAIXIS_SKYDIVE and not (
             self.owner and raixis_auth.is_raixis_provider(cfg.provider) and is_ark_live_spec(cfg.provider)
         ):
-            reason = "Skydive 需要由本机所有者使用锐识桌面模型启动。"
+            reason = "请在本机 StarDive 中登录锐识账号后开启实时语音。"
             await self.emit("live.state", on=False, provider=spec, error=reason)
             raise LiveStartError(reason)
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
@@ -2904,7 +2904,7 @@ class Session:
                 error=f"{why}: Live mode would stream your voice to its model",
             )
             if spec == RAIXIS_SKYDIVE:
-                raise LiveStartError("Skydive is off while voice stays on this Mac")
+                raise LiveStartError("Live voice is off while audio stays on this Mac")
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
@@ -3080,7 +3080,12 @@ class Session:
                     self._skydive_start = None
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
-                reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                detail = (
+                    str(exc)
+                    if candidate == RAIXIS_SKYDIVE and isinstance(exc, ProviderError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                reason = " ".join(redact(detail).split())[:300]
                 if self.owner and isinstance(exc, MissingLiveKey):
                     reason = f"Add {exc.account} in Settings > Models > API keys, then try Live again."
                 first_reason = first_reason or reason

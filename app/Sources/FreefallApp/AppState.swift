@@ -378,8 +378,15 @@ final class AppState: ObservableObject {
     @Published var wantsLive = false
     /// Who receives data right now (with the Live model while Live is on or asked for).
     var recipientNames: String {
-        if !SeedLanguage.chinese { return Disclosure.list(shownRecipients) }
-        return shownRecipients.map(Self.recipientLabel).joined(separator: "、")
+        let recipients = shownRecipients
+        let names = recipients.map { name in
+            // The consent keys stay distinct for voice and desktop tasks.
+            if name == Disclosure.raixisSkydiveRecipient && recipients.contains("Raixis") {
+                return tr("阿里云千问", "Alibaba Cloud Qwen")
+            }
+            return SeedLanguage.chinese ? Self.recipientLabel(name) : name
+        }
+        return SeedLanguage.chinese ? names.joined(separator: "、") : Disclosure.list(names)
     }
     static func recipientLabel(_ name: String) -> String {
         if name == "Raixis" || name == "Raixis (Doubao Seed)" {
@@ -2181,7 +2188,7 @@ final class AppState: ObservableObject {
                         self.testIssue = tr("本机服务未确认模型记录，原音与画面仍在本机录制。", "No model trace confirmed. Local audio and screen recording continues.")
                     }
                 }
-                self.liveDetail = tr("Skydive · 千问实时语音", "Skydive · Qwen Live")
+                self.liveDetail = tr("千问实时语音", "Qwen Live")
             } else if matched && self.usesSeedRealtime {
                 self.liveDetail = self.hostedVoice
                     ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")

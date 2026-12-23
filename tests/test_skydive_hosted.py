@@ -148,9 +148,11 @@ def test_denied_before_socket(gateway, case):
     if case == "str":
         g.models = MODEL
     spec = {"direct": DIRECT, "unknown": SPEC + "-other"}.get(case, SPEC)
-    with pytest.raises(LiveStartError):
+    with pytest.raises(LiveStartError) as failure:
         asyncio.run(s.live_start(spec, record_replay=case == "record"))
     assert not g.calls and s.live is None and not g.client.states[-1]["on"]
+    for message in (str(failure.value), g.client.states[-1]["error"]):
+        assert message and "skydive" not in message.lower() and "seeddive" not in message.lower()
 
 
 @pytest.mark.parametrize(
@@ -167,6 +169,9 @@ def test_gateway_rejection(gateway, capsys, code, hint):
     with pytest.raises(LiveStartError, match=hint):
         asyncio.run(g.s.live_start(SPEC))
     assert len(g.calls) == 1 and g.s.live is None
+    reason = g.client.states[-1]["error"]
+    assert hint in reason and "HostedError" not in reason
+    assert "skydive" not in reason.lower() and "seeddive" not in reason.lower()
     assert g.token not in capsys.readouterr().err + str(g.client.states)
 
 

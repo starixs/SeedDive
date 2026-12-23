@@ -314,7 +314,7 @@ def _url_end(url: str) -> int:
 
 
 # Static official URLs with no user/secret params that must stay clickable in error messages.
-_SAFE_STATIC_URLS = frozenset({"https://www.raixis.com/recharge?tab=credits&from=seeddive"})
+_SAFE_STATIC_URLS = frozenset({"https://www.raixis.com/recharge?tab=credits&from=stardive"})
 
 
 def _url_origin(match: re.Match[str]) -> str:

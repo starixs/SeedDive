@@ -239,7 +239,7 @@ struct AgentIsland: View {
             if state.reconnectingVoice { return tr("语音重连中，请稍候", "Reconnecting voice") }
             if !state.liveReady { return tr("正在连接语音", "Starting voice") }
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
-            return state.usesSkydive ? tr("Skydive · 正在聆听", "Skydive · Listening") : tr("正在聆听", "Listening")
+            return tr("正在聆听", "Listening")
         }
         if session.outside { return tr("移回共享范围再松开", "Return to the shared view") }
         if session.pointCount == 2 { return tr("已指两处，松开提问", "Release to ask") }
@@ -344,7 +344,7 @@ struct AgentIsland: View {
             case .ready:
                 if state.usesSkydive && !state.automaticIslandVoice && !state.voiceKeptLocal && !state.voiceStaysLocal {
                     Button { session.toggleLive() } label: {
-                        Label(tr("启动 Skydive", "Start Skydive"), systemImage: "mic")
+                        Label(tr("开始监听", "Start listening"), systemImage: "mic")
                     }.buttonStyle(SeedActionLink())
                     Spacer(minLength: 0)
                 } else if state.automaticIslandVoice {
