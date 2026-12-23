@@ -36,13 +36,49 @@ public enum KeyCheck {
         }
     }
 
+    /// Raw HTTP response returned by a key check or model discovery request.
+    public struct HTTPResult: Equatable, Sendable {
+        public let status: Int?
+        public let body: Data
+
+        public init(status: Int?, body: Data = Data()) {
+            self.status = status
+            self.body = body
+        }
+    }
+
+    /// Combined result of checking an API key and reading available models from the same endpoint.
+    public struct Inspection: Equatable, Sendable {
+        public let verdict: Verdict
+        public let models: [DiscoveredModel]
+        public let recommendedModel: String?
+
+        public init(verdict: Verdict, models: [DiscoveredModel] = [], recommendedModel: String? = nil) {
+            self.verdict = verdict
+            self.models = models
+            self.recommendedModel = recommendedModel
+        }
+    }
+
     /// The brain's vendor and default base URL for a provider (src/freefall/config.py
-    /// DEFAULT_BASE_URLS), the check's path under it and the key's header.
+    /// DEFAULT_BASE_URLS), the check's path under it, an optional separate models
+    /// catalog path (OpenRouter validates keys on `/key` and lists models on `/models`),
+    /// and the key's header.
     struct Route {
         let vendor: String
         let base: String
         let path: String
+        let modelsPath: String?
         let headers: (String) -> [String: String]
+
+        init(vendor: String, base: String, path: String, modelsPath: String? = nil,
+             headers: @escaping (String) -> [String: String]) {
+            self.vendor = vendor
+            self.base = base
+            self.path = path
+            self.modelsPath = modelsPath
+            self.headers = headers
+        }
     }
 
     static func route(_ provider: String) -> Route? {
@@ -55,12 +91,20 @@ public enum KeyCheck {
         case "Gemini":
             return Route(vendor: "gemini", base: "https://generativelanguage.googleapis.com/v1beta", path: "/models",
                          headers: { ["x-goog-api-key": $0] })
-        case "OpenRouter": return Route(vendor: "openrouter", base: "https://openrouter.ai/api/v1", path: "/key", headers: bearer)
+        case "OpenRouter":
+            return Route(vendor: "openrouter", base: "https://openrouter.ai/api/v1", path: "/key",
+                         modelsPath: "/models", headers: bearer)
         case "Qwen (China)": return Route(vendor: "bailian", base: "https://maas.qianwenaiapi.com/compatible-mode/v1", path: "/models", headers: bearer)
         case "Doubao": return Route(vendor: "ark", base: "https://ark.cn-beijing.volces.com/api/v3", path: "/models", headers: bearer)
         case "DeepSeek": return Route(vendor: "deepseek", base: "https://api.deepseek.com", path: "/models", headers: bearer)
         default: return nil
         }
+    }
+
+    /// Maps a Keychain account name (e.g. `OPENAI_API_KEY`) back to the provider
+    /// that can verify it, nil for auxiliary keys without a model check route.
+    public static func provider(forKeyAccount account: String, edition: AppEdition = .openSource) -> BrainLaunch.Provider? {
+        BrainLaunch.providers(for: edition).first { $0.keyAccount == account && route($0.name) != nil }
     }
 
     /// The brain's vendor name for a provider (`openai`, `anthropic` ...), nil without a key check.
@@ -138,5 +182,101 @@ public enum KeyCheck {
         case .saveUnchecked: return .notVerified
         case .send(let r, let custom): return verdict(status: await send(r), custom: custom)
         }
+    }
+
+    /// Secondary public `/models` request for providers whose auth check lives on
+    /// a different path (OpenRouter checks `/key` and lists models on `/models`).
+    /// Never attaches credentials or crosses onto an unallowed host.
+    public static func catalogRequest(provider: String, baseURL: String? = nil,
+                                      allowCleartext: Bool = false) -> URLRequest? {
+        guard let r = route(provider), let modelsPath = r.modelsPath else { return nil }
+        let custom = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let isCustom = !custom.isEmpty && custom != r.base
+        if isCustom && !brainAllows(baseURL: custom, allowCleartext: allowCleartext) { return nil }
+        guard let url = URL(string: (isCustom ? custom : r.base) + modelsPath) else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        return req
+    }
+
+    /// Checks the key and extracts the available models in the same round trip
+    /// (plus a public `/models` fetch for OpenRouter when the key is accepted).
+    public static func inspect(
+        provider: String,
+        key: String,
+        baseURL: String? = nil,
+        allowCleartext: Bool = false,
+        currentModel: String = "",
+        picks: ModelPicks = .shared,
+        edition: AppEdition = .openSource,
+        send: (URLRequest) async -> HTTPResult
+    ) async -> Inspection {
+        switch plan(provider: provider, key: key, baseURL: baseURL, allowCleartext: allowCleartext) {
+        case .none:
+            return Inspection(verdict: .unreachable)
+        case .saveUnchecked:
+            return Inspection(verdict: .notVerified)
+        case .send(let req, let custom):
+            let primary = await send(req)
+            let v = verdict(status: primary.status, custom: custom)
+            guard v == .valid || v == .limited else {
+                return Inspection(verdict: v)
+            }
+            var models = ModelCatalog.parseModels(provider: provider, data: primary.body)
+            if models.isEmpty, let catalogReq = catalogRequest(provider: provider, baseURL: baseURL, allowCleartext: allowCleartext) {
+                let catalogRes = await send(catalogReq)
+                if let code = catalogRes.status, (200..<300).contains(code) {
+                    models = ModelCatalog.parseModels(provider: provider, data: catalogRes.body)
+                }
+            }
+            let recommended = models.isEmpty ? nil : ModelCatalog.choosePreselectedModel(
+                provider: provider,
+                discovered: models,
+                currentModel: currentModel,
+                picks: picks,
+                edition: edition
+            )
+            return Inspection(verdict: v, models: models, recommendedModel: recommended)
+        }
+    }
+
+    /// Builds a read-only GET `<base>/models` request for a local OpenAI-compatible server.
+    public static func localModelsRequest(baseURL: String) -> URLRequest? {
+        let base = ModelCatalog.effectiveLocalBaseURL(baseURL)
+        guard let url = URL(string: base + "/models"),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        return req
+    }
+
+    /// Probes a local OpenAI-compatible server (Ollama, LM Studio, llama-server, vLLM)
+    /// and returns discovered models along with the best preselected vision candidate.
+    public static func inspectLocal(
+        baseURL: String,
+        currentModel: String = "",
+        picks: ModelPicks = .shared,
+        send: (URLRequest) async -> HTTPResult
+    ) async -> (reachable: Bool, models: [DiscoveredModel], recommendedModel: String?) {
+        guard let req = localModelsRequest(baseURL: baseURL) else {
+            return (false, [], nil)
+        }
+        let res = await send(req)
+        guard let status = res.status, (200..<300).contains(status) else {
+            return (false, [], nil)
+        }
+        let models = ModelCatalog.parseModels(provider: "Local", data: res.body)
+        let recommended = models.isEmpty ? nil : ModelCatalog.choosePreselectedModel(
+            provider: "Local",
+            discovered: models,
+            currentModel: currentModel,
+            picks: picks,
+            edition: .openSource
+        )
+        return (true, models, recommended)
     }
 }
