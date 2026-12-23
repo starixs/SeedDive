@@ -804,9 +804,24 @@ class LiveStep:
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
 
-    record_command: Callable[..., None] | None = None
+    command_observer: Callable[..., None] | None = None
+    target_valid: Callable[[], bool] | None = None
+    opened: tuple[str | None, str | None] | None = None
+
+    def record_command(self, item, reply):
+        if self.command_observer:
+            self.command_observer(item, reply)
+        observed = (reply or {}).get("observed")
+        if isinstance(observed, dict) and observed.get("open") == "app":
+            name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
+            self.opened = (
+                name if isinstance(name, str) and name else None,
+                bundle if isinstance(bundle, str) and bundle else None,
+            )
 
     def valid(self, session, *, windows_click=False):
+        if self.target_valid and not self.target_valid():
+            return False
         if self.mode != session.mode or session.stopping or session.frame_hold(self.source) is not None:
             return False
         # A caret blink elsewhere need not invalidate a click. The native

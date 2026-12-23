@@ -45,6 +45,7 @@ from ..skydive.vision import (
     scale_frame,
 )
 from ..types import Frame
+from .agent import offers_open
 from .base import resample_pcm16
 from .seed_context import shared_cursor, shared_frame_bounds
 
@@ -92,9 +93,9 @@ def dsl_to_stardive_line(
         )
     if v == "scroll":
         return f"scroll {px(int(cmd.args['x']))} {py(int(cmd.args['y']))} {int(cmd.args['dx'])} {int(cmd.args['dy'])}"
-    if v == "type":
+    if v in ("type", "open"):
         text = str(cmd.args.get("text", ""))
-        return f"type {json.dumps(text, ensure_ascii=False)}"
+        return f"{v} {json.dumps(text, ensure_ascii=False)}"
     if v == "key":
         raw = str(cmd.args.get("combo", "")).strip()
         if not raw:
@@ -281,6 +282,16 @@ class QwenDirectLiveAgent:
         resolved_db = ":memory:" if hosted else db_path or os.environ.get("STARDIVE_SKYDIVE_DB") or ":memory:"
         should_encrypt = encrypt_memory or (str(resolved_db) != ":memory:")
         store = ColdMemoryStore(resolved_db, encrypt=should_encrypt, reuse_frames=True)
+        self._opened: tuple[str, str | None] | None = None
+        self._open_mode = session.mode if self._can_open() else None
+        if system_prompt is None and self._open_mode:
+            system_prompt = DEFAULT_SYSTEM_PROMPT.replace(
+                "- click X Y",
+                "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
+            ) + (
+                "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
+                "不要猜图标坐标或用快捷键。等待新画面并核实目标后再继续，结果未知不要重试。\n"
+            )
         self.context = _LiveContext(
             system_prompt=system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT,
             policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10),
@@ -953,8 +964,10 @@ class QwenDirectLiveAgent:
             **({"speech": speech} if speech is not None else {}),
         )
         self._clicked_field = None
-        if audio_pcm and not interrupted:
-            self._unknown_lines.clear()
+        if audio_pcm:
+            self._opened = None
+            if not interrupted:
+                self._unknown_lines.clear()
         await self.s.label("Working")
         next_tier = "cruise"
         recalled_frame: ScaledFrame | None = None
@@ -1103,6 +1116,10 @@ class QwenDirectLiveAgent:
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
+                            return
+                        if ev.kind == "cancelled" and ev.verb == "open":
+                            control = "failed"
+                            self.stats["last_error"] = ev.reason
                             return
                         if ev.kind != "ready" or ev.command is None:
                             await self._handle_stream_event(ev, raw_frame)
@@ -1333,6 +1350,26 @@ class QwenDirectLiveAgent:
                     # Discard unread deltas before accepting another turn.
                     await self.adapter.close()
 
+    def _can_open(self) -> bool:
+        return (
+            not self.bypass_gate
+            and offers_open(self.s)
+            and self.s.mode in self.s.modes
+            and (self.s.mode != "drive" or self.s.consent)
+        )
+
+    def _target_valid(self) -> bool:
+        if self.s.mode != self._open_mode or not self._can_open():
+            return False
+        if not self._opened or self.s.mode == "background":
+            # Background keeps focus elsewhere. The client binds the opened app.
+            return True
+        name, bundle = self._opened
+        if bundle:
+            return self.s.state.get("frontmost_bundle") == bundle
+        front = self.s.state.get("frontmost_app")
+        return isinstance(front, str) and front.casefold() == name.casefold()
+
     async def _dispatch_dsl(self, cmd: ActionCommand, raw_frame: Frame, frame_ts: float) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
@@ -1409,16 +1446,22 @@ class QwenDirectLiveAgent:
         if mode in ("guide", "dry-run"):
             return f"blocked_mode:{mode}", "blocked" if mode == "guide" else "failed"
 
+        if cmd.verb == "open" and not self._target_valid():
+            return "open_unavailable", "failed"
+
         if not self.bypass_gate:
             from ..server.dispatch import LiveStep
 
             step = LiveStep(raw_frame, mode, after_click=self._clicked_field if parsed.verb == "type" else None)
+            if cmd.verb == "open" or self._opened:
+                step.target_valid = self._target_valid
             if self.flywheel is not None:
                 step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
             if self.replay:
-                step.record_command = self.replay.command
+                step.command_observer = self.replay.command
             self._clicked_field = None
-            if line in self._unknown_lines:
+            key = line.casefold() if parsed.verb == "open" else line
+            if key in self._unknown_lines:
                 return "effect_unknown", "failed"
             try:
                 await self.s.live_act([line], step=step)
@@ -1427,13 +1470,18 @@ class QwenDirectLiveAgent:
                 # Cancellation can land during the ACK or subsequent frame
                 # wait. Neither proves that it is safe to send this line again.
                 if step.sent and parsed.verb in MUTATING:
-                    self._unknown_lines.add(line)
+                    self._unknown_lines.add(key)
                     self._unconfirmed = f"{cmd.verb}->effect_unknown"
             acknowledged_at = step.acknowledged_at
             if acknowledged_at is None:
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
+            if parsed.verb == "open":
+                if not step.opened:
+                    return "effect_unknown", "failed"
+                name, bundle = step.opened
+                self._opened = (name or parsed.args["text"], bundle)
             if step.text_target or step.text_verified:
                 # A bound field may look identical even after AX readback. Still
                 # require a fresh frame before the model can issue another action.
@@ -1494,16 +1542,28 @@ class QwenDirectLiveAgent:
                     if latest is None or latest.jpeg != raw_frame.jpeg:
                         break
                     changed = await next_change(latest.seq, acknowledged_at + self.heartbeat_s)
+            # The Mac reports frontmost identity independently of the JPEG.
+            if changed and parsed.verb == "open" and not self._target_valid():
+                first_seq = changed.seq
+                changed = await self.s.ring.wait_for(
+                    lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
+                    max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
+                    poll=0.02,
+                )
             # Recovery can make the new frame usable while invalidating the action’s original view.
             if (
                 changed is None
+                or (self._opened and not self._target_valid())
                 or changed.seq <= raw_frame.seq
                 or self.s.frame_hold(raw_frame) is not None
                 or self.s.frame_hold(changed) is not None
             ):
                 return "effect_unknown", "failed"
             self._clicked_field = step.text_target
-            self._unknown_lines.discard(line)
+            # A changed screen is no proof the requested app is usable. Never
+            # repeat the launch in a model continuation of this utterance.
+            if parsed.verb != "open":
+                self._unknown_lines.discard(key)
             self._unconfirmed = ""
             if self.flywheel is not None:
                 self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)

@@ -2453,7 +2453,11 @@ public final class ClientSession {
                 return
             }
         }
-        let liveID = seedActions || (skydive && command.verb == "click") ? cmd.cmd_id : nil
+        // Only full-screen Background can bind a live open. Private folder
+        // gestures must retain their normal directory and selection checks.
+        let liveBackground = backend.mode == .background && backend.targetApp == nil
+        let liveID = seedActions || (skydive && (liveBackground || command.verb == "click" || command.verb == "open"))
+            ? cmd.cmd_id : nil
         let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
         // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.

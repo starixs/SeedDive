@@ -18,6 +18,7 @@ StreamEventKind = Literal["begin", "delta", "ready", "cancelled"]
 
 VERBS = frozenset(
     {
+        "open",
         "click",
         "double_click",
         "right_click",
@@ -193,6 +194,29 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         except ValueError:
             return None
         return ActionCommand(verb, {"x": coords[0], "y": coords[1], "dx": dx, "dy": dy}, raw=raw)
+
+    if verb == "open":
+        # Mac OpenTarget.resolve checks these home folders before installed apps.
+        name = _strip_quotes(raw[5:]).strip()
+        if (
+            not raw.startswith("open ")
+            or not re.fullmatch(r"[^\W_][\w +()-]{0,199}", name)
+            or name.casefold()
+            in {
+                "home",
+                "home folder",
+                "desktop",
+                "documents",
+                "downloads",
+                "pictures",
+                "music",
+                "movies",
+                "public",
+                "applications",
+            }
+        ):
+            return None
+        return ActionCommand(verb, {"text": name}, raw=raw)
 
     if verb == "type":
         text = _strip_quotes(rest)
@@ -376,6 +400,9 @@ class DSLStreamParser:
         events: list[StreamActionEvent] = []
         cmd = parse_dsl_line(line)
         if cmd is None:
+            if _command_parts(line.strip())[0] == "open":
+                events.append(StreamActionEvent("cancelled", self._next_id, "open", reason="invalid_app_name"))
+                self._next_id += 1
             if self._active_id is not None:
                 events.append(
                     StreamActionEvent(
