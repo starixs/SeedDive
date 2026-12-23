@@ -28,7 +28,7 @@ struct VisibleControls {
     }
 
     static func label(_ item: AXElementInfo) -> AXElementInfo? {
-        guard ["AXButton", "AXLink", "AXTab", "AXDisclosureTriangle", "AXSearchField", "AXTextField",
+        guard ["AXButton", "AXLink", "AXTab", "AXDisclosureTriangle", "AXSearchField", "AXTextField", "AXTextArea",
                "AXMenuButton", "AXPopUpButton"].contains(item.role),
               item.enabled != false, item.dialog == nil, item.layer == nil,
               let name = [item.title, item.label, item.placeholder, item.help].compactMap({ $0 })

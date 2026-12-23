@@ -42,7 +42,8 @@ async def visible_controls(s, frame):
     return read_controls(reply, frame)
 
 
-FIELDS = {"AXSearchField", "AXTextField"}
+FIELDS = {"AXSearchField", "AXTextField", "AXTextArea"}
+NON_SEARCH_FIELDS = {"AXTextField", "AXTextArea"}
 ROLES = FIELDS | {"AXLink", "AXButton", "AXTab", "AXDisclosureTriangle", "AXMenuButton", "AXPopUpButton"}
 
 
@@ -88,13 +89,17 @@ class Request:
             ("选项卡", "AXTab"),
             ("标签页", "AXTab"),
             ("输入框", "field"),
+            ("对话框", "text_field"),
+            ("聊天框", "text_field"),
+            ("消息框", "text_field"),
+            ("文本框", "text_field"),
             ("搜索框", "search"),
         ]:
             if name.endswith(suffix):
                 name = name[: -len(suffix)]
                 role = kind
                 break
-        if not name and role not in {"search", "field"}:
+        if not name and role not in {"search", "field", "text_field"}:
             return None
         return cls(norm(name), side[1] if side else "", text, role)
 
@@ -176,6 +181,9 @@ def choices(request, table):
             continue
         if request.role == "search":
             if role != "AXSearchField":
+                continue
+        elif request.role == "text_field":
+            if role not in NON_SEARCH_FIELDS:
                 continue
         elif request.role == "field":
             if role not in FIELDS:

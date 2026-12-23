@@ -49,6 +49,30 @@ def test_direct(words, expected):
 
 
 @pytest.mark.parametrize(
+    "words,expected",
+    [
+        ("在对话框里输入你好", 'type #2 "你好"'),
+        ("在聊天框输入你好", 'type #2 "你好"'),
+        ("在消息框中输入你好", 'type #2 "你好"'),
+        ("在文本框里输入你好", 'type #2 "你好"'),
+        ("在搜索框里输入你好", 'type #1 "你好"'),
+    ],
+)
+def test_dialog_and_textarea_controls_do_not_collide_with_search_field(words, expected):
+    from freefall.server.controls import Request, resolve
+
+    items = table(
+        row(1, "搜索", "AXSearchField"),
+        row(2, "发消息", "AXTextArea"),
+        row(3, "发送", "AXButton"),
+    )
+    assert resolve(Request.parse(words), items).line(False) == expected
+    untypable = table(row(1, "搜索", "AXSearchField"), row(2, "发消息", "AXTextArea", can_type=False))
+    if expected == 'type #2 "你好"':
+        assert not resolve(Request.parse(words), untypable).options
+
+
+@pytest.mark.parametrize(
     "words",
     [
         "不要点击下载",

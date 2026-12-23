@@ -25,5 +25,9 @@ import Testing
         field.layer = nil
         field.role = "AXSecureTextField"
         #expect(VisibleControls.label(field) == nil)
+        field.role = "AXTextArea"
+        field.title = "发消息"
+        let area = try #require(VisibleControls.label(field))
+        #expect(area.role == "AXTextArea" && area.title == "发消息" && area.value == nil && area.id == nil)
     }
 }

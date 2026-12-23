@@ -274,3 +274,101 @@ def test_screen_drive_authorizes_only_spending_and_deletion(monkeypatch, source,
             score.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_visible_controls_without_compatible_text_field_leaves_planner_unconstrained(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode="drive") as (s, _, _):
+            s.platform = None
+            s.capture_mode, s.target_app = "screen", None
+            s.consent = True
+            s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
+            s.voice_context.restore("test-account", False)
+            model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            monkeypatch.setattr(SessionBrain, "_early_done", AsyncMock(return_value=0.99))
+
+            def push(at):
+                buf = BytesIO()
+                Image.new("RGB", (800, 600), "white" if at == 1 else "red").save(buf, "JPEG")
+                s.ring.push(
+                    Frame(buf.getvalue(), 800, 600, s.clock.now(), meta={"captured": at, "client_ts": at, "display": 1})
+                )
+
+            push(1)
+            actions = []
+
+            async def desktop(key, kind, timeout, **data):
+                if kind == "ax.query":
+                    # Only buttons visible in AX; the chat editor itself is not exposed as an AX field.
+                    return dict(
+                        controls_table="ui_buttons_only",
+                        frame=[800, 600],
+                        elements=[dict(n=1, id="b1", role="AXButton", title="发送", x=700, y=500, w=60, h=30)],
+                    )
+                cmd = data["cmds"][0]
+                if not cmd["line"].startswith(("say ", "done ")):
+                    actions.append(cmd["line"])
+                    push(3)
+                return dict(ok=True, observed={"via": "hid-events"}, at=2.0)
+
+            s.request = desktop
+            await s.start("在对话框里输入你好", user=True)
+            await asyncio.wait_for(s.job, 6)
+            assert actions == ["click 320 420", 'type "你好"']
+            # Turn 1 must not inject the "候选 #2" hint when no compatible field existed in AX.
+            assert model.calls and "候选 #2" not in model.calls[0]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_visible_control_ax_focus_failed_falls_back_to_visual_planner(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with hosted(monkeypatch, mode="drive") as (s, _, _):
+            s.platform = None
+            s.capture_mode, s.target_app = "screen", None
+            s.consent = True
+            s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
+            s.voice_context.restore("test-account", False)
+            model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
+            monkeypatch.setattr(s, "_require_key_async", AsyncMock())
+            monkeypatch.setattr(SessionBrain, "_early_done", AsyncMock(return_value=0.99))
+
+            def push(at):
+                buf = BytesIO()
+                Image.new("RGB", (800, 600), "white" if at == 1 else "red").save(buf, "JPEG")
+                s.ring.push(
+                    Frame(buf.getvalue(), 800, 600, s.clock.now(), meta={"captured": at, "client_ts": at, "display": 1})
+                )
+
+            push(1)
+            actions = []
+
+            async def desktop(key, kind, timeout, **data):
+                if kind == "ax.query":
+                    return dict(
+                        controls_table="ui_chat",
+                        frame=[800, 600],
+                        elements=[dict(n=1, id="c1", role="AXTextArea", title="发消息", x=200, y=400, w=400, h=80)],
+                    )
+                cmd = data["cmds"][0]
+                actions.append(cmd["line"])
+                if cmd["line"].startswith("type #1 "):
+                    return dict(ok=False, error="ax_focus_failed", observed={"via": "none"})
+                if not cmd["line"].startswith(("say ", "done ")):
+                    push(3)
+                return dict(ok=True, observed={"via": "hid-events"}, at=2.0)
+
+            s.request = desktop
+            await s.start("在对话框里输入你好", user=True)
+            await asyncio.wait_for(s.job, 6)
+            assert actions[:3] == ['type #1 "你好"', "click 320 420", 'type "你好"']
+            assert len(model.calls) >= 1
+
+    asyncio.run(run())

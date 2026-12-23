@@ -1521,7 +1521,7 @@ class SessionBrain(Brain):
         super()._log(type_, **fields)
 
     async def _visible_plan(self, frame, turn):
-        from .controls import Request, ask, resolve, visible_controls
+        from .controls import Request, ask, choices, resolve, visible_controls
 
         self.control_step = None
         chosen = getattr(self, "chosen_control", None)
@@ -1565,6 +1565,8 @@ class SessionBrain(Brain):
             if offer := self._offer_press(proposal, table):
                 return table, [offer.raw]
             return table, [f"say {quote(ask(s, proposal))}"]
+        if not any(choices(req, table)):
+            return self.table, []
         self.control_request = req
         return table, []
 
@@ -2036,6 +2038,23 @@ class SessionBrain(Brain):
                     return
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif (
+                error == AX_FOCUS_FAILED
+                and cmd.verb in ("el_type", "el_press")
+                and str(cmd.args.get("table") or "").startswith("ui_")
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                # Visible control execution runs with ax_only=True and posts no
+                # input when AX focus is refused; clear the one-shot control
+                # gate so the visual planner can act on the next turn.
+                self._recoveries += 1
+                self.control_step = None
+                self.gate.control_table = None
+                self.gate.control_command = None
+                self.feedback.append(
+                    f"{cmd.raw} did not run ({AX_FOCUS_FAILED}): the control refused accessibility focus "
+                    "and no input was posted. Click the target on screen and continue directly."
+                )
             elif error == "mode_unavailable":
                 # A remote request must never lift a local stop.
                 self.killswitch.trigger(
