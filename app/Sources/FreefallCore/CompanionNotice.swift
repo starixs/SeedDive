@@ -35,9 +35,39 @@ public struct CompanionNotice: Equatable, Sendable {
 
     // MARK: - Errors from the brain (`error` events)
 
+    /// Task feedback expires with the overlay. It does not require a settings
+    /// change, and must not replace a pending permission or approval card.
+    public static func taskFeedback(code: String, message: String) -> String? {
+        if code == "stopped", message.contains("command failed or denied") {
+            return "操作未能执行或被拒绝，任务已停止。请核对当前窗口。"
+        }
+        if code == "voice_task" {
+            return message.range(of: "[一-鿿]", options: .regularExpression) != nil
+                ? fit(message) : "本次语音请求未提交，请核对当前任务。"
+        }
+        guard code == "unverified" else { return nil }
+        if message.contains("No new screen frame after the input")
+            || message.contains("No visible navigation after the input")
+            || message.contains("No new evidence of navigation while waiting") {
+            return "暂时无法从新画面确认操作结果，请核对当前窗口。"
+        }
+        if message.contains("folder transition after the gesture") || message.contains("已发出双击") {
+            return "已发出双击，暂时无法确认文件夹是否打开。"
+        }
+        if message.contains("已执行打开操作") { return "已执行打开操作，暂时无法确认文件夹是否打开。" }
+        if message.contains("folder demonstration") { return "暂时无法确认文件夹操作演示是否完成。" }
+        if message.contains("folder") || message.contains("directory") {
+            return "暂时无法确认文件夹是否打开，请核对当前窗口。"
+        }
+        return nil
+    }
+
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
+        if let text = taskFeedback(code: code, message: message) {
+            return CompanionNotice(short: text, full: text)
+        }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if msg.count <= limit, !msg.isEmpty { return CompanionNotice(short: msg, full: withNextStep(msg, code: code)) }
         let lower = msg.lowercased()

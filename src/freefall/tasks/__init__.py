@@ -100,11 +100,14 @@ class TaskStore:
         with self.db:
             self._deactivate()
 
-    def activate(self, task_id: int) -> Task | None:
+    def activate(self, task_id: int, *, revision: str | None = None) -> Task | None:
         if self.get(task_id) is None:
             return None
         self._deactivate()
-        self.db.execute("UPDATE tasks SET status='active', updated=? WHERE id=?", (time.time(), task_id))
+        self.db.execute(
+            "UPDATE tasks SET status='active', title=COALESCE(?,title), updated=? WHERE id=?",
+            (revision, time.time(), task_id),
+        )
         self.db.commit()
         self.log("task_activate", "", task_id)
         return self.get(task_id)

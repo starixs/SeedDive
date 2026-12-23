@@ -195,6 +195,10 @@ fn client_payloads_fit_the_spec() {
         &s,
         "AXResult",
         &AxResult {
+            directory_status: None,
+            directory_token: None,
+            open_state: Some("foreground".into()),
+            windows: vec![[0, 0, 10, 10]],
             query_id: "q".into(),
             app: None,
             elements: els,

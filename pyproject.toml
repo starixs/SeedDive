@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardive"
-version = "0.0.14"
+version = "0.0.17"
 description = "Mandarin voice control for macOS and Windows with Doubao Seed and optional local Qwen3-ASR, plus a Linux CLI"
 maintainers = [{ name = "Starixs" }]
 keywords = [
@@ -123,6 +123,10 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
 stardive = "freefall.cli:main"
 seeddive = "freefall.cli:main"
 freefall = "freefall.cli:main"
+
+[tool.stardive.release]
+# Other three-part tags still build all platforms.
+macos-only = ["0.0.15", "0.0.16", "0.0.17"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

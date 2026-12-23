@@ -65,8 +65,13 @@ struct DisplaySelectionView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(tr("多屏联动", "Linked displays")).font(T.display).accessibilityAddTraits(.isHeader)
             map
-            Picker(tr("操作屏", "Input display"), selection: $active) {
-                ForEach(layout.sources, id: \.self) { id in Text(name(id)).tag(id) }
+            PreferenceRow(tr("操作屏", "Input display")) {
+                SeedSelect(
+                    tr("操作屏", "Input display"),
+                    selection: $active,
+                    options: layout.sources.map { SeedSelectOption($0, title: name($0)) }
+                )
+                .frame(width: 260)
             }
             Text(tr("第 1 屏接收操作。勾选的其他屏幕仅供读取，镜像只共享一次。",
                     "Screen 1 accepts input. Other checked screens are read-only. Mirrors share one view."))

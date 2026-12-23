@@ -1,4 +1,5 @@
 import Foundation
+import ScreenCaptureKit
 import Testing
 @testable import FreefallClient
 import FreefallCore
@@ -92,6 +93,56 @@ import FreefallCore
         session.events.error = { errors.append($0.code) }
         session.captureStartFailed(c, error: Self.gone, permitted: false)
         #expect(session.captureRestart == nil && errors == ["capture_start"])
+    }
+
+    @Test func userRefusalStopsPrivateWindowRetriesEvenWhenPreflightStillSaysYes() {
+        var config = SessionConfig()
+        config.captureMode = .app
+        config.targetApp = "FixtureApp"
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let source = session.newCapturer()
+        session.capturer = source
+        session.watchTargetApp()
+        var errors: [ErrorEvent] = []
+        session.events.error = { errors.append($0) }
+        var interruptions: [ScreenCaptureInterruption] = []
+        session.events.captureInterrupted = { interruptions.append($0) }
+        session.captureStopped(source)
+        let denied = NSError(domain: SCStreamError.errorDomain, code: -3801)
+        session.captureStartFailed(source, error: denied, permitted: true)
+        session.captureStopped(source, error: denied)
+        session.screensWoke()
+        #expect(session.captureRestart == nil && session.captureRestarts == 0)
+        #expect(session.appObservers.isEmpty)
+        #expect(interruptions == [.permission])
+        #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
+    }
+
+    @Test func systemStopSharingIsNotAPermissionFailureAndNeedsAnExplicitReconnect() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let old = session.newCapturer()
+        let source = session.newCapturer()
+        session.capturer = source
+        session.capturing = true
+        session.noteScreenFrame()
+        var errors: [ErrorEvent] = []
+        session.events.error = { errors.append($0) }
+        var interruptions: [ScreenCaptureInterruption] = []
+        session.events.captureInterrupted = { interruptions.append($0) }
+        let stopped = NSError(domain: SCStreamError.errorDomain, code: -3817)
+        session.captureStopped(old, error: stopped)
+        #expect(session.capturing && errors.isEmpty)
+        session.captureStopped(source, error: NSError(domain: "Other", code: -3817))
+        #expect(session.captureRestart != nil)
+        session.captureStopped(source, error: stopped)
+        session.captureStopped(source, error: stopped)
+        session.screensWoke()
+        #expect(!session.capturing && session.lastScreenFrameAt == nil && source.stopped)
+        #expect(session.captureRestart == nil && !session.restartsCapture(source))
+        #expect(interruptions == [.stopped])
+        #expect(errors == [ErrorEvent(code: "capture_start", message: ScreenCapturer.sharingStopped)])
     }
 
     /// Stop and Escape pause input, not capture: a capture the system stops

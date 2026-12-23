@@ -191,7 +191,7 @@ def test_wait_never_returns_another_tasks_result_after_the_local_session_is_repl
                 assert asyncio.get_running_loop().time() < deadline, "no first lookup within 5 s"
                 await asyncio.sleep(0.01)
             server = await app_answers(path)
-            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run", "raixis_logged_in": True}
+            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run", "raixis_logged_in": False}
             server.close()
             await server.wait_closed()
             path.unlink(missing_ok=True)

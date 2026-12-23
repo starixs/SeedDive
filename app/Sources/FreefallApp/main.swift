@@ -32,13 +32,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var updates: UpdateController?
     let updateItem = NSMenuItem(title: tr("检查更新…", "Check for Updates…"), action: nil, keyEquivalent: "")
 
-    /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
-    /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
-    /// nothing sends them to the focused field, so a key could not be pasted.
+    /// The main menu supplies editing shortcuts to focused text fields. The status
+    /// item stays available when another app is active.
     func installMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
-        let appMenu = NSMenu()
+        let appMenu = NSMenu(title: "StarDive")
+        appMenu.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "").target = self
+        appMenu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         updateItem.target = updates
         updateItem.action = #selector(UpdateController.menuAction)
         appMenu.addItem(updateItem)
@@ -120,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if state.usesRaixis || state.usesHostedJev {
             state.refreshRaixisAccount()
         }
+        let checkingPermissions = state.resumePermissionRepairs()
         if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
@@ -130,7 +133,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.state.checkChatGPTPlan()
                 }
                 self.state.connect()
-                if !self.state.defaults.bool(forKey: "islandIntroduced") { self.showInvitation() }
+                if checkingPermissions || self.state.needsScreenPermissionHelp {
+                    self.state.showSettings(.privacy)
+                } else if !self.state.defaults.bool(forKey: "islandIntroduced") {
+                    self.showInvitation()
+                }
             }
         }
     }
@@ -234,6 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let voiceHint: String
         if state.live {
             voiceHint = tr("连续语音已开启。连按两次 Esc 停止并关麦。", "Hands-free voice is on. Press Esc twice to stop and mute.")
+        } else if state.listeningPaused && !state.listening {
+            voiceHint = tr("已停止监听。点麦克风恢复。", "Listening paused. Click the microphone to resume.")
         } else if state.automaticIslandVoice && !state.listening {
             voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
         } else {
@@ -286,8 +295,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wake = m.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "")
         wake.target = self
         wake.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+        if state.live {
+            let pause = m.addItem(withTitle: tr("停止监听", "Stop Listening"), action: #selector(stopListening), keyEquivalent: "")
+            pause.target = self
+            pause.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: nil)
+        }
         if state.canStop {
-            let stop = m.addItem(withTitle: tr("停止并关麦", "Stop and mute"), action: #selector(stopIsland), keyEquivalent: "")
+            let stop = m.addItem(withTitle: tr("停止任务", "Stop Task"), action: #selector(stopIsland), keyEquivalent: "")
             stop.target = self
             stop.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)
         }
@@ -324,6 +338,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     @objc func wakeIsland() { openCommandBox() }
+    @objc func stopListening() {
+        if state.live { island.toggleLive() }
+    }
     @objc func stopIsland() { island.send(.stop) }
 
     @objc func openHistoryWindow() { show("history") }
@@ -499,6 +516,6 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)
     withExtendedLifetime(delegate) { app.run() }
 }

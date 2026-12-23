@@ -2,7 +2,7 @@
 const {chromium}=require("playwright");
 const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
- const browser=await chromium.launch({channel:"msedge",headless:true});
+ const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
   for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
       ["raixis","raixis-live"],["ark","seed"],["raixis","local-live"]]){
@@ -25,6 +25,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      speak:line=>lines.push([line.text,line.voice.voiceURI,line.rate]),cancel:()=>stops++
     }});
     navigator.mediaDevices.getUserMedia=async options=>{
+     if(window.missingMic)throw new DOMException("deviceId","OverconstrainedError");
      window.audioSource=options.audio.deviceId?.exact;
      window.captures++;
      const stream=new AudioContext().createMediaStreamDestination().stream;
@@ -32,7 +33,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      return stream;
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
-     if(name==="confirmation_default")return true;
+     if(name==="official_build"||name==="confirmation_default")return true;
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
      if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(()=>{});}
@@ -64,6 +65,19 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await checkShape([5,5,535,75]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
+   if(provider==="raixis"&&speech==="raixis-live"){
+    await page.evaluate(()=>{window.missingMic=true;window.req=null;});
+    await page.click("#mic",{timeout:4000});
+    await page.waitForFunction(()=>document.querySelector("#caption").title.includes("系统默认"));
+    assert.equal(await page.evaluate(()=>window.req),null);
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"mock-mic");
+    await page.evaluate(()=>window.missingMic=false);
+    // Let the failed attempt release the button and finish its hover transition before the next click.
+    await page.waitForFunction(()=>{
+      const mic=document.querySelector("#mic");
+      return !mic.disabled&&!mic.getAnimations().some(animation=>animation.playState==="running");
+    });
+   }
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
@@ -145,6 +159,30 @@ const path=require("node:path"),assert=require("node:assert/strict");
        handlers.live({payload:{stream:req.stream,...m}});
      });
      assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
+     await page.evaluate(()=>{
+      report("route",{hosted:true});
+      report("transcript",{role:"user",final:true,text:"一段话"});
+     });
+     assert.match(await page.innerText("#caption"),/判断意图/);
+     await page.evaluate(()=>report("reply_only",{}));
+     assert.match(await page.innerText("#caption"),/未提交操作/);
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
+      report("speaker",{state:"other"});
+     });
+     assert.match(await page.innerText("#caption"),/任务已提交/);
+     await page.evaluate(()=>handlers.progress({payload:{event:"step",verb:"click"}}));
+     assert.match(await page.innerText("#caption"),/执行中/);
+     await page.evaluate(()=>report("review",{}));
+     assert.match(await page.innerText("#caption"),/正在复查/);
+     await page.evaluate(()=>report("task",{state:"done"}));
+     assert.match(await page.innerText("#caption"),/任务已完成/);
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
+      report("turn_error",{text:"当前画面无法核对"});
+      report("task",{state:"stopped"});
+     });
+     assert.match(await page.innerText("#caption"),/当前画面无法核对/);
     }
    await page.mouse.move(0,0);
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);

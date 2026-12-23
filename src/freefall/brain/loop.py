@@ -62,7 +62,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, folder_demo, folder_shortcut, navigation_target, unresolved_folder
+from .completion import FolderGoal, explorer_target, folder_demo, folder_shortcut, navigation_target, unresolved_folder
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -437,9 +437,11 @@ class Brain:
         self._trace_start = 0.0
         self._trace_turn = 0
         self._demo_lines: list[str] = []
+        self._directory_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
         self._folder_issue = ""
         self._folder_request = False
+        self._named_folder = False
         self._navigation = False
         self._observing = False
         self._last_check_seq = -1
@@ -654,7 +656,7 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self._planned_folder = None
-                self._folder_request = self._navigation = self._observing = False
+                self._folder_request = self._named_folder = self._navigation = self._observing = False
                 self.task = text
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
@@ -1611,7 +1613,7 @@ class Brain:
             navigation = self._navigation and (
                 opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
             )
-            uncertain = navigation and res.error in ("press_unverified", "no acknowledgement")
+            uncertain = navigation and res.error in ("press_unverified", "folder_unverified", "no acknowledgement")
             if (res.error is None or uncertain) and cmd.verb != "copy":
                 self._observing = navigation
                 self._folder_goal = (
@@ -2020,7 +2022,13 @@ class Brain:
         context = build_context(**parts, guide_points=points)
         self._demo_lines = []
         self._folder_issue = ""
-        if self._folder_request and table and table.frame_seq >= frame.seq and not self._actions_run:
+        if (
+            self._folder_request
+            and not self._directory_lines
+            and table
+            and table.frame_seq >= frame.seq
+            and not self._actions_run
+        ):
             goal, issue = FolderGoal.resolve(self.task, table)
             if issue and self.cfg.private_capture and unresolved_folder(self.task, table, issue):
                 # Do not turn an ambiguous folder request into unbound pixels
@@ -2111,7 +2119,9 @@ class Brain:
                     return
                 # A single identified folder has already received its open
                 # gesture. Do not act again on the old list while it changes.
-                if self._verify_only or (self._observing and self._folder_goal and cmd.verb in MUTATING):
+                if self._verify_only or (
+                    self._observing and (self._folder_goal or self._named_folder) and cmd.verb in MUTATING
+                ):
                     assessment.cancel()
                     continue
                 if cmd.verb == "wait" and self._observing and not self._stopping():
@@ -2161,11 +2171,11 @@ class Brain:
         # Local demonstrations still pass the ordinary parser, gate, mode
         # restrictions and client receipts. No simulated step may run live.
         async def demonstration():
-            yield "\n".join(self._demo_lines) + "\n"
+            yield "\n".join(self._directory_lines or self._demo_lines) + "\n"
 
         stream = (
             demonstration()
-            if self._demo_lines
+            if self._directory_lines or self._demo_lines
             else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         )
         replan_task = None
@@ -2885,8 +2895,36 @@ class Brain:
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
     async def _folder_result(self, result: RunResult) -> bool:
-        """Finish only on a matching transition in the same private view."""
+        """Prefer a bound folder row. A screen-only gesture gets one visual check."""
         goal = self._folder_goal
+        if self._named_folder and self._observing and goal is None:
+            # Whole-screen sharing has no Finder row table. After an ACK,
+            # Recheck a newer view without giving the planner another click.
+            # A lost ACK is never treated as success from visual guesses.
+            if self._stopping():
+                return False
+            score = None
+            if not self._verify_only and self._navigation_changed() and self.decider is not None:
+                for attempt in (1, 2):
+                    score = await self._early_done()
+                    self._progress(check="folder_visual", attempt=attempt, frame=self._last_check_seq, score=score)
+                    if self._stopping() or self._frames_held_now():
+                        score = None
+                        break
+                    # Selection, animations and a completed navigation can be
+                    # distinct frames. A changed view invalidates even a high score.
+                    if not any(f.changed and f.seq > self._last_check_seq for f in self.ring.latest(16)):
+                        break
+                    score = None
+            if self._stopping():
+                return False
+            threshold = self.cfg.early_done_threshold
+            if score is not None and threshold is not None and score >= max(threshold, self.cfg.done_threshold):
+                result.status, result.summary = "done", "已打开目标文件夹"
+            else:
+                result.status, result.error = "unverified", "Could not verify the folder transition after the gesture."
+            self._progress(check="folder_screen", verified=int(result.status == "done"))
+            return True
         if not (goal and self._observing and self.elements and self._seq_at_mutation is not None):
             return False
         if self._stopping():
@@ -2968,6 +3006,10 @@ class Brain:
 
     def _navigation_changed(self) -> bool:
         return self._moved_since_mutation(self._last_posted_client_t) and not self._frames_held_now()
+
+    async def _turn_outcome(self, result: RunResult) -> bool:
+        """Allow a client with a bound receipt to finish before speculative planning."""
+        return False
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -3103,14 +3145,25 @@ class Brain:
         self._folder_response_until = None
         self._observing = False
         # Resolving a visible target is independent of permission to operate it.
+        requested_target = navigation_target(task)
         self._folder_request = (
             self.cfg.app_client
-            and resolve_platform(self.cfg.platform) == "macos"
-            and navigation_target(task) is not None
+            and requested_target is not None
+            and (
+                resolve_platform(self.cfg.platform) == "macos"
+                or (resolve_platform(self.cfg.platform) == "windows" and explorer_target(self.notes_app()))
+            )
+        )
+        self._named_folder = bool(
+            resolve_platform(self.cfg.platform) == "macos"
+            and self._folder_request
+            and requested_target
+            and requested_target.endswith("文件夹")
+            and requested_target != "文件夹"
         )
         self._navigation = (
             self._folder_request
-            and (self.cfg.background or self.cfg.private_drive)
+            and (self.cfg.background or self.cfg.private_drive or self._named_folder)
             and not self.cfg.dry_run
             and not self.cfg.guide
         )
@@ -3287,6 +3340,8 @@ class Brain:
                     else "More than one folder could match. Show a unique folder and try again."
                 )
                 break
+            if await self._turn_outcome(result):
+                break
             if self._navigation and self._planned_folder and not self._observing and not self._stopping():
                 # A preliminary click can select a row without entering it.
                 # Check any actual effect at the end of the batch so a following
@@ -3298,13 +3353,19 @@ class Brain:
                     self._progress(check="folder_no_input")
                     result.status, result.error = "unverified", "No evidence of opening the requested folder."
                     break
-            if self._demo_lines:
+            if self._directory_lines and self._asked():
+                result.status, result.summary = "asked", self.said[-1]
+                break
+            if self._directory_lines and self._navigation and not self._observing:
+                result.status, result.error = "unverified", "Could not confirm the directory gesture."
+                break
+            if self._demo_lines or (self._directory_lines and not self._navigation and not self._asked()):
                 # A preview is verified by acknowledgement, never by waiting
                 # for a change to an app we deliberately did not operate.
                 steps = [t for t in self.timings if t.turn == turn]
                 if (
                     self._stopping()
-                    or len(steps) != len(self._demo_lines)
+                    or len(steps) != len(self._directory_lines or self._demo_lines)
                     or any(
                         t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny"
                         for t in steps

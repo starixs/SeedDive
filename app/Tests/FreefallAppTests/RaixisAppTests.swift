@@ -12,6 +12,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     AppState.keyPresence.clear()
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
+    store.set(RaixisAccount.providerName, forKey: "provider")
     let state = AppState(store: store)
     state.keyIsSaved = { _ in false }
     state.applyBrainSettings = {}
@@ -300,8 +301,8 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     store.set("OpenRouter", forKey: "provider")
     store.set("anthropic/claude-haiku-5.5", forKey: "model")
 
-    // 1. Default/official build migrates OpenRouter to Raixis and exposes Raixis sign-in only.
-    let official = AppState(store: store)
+    // 1. Official build migrates OpenRouter to Raixis and exposes Raixis sign-in only.
+    let official = AppState(store: store, edition: .official)
     official.keyIsSaved = { _ in false }
     official.raixisStatus = .signedOut
     official.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
@@ -310,7 +311,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     let officialEntries = await spoken(.agent, official)
     let officialLabels = officialEntries.map(\.label)
     #expect(officialLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
-    #expect(!officialLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(!officialLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(!officialLabels.contains(tr("其他模型", "Configure manually")))
 
     official.settingsPane = .models
@@ -326,16 +327,16 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(officialSettingsImg != nil)
     let officialSettingsLabels = OBAccessibilityLog.entries.map(\.label)
     #expect(officialSettingsLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
-    #expect(!officialSettingsLabels.contains { $0.contains(tr("自有密钥 / 开源方式", "Own key / Open-source")) })
+    #expect(!officialSettingsLabels.contains { $0.contains(tr("自有密钥 / 本地模型", "API key / Local model")) })
     #expect(!officialSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
 
-    // 2. Open-source edition retains the peer connection switcher in code.
+    // 2. A source build exposes the connection switcher without a marker.
     let ossStore = UserDefaults(suiteName: suite + ".oss")!
     ossStore.removePersistentDomain(forName: suite + ".oss")
     defer { ossStore.removePersistentDomain(forName: suite + ".oss") }
     ossStore.set("OpenRouter", forKey: "provider")
     ossStore.set("anthropic/claude-haiku-5.5", forKey: "model")
-    let state = AppState(store: ossStore, edition: .openSource)
+    let state = AppState(store: ossStore)
     state.keyIsSaved = { _ in false }
     state.raixisStatus = .signedOut
     state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
@@ -343,7 +344,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 
     let openLabels = await spoken(.agent, state).map(\.label)
     #expect(openLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
-    #expect(openLabels.contains(tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source")))
+    #expect(openLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(openLabels.contains(tr("其他模型", "Configure manually")))
 }
 

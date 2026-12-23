@@ -189,7 +189,9 @@ install_macos() {
   mkdir "$MNT"
   hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$MNT" "$TMP/$DMG_NAME" \
     || fail "could not open $DMG_NAME"
-  [ -d "$MNT/StarDive.app" ] && [ ! -L "$MNT/StarDive.app" ] || fail "StarDive.app is not in $DMG_NAME"
+  if [ ! -d "$MNT/StarDive.app" ] || [ -L "$MNT/StarDive.app" ]; then
+    fail "StarDive.app is not in $DMG_NAME"
+  fi
   package_id=$(plutil -extract CFBundleIdentifier raw "$MNT/StarDive.app/Contents/Info.plist" 2>/dev/null || true)
   [ "$package_id" = com.starixs.StarDive ] || fail "Unexpected app identity. Nothing was installed."
   [ -x "$MNT/StarDive.app/Contents/MacOS/StarDive" ] || fail "StarDive executable missing. Nothing was installed."

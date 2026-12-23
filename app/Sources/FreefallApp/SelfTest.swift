@@ -35,7 +35,6 @@ enum SelfTest {
         guard let store = UserDefaults(suiteName: suite) else { exit(2) }
         store.removePersistentDomain(forName: suite)
         let port = freePort()
-        store.set("ws://127.0.0.1:\(port)/v1/session", forKey: "brainURL")
         store.set("Demo", forKey: "provider")  // never the first-model pick: no key lookup, no Codex, no Ollama
         AppState.store = store
         AppState.memoryDirectory = out.appendingPathComponent("memory", isDirectory: true)
@@ -45,6 +44,8 @@ enum SelfTest {
         app.setActivationPolicy(.accessory)
         KeychainStore.service = suite
         let state = AppState.shared
+        // Official builds ignore saved service addresses. Use the test port in memory.
+        state.brainURL = "ws://127.0.0.1:\(port)/v1/session"
         // A source self-test should exercise this checkout even when another
         // installed application has registered a different Python environment.
         let root = BrainLaunch.rootNextTo(bundlePath: Bundle.main.bundlePath)

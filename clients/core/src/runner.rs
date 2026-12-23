@@ -406,7 +406,7 @@ pub fn run_with_output(
         }
         Some(text)
             if desktop
-                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live")
+                && matches!(text.as_str(), "Seed-Realtime" | "Raixis-Live" | "Raixis-Realtime")
                 && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") =>
         {
             c.start_seed_live(text)?;

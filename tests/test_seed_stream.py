@@ -256,3 +256,25 @@ def test_interrupt_flush_precedes_tool_cleanup(desktop, monkeypatch):
             await until(lambda: s.live is None)
 
     asyncio.run(run())
+
+
+def test_capture_gap_is_not_a_send_timeout(desktop, monkeypatch):
+    s, messages, _ = desktop
+
+    async def run():
+        peer = Peer()
+        peer.push("session.created")
+        monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=peer))
+        await s.receive(control("live.start", provider=SEED_REALTIME))
+        agent = s.live
+        try:
+            await asyncio.sleep(3.1)  # Cross the old three-second queue deadline.
+            assert s.live is agent and not agent.closed
+            s.media(HEADER.pack(2, 0, 1) + bytes(960))
+            await until(lambda: any(m["type"] == "input_audio_buffer.append" for m in peer.sent))
+            assert not any(k == "live.state" and not d["on"] for k, d in messages)
+        finally:
+            peer.push("session.closed")
+            await s.live_stop()
+
+    asyncio.run(run())

@@ -27,8 +27,8 @@ from freefall import server as server_mod
 from freefall.config import Config
 from freefall.server.dispatch import MissingKey
 
-HOSTED_DECIDER = Config().decider
-HOSTED_STT = Config().stt
+HOSTED_DECIDER = "structured:anthropic:claude-haiku-5"
+HOSTED_STT = "openai:gpt-4o-mini-transcribe"
 PLANNER = "anthropic:claude-sonnet-5"
 
 
@@ -59,24 +59,18 @@ def serve_config(env, *argv):
     return seen["cfg"]
 
 
-def test_the_premise_a_key_in_the_shell_picks_openai(env):
-    from freefall.config import RAIXIS_SEED
-
+def test_source_service_does_not_use_ambient_keys_for_other_companies(env):
     cfg = serve_config(env)
-    assert (cfg.decider, cfg.stt) == (HOSTED_DECIDER, HOSTED_STT)
-    assert HOSTED_DECIDER == f"structured:{RAIXIS_SEED}" and HOSTED_STT == RAIXIS_SEED
+    assert (cfg.decider, cfg.stt) == ("local", "off")
 
 
 def test_only_named_hosted_keeps_unnamed_jobs_on_this_computer(env, capsys):
-    cfg = serve_config(env, "--only-named-hosted")
-    assert (cfg.provider, cfg.decider, cfg.stt) == (PLANNER, "local", "off")
+    cfg = serve_config(env, "--provider", "ark:ep-fixture", "--only-named-hosted")
+    assert (cfg.provider, cfg.decider, cfg.stt) == ("ark:ep-fixture", "local", "off")
     out = capsys.readouterr().out
-    assert (
-        f"note: this brain sends data only to hosted services you named, so the safety check uses the offline 'local' checker instead of {HOSTED_DECIDER}"
-        in out
-    )
-    assert f"push to talk does not send your voice to {HOSTED_STT}" in out
-    assert "Settings > Voice" not in out  # the Windows client has no Settings window
+    assert "safety check uses the offline 'local' checker instead of structured:ark:ep-fixture" in out
+    assert "push to talk does not send your voice to ark:ep-fixture" in out
+    assert "Settings > Voice" not in out
 
 
 def test_only_named_hosted_keeps_what_the_user_named(env):
@@ -111,15 +105,11 @@ def test_the_apps_brain_without_an_openai_key_reports_no_openai_job(env, capsys)
         on_ready(host, port)
 
     env.setattr(server_mod, "serve", fake_serve)
-    env.setattr(cli, "_require_cli_login", lambda: True)
     args = cli.build_parser().parse_args(["serve", "--provider", "openrouter:google/gemini-3.1-flash-lite"])
     args.func(args)
     cfg = seen["cfg"]
     assert (cfg.decider, cfg.stt) == ("local", "off")
-    assert (
-        f"note: speech-to-text {HOSTED_STT} is not signed in to Raixis, so push to talk is off"
-        in capsys.readouterr().out
-    )
+    assert "Raixis" not in capsys.readouterr().out
 
 
 def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
@@ -141,7 +131,6 @@ def test_speech_to_text_turned_off_stays_off_with_a_deepseek_planner(env):
     assert seen["cfg"].stt == "off"
     # Without the flag, an unauthenticated default STT still falls back to DeepSeek's own speech-to-text.
     env.setattr(raixis_auth, "is_logged_in", lambda: False)
-    env.setattr(cli, "_require_cli_login", lambda: True)
     env.delenv("OPENAI_API_KEY")
     args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4"])
     args.func(args)

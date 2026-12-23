@@ -70,6 +70,11 @@ class SeedView:
     _jpeg: bytes = field(repr=False)
     context_only: bool
 
+    @classmethod
+    def native_size(cls, frame: Frame) -> "SeedView":
+        """A local read-only view in capture pixels, with no encoded upload."""
+        return cls(frame.seq, frame.width, frame.height, "", _Geometry.snapshot(frame), frame.jpeg, False)
+
     @property
     def frame_id(self) -> str:
         return f"frame_{self.seq}"

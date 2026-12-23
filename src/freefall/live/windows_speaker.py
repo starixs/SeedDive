@@ -10,6 +10,9 @@ from ..audio.windows_speaker import THRESHOLD, VAD_THRESHOLD, Speaker, SpeechGat
 from ..windows_timing import mark as timeline_mark
 from . import ark
 
+# Well below the acceptance threshold. The uncertain band still holds input.
+BACKGROUND_CEILING = 0.25
+
 
 class SpeakerConversation(ark.ArkConversation):
     def __init__(self, session, spec, *, saved, **kwargs):
@@ -27,6 +30,79 @@ class SpeakerConversation(ark.ArkConversation):
         self._batch = False
         # Monotonic per call, including later clips queued behind slow ASR.
         self.ready = 0
+        self._early = None
+        self._tested_pause = False
+        self._probe = None
+        self._next_probe = 0
+
+    def _maybe_preview(self, samples):
+        super()._maybe_preview(samples)
+        if not self.vad.quiet_tail:
+            self._tested_pause = False
+        if self._serial.locked() or (self._probe and not self._probe.done()):
+            return
+        if self.local_asr and self._early is None and self.vad.quiet_tail and not self._tested_pause:
+            self._tested_pause = True
+            self._probe = self._spawn(self._prepare_text(self.ready, self.vad.utterance()))
+        elif (self._running() or self._words) and self.vad.clip_samples >= self._next_probe:
+            self._next_probe = self.vad.clip_samples + self.rate
+            self._probe = self._spawn(self._check_background(self.ready, self.vad.utterance()))
+
+    async def _prepare_text(self, clip, pcm):
+        # Only a verified local speaker. If speech resumes, decode the full clip.
+        async with self._serial:
+            vector = await asyncio.to_thread(self.speaker.extract, pcm, minimum=0.32)
+            if not (clip == self.ready and self._previewing() and self.vad.quiet_tail and self.speaker.accepts(vector)):
+                return
+            timeline_mark("local_asr_early")
+            self._early = (clip, pcm, self._spawn(self._early_text(pcm)))
+
+    async def _early_text(self, pcm):
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await self.local_asr.transcribe(pcm, self.rate)
+        except Exception:
+            return None
+
+    async def _final_text(self, clip, pcm):
+        early = self._early
+        if early and early[0] == clip:
+            self._early = None
+            _, prefix, task = early
+            tail = pcm[len(prefix) :]
+            # Even a single peak above -54 dBFS invalidates the early decode.
+            if pcm.startswith(prefix) and all(abs(x) <= 64 for x in memoryview(tail).cast("h")):
+                if text := await task:
+                    timeline_mark("local_asr_reused")
+                    return text
+        return await self._recognize(pcm)
+
+    async def _check_background(self, clip, pcm):
+        # Require strong negative evidence across both halves and the whole
+        # candidate. Ambiguous or short interruptions still wait for final VAD.
+        async with self._serial:
+            generation = self.generation
+            mid = len(pcm) // 4 * 2
+            for part in (pcm[:mid], pcm[mid:], pcm):
+                vector = await asyncio.to_thread(self.speaker.extract, part, minimum=0.8)
+                score = self.speaker.similarity(vector)
+                if score is None or not score < BACKGROUND_CEILING:
+                    return
+            if (
+                clip != self.ready
+                or not self._previewing()
+                or not self._valid(generation)
+                or not self.vad.drop_background(len(pcm))
+            ):
+                return
+            timeline_mark("speaker_other_early")
+            timeline_mark("speech_rejected")
+            self._notice("other")
+            try:
+                await self._submit_checked(generation, clip)
+            except Exception:
+                if generation == self.generation:
+                    self._abort("error")
 
     def _check_voice(self, clip, pcm, vector, *, preview=False):
         score = self.speaker.similarity(vector)
@@ -108,6 +184,7 @@ class SpeakerConversation(ark.ArkConversation):
             await self._checking.wait()
 
     def _release(self):
+        self._early = None
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -142,6 +219,9 @@ class SpeakerConversation(ark.ArkConversation):
             )
         self._count += 1
         self.ready += 1
+        self._next_probe = self.vad.clip_samples + 2 * self.rate
+        self._tested_pause = False
+        self._early = None
         if self._running():
             self._action(self.ready, "held")
         # Do not emit interrupted, clear playback or cancel a task at VAD onset.
@@ -201,7 +281,7 @@ class SpeakerConversation(ark.ArkConversation):
             if ready == self.ready:
                 self._stage("recognizing")
             async with asyncio.timeout(self.timeout) as deadline:
-                text = clean_transcript(await self._recognize(pcm))
+                text = clean_transcript(await self._final_text(ready, pcm))
             if deadline.expired():
                 raise TimeoutError
             if not self._valid(generation):
@@ -235,6 +315,10 @@ class SpeakerConversation(ark.ArkConversation):
                 self._action(ready, "filtered" if text else "empty")
                 timeline_mark("speech_rejected")
                 self._notice("ignored")
+        await self._submit_checked(generation, ready)
+
+    async def _submit_checked(self, generation, ready):
+        s = self.s
         if ready != self.ready:
             return
         if not self._words:

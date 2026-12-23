@@ -896,13 +896,25 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
         s = session
         s.cfg.provider = RAIXIS_SEED
         s.platform, s.mode, s.modes, s.consent, s.owner = "windows", "drive", {"drive"}, True, True
-        records, lines = [], []
-        s.desktop = SimpleNamespace(send=lambda event, **data: records.append((event, data)), surface=lambda *_: None)
+        records, lines, reads = [], [], []
+        s.capabilities = set(s.capabilities) | {"ax.query"}
+
+        def desktop_send(event, **data):
+            records.append((event, data))
+            if event == "ack" and receipt == "verified":
+                # The client supplies a new shared frame after the launch receipt.
+                asyncio.get_running_loop().call_soon(s.media, frame(seq=18, color="blue"))
+
+        s.desktop = SimpleNamespace(send=desktop_send, surface=lambda *_: None)
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
         original = s.ws.send
 
         async def send(raw):
             msg = json.loads(raw)
+            if msg["type"] == "ax.query" and "open_cmd_id" in msg["data"]:
+                reads.append(msg["data"]["open_cmd_id"])
+                s.resolve(msg["data"]["query_id"], {"open_state": "foreground"})
+                return
             if msg["type"] != "computer.commands":
                 return await original(raw)
             for cmd in msg["data"]["cmds"]:
@@ -922,6 +934,7 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
             assert lines == ['open "飞书"']
             done = [m for e, m in records if e == "live" and m.get("state") == "done"]
             assert len(done) == int(receipt == "verified")
+            assert reads == ([m["cmd_id"] for e, m in records if e == "ack"] if receipt == "verified" else [])
             assert bool(events(s, "error")) == (receipt != "verified")
         finally:
             s.desktop = None

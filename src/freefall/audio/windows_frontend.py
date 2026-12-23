@@ -285,13 +285,16 @@ class Microphone:
 class LiveInput:
     """Sliding context across packet boundaries. Output each central block only once."""
 
-    def __init__(self, mic):
+    def __init__(self, mic, *, speaker=None, notify=None):
         self.mic = mic
+        self.speaker = speaker
+        self.notify = notify
+        self.last_notice = None
         self.silence = bytes(PACKET)
         self.pending = []
         self.ready = deque()
-        self.window = 12 if mic.owner is not None else 6
-        self.context = 18 if mic.owner is not None else 6
+        self.window = 12 if mic.owner is not None or speaker is not None else 6
+        self.context = 18 if mic.owner is not None or speaker is not None else 6
         self.history = [self.silence] * max(12, self.context)
 
     def push(self, packet):
@@ -303,6 +306,22 @@ class LiveInput:
             audio = self.mic.process(raw) or bytes(len(raw))
             start = len(self.history) * PACKET
             stop = start + self.window * PACKET
+            if self.speaker is not None and any(audio[start:stop]):
+                # Hosted audio never enters ArkConversation._check_clip. Check
+                # each central block locally before feeding the wake detector.
+                first = self.speaker.reference is None
+                vector = self.speaker.extract(audio, minimum=0.85 if first else 0.32)
+                if not self.speaker.accepts(vector):
+                    audio = bytes(len(raw))
+                    notice = "short" if vector is None else "other"
+                elif first:
+                    self.speaker.reference = vector
+                    notice = "locked"
+                else:
+                    notice = "matched"
+                if self.notify and self.last_notice != notice:
+                    self.notify("speaker", state=notice)
+                self.last_notice = notice
             self.ready.extend(audio[i : i + PACKET] for i in range(start, stop, PACKET))
             self.history = (self.history + self.pending[: self.window])[-len(self.history) :]
             del self.pending[: self.window]

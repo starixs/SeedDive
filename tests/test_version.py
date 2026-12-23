@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import plistlib
 import re
+import subprocess
+import sys
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -71,3 +74,26 @@ def test_the_release_workflow_refuses_a_tag_for_another_version():
     for build in ("dmg", "appimage", "msi"):
         m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
         assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"
+
+
+@pytest.mark.parametrize(
+    ("version", "tag", "mode"),
+    [("1.2.3", "v1.2.3", "macos"), ("1.2.4", "v1.2.4", "full"), ("1.2.3", "v1.2.3.1", "hotfix")],
+)
+def test_macos_release_scope_is_limited_to_the_selected_installer_tag(tmp_path, monkeypatch, version, tag, mode):
+    workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    classify = workflow.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nversion = "{version}"\n[tool.stardive.release]\nmacos-only = ["1.2.3"]\n'
+    )
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF_NAME", tag)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    subprocess.run([sys.executable, "-I", "-c", textwrap.dedent(classify)], cwd=tmp_path, check=True)
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values["mode"] == mode and values["tag"] == tag
+    for job in ("msi", "windows-desktop", "appimage"):
+        assert (
+            f"  {job}:\n    name: {job}\n    needs: version\n    if: needs.version.outputs.mode == 'full'\n" in workflow
+        )

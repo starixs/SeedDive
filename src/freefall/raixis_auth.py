@@ -43,16 +43,14 @@ import httpx
 
 from freefall import __version__
 from freefall.config import RAIXIS_API, RAIXIS_SEED, RAIXIS_TEST, Config, ConfigError, _is_loopback, split_spec
+from freefall.edition import is_official_build as is_official_build
 from freefall.redact import error_text, redact_provider_text
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
 RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
 
-RAIXIS_ONLY_ERROR = (
-    "StarDive 仅支持锐识账号接入（raixis:*），不再支持自定义 API 或其他第三方模型。"
-    "请运行 `stardive login` 注册或登录锐识账号。"
-)
+RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
 
 KEYCHAIN_SERVICE = "com.starixs.StarDive"
@@ -942,6 +940,7 @@ def login_via_browser(
     api_base_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
     timeout_s: float = LOGIN_TIMEOUT_S,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     w_base = web_base(web_base_url)
     a_base = api_base(api_base_url)
@@ -1036,11 +1035,13 @@ def login_via_browser(
                 on_browser_open_failed(auth_url)
         deadline = time.monotonic() + max(0.0, timeout_s)
         while not done.is_set():
+            if cancel is not None and cancel.is_set():
+                raise RaixisAuthError("Raixis sign-in canceled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RaixisAuthError("Raixis sign-in timed out waiting for browser callback")
             done.wait(timeout=min(0.25, remaining))
-        if result["denied"]:
+        if result["denied"] or (cancel is not None and cancel.is_set()):
             raise RaixisAuthError("Raixis sign-in was canceled or denied in the browser")
         code = result["code"]
         if not code:
@@ -1136,12 +1137,18 @@ def _is_raixis_allow_entry(kind: str, entry: object) -> bool:
     return False
 
 
-def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
-    """Enforce Raixis-only model/voice/safety surface for CLI, MCP, and packaged runs.
+def require_official_operation(provider: object = None, decider: object = None) -> None:
+    """Both the official MCP client and the receiving service check each operation."""
+    if not is_logged_in():
+        raise ValueError(LOGIN_REQUIRED_ERROR)
+    if provider is not None and not is_raixis_provider(provider):
+        raise ValueError(f"{RAIXIS_ONLY_ERROR}（不支持 provider）")
+    if decider is not None and not is_raixis_decider(decider):
+        raise ValueError(f"{RAIXIS_ONLY_ERROR}（不支持 decider）")
 
-    Retains underlying multi-provider implementations in source code while blocking
-    third-party providers, custom APIs, and user-facing Demo runs on public entrypoints.
-    """
+
+def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
+    """Validate all model, voice and safety settings of an official release."""
     if allow_self_test_demo and cfg.provider == "fake:demo":
         cfg.decider = "local"
         if split_spec(cfg.stt)[0] not in _LOCAL_STT_VENDORS:

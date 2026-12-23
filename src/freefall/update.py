@@ -972,6 +972,7 @@ def _pick_combined_update(
     deps_sha256: str,
     patch_root: Path | None,
     feed: Feed | None = None,
+    windows_desktop: bool = False,
 ) -> dict:
     """Check full installers and signed brain hotfixes, routing to a ~1 MB hotfix whenever eligible."""
     from freefall import hotfix
@@ -989,7 +990,28 @@ def _pick_combined_update(
     installer_err: UpdateError | None = None
     installer_out: dict | None = None
     try:
-        installer_out = check(base_current_3, platform, feed=feed)
+        if windows_desktop:
+            # The root manifest serves the CLI MSI and brain hotfixes. Only
+            # full Windows GUI installers have their own signed EXE channel.
+            if platform != "windows-x64" or feed is not None:
+                raise UpdateError("Unexpected Windows desktop update channel")
+            desktop = Feed.starixs_mirror(OFFICIAL_OSS_BASE + "/windows")
+            try:
+                installer_out = check(base_current_3, platform, feed=desktop)
+            except UpdateError as exc:
+                if not exc.recoverable:
+                    raise
+                mirror = Feed.starixs_mirror(OFFICIAL_MIRROR_BASE + "/windows")
+                installer_out = check(base_current_3, platform, feed=mirror)
+            if installer_out.get("status") == "available":
+                asset = installer_out.get("asset") or {}
+                if (
+                    asset.get("name") != "StarDive-windows-x64.exe"
+                    or asset.get("publisher") != "Beijing Starixs Technology Co., Ltd"
+                ):
+                    raise UpdateError("Unexpected Windows installer or publisher")
+        else:
+            installer_out = check(base_current_3, platform, feed=feed)
     except UpdateError as exc:
         if not exc.recoverable:
             raise

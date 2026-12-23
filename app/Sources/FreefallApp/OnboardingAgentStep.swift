@@ -12,7 +12,7 @@ enum KeyCheckPhase: Equatable {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("Doubao", tr("锐识 Dive 模型", "Raixis Dive")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
+        ("OpenRouter", "OpenRouter"), ("Doubao", tr("火山方舟", "Volcengine Ark")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
     ]
 
     var availableManualProviders: [(value: String, title: String)] {
@@ -39,7 +39,7 @@ extension OnboardingView {
     func dataLine(_ provider: String) -> String {
         let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider, edition: state.edition)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
-                                      openAIKey: state.edition.supportsOpenAI && ![Doubao.name, Bailian.name, RaixisAccount.providerName].contains(provider) && state.keyIsSaved("OPENAI_API_KEY"),
+                                      openAIKey: state.includesOpenAIKey(for: provider),
                                       localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
         return r.isEmpty ? tr("仅在本机处理","Data stays on this Mac") : tr("接收方为\(r.map(AppState.recipientLabel).joined(separator: "、"))","Data goes to \(Disclosure.list(r))")
     }
@@ -114,10 +114,10 @@ extension OnboardingView {
                     ) { pick(RaixisAccount.providerName) }
 
                     peerChoiceCard(
-                        title: tr("自有密钥 / 开源方式", "Own key / Open-source"),
-                        line: tr("方舟、OpenRouter、OpenAI、本地模型等", "Ark, OpenRouter, OpenAI, local Ollama & more"),
+                        title: tr("自有密钥 / 本地模型", "API key / Local model"),
+                        line: tr("无需锐识账号。可选方舟、OpenAI 或 Ollama 等", "Use Ark, OpenAI or Ollama without a Raixis account"),
                         selected: !state.usesRaixis,
-                        label: tr("接入方式，自有密钥或开源方式", "Connection: Own key or open-source"),
+                        label: tr("接入方式，自有密钥或本地模型", "Connection: API key or local model"),
                         hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
                     ) { pickOpenSource() }
                 }
@@ -127,11 +127,11 @@ extension OnboardingView {
                     RaixisSignInCard(state: state)
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
-                        SetupChoice(title: tr("锐识 Dive 模型", "Raixis Dive"),
-                                    line: tr("火山方舟北京地域，支持看屏与语音", "Volcengine Ark (Beijing), screen & voice"),
+                        SetupChoice(title: tr("火山方舟", "Volcengine Ark"),
+                                    line: tr("使用北京地域的 API 密钥，支持看屏与语音", "Beijing API key for screen and voice"),
                                     selected: state.usesArk) { pick(Doubao.name) }
-                            .obControl(tr("模型服务商，锐识 Dive", "Provider: Raixis Dive"),
-                                       hint: tr("选择火山方舟的锐识 Dive 模型", "Use Raixis Dive through Volcengine Ark"))
+                            .obControl(tr("模型服务商，火山方舟", "Provider: Volcengine Ark"),
+                                       hint: tr("使用自己的方舟 API 密钥", "Use your own Ark API key"))
                         if state.usesArk {
                             VStack(alignment: .leading, spacing: 8) {
                                 keyRow
@@ -206,7 +206,7 @@ extension OnboardingView {
                 }.foregroundStyle(P.ink2)
                 .obLabel(tr("正在检查登录状态…", "Checking local accounts…"))
             } else if signedInCLIs.isEmpty {
-                Text(tr("没有找到已登录的账号，可以选择锐识 Dive 模型或手动配置其他服务。", "No signed-in agent found on this Mac. Set one up below."))
+                Text(tr("没有找到已登录的账号，可以选择火山方舟或手动配置其他服务。", "No signed-in agent found on this Mac. Set one up below."))
                     .font(T.callout).foregroundStyle(P.ink2)
                     .obLabel(tr("未找到已登录账号", "No signed-in agent found on this Mac. Set one up below."))
             }
@@ -284,22 +284,19 @@ extension OnboardingView {
             HStack {
                 Text(title).font(T.headline).foregroundStyle(P.ink)
                 Spacer()
-                Group {
-                    if isStatic {
-                        SetupField(text: value, menu: true)
-                    } else {
-                        Menu {
-                            ForEach(providers, id: \.value) { item in
-                                Button(item.title) {
-                                    pick(item.value)
-                                    manualOpen = true
-                                }
-                            }
-                        } label: {
-                            Text(value)
+                SeedSelect(
+                    title,
+                    selection: Binding<String?>(
+                        get: { selected?.value },
+                        set: { next in
+                            guard let next else { return }
+                            pick(next)
+                            manualOpen = true
                         }
-                    }
-                }
+                    ),
+                    options: providers.map { SeedSelectOption(Optional($0.value), title: $0.title) },
+                    placeholder: tr("选择服务商", "Choose provider")
+                )
                 .frame(width: 210)
                 .obControl(title, hint: tr("使用 API 密钥或本地模型", "Use an API key or an on-device model."), value: value)
             }
@@ -390,7 +387,7 @@ extension OnboardingView {
         let m = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = m.isEmpty ? BrainLaunch.provider(named: "Local").defaultModel : m
         let size = name == BrainLaunch.provider(named: "Local").defaultModel ? "（约 3.3 GB）" : ""
-        return "在本机运行，无需密钥、不上传云端。使用 Ollama 时请先在终端运行 ollama pull \(name)\(size)；也可直接填写本地 llama-server / LM Studio 的服务地址。"
+        return "本机运行无需密钥。使用 Ollama 时请先在终端运行 ollama pull \(name)\(size)。也可填写 llama-server 或 LM Studio 的地址。请核对服务地址，模型请求会发往该地址。"
     }
 
     var localBaseURLRow: some View {

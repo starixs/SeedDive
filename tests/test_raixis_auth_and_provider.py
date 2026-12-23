@@ -2454,7 +2454,7 @@ def test_session_require_key_checks_raixis_login_and_blocks_before_task_creation
     asyncio.run(run())
 
 
-def test_cli_app_provider_raixis_report_fixes_selection_and_serve_notes(monkeypatch):
+def test_cli_app_provider_raixis_report_fixes_selection_and_serve_notes(official_build, monkeypatch):
     from freefall.config import RAIXIS_SEED, Config
 
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
@@ -2811,7 +2811,7 @@ def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(mon
 # --------------------------------------------------------------- MCP & CLI Raixis-only gates
 
 
-def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(monkeypatch, tmp_path):
+def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(official_build, monkeypatch, tmp_path):
     import asyncio
 
     from mcp.shared.memory import create_connected_server_and_client_session
@@ -2968,7 +2968,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(monkeypatch,
     asyncio.run(run())
 
 
-def test_cli_enforces_raixis_only_surface_and_retains_self_test(monkeypatch, tmp_path, capsys):
+def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, monkeypatch, tmp_path, capsys):
     from freefall import server
     from freefall.config import RAIXIS_SEED, Config, ConfigError
 

@@ -61,7 +61,37 @@ public struct CaptureOptions: Sendable {
     public var cropToTarget = true
     public var displayID: CGDirectDisplayID = CGMainDisplayID()
     var makePreview = false
+    var preflight: @Sendable () -> Bool = { ScreenCapturer.hasPermission }
+    var discover: @Sendable () async throws -> SCShareableContent = {
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    }
+
+    // Full discovery itself can request consent, before a stream even exists.
+    // Check each new acquisition, never interrupt a working stream on a poll.
+    func checkedContent() async throws -> SCShareableContent {
+        guard preflight() else { throw ScreenCaptureInterruption.permission }
+        return try await discover()
+    }
+
     public init() {}
+}
+
+/// These require user action, unlike a sleeping or disconnected display.
+public enum ScreenCaptureInterruption: Error, Equatable {
+    case permission, stopped
+
+    static func reason(for error: Error) -> Self? {
+        if let reason = error as? Self { return reason }
+        guard let stream = error as? SCStreamError else { return nil }
+        switch stream.code {
+        case .userDeclined: return .permission
+        case .userStopped: return .stopped
+        default: return nil
+        }
+    }
+
+    var message: String { self == .permission ? ScreenCapturer.needsScreenRecording : ScreenCapturer.sharingStopped }
+    var sharingCode: String { self == .permission ? "screen_recording" : "sharing_stopped" }
 }
 
 /// Continuous ScreenCaptureKit capture of one display, change-gated by
@@ -103,6 +133,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public static var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
+    public static let needsScreenRecording = "Check Screen Recording permission"
+    public static let sharingStopped = "Screen sharing stopped. Reconnect to resume."
 
     /// The running process for `targetApp`: a pid, or the same lookup the
     /// executor uses (bundle id, then name), so capture and input agree on
@@ -123,7 +155,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public func start() async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard !stopped else { throw Self.stoppedError }
+        let content = try await options.checkedContent()
         try await start(content: content)
     }
 
@@ -145,7 +178,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let pid = running?.processIdentifier { targetApp = Self.capturableApp(pid: pid, in: content) }
                 if targetApp != nil || !(Date() < deadline) { break }  // `<` only: see #1167
                 try await Task.sleep(nanoseconds: 250_000_000)
-                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard !stopped else { throw Self.stoppedError }
+                content = try await options.checkedContent()
             }
         }
         if stopped { throw Self.stoppedError }  // stop() during the startup wait
@@ -199,6 +233,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: configuration(for: display), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if stopped { throw Self.stoppedError }
+        // Linked displays share discovery but their starts are staggered.
+        guard options.preflight() else { throw ScreenCaptureInterruption.permission }
         try await s.startCapture()
         stream = s
         lastRegionCheck = clock.now()
@@ -321,7 +357,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let self, let s = self.stream else { return done(nil) }
         let crop = self.options.cropToTarget
         Task {
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+            guard !self.stopped, let content = try? await self.options.checkedContent(),
                   let d = content.displays.first(where: { $0.displayID == dest }),
                   ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)),
                   let app = ScreenCapturer.capturableApp(pid: id.pid, in: content) else { return done(nil) }
@@ -487,7 +523,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                                                               queue: .main) { [weak self] _ in
             guard let self, !self.stopped, let s = self.stream else { return }
             Task {
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard !self.stopped, let content = try? await self.options.checkedContent()
                 else { return }
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
@@ -578,7 +614,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func streamStopped(_ error: Error) {
         stopWatchdog()
         guard !stopped else { return }
-        onError?("capture stopped: \(error.localizedDescription)")
+        if let reason = ScreenCaptureInterruption.reason(for: error) {
+            if onStop == nil { onError?(reason.message) }
+        } else {
+            onError?("capture stopped: \(error.localizedDescription)")
+        }
         onStop?(error)
     }
 
@@ -608,7 +648,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// One fresh picture with the stream's own filter and `cfg`, or nil.
     /// Replaceable in tests.
     lazy var snapshot: (SCStreamConfiguration, @escaping (CVPixelBuffer?) -> Void) -> Void = { [weak self] cfg, done in
-        guard let filter = self?.snapshotFilter else { return done(nil) }
+        guard let self, !self.stopped, let filter = self.snapshotFilter, self.options.preflight() else { return done(nil) }
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in done(sb?.imageBuffer) }
     }
 

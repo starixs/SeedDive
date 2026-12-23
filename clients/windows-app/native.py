@@ -90,6 +90,35 @@ def screens():
     return result
 
 
+def _window_identity(handle):
+    """Match Rust probe::owner_of for hosted Store apps; never bind the frame host."""
+    pid = _window_pid(handle)
+    record = identity(pid)
+    if not record or record[0].lower() != "applicationframehost":
+        return record
+
+    def window_class(h):
+        name = c.create_unicode_buffer(128)
+        u.GetClassNameW(w.HWND(h), name, len(name))
+        return name.value
+
+    if window_class(handle) != "ApplicationFrameWindow":
+        return None
+    owners = set()
+
+    @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def child(h, _):
+        if window_class(h) == "Windows.UI.Core.CoreWindow":
+            owners.add(_window_pid(h))
+        return True
+
+    u.EnumChildWindows(w.HWND(handle), child, 0)
+    owners.discard(pid)
+    if len(owners) != 1 or _window_pid(handle) != pid:
+        return None
+    return identity(owners.pop())
+
+
 def _app_windows():
     result = {}
 
@@ -102,9 +131,7 @@ def _app_windows():
         c.windll.dwmapi.DwmGetWindowAttribute(h, 14, c.byref(cloaked), 4)
         if cloaked.value:
             return True
-        pid = w.DWORD()
-        u.GetWindowThreadProcessId(h, c.byref(pid))
-        record = identity(pid.value)
+        record = _window_identity(handle)
         if record:
             name, key = record
             if name.lower() not in {"stardivedesktop", "stardive-windows", "applicationframehost"}:
@@ -138,7 +165,7 @@ def on_display(hwnd, display):
 def focus_bound_app(name, key, display=None):
     """Return the island's foreground to the selected process before its first frame."""
     binding, handle = _app_windows().get(name, (None, None))
-    if binding != key or not handle or identity(_window_pid(handle)) != (name, key):
+    if binding != key or not handle or _window_identity(handle) != (name, key):
         return "target_changed"
     if not on_display(handle, display):
         return "target_other_display"
@@ -153,7 +180,7 @@ def focus_bound_app(name, key, display=None):
     for _ in range(12):
         if (
             u.GetForegroundWindow() == handle
-            and identity(_window_pid(handle)) == (name, key)
+            and _window_identity(handle) == (name, key)
             and on_display(handle, display)
         ):
             return "target_focused"

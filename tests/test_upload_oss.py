@@ -309,6 +309,7 @@ def test_public_read_upload_and_post_publish_verification(tmp_path):
         assert res["ok"] is True
         assert any(u.endswith("/stardive/v0.0.13/StarDive-macOS.dmg") for u in res["verified_urls"])
         assert any(u.endswith("/stardive/stardive-update.json") for u in res["verified_urls"])
+        assert all("windows" not in path and "hotfix" not in path for path in srv.objects)
 
 
 def test_release_workflow_has_guarded_publish_oss_job():

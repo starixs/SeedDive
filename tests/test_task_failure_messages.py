@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from freefall.brain import RunResult
-from freefall.config import Config
+from freefall.config import RAIXIS_SEED, Config
 from freefall.server.session import Session, failure_message
 
 
 def finish(result=None, raises=None, monkeypatch=None):
     async def run():
-        session = Session(Config())
+        session = Session(Config(provider=RAIXIS_SEED))  # A hosted planner has no local speed hint.
         session.emit = AsyncMock()
         task = session.tasks.add("open my mail", activate=True)
         session.current = task.id

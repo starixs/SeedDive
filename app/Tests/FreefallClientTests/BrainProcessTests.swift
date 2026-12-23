@@ -29,8 +29,8 @@ import Testing
 
     /// A brain like the app's, with no key in its inherited environment, so
     /// the only way a key can reach the child is the `keys` we hand it.
-    func repoBrain(_ name: String) -> BrainProcess {
-        let b = BrainProcess()
+    func repoBrain(_ name: String, edition: AppEdition = .current) -> BrainProcess {
+        let b = BrainProcess(edition: edition)
         b.install = BrainLaunch.Install(python: Self.venvPython, root: Self.root)
         b.logURL = scratchLog(name)
         b.baseEnvironment = ProcessInfo.processInfo.environment.filter { !$0.key.hasSuffix("_API_KEY") }
@@ -259,8 +259,10 @@ import Testing
         #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
     }
 
-    @Test(.enabled(if: BrainProcessTests.hasVenv)) func nonRaixisProviderIsRefusedAndNeverLeaksKey() throws {
-        let refused = repoBrain("key-refused")
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func onlySourceBuildsAllowOwnKeysAndNeitherLogsThem() throws {
+        let refused = repoBrain("key-refused", edition: .official)
+        defer { refused.stop() }
+        refused.baseEnvironment["STARDIVE_EDITION"] = "opensource"
         let refusedPort = freePort()
         let reader: (String) -> String? = { $0 == "OPENROUTER_API_KEY" ? Self.syntheticKey : nil }
         let accounts = BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: LiveProviders.appDefault)
@@ -276,18 +278,29 @@ import Testing
         #expect(!refusedLog.contains(Self.syntheticKey))
 
         let b = repoBrain("key")
+        defer { b.stop() }
+        b.baseEnvironment["STARDIVE_EDITION"] = "official"
         let port = freePort()
-        let out = ensure(b, port: port, spec: "fake:demo", arguments: ["--self-test"],
+        let out = ensure(b, port: port, spec: "openrouter:google/gemini-3.1-flash-lite",
                          keys: { KeychainStore.keys(for: accounts, read: reader) })
         #expect(out == .started, "log: \(b.logTail())")
         let pid = try #require(b.process?.processIdentifier)
         let log = b.logTail()
+        #expect(log.contains("uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"))
         #expect(!log.contains(Self.syntheticKey))
         let argv = arguments(of: pid)
         #expect(argv.contains("serve") && !argv.joined(separator: " ").contains(Self.syntheticKey), "argv: \(argv)")
         let attrs = try FileManager.default.attributesOfItem(atPath: b.logURL.path)
         #expect((attrs[.posixPermissions] as? Int) == 0o600)
-        b.stop()
+    }
+
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func sourceBuildStartsWithLocalPlannerAndNoCredentials() {
+        let b = repoBrain("local")
+        defer { b.stop() }
+        let spec = BrainLaunch.spec(provider: "Local", model: "")
+        let out = ensure(b, port: freePort(), spec: spec, keys: { [:] })
+        #expect(out == .started, "log: \(b.logTail())")
+        #expect(b.spec == spec && !b.args.contains("--self-test"))
     }
 
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func ownerTokenGoesOnlyToTheBrainWeStarted() throws {

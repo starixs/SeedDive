@@ -3,13 +3,14 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,defaultAsk=false,reply){
+function island(prefs,defaultAsk=false,reply,official=true){
   const events={}, ids={}, tasks=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};}
   });
   const tauri={
     core:{invoke(name,payload){
+      if(name==="official_build")return {then(fn){fn(official);}};
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(defaultAsk);}};
       if(name==="request"){
@@ -22,13 +23,13 @@ function island(prefs,defaultAsk=false,reply){
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(){},
-    localStorage:{getItem:()=>JSON.stringify(prefs),setItem(){}}
+    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
   return {events,ids,tasks};
 }
 const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
-for(const provider of ["deepseek","ark","unavailable"]){
+for(const provider of ["ollama","deepseek","ark","unavailable"]){
   const {ids,tasks}=island({...p,provider});
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
@@ -36,6 +37,17 @@ for(const provider of ["deepseek","ark","unavailable"]){
   assert.equal(tasks.length,1);
   assert.equal(tasks[0].provider,"raixis");
   assert.equal(tasks[0].text,"仅测试");
+}
+for(const provider of ["ollama","ark","deepseek","raixis","unavailable"]){
+  const {ids,tasks}=island({...p,provider,speech:"raixis-live"},true,null,false);
+  ids.keyboard.onclick();
+  ids.prompt.value="仅测试";
+  ids.prompt.onkeydown(enter);
+  if(provider==="unavailable"){assert.equal(tasks.length,0);continue;}
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].provider,provider);
+  assert.equal(tasks[0].speech,provider==="raixis"?"raixis-live":"local");
+  assert.match(ids.destination.textContent,{ollama:/本机 Ollama/,ark:/火山方舟/,deepseek:/DeepSeek/,raixis:/锐识/}[provider]);
 }
 for(const path of ["keyboard","caption","shortcut"]){
   const {events,ids,tasks}=island(p);

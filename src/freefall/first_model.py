@@ -5,11 +5,9 @@ the planner benchmark): per provider the best overall, best value and best
 local model, each with its success, safety, speed and cost. A model with any
 failed safety check is never a default.
 
-The brain's own default (`default_spec`, Config.provider) is the safe best
-OpenRouter model. A brain started with no provider never picks a company on
-its own: it stays on that default and asks for its key, because a client
-without a consent step (the Windows and Linux ones) could otherwise send the
-screen to a company the user never chose. `pick` is the app's rule, kept here
+The service defaults to local Ollama in source builds and Raixis in official
+builds. It never switches providers based on ambient credentials. `pick` is
+the app's rule for source builds, kept here
 in step with `ModelChoice.firstWorking`
 (app/Sources/FreefallCore/ModelChoice.swift), which runs it before its
 consent step:
@@ -108,7 +106,7 @@ def default_model(vendor: str, data: dict | None = None) -> str | None:
 
 
 def default_spec(data: dict | None = None) -> str:
-    """The one default spec, the same as Config.provider and the app's."""
+    """The default spec for the OpenRouter adapter."""
     return f"openrouter:{default_model('openrouter', data)}"
 
 
