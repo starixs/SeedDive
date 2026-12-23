@@ -22,6 +22,7 @@
 
 pub mod background;
 pub mod brain;
+pub mod catalog;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -33,6 +34,8 @@ pub mod win;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
+#[cfg(windows)]
+use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -241,19 +244,38 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
+fn parse_bound_instance() -> Option<TargetBinding> {
+    let raw = std::env::var("STARDIVE_BOUND_INSTANCE").ok()?;
+    let (pid, start_time) = raw.split_once(',')?;
+    Some(TargetBinding {
+        pid: pid.parse().ok()?,
+        start_time: start_time.parse().ok()?,
+    })
+}
+
+#[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     let _com_apartment = win::init()?;
-    let target = a.private.as_deref().map(win::find_target).transpose()?;
+    let expected = if desktop_launch(a) && std::env::var_os("STARDIVE_BOUND_INSTANCE").is_some() {
+        Some(parse_bound_instance().ok_or_else(|| "selected application changed".to_string())?)
+    } else {
+        None
+    };
+    let background = a.mode == freefall_client_core::protocol::Mode::Background;
+    let target = a
+        .private
+        .as_deref()
+        .map(|name| win::prepare_target(name, expected, background))
+        .transpose()?;
     // A second instance with the same executable name may have appeared
     // while the user was reviewing the sharing prompt.
     if let Some(binding) = target
-        && desktop_launch(a)
-        && let Some(expected) = std::env::var_os("STARDIVE_BOUND_INSTANCE")
-        && expected != format!("{},{}", binding.pid, binding.start_time).as_str()
+        && let Some(expected) = expected
+        && expected != binding
     {
         return Err("selected application changed".into());
     }
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target, background)?;
     let monitor = win::monitor::Monitor::start()?;
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     if desktop_launch(a) {

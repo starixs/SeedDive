@@ -15,7 +15,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native import apps, dismissible_dialog, focus_bound_app, screens, u
+from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
@@ -531,7 +531,9 @@ def scope(req):
     if req["scope"] == "app":
         for item in apps():
             if item["key"] == key:
-                return item["label"], "仅共享应用 " + item["label"] + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
+                exec_name = item.get("exec") or item["label"]
+                display = item.get("display_name") or item["label"]
+                return exec_name, "仅共享应用 " + display + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
         raise Failure("所选应用已关闭或重启，请重新选择。")
     if req["scope"] == "screen":
         for item in screens():
@@ -1233,6 +1235,14 @@ class Task:
                 raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
             if state not in ("target_ready", "target_focused"):
                 raise Failure("所选窗口已变化或无法切到前台，未执行任何操作。")
+        elif focus:
+            if self.cancelled.is_set():
+                raise Failure("已停止。")
+            state = prepare_bound_app(focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY"))
+            if state in ("target_restored", "target_woken"):
+                self.record(state)
+            elif state == "target_other_display":
+                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = str(s.getsockname()[1])
@@ -1504,13 +1514,17 @@ def run(req, extra=b""):
         notes = AppNotes.in_data_dir(Path.home() / ".stardive")
         action, name, text = req.get("action"), req.get("app"), req.get("text")
         try:
-            if action == "add" and name in {a["label"] for a in apps()} and clean(text) == text.strip():
+            current = apps()
+            valid_names = {a.get("exec") or a["label"] for a in current} | {a["label"] for a in current} | {
+                a.get("display_name") or a["label"] for a in current
+            }
+            if action == "add" and name in valid_names and clean(text) == text.strip():
                 notes.add(name, text)
             elif action == "remove":
                 notes.remove(name)
             elif action != "read":
                 raise ValueError
-            return dict(notes=notes.all(), choices=[a["label"] for a in apps()])
+            return dict(notes=notes.all(), choices=[a.get("display_name") or a["label"] for a in current])
         except (OSError, ValueError):
             raise Failure("请检查应用是否仍在运行，备注需为单行且不含敏感信息，每个应用最多 5 条。") from None
     if op == "memory":
