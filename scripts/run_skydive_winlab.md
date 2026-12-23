@@ -17,6 +17,15 @@ deliberately. The default can run multiple providers. Use a dedicated
   `SKYDIVE_AUDIO_CACHE` selects a complete Preview 6 synthetic cache when
   `--wav-dir` is absent. Review IDs and prompts offline with
   `python -c 'from freefall.skydive.eval.audio_e2e import build_eval_cases as cases; print(*((c.case_id, c.utterance) for c in cases()), sep="\n")'`.
+- `eval --suite navigation` opts into four additional mock tasks. Two require
+  waiting for search results and checking a detail among similar entries.
+  Two require reaching the bottom of one page, following the next page and
+  reading the last entry there. Wrong clicks and unwanted submissions count
+  as failures even after a correction. Use the offline command above with
+  `cases("navigation")` to see the four prompts. Supply recordings with
+  `--wav-dir`. This suite never falls back to synthesis or the cache. Each
+  selected adapter can use up to 16 steps per case. The default 12 cases
+  and the WinLab helper keep their original scope.
 - `chrome-eval` requires a trusted, self-contained local simulator via `--html`.
   Its checks use the fixture's controls and log. `advanced-eval` simulates tabs
   and voice interruptions and optionally uses that HTML for overlays.

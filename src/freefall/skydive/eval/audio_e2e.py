@@ -43,7 +43,7 @@ class Widget:
 @dataclass
 class E2ECase:
     case_id: str
-    suite: str  # "feishu" | "betatest"
+    suite: str  # "feishu" | "betatest" | "navigation"
     title: str
     utterance: str
     scene_kind: str
@@ -508,6 +508,11 @@ def meeting_draft_saved(st: dict[str, Any], recipient: str) -> bool:
 
 
 def build_eval_cases(suite: str = "all") -> list[E2ECase]:
+    if suite == "navigation":
+        from .navigation import build_navigation_cases
+
+        return build_navigation_cases()
+
     cases: list[E2ECase] = [
         # --- FEISHU SIMULATION SUITE ---
         E2ECase(

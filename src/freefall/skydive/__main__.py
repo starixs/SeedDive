@@ -38,7 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     e = sub.add_parser("eval", help="Mock desktop with synthetic speech or supplied WAVs")
     e.add_argument("--models", default="all", help="Comma list or 'all'")
-    e.add_argument("--suite", default="all", choices=["all", "feishu", "betatest"])
+    e.add_argument(
+        "--suite",
+        default="all",
+        choices=["all", "feishu", "betatest", "navigation"],
+        help="all runs feishu and betatest. Select navigation explicitly with --wav-dir (up to 16 steps per case).",
+    )
     e.add_argument("--wav-dir", type=Path, help="Use only <case_id>.wav (16 kHz mono PCM16) for every selected case")
     e.add_argument("--calibrate", action="store_true", help="Apply measured per-model click calibration + local snap")
     e.add_argument("--out", default="", help="Optional JSON report path")

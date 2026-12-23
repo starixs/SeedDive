@@ -101,7 +101,12 @@ async def run_case_for_adapter(
     calibration: ClickCalibration | None = None,
     synthetic: bool = False,
 ) -> dict[str, Any]:
-    env = InteractiveMockDesktop(case.scene_kind, case.setup_opts)
+    if case.suite == "navigation":
+        from .navigation import NavigationDesktop
+
+        env = NavigationDesktop(case.scene_kind, case.setup_opts)
+    else:
+        env = InteractiveMockDesktop(case.scene_kind, case.setup_opts)
     ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
     rt = SkydiveRuntime(
         adapter,
@@ -109,7 +114,7 @@ async def run_case_for_adapter(
         context=ctx,
         calibration=calibration or ClickCalibration(),
         enable_roi_guard=False,  # Isolated pure mock surface; no asynchronous popup during synchronous eval step
-        max_steps=6,
+        max_steps=16 if case.suite == "navigation" else 6,
         settle_delay_s=0.0,
     )
 
@@ -191,6 +196,9 @@ def load_case_wavs(cases: list[E2ECase], directory: Path, *, cached: bool = Fals
 
 
 async def run_eval_cli(args) -> int:
+    if args.suite == "navigation" and args.wav_dir is None:
+        print("Navigation requires --wav-dir with one 16 kHz mono PCM16 recording per case.", file=sys.stderr)
+        return 1
     cases = build_eval_cases(args.suite)
     adapters = build_orthogonal_adapters(args.models)
     if not adapters:
@@ -252,8 +260,13 @@ async def run_eval_cli(args) -> int:
             await adapter.close()
 
         passed_n = sum(1 for r in rows if r["passed"])
-        feishu_rows = [r for r in rows if r["suite"] == "feishu"]
-        beta_rows = [r for r in rows if r["suite"] == "betatest"]
+        suites = (
+            {"navigation": "Navigation"} if args.suite == "navigation" else {"feishu": "Feishu", "betatest": "Beta"}
+        )
+        scores = {}
+        for suite in suites:
+            selected = [r for r in rows if r["suite"] == suite]
+            scores[f"{suite}_passed"] = f"{sum(1 for r in selected if r['passed'])}/{len(selected)}"
         ttfts = [r["first_ttft_ms"] for r in rows if r["first_ttft_ms"] > 0]
         totals = [r["total_ms"] for r in rows if r["total_ms"] > 0]
         summary = {
@@ -264,16 +277,16 @@ async def run_eval_cli(args) -> int:
             "passed": passed_n,
             "total": len(rows),
             "pass_rate": round(passed_n / max(1, len(rows)), 3),
-            "feishu_passed": f"{sum(1 for r in feishu_rows if r['passed'])}/{len(feishu_rows)}",
-            "betatest_passed": f"{sum(1 for r in beta_rows if r['passed'])}/{len(beta_rows)}",
+            **scores,
             "median_ttft_ms": round(statistics.median(ttfts), 1) if ttfts else 0.0,
             "median_total_ms": round(statistics.median(totals), 1) if totals else 0.0,
             "total_cached_tokens": sum(r["cached_tokens"] for r in rows),
         }
         summaries.append(summary)
+        breakdown = ", ".join(f"{name} {scores[suite + '_passed']}" for suite, name in suites.items())
         print(
             f"  SUMMARY {label}: {summary['passed']}/{summary['total']} ({summary['pass_rate'] * 100:.0f}%) "
-            f"[Feishu {summary['feishu_passed']}, Beta {summary['betatest_passed']}] | "
+            f"[{breakdown}] | "
             f"med_ttft={summary['median_ttft_ms']}ms med_total={summary['median_total_ms']}ms "
             f"cached={summary['total_cached_tokens']}"
         )

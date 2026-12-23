@@ -141,6 +141,40 @@ def test_ambiguous_recipient_cannot_be_chosen_before_asking():
     assert not case.evaluate(state, "asked", "")[0]
 
 
+def test_navigation_requires_explicit_wavs_and_keeps_default_suite_unchanged(tmp_path, probe, monkeypatch):
+    cases = build_eval_cases("navigation")
+    assert len(cases) == 4 and {case.suite for case in cases} == {"navigation"}
+    assert not {case.case_id for case in cases}.intersection(case.case_id for case in build_eval_cases())
+    args = ["eval", "--allow-paid", "--suite", "navigation"]
+    monkeypatch.setenv("SKYDIVE_AUDIO_CACHE", str(tmp_path))
+    assert cli.main(args) != 0
+    assert not probe.inputs
+    clips = [bytes([n, 17]) * 640 + bytes(32_000) + bytes([n, 23]) * 320 for n in range(1, 5)]
+    for case, clip in zip(cases, clips, strict=True):
+        (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(clip))
+    out = tmp_path / "result.json"
+    assert cli.main([*args, "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
+    assert [pcm for _, pcm, _, _ in probe.inputs] == clips
+    for case, (text, _, _, snapshot) in zip(cases, probe.inputs, strict=True):
+        assert text == "" and all(value not in snapshot for value in (case.case_id, case.utterance, case.title))
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["audio_source"] == "wav" and report["environment"] == "mock_desktop"
+    assert report["summaries"][0]["navigation_passed"] == "0/4"
+    assert {row["final_status"] for row in report["cases"]} == {"asked"}
+
+
+def test_navigation_can_use_more_than_six_steps_without_claiming_progress(probe, monkeypatch):
+    async def paused(**kwargs):
+        yield "wait 1\n"
+
+    monkeypatch.setattr(probe, "stream_turn", paused)
+    case = build_eval_cases("navigation")[0]
+    row = asyncio.run(runner.run_case_for_adapter("probe", probe, case, bytes(640)))
+    assert row["steps"] == 16 and not row["passed"]
+    short = asyncio.run(runner.run_case_for_adapter("probe", probe, build_eval_cases("betatest")[0], bytes(640)))
+    assert short["steps"] == 6 and not short["passed"]
+
+
 def test_synthetic_default_is_labelled(tmp_path, probe, monkeypatch):
     monkeypatch.setattr(runner, "synthesize_mandarin_pcm", lambda _: bytes(640))
     out = tmp_path / "synthetic.json"
