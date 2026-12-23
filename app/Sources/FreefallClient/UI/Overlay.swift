@@ -208,9 +208,10 @@ struct InkLayer: View {
                 var c = ctx
                 c.opacity = ink.opacity(at: time)
                 let r = ink.rect.offsetBy(dx: -origin.x, dy: -origin.y)
-                if let clip = ink.clip, ink.shape != "label" {
+                let localClip = ink.clip?.map { $0.offsetBy(dx: -origin.x, dy: -origin.y) }
+                if let localClip, ink.shape != "label" {
                     var p = Path()
-                    for w in clip { p.addRect(w.offsetBy(dx: -origin.x, dy: -origin.y)) }
+                    for w in localClip { p.addRect(w) }
                     c.clip(to: p)
                 }
                 switch ink.shape {
@@ -239,8 +240,13 @@ struct InkLayer: View {
                 case "label":
                     Self.label(&c, ink.text ?? "", near: r, size: size, color: ink.color)
                 case "text":
-                    c.draw(c.resolve(Text(ink.text ?? "").font(Theme.Typography.headline).foregroundColor(ink.color)),
-                           at: CGPoint(x: r.midX, y: r.midY))
+                    if let tone = ink.calloutTone {
+                        Self.callout(&c, ink.text ?? "", anchor: CGPoint(x: r.midX, y: r.midY),
+                                     canvas: CGRect(origin: .zero, size: size), clip: localClip, color: tone.color)
+                    } else {
+                        c.draw(c.resolve(Text(ink.text ?? "").font(Theme.Typography.headline).foregroundColor(ink.color)),
+                               at: CGPoint(x: r.midX, y: r.midY))
+                    }
                 default:  // rect (inspect)
                     c.stroke(Path(roundedRect: r, cornerRadius: 10), with: .color(ink.color),
                              style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [10, 5]))
@@ -286,6 +292,150 @@ struct InkLayer: View {
         c.stroke(panel, with: .color(Theme.Palette.hairlineStrong), lineWidth: 1)
         DrawRenderer.mark(at: CGPoint(x: x + 16, y: box.midY), disc: color, ink: .white, in: &c)
         c.draw(t, in: CGRect(x: x + 29, y: y + 8, width: m.width + 1, height: m.height))
+    }
+
+    struct CalloutLayout: Equatable {
+        let dot: CGPoint
+        let card: CGRect
+        let text: CGRect
+        let leader: (CGPoint, CGPoint)?
+        let fontSize: CGFloat
+        let narrow: Bool
+        static func == (a: Self, b: Self) -> Bool {
+            a.dot == b.dot && a.card == b.card && a.text == b.text && a.fontSize == b.fontSize
+                && a.narrow == b.narrow && a.leader?.0 == b.leader?.0 && a.leader?.1 == b.leader?.1
+        }
+    }
+
+    static func calloutContainer(anchor: CGPoint, canvas: CGRect, clip: [CGRect]?) -> CGRect? {
+        guard canvas.width > 1, canvas.height > 1 else { return nil }
+        guard let clip else {
+            return (anchor.x >= canvas.minX && anchor.x <= canvas.maxX
+                && anchor.y >= canvas.minY && anchor.y <= canvas.maxY) ? canvas : nil
+        }
+        return clip.map { $0.intersection(canvas) }
+            .first { !$0.isNull && $0.width > 1 && $0.height > 1 && $0.insetBy(dx: -0.5, dy: -0.5).contains(anchor) }
+    }
+
+    static func calloutLayout(
+        anchor: CGPoint,
+        container: CGRect,
+        measure: (_ fontSize: CGFloat, _ maxWidth: CGFloat, _ maxHeight: CGFloat) -> CGSize
+    ) -> CalloutLayout? {
+        let minDim = min(container.width, container.height)
+        let margin: CGFloat = minDim >= 140 ? 8 : max(2, floor(minDim * 0.05))
+        let safe = container.insetBy(dx: margin, dy: margin)
+        guard safe.width >= 24, safe.height >= 20 else { return nil }
+        func clamp(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { hi < lo ? lo : min(max(v, lo), hi) }
+
+        let narrow = safe.width < 168 || safe.height < 78
+        let fontSize: CGFloat = narrow ? (safe.width < 110 || safe.height < 54 ? 10.5 : 11.5) : 12.5
+        let padL: CGFloat = narrow ? 8 : 13, padR: CGFloat = narrow ? 6 : 10, padV: CGFloat = narrow ? 4 : 7
+        let padH = padL + padR, dotR: CGFloat = narrow ? 2.5 : 3.5
+        let gap: CGFloat = narrow ? max(7, min(12, min(safe.width, safe.height) * 0.14)) : 16
+        let dot = CGPoint(
+            x: container.width > (dotR + 1) * 2 ? clamp(anchor.x, container.minX + dotR + 1, container.maxX - dotR - 1) : container.midX,
+            y: container.height > (dotR + 1) * 2 ? clamp(anchor.y, container.minY + dotR + 1, container.maxY - dotR - 1) : container.midY
+        )
+        // Allow two full-width characters in a narrow window. Never cover the target to fit more.
+        let minW = padH + (narrow ? ceil(fontSize * 2) : 24)
+        let minH = padV * 2 + ceil(fontSize * 1.25)
+        let maxW = min(248, safe.width), maxH = min(180, safe.height)
+
+        func fitCard(_ limW: CGFloat, _ limH: CGFloat) -> (size: CGSize, truncated: Bool) {
+            let tw = max(1, limW - padH), th = max(1, limH - padV * 2)
+            let full = measure(fontSize, tw, max(th, 600)), fit = measure(fontSize, tw, th)
+            return (CGSize(width: min(limW, max(minW, ceil(fit.width) + 1 + padH)),
+                           height: min(limH, max(minH, ceil(fit.height) + 1 + padV * 2))),
+                    ceil(full.height) > th + 1)
+        }
+
+        var best: (rect: CGRect, truncated: Bool, textW: CGFloat, area: CGFloat, order: Int)?
+        for g in (gap > 5 ? [gap, max(4, dotR + 2)] : [gap]) {
+            let boxes = [
+                CGRect(x: dot.x + g, y: safe.minY, width: safe.maxX - dot.x - g, height: safe.height),
+                CGRect(x: safe.minX, y: safe.minY, width: dot.x - g - safe.minX, height: safe.height),
+                CGRect(x: safe.minX, y: dot.y + g, width: safe.width, height: safe.maxY - dot.y - g),
+                CGRect(x: safe.minX, y: safe.minY, width: safe.width, height: dot.y - g - safe.minY),
+            ]
+            for (order, box) in boxes.enumerated() where box.width >= minW && box.height >= minH {
+                let m = fitCard(min(maxW, box.width), min(maxH, box.height))
+                let x = order == 0 ? box.minX : order == 1 ? box.maxX - m.size.width : clamp(dot.x - m.size.width / 2, box.minX, box.maxX - m.size.width)
+                let y = order == 2 ? box.minY : order == 3 ? box.maxY - m.size.height : clamp(dot.y - m.size.height / 2, box.minY, box.maxY - m.size.height)
+                let rect = CGRect(origin: CGPoint(x: x, y: y), size: m.size)
+                let textW = max(1, rect.width - padH), area = box.width * box.height
+                let wins: Bool = if let cur = best {
+                    if cur.truncated != m.truncated { !m.truncated }
+                    else if !m.truncated { rect.width > cur.rect.width + 12 || (abs(rect.width - cur.rect.width) <= 12 && order < cur.order) }
+                    else if (cur.textW >= 48) != (textW >= 48) { textW >= 48 }
+                    else { area > cur.area }
+                } else { true }
+                if wins { best = (rect, m.truncated, textW, area, order) }
+            }
+            if best?.truncated == false { break }
+        }
+
+        guard let raw = best?.rect else {
+            return CalloutLayout(dot: dot, card: .null, text: .null, leader: nil, fontSize: fontSize, narrow: narrow)
+        }
+        let card = CGRect(
+            x: clamp(raw.minX.rounded(.toNearestOrAwayFromZero), safe.minX, safe.maxX - raw.width),
+            y: clamp(raw.minY.rounded(.toNearestOrAwayFromZero), safe.minY, safe.maxY - raw.height),
+            width: min(raw.width, safe.width), height: min(raw.height, safe.height)
+        )
+        let r = min(narrow ? 6 : 8, min(card.width, card.height) / 2)
+        let target = dot.x < card.minX ? CGPoint(x: card.minX + 1, y: clamp(dot.y, card.minY + r, card.maxY - r))
+            : dot.x > card.maxX ? CGPoint(x: card.maxX - 1, y: clamp(dot.y, card.minY + r, card.maxY - r))
+            : dot.y < card.minY ? CGPoint(x: clamp(dot.x, card.minX + r, card.maxX - r), y: card.minY + 1)
+            : dot.y > card.maxY ? CGPoint(x: clamp(dot.x, card.minX + r, card.maxX - r), y: card.maxY - 1) : dot
+        let dist = hypot(target.x - dot.x, target.y - dot.y)
+        let leader: (CGPoint, CGPoint)? = dist > dotR + 2
+            ? (CGPoint(x: dot.x + (target.x - dot.x) / dist * (dotR + 1),
+                       y: dot.y + (target.y - dot.y) / dist * (dotR + 1)), target) : nil
+        return CalloutLayout(
+            dot: dot, card: card,
+            text: CGRect(x: card.minX + padL, y: card.minY + padV, width: max(1, card.width - padH), height: max(1, card.height - padV * 2)),
+            leader: leader, fontSize: fontSize, narrow: narrow
+        )
+    }
+
+    static func callout(_ c: inout GraphicsContext, _ text: String, anchor: CGPoint,
+                        canvas: CGRect, clip: [CGRect]?, color: Color) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let container = calloutContainer(anchor: anchor, canvas: canvas, clip: clip) else { return }
+        var cached: (CGFloat, GraphicsContext.ResolvedText)?
+        func resolved(_ size: CGFloat) -> GraphicsContext.ResolvedText {
+            if let cached, cached.0 == size { return cached.1 }
+            let font = size == 12.5 ? Theme.Typography.callout.weight(.medium) : Font.system(size: size, weight: .medium)
+            let t = c.resolve(Text(text).font(font).foregroundColor(Theme.Palette.ink))
+            cached = (size, t)
+            return t
+        }
+        guard let l = calloutLayout(anchor: anchor, container: container, measure: {
+            resolved($0).measure(in: CGSize(width: $1, height: $2))
+        }) else { return }
+
+        if let (start, end) = l.leader {
+            var line = Path(); line.move(to: start); line.addLine(to: end)
+            c.stroke(line, with: .color(Theme.Palette.surface.opacity(0.85)), style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
+            c.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [4, 3]))
+        }
+        let dotR: CGFloat = l.narrow ? 2.5 : 3.5
+        let dotPath = Path(ellipseIn: CGRect(x: l.dot.x - dotR, y: l.dot.y - dotR, width: dotR * 2, height: dotR * 2))
+        c.stroke(dotPath, with: .color(Theme.Palette.surface), lineWidth: 2)
+        c.fill(dotPath, with: .color(color))
+
+        guard !l.card.isNull else { return }
+        let radius: CGFloat = l.narrow ? 6 : 8
+        let cardPath = Path(roundedRect: l.card, cornerRadius: radius)
+        c.fill(cardPath, with: .color(Theme.Palette.surface))
+        var accent = c; accent.clip(to: cardPath)
+        accent.fill(Path(CGRect(x: l.card.minX, y: l.card.minY, width: l.narrow ? 2.5 : 3.5, height: l.card.height)), with: .color(color))
+        let hi = Theme.Accessibility.increaseContrast
+        c.stroke(Path(roundedRect: l.card.insetBy(dx: 0.5, dy: 0.5), cornerRadius: max(1, radius - 0.5)),
+                 with: .color(hi ? color : Theme.Palette.hairlineStrong), lineWidth: hi ? 1.2 : 1)
+        var textCtx = c; textCtx.clip(to: Path(l.text))
+        textCtx.draw(resolved(l.fontSize), in: l.text)
     }
 }
 

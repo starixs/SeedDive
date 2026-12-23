@@ -2118,9 +2118,11 @@ public final class ClientSession {
             }
         }
         let text = i.params["text"]?.string ?? i.params["label"]?.string
-        o.model.draw(.init(shape: i.shape, rect: rect, color: Theme.Palette.brand,
+        let tone: BuddyModel.Ink.CalloutTone? = (skydive && i.shape == "text") ? .init(wireColor: i.color) : nil
+        o.model.draw(.init(shape: i.shape, rect: rect, color: tone?.color ?? Theme.Palette.brand,
                            until: BuddyModel.now + Double(i.ttl_ms ?? 1200) / 1000, text: text,
-                           end: end, clip: inkClip(m)), streaming: skydive)
+                           end: end, clip: inkClip(m), calloutTone: tone),
+                     streaming: skydive)
     }
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.

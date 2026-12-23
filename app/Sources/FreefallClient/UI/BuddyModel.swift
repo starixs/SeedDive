@@ -115,10 +115,38 @@ public final class BuddyModel: ObservableObject {
         /// Arrow or stroke endpoint, in global points.
         public var end: CGPoint?
         var intermediatePoints: [CGPoint] = []
+        public enum CalloutTone: String, Equatable, Sendable, CaseIterable {
+            case info, warn, error, ok, note
+
+            /// Recognize only the five fixed Skydive tone colors (`CALLOUT_TONE_COLORS`);
+            /// unknown or absent values fall back to `.info` (brand accent).
+            public init(wireColor: String?) {
+                switch wireColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "#d97706": self = .warn
+                case "#dc2626": self = .error
+                case "#16a34a": self = .ok
+                case "#475569": self = .note
+                default: self = .info
+                }
+            }
+
+            public var color: Color {
+                switch self {
+                case .info: Theme.Palette.brand
+                case .warn: Theme.Palette.hold
+                case .error: Theme.Palette.danger
+                case .ok: Theme.Palette.success
+                case .note: Theme.Palette.ink2
+                }
+            }
+        }
+
         /// Draw only inside these rects (the target app's windows, global
         /// points); nil draws anywhere.
         public var clip: [CGRect]?
         public var fade: Double = 0.8
+        /// Non-nil for Skydive callouts (`shape == "text"`), keeping `ink.clip` active.
+        public var calloutTone: CalloutTone? = nil
 
         public func opacity(at t: Double) -> Double {
             guard fade > 0 else { return t < until ? 1 : 0 }
@@ -319,12 +347,22 @@ public final class BuddyModel: ObservableObject {
         onNeedsDisplay?()
         // A growing caption or stroke should not evict earlier marks per token.
         if streaming, var last = ink.last, last.shape == i.shape, last.clip == i.clip,
-           last.color == i.color, last.until > Self.now {
+           last.until > Self.now {
+            let sameStyle = (i.calloutTone != nil || last.calloutTone != nil)
+                ? last.calloutTone == i.calloutTone
+                : last.color == i.color
             if i.shape == "text", last.rect == i.rect {
-                ink[ink.count - 1] = i
-                return
+                // With a trailing tone= the stream has already shown this caption as info.
+                let finishesPreview = last.calloutTone == .info && i.calloutTone != nil
+                    && last.text.map { body in
+                        !body.isEmpty && ["", "⚠ ", "✕ ", "✓ "].contains { i.text?.hasPrefix($0 + body) == true }
+                    } == true
+                if sameStyle || finishesPreview {
+                    ink[ink.count - 1] = i
+                    return
+                }
             }
-            if i.shape == "line", last.end == i.rect.origin, last.intermediatePoints.count < 63 {
+            if sameStyle, i.shape == "line", last.end == i.rect.origin, last.intermediatePoints.count < 63 {
                 last.intermediatePoints.append(i.rect.origin)
                 last.end = i.end
                 last.until = i.until

@@ -160,6 +160,249 @@ final class FakeSink: PCMSink {
         #expect(overlay.model.ink.count == 1)
     }
 
+    @MainActor @Test func skydiveCalloutMapsFiveToneColorsAndStreamsInPlace() throws {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        let display = DisplayGeometry(id: 2, x: -320, y: 50, widthPt: 320, heightPt: 200, scale: 2)
+        let map = Mapping(shotW: 640, shotH: 400, display: display)
+        session.latest = map
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+
+        func sendText(_ x: Double, _ y: Double, _ text: String, color: String?) {
+            var data: [String: JSONValue] = [
+                "shape": "text",
+                "params": ["x": .number(x), "y": .number(y), "text": .string(text)],
+                "ttl_ms": 8000,
+            ]
+            if let color { data["color"] = .string(color) }
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: .object(data)))
+        }
+
+        // Streaming warn callout merges into one ink item by tone and keeps shape="text", clip, and ⚠ prefix.
+        for chunk in ["⚠ 请先", "⚠ 请先检查", "⚠ 请先检查价格再点保存"] {
+            sendText(200, 160, chunk, color: "#d97706")
+        }
+        #expect(overlay.model.ink.count == 1)
+        let warn = try #require(overlay.model.ink.last)
+        #expect(warn.shape == "text" && warn.calloutTone == .warn)
+        #expect(warn.text == "⚠ 请先检查价格再点保存")
+        #expect(warn.clip == [ClientSession.area(map)])
+
+        // A suffix tone arrives after the unstyled streaming preview.
+        sendText(235, 160, "已核对", color: "#2563eb")
+        let beforeFinal = overlay.model.ink.count
+        sendText(235, 160, "✓ 已核对", color: "#16a34a")
+        #expect(overlay.model.ink.count == beforeFinal)
+        #expect(overlay.model.ink.last?.calloutTone == .ok)
+        sendText(235, 160, "已核", color: "#2563eb")
+        let beforeSuffix = overlay.model.ink.count
+        sendText(235, 160, "✓ 已核对", color: "#16a34a")
+        #expect(overlay.model.ink.count == beforeSuffix)
+        #expect(overlay.model.ink.last?.text == "✓ 已核对")
+        sendText(235, 160, "其他操作", color: "#2563eb")
+        sendText(235, 160, "⚠ 独立提示", color: "#d97706")
+        #expect(overlay.model.ink.count == beforeSuffix + 2)
+
+        // Remaining fixed tone colors plus unknown fallbacks.
+        sendText(240, 160, "普通提示", color: "#2563eb")
+        let info = try #require(overlay.model.ink.last)
+        sendText(280, 160, "✕ 无法提交", color: "#dc2626")
+        let error = try #require(overlay.model.ink.last)
+        sendText(320, 160, "✓ 已保存", color: "#16a34a")
+        let ok = try #require(overlay.model.ink.last)
+        sendText(360, 160, "备注说明", color: "#475569")
+        let note = try #require(overlay.model.ink.last)
+
+        #expect(info.calloutTone == .info && info.color == Theme.Palette.brand)
+        #expect(error.calloutTone == .error && error.text == "✕ 无法提交")
+        #expect(ok.calloutTone == .ok && ok.text == "✓ 已保存")
+        #expect(note.calloutTone == .note)
+
+        // Different tone at the same anchor does not merge into the previous tone.
+        let beforeToneChange = overlay.model.ink.count
+        sendText(360, 160, "⚠ 同锚点切警告", color: "#d97706")
+        #expect(overlay.model.ink.count == beforeToneChange + 1 && overlay.model.ink.last?.calloutTone == .warn)
+
+        for unknown in [nil, "", "#ef4444", "#123456", "orange"] as [String?] {
+            sendText(400, 160, "回退", color: unknown)
+            let fallback = try #require(overlay.model.ink.last)
+            #expect(fallback.calloutTone == .info && fallback.color == Theme.Palette.brand)
+        }
+
+        // Skydive geometry shapes and non-Skydive text keep brand color and calloutTone == nil.
+        session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "circle", "params": ["x": 100, "y": 100, "r": 20], "color": "#d97706"
+        ]))
+        session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "rect", "params": ["x": 100, "y": 100, "w": 40, "h": 40], "color": "#16a34a"
+        ]))
+        session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "arrow", "params": ["x1": 80, "y1": 80, "x2": 160, "y2": 80], "color": "#dc2626"
+        ]))
+        for geo in overlay.model.ink.suffix(3) {
+            #expect(geo.calloutTone == nil && geo.color == Theme.Palette.brand)
+        }
+        let plainSession = ClientSession(config: config, overlay: OverlayController(), poster: RecordingPoster())
+        plainSession.latest = map
+        plainSession.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "text", "params": ["x": 200, "y": 160, "text": "Plain"], "color": "#d97706"
+        ]))
+        let plain = try #require(plainSession.overlay?.model.ink.last)
+        #expect(plain.calloutTone == nil && plain.color == Theme.Palette.brand)
+    }
+
+    private struct Raster {
+        let width: Int
+        let height: Int
+        let bytes: [UInt8]
+
+        @MainActor static func render(_ view: some View, width: Int, height: Int) throws -> Raster {
+            let renderer = ImageRenderer(content: view.frame(width: CGFloat(width), height: CGFloat(height)))
+            renderer.scale = 1
+            let image = try #require(renderer.cgImage)
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            try bytes.withUnsafeMutableBytes { raw in
+                let ctx = try #require(CGContext(
+                    data: raw.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            return Raster(width: width, height: height, bytes: bytes)
+        }
+
+        func pixel(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+            let i = (y * width + x) * 4
+            return (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3])
+        }
+
+        var opaqueBounds: CGRect? {
+            var minX = width, minY = height, maxX = -1, maxY = -1
+            for y in 0..<height {
+                for x in 0..<width where pixel(x, y).a > 12 {
+                    minX = min(minX, x); minY = min(minY, y)
+                    maxX = max(maxX, x); maxY = max(maxY, y)
+                }
+            }
+            guard maxX >= minX, maxY >= minY else { return nil }
+            return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        }
+
+        var opaqueCount: Int {
+            var count = 0
+            for y in 0..<height {
+                for x in 0..<width where pixel(x, y).a > 230 { count += 1 }
+            }
+            return count
+        }
+
+        func hasInkOutside(_ rect: CGRect) -> Bool {
+            for y in 0..<height {
+                for x in 0..<width where pixel(x, y).a > 0 {
+                    if !rect.contains(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)) { return true }
+                }
+            }
+            return false
+        }
+    }
+
+    @MainActor @Test func skydiveCalloutDrawsCardOffAnchorInsideCornersClipAndLeavesPlainTextAlone() throws {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        let display = DisplayGeometry(id: 2, x: -320, y: 50, widthPt: 320, heightPt: 200, scale: 2)
+        let map = Mapping(shotW: 640, shotH: 400, display: display)
+        session.latest = map
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+
+        let longText = "⚠ 请先核对右上角总价与收货地址后再确认提交 🎯\n第二行：Cmd+S 保存"
+        let corners: [(Double, Double)] = [(12, 12), (628, 12), (12, 388), (628, 388), (320, 200)]
+        for (sx, sy) in corners {
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: ["shape": "clear", "params": [:]]))
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+                "shape": "text",
+                "params": ["x": .number(sx), "y": .number(sy), "text": .string(longText)],
+                "color": "#d97706",
+                "ttl_ms": 8000,
+            ]))
+            let ink = try #require(overlay.model.ink.last)
+            let layer = InkLayer(inks: [ink], origin: CGPoint(x: -320, y: 50), time: BuddyModel.now)
+                .environment(\.colorScheme, .light)
+            let raster = try Raster.render(layer, width: 320, height: 200)
+            let bounds = try #require(raster.opaqueBounds)
+            // Card + leader stay inside the display without edge truncation.
+            #expect(bounds.minX >= 1 && bounds.minY >= 1)
+            #expect(bounds.maxX <= 319 && bounds.maxY <= 199)
+            // Opaque paper card renders a substantial solid surface (not raw floating text).
+            #expect(raster.opaqueCount > 1500)
+
+            // No cross-screen bleed onto an adjacent display.
+            let adjacent = InkLayer(inks: [ink], origin: CGPoint(x: 0, y: 50), time: BuddyModel.now)
+                .environment(\.colorScheme, .light)
+            let adjacentRaster = try Raster.render(adjacent, width: 320, height: 200)
+            #expect(adjacentRaster.opaqueBounds == nil)
+        }
+
+        // All 5 fixed tones render pairwise distinct pixels, while unknown falls back to info.
+        func renderedPixels(color: String) throws -> [UInt8] {
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: ["shape": "clear", "params": [:]]))
+            session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+                "shape": "text",
+                "params": ["x": 200, "y": 200, "text": "⚠ 检查状态"],
+                "color": .string(color),
+                "ttl_ms": 8000,
+            ]))
+            let ink = try #require(overlay.model.ink.last)
+            let layer = InkLayer(inks: [ink], origin: CGPoint(x: -320, y: 50), time: BuddyModel.now)
+                .environment(\.colorScheme, .light)
+            return try Raster.render(layer, width: 320, height: 200).bytes
+        }
+        let toneRasters = try ["#2563eb", "#d97706", "#dc2626", "#16a34a", "#475569"].map { try renderedPixels(color: $0) }
+        for i in 0..<toneRasters.count {
+            for j in (i + 1)..<toneRasters.count {
+                #expect(toneRasters[i] != toneRasters[j], "tone \(i) and \(j) rendered identically")
+            }
+        }
+        #expect(try renderedPixels(color: "#123456") == toneRasters[0])
+
+        // Private narrow window clip: zero pixels escape clip, yet legible content stays inside.
+        let narrowClip = CGRect(x: 40, y: 30, width: 120, height: 72)
+        var clippedInk = try #require(overlay.model.ink.last)
+        clippedInk.rect = CGRect(x: -320 + 100, y: 50 + 66, width: 0, height: 0)
+        clippedInk.text = "⚠ 窄窗口内提示文本不能溢出裁剪区域"
+        clippedInk.clip = [narrowClip.offsetBy(dx: -320, dy: 50)]
+        let clippedRaster = try Raster.render(
+            InkLayer(inks: [clippedInk], origin: CGPoint(x: -320, y: 50), time: BuddyModel.now)
+                .environment(\.colorScheme, .light),
+            width: 320, height: 200
+        )
+        #expect(!clippedRaster.hasInkOutside(narrowClip))
+        #expect(clippedRaster.opaqueCount > 400)
+
+        // Non-Skydive plain text stays plain text (no opaque paper card).
+        let plainSession = ClientSession(config: config, overlay: OverlayController(), poster: RecordingPoster())
+        plainSession.latest = map
+        plainSession.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
+            "shape": "text",
+            "params": ["x": 320, "y": 200, "text": "Plain"],
+            "ttl_ms": 8000,
+        ]))
+        let plainInk = try #require(plainSession.overlay?.model.ink.last)
+        let plainRaster = try Raster.render(
+            InkLayer(inks: [plainInk], origin: CGPoint(x: -320, y: 50), time: BuddyModel.now)
+                .environment(\.colorScheme, .light),
+            width: 320, height: 200
+        )
+        #expect(plainRaster.opaqueCount > 0 && plainRaster.opaqueCount < 400)
+    }
+
     static let acting: [Command] = [
         .move(x: 5, y: 5), .click(x: 5, y: 5, button: .left, count: 1), .click(x: 5, y: 5, button: .right, count: 2),
         .double(x: 5, y: 5), .drag(x1: 1, y1: 1, x2: 9, y2: 9), .scroll(x: 5, y: 5, dx: 0, dy: 40), .type(text: "hello"),
@@ -507,5 +750,133 @@ final class FakeSink: PCMSink {
         #expect(fallback.spoken == ["hello"])
         #expect(errors.value.first?.contains("HTTP 401") == true)
         #expect(!errors.value.joined().contains("sk-secret"))
+    }
+}
+
+@Suite struct InkLayerCalloutTests {
+    private static func makeSession(display: DisplayGeometry, skydive: Bool = true) -> (ClientSession, OverlayController, Mapping) {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        let map = Mapping(shotW: Int(display.widthPt * display.scale),
+                          shotH: Int(display.heightPt * display.scale),
+                          display: display)
+        session.latest = map
+        if skydive {
+            session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                    data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+        }
+        return (session, overlay, map)
+    }
+
+    private static func sendText(_ session: ClientSession, x: Double, y: Double, text: String,
+                                 color: String? = "#2563eb", ttlMs: Int = 8000) {
+        var data: [String: JSONValue] = [
+            "shape": "text",
+            "params": ["x": .number(x), "y": .number(y), "text": .string(text)],
+            "ttl_ms": .number(Double(ttlMs)),
+        ]
+        if let color { data["color"] = .string(color) }
+        session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: .object(data)))
+    }
+
+    private static func measureText(_ text: String, fontSize: CGFloat, maxW: CGFloat, maxH: CGFloat) -> CGSize {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+        let r = (text as NSString).boundingRect(
+            with: CGSize(width: maxW, height: maxH),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        return CGSize(width: ceil(r.width), height: ceil(r.height))
+    }
+
+    @Test func calloutLayoutAvoidsAnchorAndStaysInsideContainerAcrossCornersAndUnicode() throws {
+        let container = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let samples = [
+            "⚠ 请先核对右上角总价与收货地址，确认无误后再点击提交按钮 🎯",
+            "✓ 已定位导出入口\n第二行：按 Cmd+Shift+E 导出 PDF\n第三行：e\u{0301} 👨‍👩‍👧‍👦",
+            "✕ https://example.com/very/long/unspaced/path/segment/for/wrapping/check",
+        ]
+        let anchors = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 320, y: 0),
+            CGPoint(x: 0, y: 200), CGPoint(x: 320, y: 200),
+            CGPoint(x: 160, y: 100), CGPoint(x: 160, y: 6), CGPoint(x: 160, y: 194),
+        ]
+        for text in samples {
+            for anchor in anchors {
+                let layout = try #require(InkLayer.calloutLayout(anchor: anchor, container: container) { size, maxW, maxH in
+                    Self.measureText(text, fontSize: size, maxW: maxW, maxH: maxH)
+                })
+                #expect(container.contains(layout.card), "card escaped container for \(anchor)")
+                #expect(!layout.card.contains(layout.dot), "card overlapped anchor \(anchor)")
+                #expect(layout.leader != nil)
+            }
+        }
+    }
+
+    @Test func calloutLayoutDegradesCleanlyInNarrowPrivateWindows() throws {
+        let narrowBoxes = [
+            CGRect(x: 40, y: 30, width: 140, height: 84),
+            CGRect(x: 40, y: 30, width: 112, height: 68),
+            CGRect(x: 40, y: 30, width: 88, height: 54),
+        ]
+        let text = "⚠ 窄窗口内长中文提示信息需要自动降级排布且不能溢出"
+        for box in narrowBoxes {
+            for anchor in [
+                CGPoint(x: box.minX + 6, y: box.minY + 6),
+                CGPoint(x: box.maxX - 6, y: box.maxY - 6),
+                CGPoint(x: box.midX, y: box.midY),
+            ] {
+                let layout = try #require(InkLayer.calloutLayout(anchor: anchor, container: box) { size, maxW, maxH in
+                    Self.measureText(text, fontSize: size, maxW: maxW, maxH: maxH)
+                })
+                #expect(layout.narrow)
+                #expect(!layout.card.insetBy(dx: -3, dy: -3).contains(layout.dot))
+                #expect(layout.leader != nil)
+                #expect(box.contains(layout.card))
+                #expect(layout.text.width >= 20 && layout.text.height >= 12)
+            }
+        }
+    }
+
+    @Test func calloutKeepsTheDotVisibleWhenEvenOneLineCannotFit() throws {
+        let box = CGRect(x: 0, y: 0, width: 50, height: 36)
+        let anchor = CGPoint(x: box.midX, y: box.midY)
+        let layout = try #require(InkLayer.calloutLayout(anchor: anchor, container: box) { _, width, height in
+            CGSize(width: width, height: height)
+        })
+        #expect(layout.dot == anchor && layout.card.isNull && layout.leader == nil)
+    }
+
+    @MainActor @Test func skydiveCalloutPreservesTtlClearTakeoverAndVariableLengthStreaming() throws {
+        let display = DisplayGeometry(id: 3, x: 0, y: 0, widthPt: 400, heightPt: 260, scale: 2)
+        let (session, overlay, _) = Self.makeSession(display: display, skydive: true)
+
+        // Variable-length streaming: short -> long multiline -> revised, still 1 merged ink item.
+        for chunk in ["⚠ 请", "⚠ 请先核对", "⚠ 请先核对总价与数量\n确认后再提交", "⚠ 请先核对总价"] {
+            Self.sendText(session, x: 200, y: 200, text: chunk, color: "#d97706", ttlMs: 4000)
+        }
+        #expect(overlay.model.ink.count == 1)
+        let item = try #require(overlay.model.ink.first)
+        #expect(item.shape == "text" && item.calloutTone == .warn && item.text == "⚠ 请先核对总价")
+
+        // TTL expiry removes it cleanly.
+        overlay.model.advance(pointer: .zero, now: item.until + 0.1)
+        #expect(overlay.model.ink.isEmpty)
+
+        // Escape / clear removes it immediately.
+        Self.sendText(session, x: 200, y: 200, text: "✓ 已完成", color: "#16a34a", ttlMs: 8000)
+        #expect(overlay.model.ink.count == 1)
+        session.escapePressed()
+        #expect(overlay.model.ink.isEmpty)
+
+        // Frame hold (takeover / paused sharing) clears and rejects new callouts.
+        Self.sendText(session, x: 200, y: 200, text: "✕ 暂停前", color: "#dc2626", ttlMs: 8000)
+        #expect(overlay.model.ink.count == 1)
+        session.framesHeld = (.noBounds, session.clock.now())
+        #expect(overlay.model.ink.isEmpty)
+        Self.sendText(session, x: 200, y: 200, text: "✕ 暂停期间", color: "#dc2626", ttlMs: 8000)
+        #expect(overlay.model.ink.isEmpty)
     }
 }
