@@ -126,7 +126,7 @@ freefall = "freefall.cli:main"
 
 [tool.stardive.release]
 # Other three-part tags still build all platforms.
-macos-only = ["0.0.15", "0.0.16", "0.0.17"]
+macos-only = ["0.0.15", "0.0.16", "0.0.17", "0.0.18"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
