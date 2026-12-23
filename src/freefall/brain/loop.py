@@ -626,6 +626,7 @@ class Brain:
         self._progress_actions: list[str] = []
         self._state_history: list[tuple[bytes | None, tuple | None, tuple | None]] = []
         self._last_early_checked_turn = 0
+        self._app_state_wait_s = 0.0
 
     # ------------------------------------------------------------------ utils
     def _progress(self, **fields: str | int | float | None) -> None:
@@ -3157,15 +3158,44 @@ class Brain:
                 return True
         return False
 
-    async def _app_state(self, frame: Frame) -> str:
+    async def _wait_elements(self, frame: Frame, timeout: float = 0.2):
+        for_frame = getattr(self.elements, "for_frame", None)
+        if callable(for_frame):
+            current = for_frame(frame.width, frame.height)
+            if current is not None and current.frame_seq >= frame.seq:
+                return current
+        wait_for = getattr(self.elements, "wait_for", None)
+        if not callable(wait_for) or getattr(self.elements, "received", None) == 0 or self._stopping():
+            return None
+        if self._deadline is not None:
+            timeout = min(timeout, self._deadline - self.clock.now())
+            if timeout <= 0:
+                return None
+        wait = asyncio.create_task(wait_for(frame.seq, frame.width, frame.height, timeout=timeout))
+        stop = asyncio.create_task(self.interrupted.wait())
+        try:
+            await asyncio.wait((wait, stop), return_when=asyncio.FIRST_COMPLETED)
+            return wait.result() if wait.done() and not wait.cancelled() and not self._stopping() else None
+        finally:
+            wait.cancel()
+            stop.cancel()
+            await asyncio.gather(wait, stop, return_exceptions=True)
+
+    async def _app_state(self, frame: Frame, *, wait_s: float = 0.0) -> str:
         """Element names and values for a step_done question, so a decider
         can read the result label instead of only squinting at pixels."""
         if self.elements is None:
             return ""
-        # Never wait here (a decision is on the critical path) and never use a
-        # table read before this frame: its values could contradict the image.
-        table = self.elements.for_frame(frame.width, frame.height)
-        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
+        # Never wait on the critical path; only a final-turn check opts into a
+        # bounded wait. Never use a table from before this frame (or, when
+        # waiting for a specific frame's evidence, from a later frame).
+        table = (
+            await self._wait_elements(frame, wait_s)
+            if wait_s > 0
+            else self.elements.for_frame(frame.width, frame.height)
+        )
+        matched = table is not None and (table.frame_seq == frame.seq if wait_s > 0 else table.frame_seq >= frame.seq)
+        state = table.state_text() if matched else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
@@ -3341,11 +3371,14 @@ class Brain:
             if not self._navigation_changed():
                 return 0.0
             self._last_check_seq = frame.seq
+        state = await self._app_state(frame, wait_s=self._app_state_wait_s)
+        if self._stopping() or self._frames_held_now():
+            return None
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
             + ("\n" + NAVIGATION_CHECK if self._navigation else "")
-            + await self._app_state(frame),
+            + state,
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -3850,12 +3883,14 @@ class Brain:
             app_after = None
             thumb_after = None
             if can_auto_extend:
-                wait_for = getattr(self.elements, "wait_for", None)
                 table_after = (
-                    await wait_for(frame_after.seq, frame_after.width, frame_after.height, timeout=0.2)
-                    if callable(wait_for) and frame_after is not None and turn >= self._turn_budget
+                    await self._wait_elements(frame_after, 0.2)
+                    if frame_after is not None and turn >= self._turn_budget
                     else None
                 )
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 elem_after = self._element_signature(frame_after, table=table_after)
                 app_after = self._app_window_signature(frame_after)
                 thumb_after = self._thumb_bytes(frame_after)
@@ -3874,7 +3909,11 @@ class Brain:
                     and not self.cfg.dry_run
                     and not self.cfg.guide
                 ):
-                    p = await self._early_done()
+                    self._app_state_wait_s = 0.0 if can_auto_extend else 0.2
+                    try:
+                        p = await self._early_done()
+                    finally:
+                        self._app_state_wait_s = 0.0
                     self._last_early_checked_turn = turn
                     self._progress(check="last_turn", score=p, threshold=self.cfg.early_done_threshold)
                     if self.killswitch.stopped:

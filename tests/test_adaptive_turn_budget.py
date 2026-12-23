@@ -528,3 +528,285 @@ def test_fixed_turn_budget_skips_extension_snapshots(monkeypatch):
     assert result.status == "done"
     assert front_calls == 0
     assert not opened
+
+
+def _ax_table(seq: int, title: str, *, with_button: bool = False) -> dict:
+    els = [{"n": 1, "role": "AXStaticText", "title": title, "x": 100, "y": 50, "w": 200, "h": 24}]
+    if with_button:
+        els.append({"n": 2, "role": "AXButton", "title": "Next", "x": 620, "y": 450, "w": 100, "h": 50})
+    return {"table": f"t{seq}", "frame_seq": seq, "frame": [W, H], "elements": els}
+
+
+def _spy_wait_for(elements: ElementStore) -> list[tuple[int, float]]:
+    waits: list[tuple[int, float]] = []
+    orig = elements.wait_for
+
+    async def tracked(seq, width, height, timeout=0.3, *, wait_first=False):
+        waits.append((seq, timeout))
+        return await orig(seq, width, height, timeout=timeout, wait_first=wait_first)
+
+    elements.wait_for = tracked
+    return waits
+
+
+class _AxStepDecider(FakeDecider):
+    def __init__(self, match: str | None = None, *, default: float = 0.2, matched: float = 0.92):
+        super().__init__({"risk": 0, "step_done": default})
+        self.match = match
+        self.default = default
+        self.matched = matched
+        self.seen_texts: list[str] = []
+
+    async def decide(self, questions, *, text="", images=()):
+        if "step_done" in [q.name for q in questions]:
+            self.seen_texts.append(text)
+            self.answers["step_done"] = self.matched if self.match and self.match in text else self.default
+        return await super().decide(questions, text=text, images=images)
+
+
+@pytest.mark.parametrize(("seq_offset", "expected_status"), [(0, "done"), (1, "max_turns")])
+def test_fixed_turn_budget_last_turn_early_done_waits_for_matching_late_elements(
+    monkeypatch, seq_offset, expected_status
+):
+    """Fixed-budget final turn waits briefly for late ax.elements of that frame
+    without reverting #329, and ignores tables belonging to a later frame."""
+    elements = ElementStore()
+    front_calls = 0
+
+    def front():
+        nonlocal front_calls
+        front_calls += 1
+        return "Notes"
+
+    opened = []
+    original_open = Image.open
+    monkeypatch.setattr(Image, "open", lambda *a, **kw: (opened.append(True), original_open(*a, **kw))[1])
+
+    async def run():
+        decider = _AxStepDecider("Saved")
+        brain, planner, backend, _ = _live(
+            ["click 200 200\n", "click 670 475\n"],
+            decider=decider,
+            max_turns=2,
+            max_turns_hard=None,
+            early_done_threshold=0.8,
+        )
+        brain.elements, brain.frontmost_app = elements, front
+        f0 = _push(brain, _jpeg(0, page=0))
+        elements.receive(_ax_table(f0.seq, "Draft"))
+        opened.clear()
+        orig_execute, ticks, tasks = brain.executor.execute, iter(range(1, 10)), []
+
+        async def execute(cmd, frame):
+            res = await orig_execute(cmd, frame)
+            tick = next(ticks)
+            f = _push(brain, _jpeg(tick, page=tick))
+            if tick == 1:
+                elements.receive(_ax_table(f.seq, "Working"))
+            else:
+
+                async def deliver(seq: int) -> None:
+                    await asyncio.sleep(0.03)
+                    elements.receive(_ax_table(seq + seq_offset, "Saved"))
+
+                tasks.append(asyncio.create_task(deliver(f.seq)))
+            return res
+
+        brain.executor.execute = execute
+        try:
+            result = await brain.run("save the document")
+            await asyncio.gather(*tasks, return_exceptions=True)
+            return result, planner, backend, decider
+        finally:
+            brain.tasks.close()
+
+    result, planner, backend, decider = asyncio.run(run())
+    assert result.status == expected_status
+    assert (result.turns, result.extensions, len(planner.calls), _clicks(backend)) == (2, 0, 2, 2)
+    assert any("Saved" in text for text in decider.seen_texts) is (seq_offset == 0)
+    assert front_calls == 0
+    assert not opened
+
+
+@pytest.mark.parametrize(
+    ("script", "cfg", "clear_decider", "held_after_action"),
+    [
+        (["click 670 475\n"], {"early_done_threshold": None}, False, False),
+        (["click 670 475\n"], {"early_done_threshold": 0.8}, True, False),
+        (["wait 10\n"], {"early_done_threshold": 0.8}, False, False),
+        (["click 670 475\n"], {"early_done_threshold": 0.8}, False, True),
+        (["click 670 475\n"], {"dry_run": True, "early_done_threshold": 0.8}, False, False),
+        (["inspect 10 10 100 100\n"], {"guide": True, "early_done_threshold": 0.8}, False, False),
+        (['open "Safari"\n'], {"app_client": True, "early_done_threshold": 0.8}, False, False),
+    ],
+)
+def test_fixed_turn_budget_skips_elements_wait_without_last_turn_verification(
+    script, cfg, clear_decider, held_after_action
+):
+    """Skip the 200 ms final-turn AX wait when _early_done will not call the decider."""
+    elements = ElementStore()
+    waits = _spy_wait_for(elements)
+
+    async def run():
+        held = False
+        kw = dict(max_turns=1, max_turns_hard=None, **cfg)
+        brain, _, _, _ = make(script, **kw) if (kw.get("dry_run") or kw.get("guide")) else _live(script, **kw)
+        if clear_decider:
+            brain.decider = None
+        brain.elements = elements
+        brain.frontmost_app = lambda: "Notes"
+        if held_after_action:
+            brain.frames_held = lambda: ("password", 0.0) if held else None
+        f0 = _push(brain, _jpeg(0, page=0))
+        elements.receive(_ax_table(f0.seq, "Draft"))
+        orig_execute, final_seq = brain.executor.execute, f0.seq
+
+        async def execute(cmd, frame):
+            nonlocal final_seq, held
+            res = await orig_execute(cmd, frame)
+            final_seq = _push(brain, _jpeg(1, page=1)).seq
+            held = held_after_action
+            return res
+
+        brain.executor.execute = execute
+        try:
+            await brain.run("finish task")
+            return f0.seq, final_seq
+        finally:
+            brain.tasks.close()
+
+    initial_seq, final_seq = asyncio.run(run())
+    assert final_seq > initial_seq
+    assert final_seq not in [seq for seq, _ in waits]
+
+
+def test_adaptive_turn_budget_waits_for_late_elements_once_and_extends():
+    """Adaptive turns wait at most once per settled frame across extension and
+    _early_done, and still extend when late ax.elements prove structural progress."""
+    elements = ElementStore()
+    waits = _spy_wait_for(elements)
+    brain, _, _, _ = _live(
+        ["click 670 475\n", 'done "ok"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.2}),
+        max_turns=1,
+        max_turns_hard=3,
+        early_done_threshold=0.8,
+    )
+    brain.elements = elements
+    f0 = _push(brain, _jpeg(0, page=0))
+    elements.receive(_ax_table(f0.seq, "Step 1", with_button=True))
+    orig_exec, turn1_seq = brain.executor.execute, 0
+
+    async def exec_once(cmd, frame):
+        nonlocal turn1_seq
+        res = await orig_exec(cmd, frame)
+        if cmd.verb == "click":
+            turn1_seq = _push(brain, _jpeg(1, page=1)).seq
+        return res
+
+    brain.executor.execute = exec_once
+    try:
+        res1 = asyncio.run(brain.run("finish wizard"))
+    finally:
+        brain.tasks.close()
+    assert res1.extensions == 1 and turn1_seq > f0.seq
+    assert [(s, t) for s, t in waits if s == turn1_seq and t == 0.2] == [(turn1_seq, 0.2)]
+
+    async def run_late_extension():
+        el2, tasks = ElementStore(), []
+        b2, _, _, _ = _live(
+            ["click 670 475\n", 'done "finished"\n'],
+            decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+            max_turns=1,
+            max_turns_hard=3,
+            early_done_threshold=None,
+        )
+        b2.elements = el2
+        f0_2 = _push(b2, _jpeg(0, page=0, video=True))
+        el2.receive(_ax_table(f0_2.seq, "Step 1", with_button=True))
+        orig_stream, ticks = b2.provider.stream, iter(range(1, 20))
+        b2.provider.stream = lambda *a, **kw: (
+            _push(b2, _jpeg(100 + next(ticks), page=0, video=True)),
+            orig_stream(*a, **kw),
+        )[1]
+        orig_exec2 = b2.executor.execute
+
+        async def exec2(cmd, frame):
+            res = await orig_exec2(cmd, frame)
+            f = _push(b2, _jpeg(1, page=0, video=True))
+
+            async def deliver(seq: int) -> None:
+                await asyncio.sleep(0.03)
+                el2.receive(_ax_table(seq, "Step 2", with_button=True))
+
+            tasks.append(asyncio.create_task(deliver(f.seq)))
+            return res
+
+        b2.executor.execute = exec2
+        try:
+            res = await b2.run("finish wizard")
+            await asyncio.gather(*tasks, return_exceptions=True)
+            return res
+        finally:
+            b2.tasks.close()
+
+    res2 = asyncio.run(run_late_extension())
+    assert (res2.status, res2.turns, res2.extensions) == ("done", 2, 1)
+
+
+@pytest.mark.parametrize("kind", ["takeover", "killswitch"])
+def test_last_turn_elements_wait_stops_on_takeover_and_killswitch(kind):
+    """User takeover cancels the final-turn wait promptly and neither takeover
+    nor kill switch lets _early_done query the decider."""
+    elements = ElementStore()
+
+    async def run():
+        decider = _AxStepDecider(default=0.95)
+        brain, _, _, _ = _live(
+            ["click 670 475\n"],
+            decider=decider,
+            max_turns=1,
+            max_turns_hard=None,
+            early_done_threshold=0.8,
+        )
+        brain.elements = elements
+        f0 = _push(brain, _jpeg(0, page=0))
+        elements.receive(_ax_table(f0.seq, "Draft"))
+        orig_wait, tasks = elements.wait_for, []
+
+        async def tracked(seq, width, height, timeout=0.3, *, wait_first=False):
+            if seq > f0.seq:
+
+                async def trigger() -> None:
+                    await asyncio.sleep(0.015)
+                    if kind == "takeover":
+                        brain.interrupt("user key_down")
+                    else:
+                        brain.killswitch.trigger("Esc pressed twice")
+
+                tasks.append(asyncio.create_task(trigger()))
+            return await orig_wait(seq, width, height, timeout=timeout, wait_first=wait_first)
+
+        elements.wait_for = tracked
+        orig_exec = brain.executor.execute
+
+        async def execute(cmd, frame):
+            res = await orig_exec(cmd, frame)
+            _push(brain, _jpeg(1, page=1))
+            return res
+
+        brain.executor.execute = execute
+        try:
+            t0 = asyncio.get_running_loop().time()
+            result = await brain.run("save the document")
+            elapsed = asyncio.get_running_loop().time() - t0
+            await asyncio.gather(*tasks, return_exceptions=True)
+            return result, decider, elapsed
+        finally:
+            brain.tasks.close()
+
+    result, decider, elapsed = asyncio.run(run())
+    assert not decider.seen_texts
+    assert result.status == ("stopped" if kind == "killswitch" else "max_turns")
+    if kind == "takeover":
+        assert elapsed < 0.15
