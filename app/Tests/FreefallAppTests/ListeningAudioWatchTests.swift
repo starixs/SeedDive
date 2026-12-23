@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 @testable import FreefallClient
 @testable import FreefallCore
 import Testing
@@ -1481,4 +1483,47 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
     island.toggleLive()
     #expect(state.live && mic.starts == 2)
     island.toggleLive()
+}
+
+@MainActor @Test
+func hostedVoiceFreezeGuidanceAndIslandLayout() {
+    _ = NSApplication.shared
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = state.session!
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2))
+    state.consent.accept(state.recipients(includeLive: true))
+    let profile = RaixisAccount.Profile.parse(Data(#"{"ok":true,"authenticated":true,"realtime_available":true,"credits":2}"#.utf8))!
+    state.raixisStatus = .signedIn(profile)
+    #expect(state.hostedVoice)
+    #expect(state.seedRealtimeNote.contains(tr("冻结", "Freeze")))
+    #expect(state.seedRealtimeNote.contains(tr("不说话", "silent")))
+    #expect(state.seedRealtimeNote.localizedCaseInsensitiveContains("token"))
+    state.showDisclosure = {}
+    client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
+                                           decider: "local", stt: "off", voice_local: false))
+    island.send(.invoke)
+    #expect(state.needsDisclosure && state.disclosureText.contains(state.seedRealtimeNote))
+
+    state.consent.accept(state.shownRecipients)
+    state.needsDisclosure = false
+    island.send(.invoke)
+    defer { if state.live { island.toggleLive() } }
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": .string(LiveProviders.raixisRealtime)]))
+    island.refresh()
+    #expect(island.phase == .listening && state.live && state.hostedVoice)
+    #expect(island.size.width >= 448)
+    let listeningView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(listeningView.fittingSize == island.size)
+
+    island.toggleLive()
+    island.refresh()
+    #expect(state.listeningPaused && !state.live && island.phase == .ready)
+    #expect(island.size.width >= 420)
+    let pausedView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(pausedView.fittingSize == island.size)
 }

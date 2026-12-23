@@ -273,9 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         b.image = StatusIcon.image(running: activity.isActive)
         let voiceHint: String
         if state.live {
-            voiceHint = tr("连续语音已开启。连按两次 Esc 停止并关麦。", "Hands-free voice is on. Press Esc twice to stop and mute.")
+            voiceHint = state.hostedVoice
+                ? FreezeGuidance.menuBarLiveHint
+                : tr("连续语音已开启。连按两次 Esc 停止并关麦。", "Hands-free voice is on. Press Esc twice to stop and mute.")
         } else if state.listeningPaused && !state.listening {
-            voiceHint = tr("已停止监听。点麦克风恢复。", "Listening paused. Click the microphone to resume.")
+            voiceHint = state.hostedVoice
+                ? FreezeGuidance.menuBarPausedHint
+                : tr("已停止监听。点麦克风恢复。", "Listening paused. Click the microphone to resume.")
         } else if state.automaticIslandVoice && !state.listening {
             voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
         } else {

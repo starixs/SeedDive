@@ -71,6 +71,24 @@ public struct CompanionNotice: Equatable, Sendable {
         return matched.split(whereSeparator: { !$0.isNumber }).last.map(String.init)
     }
 
+    /// Parses actual turn counts (and any automatic extension turns) from a
+    /// brain `max_turns` message like `"Stopped after 16 turns (extended 6) without finishing"`.
+    public static func maxTurnsCounts(from message: String) -> (turns: Int, extended: Int?)? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let ns = message as NSString
+        guard let match = regex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)),
+              match.range(at: 1).location != NSNotFound,
+              let turns = Int(ns.substring(with: match.range(at: 1))) else {
+            return nil
+        }
+        let extRange = match.range(at: 2)
+        let extended = extRange.location != NSNotFound ? Int(ns.substring(with: extRange)) : nil
+        return (turns, extended)
+    }
+
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
@@ -78,6 +96,22 @@ public struct CompanionNotice: Equatable, Sendable {
             return CompanionNotice(short: text, full: text)
         }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code == "max_turns", let counts = maxTurnsCounts(from: msg) {
+            if let ext = counts.extended, ext > 0 {
+                return CompanionNotice(
+                    short: tr("已执行 \(counts.turns) 步（延长 \(ext) 步）未完成",
+                              "Stopped after \(counts.turns) steps (+\(ext) ext)"),
+                    full: tr("已执行 \(counts.turns) 步（已自动延长 \(ext) 步），任务仍未完成。请先核对当前画面，再决定是否继续。",
+                             "Stopped after \(counts.turns) steps (extended \(ext)) before finishing. Check the current screen before continuing.")
+                )
+            }
+            return CompanionNotice(
+                short: tr("已执行 \(counts.turns) 步，达到步数上限",
+                          "Stopped after \(counts.turns) steps (limit)"),
+                full: tr("已执行 \(counts.turns) 步，已达当前步数上限。请先核对当前画面，再决定是否继续。",
+                         "Stopped after \(counts.turns) steps without finishing. Check the current screen before continuing.")
+            )
+        }
         let lower = msg.lowercased()
         let model = modelProblem(lower)
         let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
@@ -260,5 +294,48 @@ public struct ReconnectPolicy: Equatable, Sendable {
     /// Seconds before try `attempt` (1-based), or nil when every try is used.
     public func delay(before attempt: Int) -> Double? {
         attempt >= 1 && attempt <= delays.count ? delays[attempt - 1] : nil
+    }
+}
+
+/// Shared copy for the "Freeze" listening control so the island, tooltips,
+/// settings, and menu bar consistently explain pausing while silent to save
+/// credits and tokens.
+public enum FreezeGuidance {
+    public static var buttonTitle: String {
+        tr("冻结", "Freeze")
+    }
+
+    public static var buttonAccessibility: String {
+        tr("冻结对话", "Freeze conversation")
+    }
+
+    public static var buttonHelp: String {
+        tr("点击「冻结」可冻结对话并关麦；不说话时建议点冻结，避免持续消耗积分与 Token（点麦克风即可恢复）",
+           "Click Freeze to pause conversation and mute while silent, avoiding ongoing credit and token usage (click the mic to resume)")
+    }
+
+    public static var listeningCaption: String {
+        tr("不说话时点「冻结」，避免持续耗 Token",
+           "Click Freeze when silent to save tokens")
+    }
+
+    public static var pausedHeadline: String {
+        tr("对话已冻结 · 点麦克风恢复",
+           "Frozen · Click mic to resume")
+    }
+
+    public static var settingsHint: String {
+        tr("点击小岛「冻结」（雪花键）即可冻结对话并关麦。不说话时建议点冻结，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可停止并关麦。",
+           "Click Freeze (snowflake) on the island to pause conversation and mute. Click Freeze when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
+    }
+
+    public static var menuBarLiveHint: String {
+        tr("实时对话已开启。不说话时点小岛「冻结」避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
+           "Live voice is on. Click Freeze on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
+    }
+
+    public static var menuBarPausedHint: String {
+        tr("对话已冻结。点小岛麦克风可随时恢复监听。",
+           "Conversation is frozen. Click the microphone on the island to resume.")
     }
 }

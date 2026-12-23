@@ -168,7 +168,8 @@ struct AgentIsland: View {
 
     @ViewBuilder private var wakeHint: some View {
         if state.listeningPaused {
-            Text(tr("已停止监听", "Listening paused")).font(T.headline)
+            Text(state.hostedVoice ? FreezeGuidance.pausedHeadline : tr("已停止监听 · 点麦克风恢复", "Listening paused · Click mic to resume"))
+                .font(T.headline).lineLimit(1).minimumScaleFactor(0.85)
         } else if let key = state.workingOpenShortcut {
             HStack(spacing: 6) {
                 SeedKeycap(text: key.display, lit: phase == .invitation)
@@ -294,10 +295,11 @@ struct AgentIsland: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(listeningPrompt)
                         .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
-                    if state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil {
+                    if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
-                             ? signalDescription : state.liveConfirmationNote ?? tr("说完稍停，随时开口打断", "Speak to interrupt"))
-                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                             ? signalDescription
+                             : state.liveConfirmationNote ?? (state.hostedVoice ? FreezeGuidance.listeningCaption : tr("说完稍停，随时开口打断", "Speak to interrupt")))
+                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     } else if !state.live && !session.transcript.isEmpty {
                         Text(session.transcript).font(T.caption).lineLimit(1)
                     }
@@ -384,17 +386,48 @@ struct AgentIsland: View {
         }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
     }
 
-    private var stopListeningButton: some View {
-        Button {
-            if state.live { session.toggleLive() }
-        } label: {
-            Image(systemName: state.hostedVoice ? "snowflake" : "mic.fill")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(isCompactPill ? P.signal : P.success)
+    @ViewBuilder private var stopListeningButton: some View {
+        if state.hostedVoice {
+            Button {
+                if state.live { session.toggleLive() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "snowflake")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(FreezeGuidance.buttonTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .fixedSize()
+                }
+                .foregroundStyle(isCompactPill ? P.signal : P.accent)
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(isCompactPill ? P.signal.opacity(0.16) : P.tint, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        isCompactPill ? P.signal.opacity(0.45) : P.accent.opacity(0.32),
+                        lineWidth: 0.75
+                    )
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(FreezeGuidance.buttonAccessibility)
+            .accessibilityHint(FreezeGuidance.buttonHelp)
+            .help(FreezeGuidance.buttonHelp)
+        } else {
+            Button {
+                if state.live { session.toggleLive() }
+            } label: {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(isCompactPill ? P.signal : P.success)
+            }
+            .buttonStyle(SeedIconButton(size: 28))
+            .accessibilityLabel(tr("停止监听", "Stop Listening"))
+            .help(tr("停止监听并断开语音连接；不说话时建议停止，避免持续消耗 Token",
+                     "Stop listening and disconnect voice when silent to avoid ongoing token usage"))
         }
-        .buttonStyle(SeedIconButton(size: 28))
-        .accessibilityLabel(state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening"))
-        .help(state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
     }
 
     private var reading: some View {

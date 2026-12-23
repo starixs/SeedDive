@@ -98,8 +98,7 @@ extension SettingsView {
                                   color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
                     PreferenceHint(state.hostedVoice
-                                   ? tr("持续传输画面与声音，连按两次 Esc 停止。",
-                                        "Streams screen and audio. Press Esc twice to stop.")
+                                   ? FreezeGuidance.settingsHint
                                    : tr("停顿后自动发送，连按两次 Esc 关麦。",
                                         "Sends on pause. Press Esc twice to mute."))
                 } else {

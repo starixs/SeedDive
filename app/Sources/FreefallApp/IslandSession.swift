@@ -217,6 +217,10 @@ final class IslandSession: ObservableObject {
             let mode = (state.effectiveMode.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
             let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
+        } else if phase == .ready && state.listeningPaused {
+            result.width = max(result.width, 420)
+        } else if (phase == .listening || phase == .processing || phase == .working) && state.live && state.hostedVoice {
+            result.width = max(result.width, 448)
         }
         let text: String
         switch content {
