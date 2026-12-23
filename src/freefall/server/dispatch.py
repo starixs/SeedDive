@@ -196,6 +196,44 @@ def _copy_view_changed(frame, latest):
     )
 
 
+_STALE_CHANNEL_THRESHOLD = 16
+_CARET_MAX_WIDTH = 4
+_CARET_MAX_PIXELS = 68
+
+
+def _patch_changed(a_img, b_img, *, single_point: bool) -> bool:
+    w, h = a_img.size
+    if w <= 0 or h <= 0 or b_img.size != (w, h):
+        return True
+    a = a_img.convert("RGB").tobytes()
+    b = b_img.convert("RGB").tobytes()
+    if a == b:
+        return False
+    min_x, max_x = w, -1
+    changed = 0
+    threshold = _STALE_CHANNEL_THRESHOLD
+    for idx in range(0, len(a), 3):
+        if (
+            abs(a[idx] - b[idx]) > threshold
+            or abs(a[idx + 1] - b[idx + 1]) > threshold
+            or abs(a[idx + 2] - b[idx + 2]) > threshold
+        ):
+            changed += 1
+            px = (idx // 3) % w
+            if px < min_x:
+                min_x = px
+            if px > max_x:
+                max_x = px
+    if changed == 0:
+        return False
+    # A blinking vertical text caret inside an input box toggles a narrow bar
+    # (<= 4 px wide including JPEG edge halo) without moving the target control.
+    # Never exempt drags or wider UI changes.
+    if single_point and changed <= _CARET_MAX_PIXELS and (max_x - min_x + 1) <= _CARET_MAX_WIDTH:
+        return False
+    return True
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb == "copy":
         # The PNG comes from this turn's frame. A failed copy must still
@@ -220,13 +258,15 @@ def stale(cmd, frame, latest, now):
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
+    x0 = max(0, min(x, u) - 8)
+    y0 = max(0, min(y, v) - 8)
+    x1 = min(frame.width, max(x, u) + 9)
+    y1 = min(frame.height, max(y, v) + 9)
+    box = (x0, y0, x1, y1)
+    single_point = x == u and y == v
 
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
-
-    return pixels(frame) != pixels(latest)
+    with Image.open(BytesIO(frame.jpeg)) as im_a, Image.open(BytesIO(latest.jpeg)) as im_b:
+        return _patch_changed(im_a.crop(box), im_b.crop(box), single_point=single_point)
 
 
 def _windows_desktop(s):

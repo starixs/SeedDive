@@ -27,6 +27,8 @@ public struct CapturedFrame: Sendable {
     /// Derived from the already masked image on the capture worker. Never
     /// used to map input or included in single-screen/app capture.
     var preview: (jpeg: Data, width: Int, height: Int)?
+    /// Local luma grid for target-patch freshness checks (never leaves the client).
+    public var lumaGrid: FrameLumaGrid? = nil
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
@@ -723,7 +725,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let changed = gate.feed(grid, width: w, height: h)
         if afterHold || changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
-            emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
+            let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: w, height: h, samples: grid)
+            emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, lumaGrid: lumaGrid)
         }
     }
 
@@ -732,7 +735,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
     }
 
-    func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {
+    func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
+              lumaGrid: FrameLumaGrid? = nil) {
         guard !stopped else { return }
         let jpeg: Data?
         var windows: Int?
@@ -762,12 +766,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     preview = (data, cg.width, cg.height)
                 }
                 send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
-                     captured: captured, preview: preview)
+                     captured: captured, preview: preview, lumaGrid: lumaGrid)
                 return
             }
         }
         guard let jpeg, !stopped else { return }
-        send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured)
+        send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured,
+             lumaGrid: lumaGrid)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -831,13 +836,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
-              preview: (Data, Int, Int)? = nil) {
+              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil) {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
         framesSent += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
-                              cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview))
+                              cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
+                              lumaGrid: lumaGrid))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {
