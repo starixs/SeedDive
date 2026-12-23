@@ -84,7 +84,7 @@ final class UpdateController: NSObject {
     var taskRunning: Bool {
         let activeTask = state.status == .connected && state.brainSession != nil
             && TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil
-        return activeTask || state.menuBarActivity.isActive || state.overlay.model.confirm != nil
+        return state.recordingOrSaving || activeTask || state.menuBarActivity.isActive || state.overlay.model.confirm != nil
             || !state.pendingText.isEmpty || state.session?.inputUnfinished == true
     }
 
@@ -359,7 +359,7 @@ final class UpdateController: NSObject {
     }
 
     func install(_ s: UpdateInstaller.Staged) {
-        guard phase != .installing else { return }
+        guard phase != .installing, !state.recordingOrSaving else { return }
         guard !appURL.path.contains("/AppTranslocation/") else {
             return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
@@ -443,7 +443,7 @@ final class UpdateController: NSObject {
     }
 
     func rollback() {
-        guard phase != .installing else { return }
+        guard phase != .installing, !state.recordingOrSaving else { return }
         phase = .installing
         detachSessionForRestart()
         let brain = state.brain

@@ -611,6 +611,15 @@ final class AppState: ObservableObject {
     }
     @Published private(set) var testRun: LocalTestRun?
     @Published private(set) var testSave: Task<Void, Never>?
+    var recordingOrSaving: Bool { testRun != nil || testSave != nil }
+    var installingUpdate: () -> Bool = { false }
+
+    /// Moving the bundle, recording a pending permission repair and spawning
+    /// the relaunch helper all have side effects before macOS asks us to quit.
+    @MainActor func performRelaunch(_ action: () -> Void) {
+        guard !recordingOrSaving else { return }
+        action()
+    }
     @Published private(set) var savedTest: URL?
     @Published private(set) var testIssue: String?
     var testRoot = SkydiveReplay.root
@@ -621,7 +630,8 @@ final class AppState: ObservableObject {
     var localSkydive: Bool { canChooseSkydive && usesSkydive && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil }
 
     @MainActor func recordSkydive() {
-        guard localSkydive, onboarded, !firstLook, !canStop, testRun == nil, testSave == nil else { return }
+        guard localSkydive, onboarded, !firstLook, !canStop, !recordingOrSaving,
+              !AppInstallLifecycle.isMoving, !installingUpdate() else { return }
         guard consent.covers(recipients(includeLive: true)) else {
             reviewingReplay = true
             return

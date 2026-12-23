@@ -16,7 +16,7 @@ enum AppInstallLifecycle {
         case terminateNow
     }
 
-    private static var isMoving = false
+    private(set) static var isMoving = false
     private static var progressPanel: NSPanel?
 
     private static var applicationsDir: String { "/Applications" }

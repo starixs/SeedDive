@@ -80,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             u?.menuAction()
         }
         updates = u
+        state.installingUpdate = { [weak u] in u?.phase == .installing }
         installMenu()
         u.start()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

@@ -931,6 +931,12 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
         state.session = client
         state.wire(client)
         defer { state.setLive(false); client.close() }
+        if change == .ordinaryStop {
+            state.installingUpdate = { true }
+            state.recordSkydive()
+            #expect(state.testRun == nil)
+            state.installingUpdate = { false }
+        }
         state.recordSkydive()
         let run = try #require(state.testRun)
         await run.preparation?.value
@@ -972,8 +978,19 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
             continue
         }
         #expect(state.testRun === run && source.stops == 0)
+        var restartCount = 0
+        state.performRelaunch { restartCount += 1 }
+        #expect(restartCount == 0)
         state.stopTestRecording()
+        if change == .ordinaryStop {
+            #expect(state.testSave != nil)
+            #expect(UpdateController(state: state).taskRunning)
+            state.performRelaunch { restartCount += 1 }
+            #expect(restartCount == 0)
+        }
         await state.testSave?.value
+        state.performRelaunch { restartCount += 1 }
+        #expect(restartCount == 1)
         #expect(!state.live && mic.stops > 0 && source.stops == 1)
         if change == .account {
             state.provider = RaixisAccount.providerName

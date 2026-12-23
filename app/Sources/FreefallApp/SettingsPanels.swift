@@ -177,8 +177,11 @@ extension SettingsView {
                             .foregroundStyle(P.hold)
                         Spacer(minLength: 8)
                         Button(tr("移到应用程序", "Move to Applications")) {
-                            AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                            state.performRelaunch {
+                                AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                            }
                         }
+                        .disabled(state.recordingOrSaving)
                         .buttonStyle(SeedSecondaryButton())
                     }
                 }

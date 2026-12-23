@@ -372,11 +372,14 @@ struct PermissionRepairSheet: View {
                         stepRow(number: "3", title: tr("重启应用刷新系统授权", "Restart to apply access")) {
                             Button {
                                 guard !preview else { return }
-                                state.rememberPermissionRepairs(restarting: true)
-                                restartFailed = !AppInstallLifecycle.relaunch(at: Bundle.main.bundleURL)
+                                state.performRelaunch {
+                                    state.rememberPermissionRepairs(restarting: true)
+                                    restartFailed = !AppInstallLifecycle.relaunch(at: Bundle.main.bundleURL)
+                                }
                             } label: {
                                 Text(tr("重启并检查", "Restart & check")).frame(minWidth: 78)
                             }
+                            .disabled(state.recordingOrSaving)
                             .buttonStyle(SeedPrimaryButton())
                             .obControl(tr("重启 StarDive 并检查权限", "Restart StarDive and check permissions"),
                                        hint: tr("退出并重新打开当前应用，检查权限是否生效。", "Quits and reopens this copy of StarDive to check access."))
