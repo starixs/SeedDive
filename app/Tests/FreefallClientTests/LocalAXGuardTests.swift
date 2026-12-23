@@ -99,7 +99,13 @@ extension LocalAXGuardTests {
         await checkClick(scenario, provider: LiveProviders.raixisSkydive)
     }
 
-    @MainActor private func checkClick(_ scenario: String, provider: String) async {
+    @MainActor @Test(arguments: ["distant", "target", "transient", "missing", "resized", "unknown", "drift"],
+                     [LiveProviders.qwenDirect, LiveProviders.raixisSkydive])
+    func clickChecksThePatchAcrossEveryFrame(_ change: String, provider: String) async {
+        await checkClick("ordinary", provider: provider, change: change)
+    }
+
+    @MainActor private func checkClick(_ scenario: String, provider: String, change: String? = nil) async {
         var config = SessionConfig()
         config.mode = .drive
         config.driveConsent = true
@@ -119,10 +125,37 @@ extension LocalAXGuardTests {
             session.stopLive()
         }
         session.handle(on)
-        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
+        let map = Mapping(shotW: change == nil ? 100 : 1280, shotH: change == nil ? 100 : 800,
+                          display: PointerDispatchTests.display)
         session.latest = map
         session.frames[1] = map
-        session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
+        if let change {
+            // Two distant updates put an unchanged button inside their bounding box.
+            let cells = FrameGate.cols * FrameGate.rows
+            func grid(_ delta: UInt8, distant: Bool = false) -> FrameLumaGrid {
+                var samples = [UInt8](repeating: 0, count: cells * 3)
+                samples[cells + cells / 2 + FrameGate.cols / 2] = delta
+                if distant { samples[0] = 255; samples[cells - 1] = 255 }
+                let width = distant && change == "resized" ? 640 : map.shotW
+                return FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: width,
+                                     height: map.shotH, samples: samples)
+            }
+            let first = grid(0)
+            let next = grid(change == "drift" ? 5 : ["target", "transient"].contains(change) ? 200 : 0, distant: true)
+            var gate = FrameGate()
+            _ = gate.feed(first.samples, width: map.shotW, height: map.shotH)
+            let box = gate.feed(next.samples, width: map.shotW, height: map.shotH)
+            #expect(box == [0, 0, map.shotW, map.shotH])
+            session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil, grid: first)
+            session.history.record(seq: 2, ts: session.clock.now(), changedRect: change == "unknown" ? nil : box,
+                                   grid: change == "missing" ? nil : next)
+            if ["transient", "drift"].contains(change) {
+                session.history.record(seq: 3, ts: session.clock.now(), changedRect: box,
+                                       grid: change == "drift" ? grid(10) : first)
+            }
+        } else {
+            session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
+        }
         if scenario == "stopping" || scenario == "restarted" {
             session.stopLive()
             if scenario == "restarted" {
@@ -175,7 +208,8 @@ extension LocalAXGuardTests {
         }
         let line = scenario == "double" ? "double 10 10" : (scenario == "right" ? "click 10 10 right" : "click 10 10")
         let message = Envelope(type: EventType.commands, ts: 1, data: [
-            "cmds": [["cmd_id": "c1", "line": .string(line), "mode": .string(config.mode.rawValue), "frame_seq": 1]]
+            "cmds": [["cmd_id": "c1", "line": .string(change == nil ? line : "click 640 400"),
+                      "mode": .string(config.mode.rawValue), "frame_seq": 1]]
         ])
         session.handle(message)
         session.handle(message)
@@ -193,7 +227,7 @@ extension LocalAXGuardTests {
         let downs = poster.log.filter { $0.0.kind == .mouseDown }.count
         print("sky-ax \(scenario) prompts=\(shown) downs=\(downs) events=\(poster.log.count)")
         #expect(shown == (ordinary || scenario == "headless" ? 0 : 1))
-        if ["ordinary", "approve", "restarted"].contains(scenario) {
+        if ["ordinary", "approve", "restarted"].contains(scenario) && (change == nil || change == "distant") {
             #expect(downs == 1)
             #expect(poster.log.filter { $0.0.kind == .mouseUp }.count == 1)
         } else {

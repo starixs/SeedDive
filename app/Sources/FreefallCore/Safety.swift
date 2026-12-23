@@ -221,8 +221,9 @@ public struct FrameLumaGrid: Equatable, Sendable {
     /// meaningfully compared to `other`, ignoring a 1-column vertical caret
     /// blink and minor compression/anti-aliasing jitter. Supports both 1-plane
     /// luma grids and 3-plane color grids (as emitted by `FrameGate.grid`).
-    func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
-                       patchRadius: Int = 16, lumaThreshold: Int = 16) -> Bool {
+    package func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
+                               patchRadius: Int = 16, lumaThreshold: Int = 16,
+                               allowCaretBlink: Bool = true) -> Bool {
         let cells = cols * rows
         guard cols > 0, rows > 0, width > 0, height > 0,
               cols == other.cols, rows == other.rows, width == other.width, height == other.height,
@@ -250,6 +251,7 @@ public struct FrameLumaGrid: Equatable, Sendable {
                     }
                 }
                 if differs {
+                    if !allowCaretBlink { return true }
                     changed += 1
                     if c < minC { minC = c }
                     if c > maxC { maxC = c }

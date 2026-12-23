@@ -2344,18 +2344,30 @@ public final class ClientSession {
         return entries[index].ts
     }
 
-    private func seedTargetsUnchanged(_ command: Command, since seq: UInt32) -> Bool {
+    private func liveTargetsUnchanged(_ command: Command, since seq: UInt32, reviewMapping: Mapping? = nil) -> Bool {
         guard let point = command.point else { return false }
         var targets = [CGPoint(x: point.x, y: point.y)]
         if case .drag(_, _, let x, let y) = command { targets.append(CGPoint(x: x, y: y)) }
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
-        for entry in entries.dropFirst(first + 1) {
+        for index in entries.indices.dropFirst(first + 1) {
+            let entry = entries[index]
             guard let r = entry.changedRect else { return false }
             if r.isEmpty { continue }
             guard r.count == 4 else { return false }
             let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).insetBy(dx: -8, dy: -8)
-            if targets.contains(where: { changed.contains($0) }) { return false }
+            guard targets.contains(where: { changed.contains($0) }) else { continue }
+            // Two distant changes can span a stable button. Only a reviewed
+            // Skydive click can use this evidence. Check every intervening
+            // change against both the model frame and its immediate predecessor.
+            guard let mapping = reviewMapping, let base = entries[first].grid,
+                  let prior = entries[index - 1].grid, let current = entry.grid,
+                  base.width == mapping.shotW, base.height == mapping.shotH,
+                  (0..<base.width).contains(point.x), (0..<base.height).contains(point.y) else { return false }
+            for reference in [base, prior] {
+                if reference.targetChanged(comparedTo: current, around: point,
+                                           lumaThreshold: FrameGate().threshold, allowCaretBlink: false) { return false }
+            }
         }
         return true
     }
@@ -2593,7 +2605,7 @@ public final class ClientSession {
             let out: ExecOutcome
             if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
                 (approved != nil && target != approved) ||
-                cmd.frame_seq.map({ self.seedTargetsUnchanged(command, since: $0) }) != true) {
+                cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
@@ -2601,7 +2613,7 @@ public final class ClientSession {
             } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
                 self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
-                (directPixels && !self.seedTargetsUnchanged(command, since: seq)) {
+                (directPixels && !self.liveTargetsUnchanged(command, since: seq)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if approved == nil, let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
                 self.onMainIfCurrent(ticket) { session in
