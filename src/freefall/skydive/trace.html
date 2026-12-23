@@ -79,7 +79,15 @@ const why={stale_target:"动作目标已经变化。",focus_unverified:"无法�
 const E=D.events, kind=(rows,k)=>rows.filter(v=>v.kind===k), first=(rows,k)=>rows.find(v=>v.kind===k);
 const byType=(rows,k)=>rows.filter(v=>v.kind==="wire"&&v.type===k);
 const mode={drive:"前台操作",background:"后台操作",guide:"指导模式","dry-run":"预演"};
-const groupNames={voice:"语音分段",speech_end:"检测到句尾",barge_in:"语音打断",takeover:"用户接管",local_text:"本机转写",utterance:"语音轮次",screen_wake:"画面唤醒",mic:"音频进度",view:"准备画面",recall:"历史画面",context:"上下文",model_start:"请求开始",first_output:"首段输出",parsed:"实时解析",drained:"剩余输出",action:"采用指令",dispatch:"开始派发",command:"客户端命令",client_ack:"客户端回执",ack:"回执状态",decision:"调度结果",receipt:"核验状态",evidence:"操作后画面",model_end:"模型响应结束",dsl:"本步记录",turn_end:"轮次结束",to_client:"交给客户端",interruption:"运行中断",uncommitted:"未提交音频",end:"监听结束"};
+const groupNames={voice:"语音分段",speech_skip:"语音去向",speech_end:"检测到句尾",barge_in:"语音打断",takeover:"用户接管",local_text:"本机转写",utterance:"语音轮次",screen_wake:"画面唤醒",mic:"音频进度",view:"准备画面",recall:"历史画面",context:"上下文",model_start:"请求开始",first_output:"首段输出",parsed:"实时解析",drained:"剩余输出",action:"采用指令",dispatch:"开始派发",command:"客户端命令",client_ack:"客户端回执",ack:"回执状态",decision:"调度结果",receipt:"核验状态",evidence:"操作后画面",model_end:"模型响应结束",dsl:"本步记录",turn_end:"轮次结束",to_client:"交给客户端",interruption:"运行中断",uncommitted:"未提交音频",end:"监听结束"};
+const skipLabels=new Map([
+ ["filler","识别为语气词"],["superseded","已由新指令替代"],["cancelled","已取消"],
+ ["frame_held","画面暂停"],["sharing_disabled","共享未开启"],["scope_changed","共享范围改变"]
+]);
+const skips=new Map();
+for(const e of kind(E,"speech_skip")){
+ if(skipLabels.has(e.reason)&&!skips.has(e.speech))skips.set(e.speech,skipLabels.get(e.reason));
+}
 const sound=kind(E,"voice"), requests=kind(E,"model_start"), utter=E.filter(e=>["utterance","screen_wake"].includes(e.kind));
 const views=new Map(), turns=new Map(), speechTurns=new Map(), transcript=new Map(), turnByStep=new Map();
 for(const e of utter){turns.set(e.turn,[]);if(e.speech)speechTurns.set(e.speech,e)}
@@ -94,10 +102,10 @@ function getTurn(u,voice){
  const rows=turns.get(u?.turn)||[], steps=kind(rows,"model_start");
  const local=transcript.get(voice?.speech), heard=byType(rows,"conversation.item.input_audio_transcription.completed").map(e=>e.transcript).filter(Boolean).join(" / ");
  const said=kind(rows,"to_client").filter(e=>e.event==="live.transcript"&&e.data.role==="agent"&&e.data.final!==false).map(e=>e.data.text).filter(Boolean);
- const state=first(rows,"turn_end")?.status;
- return {u,voice,rows,steps,local,heard,said,state,at:voice?Math.max(0,voice.at-voice.duration_ms):u.at,
+ const state=first(rows,"turn_end")?.status, skipped=!u&&skips.get(voice?.speech);
+ return {u,voice,rows,steps,local,heard,said,state,skipped,at:voice?Math.max(0,voice.at-voice.duration_ms):u.at,
   title:local||heard||(voice?"未取得转写，可听原音":u.kind==="screen_wake"?"由画面变化发起":"此轮没有可关联的语音片段"),
-  status:statuses[state]||state||(u?"尚未结束":"未进入模型轮次")};
+  status:statuses[state]||state||skipped||(u?"尚未结束":"未关联轮次 · 原因未知")};
 }
 const all=sound.map(v=>getTurn(speechTurns.get(v.speech),v)).concat(utter.filter(u=>!u.speech||!sound.some(v=>v.speech===u.speech)).map(u=>getTurn(u,null))).sort((a,b)=>a.at-b.at);
 const button=(action,t,cl="ghost")=>'<button class="'+cl+'" data-act="'+action+'">'+esc(t)+'</button>';
@@ -131,7 +139,7 @@ function render(){
 function turnList(){
  const q=($("find")?.value||"").toLowerCase();
  $("turns").innerHTML=all.map((t,i)=>{
-  if(q&&!([t.title,t.heard,...t.said].join(" ").toLowerCase().includes(q)))return "";
+  if(q&&!([t.title,t.heard,t.status,...t.said].join(" ").toLowerCase().includes(q)))return "";
   return '<button class="turn '+(ti===i?"set":"")+'" data-t="'+i+'" aria-pressed="'+(ti===i)+'"><span class="row"><time>'+time(t.at)+'</time><small>'+(t.u?"第 "+t.u.turn+" 轮":"片段 "+t.voice.speech)+'</small></span><strong>'+esc(t.title)+'</strong><span class="row">'+tag(t.status,["failed","error","blocked","cancelled","max_steps"].includes(t.state)?"warn":"")+'<small>'+t.steps.length+' 步</small></span></button>';
  }).join("")||'<p class="empty">'+(q?"没有匹配的片段":"未检测到完整语句")+'</p>';
 }
@@ -141,7 +149,8 @@ function displayTurn(){
  const textSource=t.local?"本机转写 · 仅供回听":t.heard?"API 转写":"语音片段";
  const issues=t.rows.filter(e=>e.kind==="interruption"||e.kind==="model_end"&&e.error).map(e=>e.reason||e.error);
  const steps=t.steps;
- const note=!t.u?"本段录音没有进入任务轮次。请在全部事件中核对打断、接管和停止。":!steps?"这轮没有发起模型步骤。":"";
+ const note=t.skipped?"本段未开始新任务，原因是"+t.skipped+"。是否传输过音频请核对 API 收发记录。":
+  !t.u?"本卷没有关联到这段语音的任务轮次，原因未知。可在相邻分卷或全部事件中核对。":!steps?"这轮没有发起模型步骤。":"";
  const a=t.u?.at??t.voice?.at,b=first(t.rows,"turn_end")?.at;
  const interrupts=E.filter(e=>["barge_in","takeover"].includes(e.kind)&&e.at>=t.at&&e.at<=(b??t.voice?.at??D.duration));
  $("turn").innerHTML='<section class="panel utter"><div class="row"><div class="crumb">'+tag(textSource,"blue")+'<time>'+exact(t.at)+'</time>'+(t.voice?'<small>'+ms(t.voice.duration_ms)+'</small>':"")+'</div><div class="line">'+play(t.voice?.file)+(t.voice&&D.mic_ms?button("seek","听前后对话"):"")+'</div></div><h2>'+esc(t.title)+'</h2>'+
@@ -289,7 +298,7 @@ function displayPane(){
 }
 
 const groups={
- voice:new Set(["voice","local_text","mic","barge_in","takeover","utterance","speech_end","interruption","end","uncommitted"]),
+ voice:new Set(["voice","speech_skip","local_text","mic","barge_in","takeover","utterance","speech_end","interruption","end","uncommitted"]),
  runtime:new Set(["model_start","context","first_output","parsed","drained","dsl","decision","turn_end","interruption","action","model_end","screen_wake","receipt"]),
  native:new Set(["dispatch","command","client_ack","ack","evidence","receipt","to_client","takeover","view"])
 };
@@ -306,7 +315,7 @@ function logs(){
  const nav='<div class="row"><small>'+num(rows.length)+' 个事件 · 第 '+(pg+1)+' / '+max+' 页</small><div class="flex">'+(pg?button("prev","上一页"):"")+(pg+1<max?button("next","下一页"):"")+'</div></div>';
  $("logs").innerHTML=nav+(rows.slice(pg*pageSize,(pg+1)*pageSize).map(e=>{
   const id=e.step?"步骤 "+e.step:e.turn?"第 "+e.turn+" 轮":e.socket?"连接 "+e.socket:"";
-  const extra=e.kind==="end"?(stopNames[e.reason]||e.reason):e.phase||e.status||e.reason||e.event||e.verb||"";
+  const extra=e.kind==="speech_skip"?(skipLabels.get(e.reason)||"原因未知"):e.kind==="end"?(stopNames[e.reason]||e.reason):e.phase||e.status||e.reason||e.event||e.verb||"";
   const media=source(e.file), isImage=media.endsWith(".jpg");
   return '<details class="log"><summary><time>'+exact(e.at)+'</time><code>'+esc(wireName(e)+(extra?" · "+extra:""))+'</code>'+(id?tag(id):"")+'</summary>'+
     (media?(isImage?scene(e,"事件画面"):audio(media)):"")+'<pre>'+esc(JSON.stringify(e,null,2))+'</pre></details>';

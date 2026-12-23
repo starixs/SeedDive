@@ -14,8 +14,17 @@ from ..dsl import VERBS
 STATUSES = frozenset("no_turn done asked blocked failed error cancelled max_steps incomplete unknown".split())
 _TURN_END_STATUSES = STATUSES - {"no_turn"}
 ISSUES = frozenset(
-    "none no_turn paused no_ack rejected unknown cancelled wait_loop scroll_loop repeat_loop no_evidence".split()
+    "none no_turn filler superseded paused no_ack rejected unknown cancelled wait_loop scroll_loop repeat_loop no_evidence".split()
 )
+_SKIP_ISSUES = {
+    "filler": "filler",
+    "superseded": "superseded",
+    "cancelled": "cancelled",
+    "paused": "paused",
+    "frame_held": "paused",
+    "sharing_disabled": "paused",
+    "scope_changed": "rejected",
+}
 _LOOP_VERBS = frozenset({"wait", "scroll"})
 _REJECTED_RECEIPTS = frozenset({"invalid_line", "open_unavailable", "not_dispatched"})
 _REJECTED_PREFIXES = ("blocked_mode:", "rejected:", "skipped_roi_mutated")
@@ -163,7 +172,7 @@ def _classify_turn(
 def extract_cases(events: list[dict]) -> list[dict]:
     """Build one sanitized bench summary per PrivateReplay voice event without guessing ownership."""
     valid = [e for e in events if isinstance(e, dict)]
-    voices, seen, speech_turn, step_turn = [], set(), {}, {}
+    voices, seen, speech_turn, speech_skip, step_turn = [], set(), {}, {}, {}
     turn_steps: dict[int, list[int]] = defaultdict(list)
     for e in valid:
         kind = _str(e.get("kind"))
@@ -172,6 +181,12 @@ def extract_cases(events: list[dict]) -> list[dict]:
             voices.append(sid)
         elif kind == "utterance" and (sid := _pos_int(e.get("speech"))) and (tid := _pos_int(e.get("turn"))):
             speech_turn.setdefault(sid, tid)
+        elif (
+            kind == "speech_skip"
+            and (sid := _pos_int(e.get("speech"))) is not None
+            and (issue := _SKIP_ISSUES.get(_str(e.get("reason")))) is not None
+        ):
+            speech_skip.setdefault(sid, issue)
         elif kind == "model_start" and (tid := _pos_int(e.get("turn"))) and (step := _pos_int(e.get("step"))):
             step_turn.setdefault(step, tid)
             if step_turn[step] == tid and step not in turn_steps[tid]:
@@ -183,7 +198,7 @@ def extract_cases(events: list[dict]) -> list[dict]:
     fragments: set[int] = set()
     sent: set[int] = set()
     for e in valid:
-        if (kind := _str(e.get("kind"))) in ("voice", "local_text", "screen_wake"):
+        if (kind := _str(e.get("kind"))) in ("voice", "speech_skip", "local_text", "screen_wake"):
             continue
         step = _pos_int(e.get("step"))
         tid = step_turn[step] if step is not None and step in step_turn else _pos_int(e.get("turn"))
@@ -208,7 +223,13 @@ def extract_cases(events: list[dict]) -> list[dict]:
             unassigned[cid].append(e)
 
     return [
-        dict(zip(_CASE_KEYS, (sid, None, [], "no_turn", "no_turn", 0, 0, 0, False, []), strict=True))
+        dict(
+            zip(
+                _CASE_KEYS,
+                (sid, None, [], "no_turn", speech_skip.get(sid, "no_turn"), 0, 0, 0, False, []),
+                strict=True,
+            )
+        )
         if (tid := speech_turn.get(sid)) is None
         else _classify_turn(
             sid, tid, turn_rows.get(tid, []), turn_steps.get(tid, []), step_rows, unassigned, tid in sent

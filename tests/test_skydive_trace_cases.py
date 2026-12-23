@@ -672,3 +672,76 @@ def test_run_index_keeps_reconnects_separate_and_never_evaluates_javascript(tmp_
     with pytest.raises(SystemExit) as rejected:
         cli.main(["replay", "--cases", str(root)])
     assert rejected.value.code == 2
+
+
+def test_speech_skip_maps_whitelisted_no_turn_reasons_without_overriding_turns_or_leaking():
+    secret = "SECRET_SKIP_TEXT_42"
+    events = [
+        # 1: active turn 1; even if a bogus speech_skip for speech=1 appears, turn owns it.
+        {"kind": "voice", "speech": 1},
+        {"kind": "utterance", "turn": 1, "speech": 1},
+        {"kind": "model_start", "turn": 1, "step": 1},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 1, "reason": "filler"},
+        # 2-8: no_turn speeches skipped during turn 1 (so turn=1, step=1 must not bleed into turn 1).
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 2},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 2, "reason": "filler"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 3},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 3, "reason": "superseded"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 4},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 4, "reason": "cancelled"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 5},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 5, "reason": "frame_held"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 6},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 6, "reason": "sharing_disabled"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 7},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 7, "reason": "scope_changed"},
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 8},
+        {"kind": "speech_skip", "turn": 1, "step": 1, "speech": 8, "reason": secret},
+        # 9: legacy no_turn with no speech_skip event at all.
+        {"kind": "voice", "turn": 1, "step": 1, "speech": 9},
+        # Orphan / invalid speech_skip rows must not invent cases or leak.
+        {"kind": "speech_skip", "speech": 99, "reason": "filler"},
+        {"kind": "speech_skip", "speech": True, "reason": "cancelled"},
+        {"kind": "speech_skip", "speech": 9, "reason": [secret]},
+        {"kind": "action", "turn": 1, "step": 1, "verb": "done"},
+        {"kind": "turn_end", "turn": 1, "status": "done"},
+    ]
+    cases = extract_cases(events)
+    _assert_schema(cases)
+    assert [(c["speech"], c["turn"], c["status"], c["issue"]) for c in cases] == [
+        (1, 1, "done", "none"),
+        (2, None, "no_turn", "filler"),
+        (3, None, "no_turn", "superseded"),
+        (4, None, "no_turn", "cancelled"),
+        (5, None, "no_turn", "paused"),
+        (6, None, "no_turn", "paused"),
+        (7, None, "no_turn", "rejected"),
+        (8, None, "no_turn", "no_turn"),
+        (9, None, "no_turn", "no_turn"),
+    ]
+    assert secret not in json.dumps(cases)
+
+
+def test_speech_skip_pairs_across_replay_volumes(capsys):
+    async def run():
+        rec = PrivateReplay(model="test", mode="drive", capture="app")
+        rec.event_budget = 2
+        rec.start()
+        rec.voice(b"\x01\x02" * 320, 1)
+        rec.record_event("utterance", {"turn": 1, "speech": 1})
+        rec.record_event("model_start", {"turn": 1, "step": 1})
+        rec.voice(b"\x03\x04" * 320, 2)
+        rec.record_event("turn_end", {"turn": 1, "status": "asked"})
+        rec.detail("speech_skip", speech=2, reason="filler")
+        await rec.close()
+        parts = list(volumes(rec.dir))
+        assert len(parts) >= 2
+        assert cli.main(["replay", "--cases", str(rec.dir)]) == 0
+        cases = json.loads(capsys.readouterr().out)["episodes"][0]["cases"]
+        _assert_schema(cases)
+        assert [(c["speech"], c["turn"], c["status"], c["issue"]) for c in cases] == [
+            (1, 1, "asked", "none"),
+            (2, None, "no_turn", "filler"),
+        ]
+
+    asyncio.run(run())

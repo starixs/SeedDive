@@ -62,6 +62,9 @@ from .seed_context import shared_cursor, shared_frame_bounds
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
+_SPEECH_SKIP_REASONS = frozenset(
+    {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
+)
 
 _KEY_NORM = {
     "arrowup": "up",
@@ -352,6 +355,8 @@ class QwenDirectLiveAgent:
         self._speech_ready.set()
         self._barge_recording = False
         self._speech_checks: list[asyncio.Task[None]] = []
+        self._speech_check_ids: dict[asyncio.Task[None], int] = {}
+        self._starting_speech: int | None = None
         self._cancel_event = asyncio.Event()
         self._last_interrupt_ts: float = 0.0
         self._interrupt_reason: str = "nack"
@@ -666,11 +671,15 @@ class QwenDirectLiveAgent:
         else:
             self._interrupt_for_voice()
 
+    def _skip_speech(self, speech: object, reason: str) -> None:
+        if self.replay is not None and type(speech) is int and speech > 0 and reason in _SPEECH_SKIP_REASONS:
+            self.replay.detail("speech_skip", speech=speech, reason=reason)
+
     def _interrupt_for_voice(self, stop: bool = False) -> None:
         self.stats["barge_ins"] += 1
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_reason = "voice_barge_in"
-        self._discard_queued_turns()
+        self._discard_queued_turns("superseded")
         self._discard_pending_audio()
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
@@ -698,20 +707,28 @@ class QwenDirectLiveAgent:
             blocked = self._authority_block_reason(authority) if authority is not None else None
         elif task not in self._speech_checks:
             return
-        if blocked is None and (text is None or not is_filler_transcript(text)):
+        is_filler = text is not None and is_filler_transcript(text)
+        if blocked is None and not is_filler:
             # A later correction supersedes earlier checks, even if their
             # worker threads finish out of order. A filler supersedes nothing.
             while self._speech_checks[0] is not task:
-                self._speech_checks.pop(0).cancel()
+                old = self._speech_checks.pop(0)
+                self._skip_speech(self._speech_check_ids.pop(old, None), "superseded")
+                old.cancel()
             self._interrupt_for_voice(stop=text is not None and is_stop(text))
             self._queue.put_nowait(("utterance", payload))
+        else:
+            reason = "filler" if is_filler else blocked
+            if reason is not None:
+                self._skip_speech(self._speech_check_ids.pop(task, None), reason)
         self._speech_checks.remove(task)
+        self._speech_check_ids.pop(task, None)
         if not self._speech_checks and not self._barge_recording:
             self._speech_ready.set()
         if (
             blocked is not None
             and blocked != "cancelled"
-            and (text is None or not is_filler_transcript(text))
+            and not is_filler
             and (self._active_turn is None or self._active_turn.done())
         ):
             await self._reject_blocked(blocked)
@@ -747,7 +764,10 @@ class QwenDirectLiveAgent:
         payload = (utt.pcm, self._live_streaming_active, seq, cursor, speech, authority)
         if self._barge_recording:
             self._barge_recording = False
-            self._speech_checks.append(asyncio.create_task(self._check_interruption(payload)))
+            task = asyncio.create_task(self._check_interruption(payload))
+            self._speech_checks.append(task)
+            if speech is not None:
+                self._speech_check_ids[task] = speech
         else:
             self._queue.put_nowait(("utterance", payload))
         # The adapter fills the final partial batch from the complete VAD utterance.
@@ -789,11 +809,14 @@ class QwenDirectLiveAgent:
                 self._audio_tx_queue.put_nowait(None)
                 break
 
-    def _discard_queued_turns(self) -> None:
+    def _discard_queued_turns(self, reason: str = "cancelled") -> None:
         while not self._queue.empty():
-            if self._queue.get_nowait()[0] == "shutdown":
+            kind, payload = self._queue.get_nowait()
+            if kind == "shutdown":
                 self._queue.put_nowait(("shutdown", None))
                 break
+            if kind == "utterance" and isinstance(payload, tuple) and len(payload) > 4:
+                self._skip_speech(payload[4], reason)
 
     def cancel_tools(self) -> list[asyncio.Task]:
         self._last_interrupt_ts = time.monotonic()
@@ -805,8 +828,11 @@ class QwenDirectLiveAgent:
         self._speech_authority = None
         self.vad.reset()
         self.onset_gate.reset()
-        self._discard_queued_turns()
+        self._discard_queued_turns("cancelled")
         tasks, self._speech_checks = self._speech_checks, []
+        check_ids, self._speech_check_ids = self._speech_check_ids, {}
+        for task in tasks:
+            self._skip_speech(check_ids.get(task), "cancelled")
         self._barge_recording = False
         self._speech_ready.set()
         task = self._active_turn
@@ -875,6 +901,7 @@ class QwenDirectLiveAgent:
                 continue
             if kind == "utterance":
                 pcm, prestreamed, *extras = payload if isinstance(payload, tuple) else (payload, False)
+                speech = extras[2] if len(extras) > 2 else None
                 if self._active_turn is not None and not self._active_turn.done():
                     self._cancel_event.set()
                     self._active_turn.cancel()
@@ -889,6 +916,7 @@ class QwenDirectLiveAgent:
                 )
                 interrupted_at = None
                 self._busy = True
+                self._starting_speech = speech
                 self._active_turn = asyncio.create_task(
                     self._run_utterance(
                         pcm,
@@ -898,7 +926,7 @@ class QwenDirectLiveAgent:
                         stop=interrupted and stop,
                         audio_seq=extras[0] if extras else None,
                         speech_cursor=extras[1] if len(extras) > 1 else None,
-                        speech=extras[2] if len(extras) > 2 else None,
+                        speech=speech,
                         authority=extras[3] if len(extras) > 3 else None,
                     )
                 )
@@ -906,8 +934,11 @@ class QwenDirectLiveAgent:
                 try:
                     await self._active_turn
                 except asyncio.CancelledError:
-                    pass
+                    if self._starting_speech is not None:
+                        reason = "superseded" if self._interrupt_reason == "voice_barge_in" else "cancelled"
+                        self._skip_speech(self._starting_speech, reason)
                 finally:
+                    self._starting_speech = None
                     self._busy = False
 
     def _sharing_scope(self) -> tuple[Any, ...]:
@@ -1117,6 +1148,7 @@ class QwenDirectLiveAgent:
                 error, self._hosted_audio_error = self._hosted_audio_error, None
                 await self.s.emit("live.transcript", role="agent", text=error, final=True)
                 return
+        self._starting_speech = None
         self.stats["turns"] += 1
         self._trace(
             "utterance" if audio_pcm else "screen_wake",
