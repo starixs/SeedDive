@@ -76,6 +76,7 @@ def input_diagnostics(observed: object) -> dict:
     reason = observed.get("ax_result")
     if reason in (
         "selected",
+        "insertion_verified",
         "selection_unverified",
         "list_not_focused",
         "receiver_blocked",
@@ -829,6 +830,16 @@ def _wrong_typed_field(cmd: Command, table: ElementTable | None, observed: objec
     return ids.count(expected) == ids.count(actual) == 1
 
 
+def _bound_text_verified(observed: object, text: str) -> bool:
+    if not isinstance(observed, dict) or observed.get("via") not in ("ax-value", "ax-insert"):
+        return False
+    if "ax_result" in observed:
+        return observed.keys() == {"via", "ax_result"} and observed["ax_result"] == "insertion_verified"
+    # Older Macs send a 200-character preview. At the cutoff an exact
+    # match could just be the prefix of an unrelated, longer draft.
+    return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1462,11 +1473,7 @@ class WireSink(Executor):
                 step.text_target = item["cmd_id"]
             elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
-                step.text_verified = (
-                    isinstance(observed, dict)
-                    and observed.get("via") in ("ax-value", "ax-insert")
-                    and observed.get("value") == cmd.args["text"]
-                )
+                step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             step.acknowledged_at = s.clock.now()
             step.client_at = client_t
             step.error = ""

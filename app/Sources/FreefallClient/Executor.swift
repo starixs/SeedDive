@@ -834,7 +834,7 @@ public final class Executor {
                       hit.frame?.contains(point) == true, let current = hit.node(kAXWindowAttribute),
                       CFEqual(current.element, window.element),
                       let atPoint = app.element(at: point), CFEqual(atPoint.element, hit.element) else { return nil }
-                return executor.axType(text, app: app, planned: [], expected: hit)
+                return executor.axType(text, app: app, planned: [], expected: hit, bound: true)
             }, press: nil)
         }
         guard AXNode.pressRoles.contains(role),
@@ -1062,7 +1062,7 @@ public final class Executor {
     }
 
     /// Insert text into the focused text element of the app.
-    func axType(_ text: String, app: AXNode, planned: [OSEvent], expected: AXNode? = nil) -> ExecOutcome? {
+    func axType(_ text: String, app: AXNode, planned: [OSEvent], expected: AXNode? = nil, bound: Bool = false) -> ExecOutcome? {
         let focus = app.focused
         if let expected, focus.map({ CFEqual($0.element, expected.element) }) != true {
             return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -1071,17 +1071,32 @@ public final class Executor {
         guard node.pid == app.pid else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard node.isText else { return nil }
         guard node.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
-        return axType(text, field: AXTextField(node), planned: planned)
+        return axType(text, field: AXTextField(node), planned: planned, bound: bound)
     }
 
-    func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
+    func axType(_ text: String, field: AXTextField, planned: [OSEvent], bound: Bool = false) -> ExecOutcome? {
         guard !text.isEmpty else { return nil }
         let original = field.isSecure ? nil : field.readValue()
         let attribute: String
         let value: String
+        var expected: String?
         if field.isSettable(kAXSelectedTextAttribute) {
             attribute = kAXSelectedTextAttribute
             value = text
+            if bound, let original {
+                // AX ranges use UTF-16 offsets. A substring that was already
+                // elsewhere in the draft cannot prove this particular edit.
+                if let range = field.readRange() {
+                    let count = original.utf16.count
+                    guard (0...count).contains(range.location), (0...(count - range.location)).contains(range.length),
+                          let selection = Range(range, in: original),
+                          selection.lowerBound.samePosition(in: original) != nil,
+                          selection.upperBound.samePosition(in: original) != nil else { return nil }
+                    expected = original.replacingCharacters(in: selection, with: text)
+                } else {
+                    expected = original == "\n" || original == "\r\n" ? text : original + text
+                }
+            }
         } else if let original, field.isSettable(kAXValueAttribute) {
             // An append cannot stand in for typing over a selection or in the middle of a draft.
             if let range = field.readRange(), range.length != 0 || range.location != original.utf16.count {
@@ -1091,15 +1106,29 @@ public final class Executor {
             attribute = kAXValueAttribute
             let empty = (original == "\n" || original == "\r\n") && !text.hasPrefix("\n")
             value = empty ? text : original + text
+            if bound { expected = value }
         } else {
             return nil  // No AX write attempted. Process key events are still safe.
         }
+        guard !bound || expected != nil else { return nil }
         guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         let t = clock.now()
         let append = attribute == kAXValueAttribute
         let via = append ? "ax-value" : "ax-insert"
         let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t, planned: planned)
         guard field.set(attribute, value) else { return unverified }
+        if let original, let expected {
+            let before = Self.normalizeAXText(original)
+            let edit = Self.normalizeAXText(expected)
+            let matched = waitForAXValue(field) { after in
+                let result = Self.normalizeAXText(after)
+                return result != before && (result == edit ||
+                    ((before.isEmpty || before == "\n") && result == edit + "\n"))
+            }
+            guard matched != nil else { return unverified }
+            return ExecOutcome(ok: true, via: via, postedAt: t,
+                               observed: ["ax_result": "insertion_verified"], planned: planned)
+        }
         if field.isSecure {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
         }

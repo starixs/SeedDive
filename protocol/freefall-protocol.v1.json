@@ -275,7 +275,8 @@
       "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/CommandResult"}}},
       "examples": [
         {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]},
-        {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]}
+        {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]},
+        {"results": [{"cmd_id": "c_5", "ok": true, "at": 4.25, "observed": {"via": "ax-insert", "ax_result": "insertion_verified"}}]}
       ]
     },
     "CommandResult": {
@@ -288,7 +289,12 @@
         "error": {"type": "string"},
         "observed": {
           "type": "object",
-          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown."
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. For a macOS background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
+          "if": {"required": ["ax_result"], "properties": {"ax_result": {"const": "insertion_verified"}}},
+          "then": {
+            "required": ["via"], "additionalProperties": false,
+            "properties": {"via": {"enum": ["ax-insert", "ax-value"]}, "ax_result": {"const": "insertion_verified"}}
+          }
         }
       },
       "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]

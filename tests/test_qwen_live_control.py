@@ -1056,21 +1056,40 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
     asyncio.run(run())
 
 
+def test_bound_legacy_value_must_not_be_a_truncated_preview():
+    from freefall.server.dispatch import _bound_text_verified
+
+    text = "字" * 200
+    legacy = {"via": "ax-insert", "value": text}
+    assert not _bound_text_verified(legacy, text)
+    assert not _bound_text_verified(dict(legacy, value="abc", truncated=True), "abc")
+    assert _bound_text_verified(dict(legacy, value=text[:-1]), text[:-1])
+    assert _bound_text_verified({"via": "ax-insert", "ax_result": "insertion_verified"}, text)
+
+
 @pytest.mark.parametrize(
-    "via,value,screen,platform,verified",
+    "via,evidence,screen,platform,verified",
     [
-        ("", "", "changed", "macos", False),
-        ("ax-value", "abc", "same", "macos", True),
-        ("ax-value", "abc", "same", "implicit", True),
-        ("ax-insert", "abc", "same", "macos", True),
-        ("ax-value", "abcd", "same", "macos", False),
-        ("pid-events", "abc", "same", "macos", False),
-        ("ax-value", "abc", "absent", "macos", False),
-        ("ax-value", "abc", "same", None, False),
+        ("", {"value": ""}, "changed", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abc"}, "same", "implicit", True),
+        ("ax-insert", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abcd"}, "same", "macos", False),
+        ("pid-events", {"value": "abc"}, "same", "macos", False),
+        ("ax-value", {"value": "abc"}, "absent", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", None, False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "macos", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", "implicit", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "absent", "macos", False),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", None, False),
+        ("pid-events", {"ax_result": "insertion_verified"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "linux", False),
+        ("ax-value", {"ax_result": "insertion_verified", "value": "abc"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "unverified", "value": "abc"}, "same", "macos", False),
     ],
 )
 def test_background_type_follows_bound_click_on_unchanged_heartbeat(
-    via, value, screen, platform, verified, monkeypatch
+    via, evidence, screen, platform, verified, monkeypatch
 ):
     from brain_host import as_brain_host
 
@@ -1091,7 +1110,7 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
                 result["observed"] = {"text_target": "bound"}
                 image = _jpeg(640, 400, (20, 20, 20))
             else:
-                result["observed"] = {"via": via, "value": value}
+                result["observed"] = {"via": via, **evidence}
                 image = _jpeg(640, 400, (70 if screen == "changed" else 20, 20, 20))
             self.session.resolve(item["cmd_id"], result)
             if seq == 2 or screen != "absent":

@@ -151,6 +151,73 @@ import FreefallCore
         }
     }
 
+    @Test func boundAXWriteProvesTheActualEditWithoutReturningDraftContents() throws {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        let long = String(repeating: "草稿", count: 120)
+        for (before, range, after, text, verified) in [
+            (long, nil, long + "新增", "新增", true),
+            ("A😀B", NSRange(location: 1, length: 2), "A中B", "中", true),
+            ("中间", NSRange(location: 1, length: 0), "中7间", "7", true),
+            ("\n", nil, "a\u{00a0}b\r\n", "a b", true),
+            ("7", nil, "77", "7", true),
+            ("7", nil, "7", "7", false),
+            ("7", nil, "7!", "7", false),
+            ("a7b", NSRange(location: 3, length: 0), "a7b!", "7", false),
+            ("draft", NSRange(location: 0, length: 1), "draft7", "7", false),
+            ("draft", nil, "7", "7", false),
+        ] as [(String, NSRange?, String, String, Bool)] {
+            var writes = 0
+            var field = Executor.AXTextField(
+                readValue: { writes == 0 ? before : after }, isSettable: { $0 == kAXSelectedTextAttribute },
+                set: { _, value in writes += 1; return value == text },
+                summary: { Issue.record("A bound receipt needs no field summary"); return [:] }
+            )
+            field.readRange = { range }
+            let out = try #require(ex.axType(text, field: field, planned: [], bound: true))
+            #expect(writes == 1)
+            #expect(out.ok == verified)
+            if verified {
+                #expect(out.observedJSON == .object(["via": .string("ax-insert"), "ax_result": .string("insertion_verified")]))
+            } else {
+                #expect(out.error == "insertion_unverified" && out.observed.isEmpty)
+            }
+        }
+    }
+
+    @Test func boundAXInvalidSelectionOrUnreadableDraftDoesNotWrite() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        for range in [NSRange(location: 1, length: 0), NSRange(location: 0, length: 1), NSRange(location: 0, length: Int.max),
+                      NSRange(location: NSNotFound, length: 0), nil] {
+            var field = Executor.AXTextField(
+                readValue: { range == nil ? nil : "😀" }, isSettable: { _ in true },
+                set: { _, _ in Issue.record("Unexpected write"); return false }
+            )
+            field.readRange = { range }
+            #expect(ex.axType("x", field: field, planned: [], bound: true) == nil)
+        }
+    }
+
+    @Test func boundAXAppendRequiresAnExactReadbackAndNeverReadsSecureText() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        for secure in [false, true] {
+            var draft = "hello "
+            var field = Executor.AXTextField(
+                isSecure: secure, readValue: { #expect(!secure); return draft },
+                isSettable: { $0 == kAXValueAttribute }, set: { _, value in draft = value; return true }
+            )
+            field.readRange = { #expect(!secure); return NSRange(location: draft.utf16.count, length: 0) }
+            let out = ex.axType("abc", field: field, planned: [], bound: true)
+            if secure {
+                #expect(out == nil && draft == "hello ")
+            } else {
+                #expect(draft == "hello abc")
+                #expect(out?.observedJSON == .object(["via": .string("ax-value"), "ax_result": .string("insertion_verified")]))
+            }
+        }
+    }
+
     @Test func liveSingleClickUsesOnlyTheExactButtonAndNeverReplaysAnUncertainPress() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)

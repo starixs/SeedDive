@@ -65,6 +65,16 @@ def errors(env: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------ the spec itself
+def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
+    observed = {"via": "ax-value", "ax_result": "insertion_verified"}
+    result = {"cmd_id": "c_5", "ok": True, "at": 1.5, "observed": observed}
+    msg = envelope("computer.command.results", {"results": [result]})
+    assert not errors(msg)
+    for invalid in ({"value": "draft"}, {"title": "draft"}, {"via": "hid-events"}):
+        result["observed"] = observed | invalid
+        assert errors(msg)
+
+
 def test_schema_is_valid_and_examples_validate():
     Draft202012Validator.check_schema(SPEC)
     checked = 0
