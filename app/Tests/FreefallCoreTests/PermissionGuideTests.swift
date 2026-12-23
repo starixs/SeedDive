@@ -4,86 +4,93 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PermissionGuideTests {
-    @Test func initialFocusPicksFirstMissingAndRespectsExplicitFocus() {
+    @Test func initialFocusTargetsDragCapablePermissionsAndIgnoresMicrophone() {
         let none = InputReadiness.Permissions(screenRecording: false, accessibility: false, microphone: .notAsked)
         let s1 = PermissionGuideState(grants: none)
         #expect(s1.active == .accessibility)
-        #expect(s1.grantedCount == 0)
-        #expect(!s1.allGranted)
 
-        let onlyScreenMissing = InputReadiness.Permissions(screenRecording: false, accessibility: true, microphone: .allowed)
+        let onlyScreenMissing = InputReadiness.Permissions(screenRecording: false, accessibility: true, microphone: .notAsked)
         let s2 = PermissionGuideState(grants: onlyScreenMissing)
         #expect(s2.active == .screenRecording)
-        #expect(s2.grantedCount == 2)
 
-        let explicit = PermissionGuideState(focus: .microphone, grants: none)
-        #expect(explicit.active == .microphone)
+        // Microphone does not use drag-to-list, so focusing it falls back to first missing drag permission.
+        let s3 = PermissionGuideState(focus: .microphone, grants: onlyScreenMissing)
+        #expect(s3.active == .screenRecording)
     }
 
-    @Test func grantingActiveStepAutoAdvancesUntilAllThreeComplete() {
+    @Test func grantingActivePermissionReportsCompletionAndNextDragTarget() {
         var state = PermissionGuideState(
             focus: .accessibility,
             grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)
         )
-
-        // No change yet.
         #expect(state.update(grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)) == .unchanged)
 
-        // Accessibility granted -> advances to Screen Recording.
         let t1 = state.update(grants: .init(screenRecording: false, accessibility: true, microphone: .notAsked))
-        #expect(t1 == .advanced(completed: .accessibility, next: .screenRecording))
-        #expect(state.active == .screenRecording)
-        #expect(state.lastCompleted == .accessibility)
+        #expect(t1 == .completed(.accessibility, nextMissing: .screenRecording))
+        #expect(state.completedKind == .accessibility)
 
-        // Screen Recording preflight true BUT refused -> still not granted!
+        state.focus(.screenRecording)
+        #expect(state.completedKind == nil)
+
+        // Screen Recording preflight true while refused is still not granted.
         let tRefused = state.update(
             grants: .init(screenRecording: true, accessibility: true, microphone: .notAsked),
             screenCaptureRefused: true
         )
         #expect(tRefused == .unchanged)
-        #expect(state.active == .screenRecording)
-        #expect(!state.isActiveGranted)
 
-        // Screen Recording genuinely granted -> advances to Microphone.
         let t2 = state.update(
             grants: .init(screenRecording: true, accessibility: true, microphone: .notAsked),
             screenCaptureRefused: false
         )
-        #expect(t2 == .advanced(completed: .screenRecording, next: .microphone))
-        #expect(state.active == .microphone)
-
-        // Microphone granted -> all complete.
-        let t3 = state.update(grants: .init(screenRecording: true, accessibility: true, microphone: .allowed))
-        #expect(t3 == .allComplete(completed: .microphone))
-        #expect(state.allGranted)
-        #expect(state.grantedCount == 3)
+        #expect(t2 == .completed(.screenRecording, nextMissing: nil))
     }
 
-    @Test func dragSupportMatchesMacOSPrivacyPanes() {
-        #expect(PermissionKind.accessibility.supportsAppDrag)
-        #expect(PermissionKind.screenRecording.supportsAppDrag)
-        #expect(!PermissionKind.microphone.supportsAppDrag)
+    @Test func trackerWaitsDuringLaunchGraceTracksLiveWindowHidesOnOtherAppsAndDismissesWhenClosed() {
+        var tracker = SystemSettingsTracker(startedAt: 100, launchGraceSeconds: 3.5)
+        let rect1 = CGRect(x: 300, y: 260, width: 715, height: 540)
+        let rect2 = CGRect(x: 420, y: 260, width: 715, height: 540)
+
+        // Still launching -> wait.
+        #expect(tracker.poll(settingsFrame: nil, settingsActive: false, now: 101.0, isDragging: false) == .wait)
+
+        // Window appears & active -> attach and follow movement.
+        #expect(tracker.poll(settingsFrame: rect1, settingsActive: true, now: 101.2, isDragging: false) == .attach(rect1))
+        #expect(tracker.poll(settingsFrame: rect2, settingsActive: true, now: 102.0, isDragging: false) == .attach(rect2))
+
+        // User switches to another app while System Settings stays open -> hide temporarily without dismissing.
+        #expect(tracker.poll(settingsFrame: rect2, settingsActive: false, now: 102.2, isDragging: false) == .hideTemporarily)
+
+        // Switching back to System Settings -> reattaches cleanly.
+        #expect(tracker.poll(settingsFrame: rect2, settingsActive: true, now: 102.4, isDragging: false) == .attach(rect2))
+
+        // Mid-drag keeps bar alive even if focus momentarily shifts.
+        #expect(tracker.poll(settingsFrame: rect2, settingsActive: false, now: 102.5, isDragging: true) == .attach(rect2))
+
+        // Once System Settings closes -> dismiss immediately.
+        #expect(tracker.poll(settingsFrame: nil, settingsActive: false, now: 103.0, isDragging: false) == .dismiss)
+
+        // If System Settings never appeared past launch grace -> dismiss.
+        var neverOpened = SystemSettingsTracker(startedAt: 200, launchGraceSeconds: 3.5)
+        #expect(neverOpened.poll(settingsFrame: nil, settingsActive: false, now: 204.0, isDragging: false) == .dismiss)
     }
 
-    @Test func placementDocksBelowSystemSettingsAndClampsToVisibleScreen() {
+    @Test func placementDocksTightlyBelowSystemSettingsAndClampsInsideScreen() {
         let screen = CGRect(x: 0, y: 40, width: 1440, height: 835)
-        let panel = CGSize(width: 540, height: 210)
+        let bar = CGSize(width: 452, height: 68)
 
-        // Plenty of space beneath System Settings -> centered below with 12 pt gap.
-        let settings = CGRect(x: 360, y: 310, width: 720, height: 500)
-        let placed = PermissionGuidePlacement.frame(panelSize: panel, settingsWindowFrame: settings, visibleScreen: screen)
-        #expect(placed == CGRect(x: 450, y: 88, width: 540, height: 210))
+        let settings = CGRect(x: 360, y: 260, width: 720, height: 540)
+        let placed = PermissionGuidePlacement.frame(panelSize: bar, settingsWindowFrame: settings, visibleScreen: screen)
+        #expect(placed == CGRect(x: 494, y: 182, width: 452, height: 68))
 
-        // System Settings near bottom-right -> clamped inside visible screen with margin.
-        let lowRight = CGRect(x: 1050, y: 70, width: 700, height: 500)
-        let clamped = PermissionGuidePlacement.frame(panelSize: panel, settingsWindowFrame: lowRight, visibleScreen: screen)
-        #expect(clamped.maxX == screen.maxX - 16)
-        #expect(clamped.minY == screen.minY + 16)
+        let lowRight = CGRect(x: 1100, y: 60, width: 700, height: 500)
+        let clamped = PermissionGuidePlacement.frame(panelSize: bar, settingsWindowFrame: lowRight, visibleScreen: screen)
+        #expect(clamped.maxX == screen.maxX - 14)
+        #expect(clamped.minY == screen.minY + 14)
 
-        // No System Settings window visible yet -> centered near bottom.
-        let fallback = PermissionGuidePlacement.frame(panelSize: panel, settingsWindowFrame: nil, visibleScreen: screen)
+        let fallback = PermissionGuidePlacement.frame(panelSize: bar, settingsWindowFrame: nil, visibleScreen: screen)
         #expect(fallback.midX == screen.midX)
-        #expect(fallback.minY == screen.minY + 40)
+        #expect(fallback.minY == screen.minY + 44)
     }
 
     @Test func quartzRectConvertsToAppKitCoordinates() {
@@ -103,26 +110,10 @@ import Testing
             exists: { $0 == "/Applications/StarDive.app" }
         )
         #expect(fallback.path == "/Applications/StarDive.app")
-
-        let noFallback = PermissionGuideBundle.resolveDragURL(
-            bundleURL: debugBinary,
-            fallbackAppPath: "/Applications/StarDive.app",
-            exists: { _ in false }
-        )
-        #expect(noFallback == debugBinary)
     }
 
-    @Test func copyUsesActiveMacOSControlPermissionName() {
-        let macOS272 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
-        let copy = PermissionGuideCopy.make(for: .accessibility, microphone: .notAsked, version: macOS272, chinese: true)
-        #expect(copy.headline.contains(ControlPermission.deviceControlChineseName))
-        #expect(copy.dragBadge != nil)
-
-        let micAsk = PermissionGuideCopy.make(for: .microphone, microphone: .notAsked, chinese: true)
-        #expect(micAsk.dragBadge == nil)
-        #expect(micAsk.headline.contains("允许"))
-
-        let micDenied = PermissionGuideCopy.make(for: .microphone, microphone: .denied, chinese: true)
-        #expect(micDenied.headline.contains("开关"))
+    @Test func instructionNamesTheAppConciseAndClear() {
+        #expect(PermissionGuideCopy.instruction(appName: "StarDive", chinese: true) == "将「StarDive」拖到上面的列表中以完成授权")
+        #expect(PermissionGuideCopy.instruction(appName: "StarDive", chinese: false).contains("StarDive"))
     }
 }

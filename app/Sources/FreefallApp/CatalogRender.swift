@@ -87,24 +87,18 @@ enum CatalogRender {
                 try save("settings-models-verified", SettingsView(state: state))
                 state.modelDiscovery = [:]
                 let sampleAppURL = URL(fileURLWithPath: "/Applications/StarDive.app")
-                let guideAX = PermissionGuideViewModel(
+                let guideDrag = PermissionGuideViewModel(
                     guide: PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)),
                     dragBundleURL: sampleAppURL
                 )
-                try save("permission-guide-ax", PermissionGuideView(model: guideAX))
-                var guideScreenState = PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked))
-                guideScreenState.update(grants: .init(screenRecording: false, accessibility: true, microphone: .notAsked))
-                let guideScreen = PermissionGuideViewModel(guide: guideScreenState, dragBundleURL: sampleAppURL)
-                try save("permission-guide-screen", PermissionGuideView(model: guideScreen))
-                let guideMic = PermissionGuideViewModel(
-                    guide: PermissionGuideState(focus: .microphone, grants: .init(screenRecording: true, accessibility: true, microphone: .notAsked)),
-                    dragBundleURL: sampleAppURL
-                )
-                try save("permission-guide-mic", PermissionGuideView(model: guideMic))
-                let guideDone = PermissionGuideViewModel(
-                    guide: PermissionGuideState(focus: .microphone, grants: .init(screenRecording: true, accessibility: true, microphone: .allowed)),
-                    dragBundleURL: sampleAppURL
-                )
+                try save("permission-guide-drag", PermissionGuideView(model: guideDrag))
+                var guideNextState = PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked))
+                guideNextState.update(grants: .init(screenRecording: false, accessibility: true, microphone: .notAsked))
+                let guideNext = PermissionGuideViewModel(guide: guideNextState, dragBundleURL: sampleAppURL)
+                try save("permission-guide-next", PermissionGuideView(model: guideNext))
+                var guideDoneState = PermissionGuideState(focus: .screenRecording, grants: .init(screenRecording: false, accessibility: true, microphone: .allowed))
+                guideDoneState.update(grants: .init(screenRecording: true, accessibility: true, microphone: .allowed))
+                let guideDone = PermissionGuideViewModel(guide: guideDoneState, dragBundleURL: sampleAppURL)
                 try save("permission-guide-done", PermissionGuideView(model: guideDone))
                 OnboardingRender.reset(state)
                 state.status = .connected

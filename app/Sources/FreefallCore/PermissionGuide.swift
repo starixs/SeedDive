@@ -2,11 +2,13 @@ import CoreGraphics
 import Foundation
 
 public extension PermissionKind {
-    /// Fixed three-step permission sequence shown in onboarding and the floating guide.
+    /// Fixed three-step permission sequence in onboarding and settings.
     static let guideOrder: [PermissionKind] = [.accessibility, .screenRecording, .microphone]
 
-    /// True when macOS System Settings lets the user drag `StarDive.app` directly
-    /// onto the pane's app list (Accessibility and Screen Recording).
+    /// Permissions whose macOS System Settings list natively accepts dragging `StarDive.app`.
+    static let dragGuideOrder: [PermissionKind] = [.accessibility, .screenRecording]
+
+    /// True when macOS System Settings accepts dragging `StarDive.app` directly onto the list.
     var supportsAppDrag: Bool {
         switch self {
         case .accessibility, .screenRecording: return true
@@ -22,174 +24,123 @@ public extension PermissionKind {
         case .microphone: return grants.microphone == .allowed
         }
     }
-
-    /// The exact pane title macOS System Settings displays for this permission.
-    func systemPaneTitle(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
-                         chinese: Bool = SeedLanguage.chinese) -> String {
-        switch self {
-        case .accessibility:
-            return ControlPermission.displayName(version, chinese: chinese)
-        case .screenRecording:
-            return chinese ? "录屏与系统录音" : "Screen & System Audio Recording"
-        case .microphone:
-            return chinese ? "麦克风" : "Microphone"
-        }
-    }
 }
 
-/// Pure state machine for the UU-style floating permission guide.
-/// Tracks the active permission step, live grants, and step transitions without UI dependencies.
+/// Pure state for the slim UU-style floating drag bar attached below macOS System Settings.
 public struct PermissionGuideState: Equatable, Sendable {
     public enum Transition: Equatable, Sendable {
         case unchanged
-        case advanced(completed: PermissionKind, next: PermissionKind)
-        case allComplete(completed: PermissionKind)
+        case completed(PermissionKind, nextMissing: PermissionKind?)
     }
 
     public private(set) var active: PermissionKind
     public private(set) var grants: InputReadiness.Permissions
     public private(set) var screenCaptureRefused: Bool
-    public private(set) var lastCompleted: PermissionKind?
+    public private(set) var completedKind: PermissionKind?
 
     public init(focus: PermissionKind? = nil,
                 grants: InputReadiness.Permissions,
                 screenCaptureRefused: Bool = false) {
         self.grants = grants
         self.screenCaptureRefused = screenCaptureRefused
-        self.lastCompleted = nil
-        if let focus {
+        self.completedKind = nil
+        if let focus, focus.supportsAppDrag {
             self.active = focus
         } else {
-            self.active = PermissionKind.guideOrder.first { !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }
+            self.active = PermissionKind.dragGuideOrder.first { !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }
                 ?? .accessibility
         }
-    }
-
-    public var grantedCount: Int {
-        PermissionKind.guideOrder.filter { $0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }.count
-    }
-
-    public var allGranted: Bool { grantedCount == PermissionKind.guideOrder.count }
-
-    public var nextMissing: PermissionKind? {
-        PermissionKind.guideOrder.first { !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) }
     }
 
     public var isActiveGranted: Bool {
         active.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
     }
 
-    /// Switches the guide to a specific permission step (e.g. from a row button or step tab).
-    public mutating func focus(_ kind: PermissionKind) {
-        active = kind
-        if !kind.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused) {
-            lastCompleted = nil
+    public var nextMissingDragPermission: PermissionKind? {
+        PermissionKind.dragGuideOrder.first {
+            $0 != active && !$0.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
         }
     }
 
-    /// Applies fresh non-prompting permission readings from macOS and advances
-    /// automatically when the active step becomes granted.
+    public mutating func focus(_ kind: PermissionKind) {
+        guard kind.supportsAppDrag else { return }
+        active = kind
+        completedKind = nil
+    }
+
     @discardableResult
     public mutating func update(grants nextGrants: InputReadiness.Permissions,
                                 screenCaptureRefused nextRefused: Bool = false) -> Transition {
-        let wasActiveGranted = active.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
+        let wasGranted = active.isGranted(in: grants, screenCaptureRefused: screenCaptureRefused)
         grants = nextGrants
         screenCaptureRefused = nextRefused
-        let nowActiveGranted = active.isGranted(in: nextGrants, screenCaptureRefused: nextRefused)
-
-        guard !wasActiveGranted && nowActiveGranted else {
-            return .unchanged
-        }
-        let completed = active
-        lastCompleted = completed
-        if let remaining = nextMissing {
-            active = remaining
-            return .advanced(completed: completed, next: remaining)
-        }
-        return .allComplete(completed: completed)
+        let nowGranted = active.isGranted(in: nextGrants, screenCaptureRefused: nextRefused)
+        guard !wasGranted && nowGranted else { return .unchanged }
+        completedKind = active
+        return .completed(active, nextMissing: nextMissingDragPermission)
     }
 }
 
-/// Concise, action-first guidance copy for each permission step in the floating guide.
-public struct PermissionGuideCopy: Equatable, Sendable {
-    public let headline: String
-    public let steps: [String]
-    public let dragBadge: String?
+/// Pure visibility lifecycle for tracking macOS System Settings so the floating bar
+/// appears only alongside System Settings, hides when the user switches to another app,
+/// and disappears automatically when System Settings closes.
+public struct SystemSettingsTracker: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case wait
+        case attach(CGRect)
+        case hideTemporarily
+        case dismiss
+    }
 
-    public static func make(
-        for kind: PermissionKind,
-        microphone: InputReadiness.Microphone,
-        version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
-        chinese: Bool = SeedLanguage.chinese
-    ) -> PermissionGuideCopy {
-        let pane = kind.systemPaneTitle(version, chinese: chinese)
-        switch kind {
-        case .accessibility:
-            return PermissionGuideCopy(
-                headline: chinese
-                    ? "拖入左侧 StarDive 图标到「\(pane)」列表"
-                    : "Drag StarDive into the \(pane) list above",
-                steps: chinese ? [
-                    "按住左侧 StarDive 图标，直接拖到上方「\(pane)」列表中松手",
-                    "打开 StarDive 右侧开关（如需验证，输入密码或触控 ID）",
-                    "已有旧条目但未生效？选中旧项点「−」移除后再拖入",
-                ] : [
-                    "Drag the StarDive icon on the left into the \(pane) list above",
-                    "Turn on the switch next to StarDive (authenticate if prompted)",
-                    "Already listed but not active? Remove the old entry with − and drag again",
-                ],
-                dragBadge: chinese ? "按住拖进上方列表" : "Drag into list above"
-            )
-        case .screenRecording:
-            return PermissionGuideCopy(
-                headline: chinese
-                    ? "拖入左侧 StarDive 图标到「\(pane)」"
-                    : "Drag StarDive into \(pane) above",
-                steps: chinese ? [
-                    "按住左侧 StarDive 图标，拖进上方「\(pane)」列表",
-                    "打开 StarDive 右侧开关，授权后即可查看共享画面",
-                    "若提示「退出并重新打开」，点确认，重启后自动回到引导",
-                ] : [
-                    "Drag the StarDive icon on the left into \(pane) above",
-                    "Turn on the switch next to StarDive so it can see the shared view",
-                    "If macOS offers Quit & Reopen, click it — setup resumes right here",
-                ],
-                dragBadge: chinese ? "按住拖进上方列表" : "Drag into list above"
-            )
-        case .microphone:
-            if microphone == .notAsked {
-                return PermissionGuideCopy(
-                    headline: chinese ? "点击左侧按钮允许麦克风访问" : "Click Allow Mic on the left",
-                    steps: chinese ? [
-                        "点击左侧「允许麦克风」，系统会弹出权限确认框",
-                        "在系统弹窗中点「允许」，即可按住说话与连续语音",
-                    ] : [
-                        "Click Allow Mic on the left to show the macOS permission prompt",
-                        "Choose Allow so push-to-talk and hands-free voice work",
-                    ],
-                    dragBadge: nil
-                )
+    public private(set) var hasSeenSettings = false
+    public let startedAt: TimeInterval
+    public let launchGraceSeconds: TimeInterval
+
+    public init(startedAt: TimeInterval, launchGraceSeconds: TimeInterval = 3.5) {
+        self.startedAt = startedAt
+        self.launchGraceSeconds = launchGraceSeconds
+    }
+
+    public mutating func poll(
+        settingsFrame: CGRect?,
+        settingsActive: Bool,
+        now: TimeInterval,
+        isDragging: Bool
+    ) -> Action {
+        if let frame = settingsFrame, !frame.isEmpty {
+            hasSeenSettings = true
+            if isDragging || settingsActive {
+                return .attach(frame)
             }
-            return PermissionGuideCopy(
-                headline: chinese ? "在「\(pane)」列表中打开 StarDive 开关" : "Turn on StarDive in \(pane) above",
-                steps: chinese ? [
-                    "在上方「\(pane)」列表中找到 StarDive",
-                    "打开右侧开关，完成后即可使用语音输入",
-                ] : [
-                    "Locate StarDive in the \(pane) list above",
-                    "Toggle its switch on to enable voice commands",
-                ],
-                dragBadge: nil
-            )
+            return .hideTemporarily
         }
+        if isDragging {
+            return .wait
+        }
+        if hasSeenSettings {
+            return .dismiss
+        }
+        return (now - startedAt) >= launchGraceSeconds ? .dismiss : .wait
     }
 }
 
-/// Pure geometry helpers for positioning the floating permission guide directly
-/// beneath macOS System Settings without ever clipping off-screen.
+/// Single-sentence guidance copy for the slim floating drag bar.
+public enum PermissionGuideCopy {
+    public static func instruction(appName: String = "StarDive", chinese: Bool = SeedLanguage.chinese) -> String {
+        chinese
+            ? "将「\(appName)」拖到上面的列表中以完成授权"
+            : "Drag “\(appName)” into the list above to grant access"
+    }
+
+    public static func draggingInstruction(chinese: Bool = SeedLanguage.chinese) -> String {
+        chinese
+            ? "松手放入上方列表，并打开右侧开关"
+            : "Drop onto the list above, then turn its switch on"
+    }
+}
+
+/// Pure geometry helpers for docking the slim floating bar directly beneath macOS System Settings.
 public enum PermissionGuidePlacement {
-    /// Converts a Quartz window frame (top-left origin on primary display) into
-    /// AppKit global screen coordinates (bottom-left origin on primary display).
     public static func appKitRect(fromQuartz quartzRect: CGRect, mainScreenHeight: CGFloat) -> CGRect {
         CGRect(
             x: quartzRect.minX,
@@ -199,18 +150,16 @@ public enum PermissionGuidePlacement {
         )
     }
 
-    /// Computes the floating guide frame in AppKit coordinates.
-    /// Places the panel centered directly below System Settings when room allows,
-    /// and clamps cleanly inside `visibleScreen` otherwise.
+    /// Places the bar centered directly below `settingsWindowFrame` (clamped inside `visibleScreen`).
     public static func frame(
         panelSize: CGSize,
         settingsWindowFrame: CGRect?,
         visibleScreen: CGRect,
-        gap: CGFloat = 12,
-        margin: CGFloat = 16
+        gap: CGFloat = 10,
+        margin: CGFloat = 14
     ) -> CGRect {
         let width = min(panelSize.width, max(320, visibleScreen.width - margin * 2))
-        let height = min(panelSize.height, max(160, visibleScreen.height - margin * 2))
+        let height = min(panelSize.height, max(56, visibleScreen.height - margin * 2))
 
         let desiredX: CGFloat
         let desiredY: CGFloat
@@ -219,7 +168,7 @@ public enum PermissionGuidePlacement {
             desiredY = settings.minY - gap - height
         } else {
             desiredX = visibleScreen.midX - width / 2
-            desiredY = visibleScreen.minY + max(margin, 40)
+            desiredY = visibleScreen.minY + max(margin, 44)
         }
 
         let minX = visibleScreen.minX + margin
@@ -233,7 +182,7 @@ public enum PermissionGuidePlacement {
     }
 }
 
-/// Resolves the `.app` URL dragged from the floating guide into System Settings.
+/// Resolves the `.app` URL dragged from the floating bar into System Settings.
 public enum PermissionGuideBundle {
     public static func resolveDragURL(
         bundleURL: URL,

@@ -322,37 +322,6 @@ struct OnboardingView: View {
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
         let info = Self.permissionInfo
-        let firstMissing: PermissionKind? = !axGranted ? .accessibility : !screenGranted ? .screenRecording : !micGranted ? .microphone : nil
-        if let firstMissing {
-            HStack(spacing: 10) {
-                Image(systemName: "rectangle.portrait.and.arrow.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(P.accent)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tr("不确定怎么在系统设置里开启？", "Need a hand in System Settings?"))
-                        .font(T.headline)
-                        .foregroundStyle(P.ink)
-                    Text(tr("悬浮引导窗会停靠在系统设置下方，可直接把 StarDive 图标拖进权限列表并实时检测。",
-                            "A floating guide stays below System Settings so you can drag StarDive straight into the list."))
-                        .font(T.caption)
-                        .foregroundStyle(P.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 6)
-                Button(tr("打开悬浮引导", "Show floating guide")) {
-                    guard !isStatic else { return }
-                    openPermissionWithGuide(firstMissing)
-                }
-                .buttonStyle(SeedSecondaryButton())
-                .disabled(state.resettingPermission)
-                .obControl(tr("打开权限悬浮引导", "Show floating permission guide"),
-                           hint: tr("打开系统设置并在下方显示拖拽授权引导浮窗。", "Opens System Settings with a floating drag-and-drop guide underneath."))
-            }
-            .padding(12)
-            .background(P.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(P.accent.opacity(0.28), lineWidth: 0.8))
-        }
         VStack(spacing: 8) {
             ForEach(0..<3, id: \.self) { i in
                 if i > 0 { Divider() }
@@ -384,12 +353,7 @@ struct OnboardingView: View {
             state.openScreenRecordingSettings(fromSetup: true)
             state.showPermissionGuide(.screenRecording, true)
         case .microphone:
-            if mic.status == .notDetermined {
-                Task { await mic.resolve { PermissionsModel.open(kind.settingsPane) } }
-            } else {
-                PermissionsModel.open(kind.settingsPane)
-                state.showPermissionGuide(.microphone, true)
-            }
+            Task { await mic.resolve { PermissionsModel.open(kind.settingsPane) } }
         }
     }
 
