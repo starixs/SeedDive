@@ -192,12 +192,20 @@ listen("draw",async ({payload:e})=>{
         }
         break;
       }
-      case "point":case "circle":case "ring":c.arc(x,y,a.r||18,0,Math.PI*2);break;
+      case "point":case "point_at":case "circle":case "ring":c.arc(x,y,a.r||18,0,Math.PI*2);break;
+      case "step":{
+        c.arc(x,y,18,0,Math.PI*2);
+        c.fillStyle="#00a1cd";c.fill();
+        c.fillStyle="#ffffff";c.font="bold 20px Segoe UI";c.textAlign="center";c.textBaseline="middle";
+        c.fillText(String(a.n??""),x,y+1);
+        c.textAlign="start";c.textBaseline="alphabetic";c.fillStyle="#00a1cd";
+        break;
+      }
       case "text":case "label":c.font="bold 23px Segoe UI";c.fillText(a.text||a.label,x,y);break;
       default:ok=false;
     }
     c.stroke();
-    if(a.label&&e.shape!=="label"){c.font="bold 20px Segoe UI";c.fillText(a.label,x||a.x2,y||a.y2);}
+    if(a.label&&e.shape!=="label"){c.font="bold 20px Segoe UI";c.fillText(a.label,e.shape==="step"?x+26:x||a.x2,e.shape==="step"?y+7:y||a.y2);}
     if(!a.keep) timer=setTimeout(()=>invoke("panel",{action:"clear"}),e.id?4000:850);
   } catch {ok=false;}
   if(e.id)await invoke("painted",{id:e.id,ok});

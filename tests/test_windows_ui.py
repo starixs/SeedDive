@@ -95,6 +95,19 @@ def test_element_geometry_without_accessible_text(monkeypatch):
     assert asyncio.run(ui.show(None, cmd, frame))
 
 
+def test_plain_point_uses_the_overlay_point_shape(monkeypatch):
+    async def ask(session, kind, timeout, **data):
+        assert kind == "draw"
+        assert data["shape"] == "point"
+        assert data["args"] == {"x": 60, "y": 35, "label": "搜索框"}
+        return True
+
+    monkeypatch.setattr(ui, "ask_ui", ask)
+    frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
+    cmd = SimpleNamespace(verb="point_at", args=dict(x=60, y=35, label="搜索框"))
+    assert asyncio.run(ui.show(None, cmd, frame))
+
+
 def test_screen_to_frame_for_two_anchors(monkeypatch):
     frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
     session = SimpleNamespace(mode="guide", ring=SimpleNamespace(newest=lambda: frame), _guide_selection=lambda d: d)

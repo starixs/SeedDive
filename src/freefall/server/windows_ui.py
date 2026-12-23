@@ -394,6 +394,10 @@ async def show(session, cmd, frame):
             args.update(x=x, y=y, w=w, h=h)
         if verb == "arrow":
             verb = "point"
+    if verb == "point_at":
+        # The Windows ink window draws a guide marker for "point"; "point_at"
+        # is the parser's name and made the overlay reject the draw receipt.
+        verb = "point"
     return await ask_ui(session, "draw", 3, shape=verb, args=args, **geometry)
 
 

@@ -2142,7 +2142,7 @@ class SessionBrain(Brain):
             reason = s.held_message() if s.frames_held else "the screen paused before the reply could be delivered"
             self.killswitch.trigger(reason)
             return
-        if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
+        if error and (cmd.verb in SHOW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
             # the model gets the feedback line, nothing was acted on, the run

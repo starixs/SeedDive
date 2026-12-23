@@ -1,10 +1,10 @@
 // Synthetic frames only. Exercise the shipping renderer and real event order.
 const fs=require("node:fs"),path=require("node:path"),vm=require("node:vm"),assert=require("node:assert/strict");
-const frames=[],arcs=[],tips=[],calls=[],listeners={},scales=[];
+const frames=[],arcs=[],tips=[],calls=[],listeners={},scales=[],texts=[];
 let clock=0,segments=0;
 const context=new Proxy({
   arc:(...a)=>arcs.push(a.slice(0,3)),translate:(...a)=>tips.push(a),scale:(...a)=>scales.push(a),
-  createLinearGradient:()=>({addColorStop(){}}),lineTo(){segments++;}
+  createLinearGradient:()=>({addColorStop(){}}),lineTo(){segments++},fillText:(...a)=>texts.push(a)
 },{get:(o,k)=>o[k]??(()=>{})});
 const canvas={getContext:()=>context};
 const runtime={
@@ -70,6 +70,20 @@ function tick(ms){clock+=ms;frames.splice(0).forEach(fn=>fn(clock));}
   assert.equal(calls.at(-1)[0],"painted");assert.equal(calls.at(-1)[1].ok,true);
   assert.deepEqual(arcs.at(-1),[11,17,18]);
   console.log("PASS manual annotation preserved");
+  const guidePoint=event("draw",{width:640,height:360,id:"guide-point",shape:"point_at",args:{x:11,y:17,label:"搜索框"}});
+  tick(16);await guidePoint;
+  assert.equal(calls.at(-1)[0],"painted");assert.equal(calls.at(-1)[1].id,"guide-point");
+  assert.equal(calls.at(-1)[1].ok,true);
+  assert.deepEqual(arcs.at(-1),[11,17,18]);
+  assert.ok(texts.some(t=>t[0]==="搜索框"));
+  const step=event("draw",{width:640,height:360,id:"guide-step",shape:"step",args:{x:120,y:80,n:2,label:"打开设置"}});
+  tick(16);await step;
+  assert.equal(calls.at(-1)[0],"painted");assert.equal(calls.at(-1)[1].id,"guide-step");
+  assert.equal(calls.at(-1)[1].ok,true);
+  assert.deepEqual(arcs.at(-1),[120,80,18]);
+  assert.ok(texts.some(t=>t[0]==="2"&&t[1]===120));
+  assert.ok(texts.some(t=>t[0]==="打开设置"&&t[1]===146));
+  console.log("PASS guide point_at and numbered step are drawn and acknowledged");
   const stages=id=>calls.filter(([op,p])=>op==="ink_trace"&&p.serial===id).map(([,p])=>p.stage);
   assert.deepEqual(stages(8),["ink_started","ink_off_target"]);
   assert.deepEqual(stages(9),["ink_started","ink_no_sample"]);
