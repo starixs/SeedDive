@@ -6,6 +6,134 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
 const arrow=new Path2D("M0 0 Q0 -1 1 0 L30 18 Q32 20 29 21 L19 22 L25 34 Q26 36 24 37 L19 39 Q17 40 16 38 L10 26 L3 34 Q1 36 1 33 Z");
 const facet=new Path2D("M1 1 L28 19 L16 20 L22 35 L18 37 L10 23 L3 31 Z");
+const PAPER="#FCFBF8", INK="#171C1F", BRAND="#006781", OUTER="rgba(23,28,31,0.24)";
+const TONES=new Map([
+  ["#2563eb",BRAND],["#d97706","#945700"],["#dc2626","#B62D40"],
+  ["#16a34a","#146A50"],["#475569","#50595D"],
+]);
+const segmenter=new Intl.Segmenter(undefined,{granularity:"grapheme"});
+const graphemes=s=>Array.from(segmenter.segment(s),x=>x.segment);
+const calloutAccent=color=>typeof color==="string"?TONES.get(color.trim().toLowerCase())||BRAND:BRAND;
+
+function wrapText(raw,maxW,maxLines,measure){
+  let end=Math.min(raw.length,Math.max(256,maxLines*80));
+  if(end<raw.length&&raw.charCodeAt(end-1)>=0xd800&&raw.charCodeAt(end-1)<=0xdbff) end--;
+  let over=end<raw.length;
+  const lines=[];
+  const push=s=>{ if(lines.length<maxLines) lines.push(s); else over=true; };
+  for(const para of raw.slice(0,end).replace(/\r\n?/g,"\n").replace(/\t/g,"  ").split("\n")){
+    if(lines.length>=maxLines){ over=true; break; }
+    if(!para){ push(""); continue; }
+    let line="", word="";
+    const emit=tok=>{
+      if(lines.length>=maxLines){ if(tok!==" ") over=true; return; }
+      if(!line&&tok===" ") return;
+      if(measure(line+tok)<=maxW){ line+=tok; return; }
+      if(line){ push(line.trimEnd()); line=""; }
+      if(lines.length>=maxLines||tok===" "){ if(tok!==" ") over=true; return; }
+      if(measure(tok)<=maxW){ line=tok; return; }
+      for(const g of graphemes(tok)){
+        if(lines.length>=maxLines){ over=true; return; }
+        if(line&&measure(line+g)>maxW){ push(line); line=g; }
+        else line+=g;
+      }
+    };
+    for(const {segment:g} of segmenter.segment(para)){
+      if(over&&lines.length>=maxLines) break;
+      if(g.length===1&&g>="!"&&g<="~"){
+        word+=g;
+        if(g==="/"||g==="-"){ emit(word); word=""; }
+      } else {
+        if(word){ emit(word); word=""; }
+        emit(g);
+      }
+    }
+    if(word) emit(word);
+    if(line) push(line.trimEnd());
+  }
+  if(!lines.length) lines.push("");
+  if(over){
+    const gs=graphemes(lines.at(-1).trimEnd());
+    while(gs.length&&measure(gs.join("")+"…")>maxW) gs.pop();
+    lines[lines.length-1]=gs.length?gs.join("")+"…":(measure("…")<=maxW?"…":graphemes(lines.at(-1))[0]||"…");
+  }
+  return {lines,maxW:Math.min(maxW,Math.max(0,...lines.map(measure)))};
+}
+
+function drawCallout(c,W,H,a){
+  const raw=typeof a.text==="string"?a.text:typeof a.label==="string"?a.label:"";
+  if(!(raw.trim()&&W>0&&H>0&&Number.isFinite(a.x)&&Number.isFinite(a.y))) return false;
+  const minD=Math.min(W,H);
+  const fs=W<240||H<160?clamp(Math.floor(minD*0.11),10,13):clamp(Math.round(minD*0.022),13,18);
+  const lh=Math.ceil(fs*1.38), m=minD<80?2:clamp(Math.floor(minD*0.02),4,12);
+  const dotR=minD<120?3:4, gap0=minD<140?dotR+5:clamp(Math.round(fs*1.15),10,18);
+  const padY=clamp(Math.round(fs*0.55),4,10), padR=clamp(Math.round(fs*0.8),6,13);
+  const barW=fs<12?3:3.5, barX=fs<12?4:5, padL=barX+barW+clamp(Math.round(fs*0.5),5,9);
+  const chromeW=padL+padR, r=clamp(Math.round(fs*0.6),5,10);
+  const pin=(v,lim)=>lim>dotR*2+4?clamp(v,dotR+2,lim-dotR-2):lim/2;
+  const dx=pin(a.x,W), dy=pin(a.y,H);
+  const availW=Math.max(1,W-m*2), availH=Math.max(1,H-m*2);
+  const maxW=Math.min(availW,clamp(Math.round(W*0.34),220,340));
+  c.save();
+  c.font=`600 ${fs}px "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif`;
+  const measure=s=>c.measureText(s).width;
+  const box=(wLim,hLim)=>{
+    const maxLines=Math.min(8,Math.max(1,Math.floor((hLim-padY*2)/lh)));
+    const {lines,maxW:tw}=wrapText(raw,Math.max(fs,wLim-chromeW),maxLines,measure);
+    return {lines,rw:Math.min(wLim,Math.ceil(Math.max(chromeW+tw,chromeW+fs*2))),rh:Math.min(hLim,Math.ceil(lines.length*lh+padY*2))};
+  };
+  const place=(side,gap,b)=>{
+    const rx=side==="right"?Math.ceil(dx+gap):side==="left"?Math.floor(dx-gap-b.rw):clamp(Math.round(dx-b.rw/2),m,W-m-b.rw);
+    const ry=side==="below"?Math.ceil(dy+gap):side==="above"?Math.floor(dy-gap-b.rh):clamp(Math.round(dy-Math.min(b.rh/2,padY+lh*0.5)),m,H-m-b.rh);
+    return rx>=m&&ry>=m&&rx+b.rw<=W-m&&ry+b.rh<=H-m?{side,rx,ry,...b}:null;
+  };
+  const spaces=g=>({right:W-m-(dx+g),left:dx-g-m,below:H-m-(dy+g),above:dy-g-m});
+  const sp=spaces(gap0), base=box(maxW,availH);
+  const h=sp.right>=sp.left?["right","left"]:["left","right"];
+  const v=sp.below>=sp.above?["below","above"]:["above","below"];
+  const order=sp.right>=maxW?["right","left",...v]:sp.left>=maxW?["left","right",...v]
+    :Math.max(sp.right,sp.left)>=Math.min(maxW,140)?[...h,...v]:[...v,...h];
+  let p=order.reduce((acc,s)=>acc||place(s,gap0,base),null);
+  if(!p){
+    const g=Math.min(gap0,dotR+4), s=spaces(g);
+    const best=[["right",s.right,availH],["left",s.left,availH],["below",availW,s.below],["above",availW,s.above]]
+      .filter(([,sw,sh])=>sw>=chromeW+fs&&sh>=lh+padY*2)
+      .sort((u,w)=>Math.floor((w[2]-padY*2)/lh)*(w[1]-chromeW)-Math.floor((u[2]-padY*2)/lh)*(u[1]-chromeW))[0];
+    if(best) p=place(best[0],g,box(Math.min(maxW,Math.floor(best[1])),Math.floor(best[2])));
+  }
+  const {side,rx,ry,rw,rh,lines}=p||{
+    side:"overlap",rx:clamp(Math.round(dx-base.rw/2),m,W-m-base.rw),
+    ry:clamp(Math.round(dy-base.rh/2),m,H-m-base.rh),...base,
+  };
+  const accent=calloutAccent(a.color);
+  if(side!=="overlap"){
+    const ix=Math.min(r,rw/2), iy=Math.min(r,rh/2);
+    const lx=side==="right"?rx:side==="left"?rx+rw:clamp(dx,rx+ix,rx+rw-ix);
+    const ly=side==="below"?ry:side==="above"?ry+rh:clamp(dy,ry+iy,ry+rh-iy);
+    const len=Math.hypot(lx-dx,ly-dy);
+    if(len>dotR+1){
+      c.lineCap="round";
+      c.beginPath(); c.moveTo(dx,dy); c.lineTo(lx,ly);
+      c.strokeStyle="rgba(252,251,248,0.92)"; c.lineWidth=4; c.stroke();
+      c.strokeStyle=accent; c.lineWidth=2; c.setLineDash(len>=14?[4,3]:[]); c.stroke(); c.setLineDash([]);
+    }
+    c.beginPath(); c.arc(dx,dy,dotR+1.5,0,Math.PI*2); c.fillStyle=PAPER; c.fill();
+    c.strokeStyle=OUTER; c.lineWidth=1; c.stroke();
+    c.beginPath(); c.arc(dx,dy,dotR,0,Math.PI*2); c.fillStyle=accent; c.fill();
+  }
+  c.shadowColor="rgba(23,28,31,0.16)"; c.shadowBlur=10; c.shadowOffsetY=3;
+  c.beginPath(); c.roundRect(rx,ry,rw,rh,r); c.fillStyle=PAPER; c.fill();
+  c.shadowColor="transparent"; c.shadowBlur=0; c.shadowOffsetY=0;
+  c.strokeStyle="#D6D5D1"; c.lineWidth=1; c.stroke();
+  c.beginPath(); c.roundRect(rx-0.5,ry-0.5,rw+1,rh+1,r+0.5); c.strokeStyle=OUTER; c.stroke();
+  const barH=Math.max(4,rh-padY*2);
+  c.beginPath(); c.roundRect(rx+barX,ry+Math.round((rh-barH)/2),barW,barH,barW/2); c.fillStyle=accent; c.fill();
+  c.beginPath(); c.roundRect(rx,ry,rw,rh,r); c.clip();
+  c.fillStyle=INK; c.textAlign="left"; c.textBaseline="middle";
+  lines.forEach((line,i)=>c.fillText(line,rx+padL,ry+padY+(i+0.5)*lh));
+  c.restore();
+  return true;
+}
 
 function glass(c,p,dpi,press){
   const k=dpi*(1-.1*press);
@@ -176,7 +304,8 @@ listen("draw",async ({payload:e})=>{
       return;
     }
     canvas.width=e.width; canvas.height=e.height;
-    const c=canvas.getContext("2d"), a=e.args, {x,y,w,h}=a;
+    const c=canvas.getContext("2d"), a=e.args||{}, {x,y,w,h}=a;
+    c.clearRect(0,0,canvas.width,canvas.height);
     c.strokeStyle="#00a1cd";c.fillStyle="#00a1cd";c.lineWidth=4;c.lineJoin="round";
     c.beginPath();
     switch(e.shape){
@@ -193,11 +322,12 @@ listen("draw",async ({payload:e})=>{
         break;
       }
       case "point":case "circle":case "ring":c.arc(x,y,a.r||18,0,Math.PI*2);break;
-      case "text":case "label":c.font="bold 23px Segoe UI";c.fillText(a.text||a.label,x,y);break;
+      case "text":ok=drawCallout(c,canvas.width,canvas.height,a);break;
+      case "label":c.font="bold 23px Segoe UI";c.fillText(a.text||a.label,x,y);break;
       default:ok=false;
     }
-    c.stroke();
-    if(a.label&&e.shape!=="label"){c.font="bold 20px Segoe UI";c.fillText(a.label,x||a.x2,y||a.y2);}
+    if(e.shape!=="text")c.stroke();
+    if(a.label&&e.shape!=="label"&&e.shape!=="text"){c.font="bold 20px Segoe UI";c.fillText(a.label,x||a.x2,y||a.y2);}
     if(!a.keep) timer=setTimeout(()=>invoke("panel",{action:"clear"}),e.id?4000:850);
   } catch {ok=false;}
   if(e.id)await invoke("painted",{id:e.id,ok});
