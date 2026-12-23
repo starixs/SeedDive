@@ -146,7 +146,7 @@ import Testing
         #expect(ListeningGuidance.listeningCaption.contains(tr("不说话", "silent")))
         #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening"))
                 && ListeningGuidance.pauseHelp.contains(tr("不说话", "silent")))
-        #expect(ListeningGuidance.pausedHeadline == tr("已暂停聆听", "Listening paused"))
+        #expect(ListeningGuidance.pausedHeadline == tr("暂停聆听", "Listening paused"))
         #expect(ListeningGuidance.pausedCaption.contains(tr("麦克风", "mic")))
         #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening"))
                 && ListeningGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
@@ -171,5 +171,9 @@ import Testing
         let quietPeak = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.2).max() ?? 0
         let loudPeak = VoiceprintWaveMath.barHeights(active: true, level: 5, time: 0.2).max() ?? 0
         #expect(loudPeak > quietPeak)
+
+        let captured = [0.35, 0.82, 0.61, 0.94, 0.29]
+        #expect(VoiceprintWaveMath.freeze(lastHeights: captured) == captured)
+        #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
     }
 }

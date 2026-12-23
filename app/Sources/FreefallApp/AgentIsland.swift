@@ -100,11 +100,10 @@ struct AgentIsland: View {
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
             if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
-                let pausedMark = phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart
-                IslandMark(signal: session.signal, level: pausedMark ? nil : state.micBars,
+                IslandMark(signal: session.signal, level: state.micBars,
                            background: isCompactPill ? P.midnight : P.surface,
-                           ink: pausedMark ? Color.white.opacity(0.42) : (isCompactPill ? .white : P.ink),
-                           still: still || pausedMark)
+                           ink: isCompactPill ? .white : P.ink,
+                           still: still)
                     .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
                     .allowsHitTesting(false)
             }
@@ -142,10 +141,10 @@ struct AgentIsland: View {
 
     private var signalDescription: String {
         switch session.signal {
-        case .idle: return ""
-        case .listening, .waking:
+        case .idle:
             return (phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart)
-                ? ListeningGuidance.pausedHeadline : listeningPrompt
+                ? ListeningGuidance.pausedHeadline : ""
+        case .listening, .waking: return listeningPrompt
         case .thinking: return tr("正在理解", "Thinking")
         case .working: return tr("正在执行", "Working")
         case .waiting:
@@ -878,20 +877,27 @@ struct AgentIsland: View {
     }
 }
 
+private final class VoiceprintLiveState {
+    var lastHeights: [Double] = VoiceprintWaveMath.pausedHeights
+}
+
 /// 5-bar voiceprint next to the island status title: ripples smoothly with mic
-/// level while listening, and freezes completely still & dimmed when paused.
+/// level while listening, and freezes at its exact pause-moment heights while
+/// fading cleanly to gray when paused.
 private struct VoiceprintWave: View {
     let active: Bool
     let level: Int?
     let onDark: Bool
     var still = false
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @ViewState private var liveState = VoiceprintLiveState()
+    @ViewState private var frozenHeights: [Double]? = nil
 
     private var barColor: Color {
         if active {
             return onDark ? P.signal : P.accent
         }
-        return onDark ? Color.white.opacity(0.32) : P.ink3.opacity(0.55)
+        return onDark ? Color.white.opacity(0.34) : P.ink3.opacity(0.55)
     }
 
     var body: some View {
@@ -899,19 +905,32 @@ private struct VoiceprintWave: View {
         Group {
             if active && !quiet {
                 TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
-                    bars(at: tick.date.timeIntervalSinceReferenceDate, quiet: false)
+                    let heights = VoiceprintWaveMath.barHeights(
+                        active: true, level: level, time: tick.date.timeIntervalSinceReferenceDate, still: false
+                    )
+                    renderBars(heights, record: true)
                 }
+            } else if active {
+                renderBars(VoiceprintWaveMath.barHeights(active: true, level: level, time: 0, still: true), record: true)
             } else {
-                bars(at: 0, quiet: true)
+                renderBars(frozenHeights ?? VoiceprintWaveMath.pausedHeights, record: false)
             }
         }
         .frame(height: 16)
         .fixedSize()
+        .animation(quiet ? nil : .easeOut(duration: 0.24), value: active)
+        .onChange(of: active) { _, nowActive in
+            if nowActive {
+                frozenHeights = nil
+            } else {
+                frozenHeights = VoiceprintWaveMath.freeze(lastHeights: liveState.lastHeights)
+            }
+        }
         .accessibilityHidden(true)
     }
 
-    private func bars(at time: Double, quiet: Bool) -> some View {
-        let heights = VoiceprintWaveMath.barHeights(active: active, level: level, time: time, still: quiet)
+    private func renderBars(_ heights: [Double], record: Bool) -> some View {
+        if record { liveState.lastHeights = heights }
         return HStack(spacing: 2.5) {
             ForEach(0..<heights.count, id: \.self) { index in
                 Capsule()

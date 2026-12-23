@@ -325,7 +325,7 @@ public enum ListeningGuidance {
     }
 
     public static var pausedHeadline: String {
-        tr("已暂停聆听",
+        tr("暂停聆听",
            "Listening paused")
     }
 
@@ -360,6 +360,11 @@ public enum VoiceprintWaveMath {
     private static let envelope: [Double] = [0.58, 0.86, 1.0, 0.86, 0.58]
     private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55, 4.75]
     private static let stillActiveHeights: [Double] = [0.42, 0.78, 0.96, 0.72, 0.40]
+
+    public static func freeze(lastHeights: [Double]) -> [Double] {
+        guard lastHeights.count == barCount else { return pausedHeights }
+        return lastHeights.map { min(1.0, max(0.18, $0)) }
+    }
 
     public static func barHeights(active: Bool, level: Int?, time: Double, still: Bool = false) -> [Double] {
         guard active else {

@@ -149,6 +149,28 @@ struct RoseTests {
         state.live = false
         #expect(signal() == .idle && island.phase != .finished)
     }
+
+    @Test func pausingMorphsRingBackToSeedMarkAndResumingBloomsOut() {
+        let clock = RoseClock()
+        _ = clock.frame(signal: .listening, at: 0, level: 3, motion: motion)
+        let active = clock.frame(signal: .listening, at: 1.0, level: 3, motion: motion)
+        #expect(active.ink == 1 && active.seedOpacity == 0)
+
+        let pauseStart = clock.frame(signal: .idle, at: 1.0, level: nil, motion: motion)
+        #expect(pauseStart.ink == 1 && pauseStart.seedOpacity == 0)
+
+        let midPause = clock.frame(signal: .idle, at: 1.0 + motion.morph * 0.5, level: nil, motion: motion)
+        #expect(midPause.ink > 0 && midPause.ink < 1)
+        #expect(midPause.seedOpacity > 0 && midPause.seedOpacity < 1)
+
+        let settledPause = clock.frame(signal: .idle, at: 1.0 + motion.morph + 0.1, level: nil, motion: motion)
+        #expect(settledPause.ink == 0 && settledPause.seedOpacity == 1 && settledPause.points == RosePath.seed)
+
+        let resumeStart = clock.frame(signal: .listening, at: 3.0, level: 2, motion: motion)
+        #expect(resumeStart.seedOpacity == 1 && resumeStart.points == RosePath.seed)
+        let resumed = clock.frame(signal: .listening, at: 3.8, level: 2, motion: motion)
+        #expect(resumed.seedOpacity == 0 && resumed.ink == 1)
+    }
 }
 
 /// Sample only the mark inside our offscreen SwiftUI view. No desktop image
