@@ -120,7 +120,7 @@ import Testing
     }
 
     @Test func bundleResolutionPrefersAppBundleThenApplicationsFallback() {
-        let appURL = URL(fileURLWithPath: "/Users/test/Desktop/StarDive.app")
+        let appURL = URL(fileURLWithPath: "/Volumes/Sample/StarDive.app")
         #expect(PermissionGuideBundle.resolveDragURL(bundleURL: appURL) == appURL)
 
         let debugBinary = URL(fileURLWithPath: "/tmp/build/debug/FreefallApp")
