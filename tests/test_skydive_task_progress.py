@@ -1,0 +1,141 @@
+"""Exercise the native session and the actual realtime messages, without a network."""
+
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.skydive.adapters import qwen_realtime
+from freefall.skydive.dsl import ActionCommand
+from test_qwen_direct_session import _jpeg
+from test_qwen_live_control import Client
+from test_skydive_wire_observer import CREATED, UPDATED, Socket
+
+
+async def exercise(monkeypatch, replies, *, limit=16, outcome="success", utterances=1):
+    frames = []
+    for i, text in enumerate(replies):
+        frames.extend(
+            [
+                json.dumps({"type": "input_audio_buffer.committed", "item_id": f"audio-{i}"}),
+                json.dumps({"type": "response.text.delta", "delta": text + "\n"}),
+                '{"type":"response.done","response":{"status":"completed"}}',
+            ]
+        )
+    ws = Socket(CREATED, UPDATED, *frames)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=ws))
+    client = Client(outcome)
+    adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+    session = client.session
+    agent = session.live = QwenDirectLiveAgent(
+        session, adapter=adapter, max_steps=limit, heartbeat_s=0.1, db_path=":memory:"
+    )
+    await agent.start()
+    client.frame(1)
+    try:
+        for _ in range(utterances):
+            await agent._run_utterance(bytes(640))
+        assert not adapter.last_telemetry.error
+        assert not session.pending
+    finally:
+        await agent.close()
+
+    requests, messages = [], []
+    for direction, raw in ws.wire:
+        if direction != "send":
+            continue
+        msg = json.loads(raw)
+        if msg["type"] == "conversation.item.create":
+            messages.extend(part["text"] for part in msg["item"]["content"] if part.get("text"))
+        if msg["type"] == "response.create":
+            requests.append("\n".join(messages))
+            messages.clear()
+    return client, requests
+
+
+def test_static_waits_prompt_reinspection_then_accept_new_route(monkeypatch):
+    replies = ["wait 0"] * 3 + ["click 200 250", "done 看到结果"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies))
+    assert len(requests) == 5
+    assert all("连续等待" not in text for text in requests[:3])
+    assert "连续等待" in requests[3] and "tier=inspect" in requests[3]
+    assert "prev_receipt: wait->waited" in requests[3]
+    assert "连续等待" not in requests[4] and "tier=cruise" in requests[4]
+    assert client.commands == ["click 128 100"]
+    assert client.answers == ["看到结果"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "hint", "commands"),
+    [
+        ("note loading\nwait 0", "连续等待 3 次", []),
+        ("move 500 500\nscroll 500 500 0 10", "同向连续滚动 3 次", ["move 320 200", "scroll 320 200 0 10"]),
+    ],
+)
+def test_progress_counts_observation_steps_with_leading_actions(monkeypatch, reply, hint, commands):
+    frame = Client.frame
+
+    def frame_on_content_change(self, seq):
+        # The pointer moves over empty space. Only scrolling changes this page.
+        if not self.commands or not self.commands[-1].startswith("move "):
+            frame(self, seq)
+
+    monkeypatch.setattr(Client, "frame", frame_on_content_change)
+    replies = [reply] * 3 + ["note check", "ask 请确认"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies))
+    assert client.commands == commands * 3
+    assert len(requests) == 5
+    assert [i for i, request in enumerate(requests) if hint in request] == [3]
+    assert "tier=inspect" in requests[3] and "tier=cruise" in requests[4]
+
+
+@pytest.mark.parametrize("direction", ["0 10", "-4 0"])
+def test_moving_content_is_not_evidence_of_reaching_the_requested_page(monkeypatch, direction):
+    replies = [f"scroll 500 500 {direction}"] * 6 + ["ask 请确认要找的章节"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies))
+    assert len(requests) == 7
+    assert "连续滚动" in requests[3] and "连续滚动" in requests[6]
+    assert "tier=inspect" in requests[3] and "tier=cruise" in requests[6]
+    assert "连续等待" not in requests[3] and "画面未变化" not in requests[3]
+    assert "prev_receipt: scroll->dispatched_check_new_frame" in requests[6]
+    assert client.commands == [f"scroll 320 200 {direction}"] * 6
+    assert client.answers == ["请确认要找的章节"]
+
+
+def test_reversal_and_new_utterance_reset_progress(monkeypatch):
+    replies = ["scroll 500 500 0 2"] * 2 + ["scroll 500 500 0 -2", "done ok"]
+    replies += ["wait 0", "wait 0", "done ok"] * 2
+    client, requests = asyncio.run(exercise(monkeypatch, replies, utterances=3))
+    assert len(requests) == len(replies)
+    assert all("连续滚动" not in t and "连续等待" not in t for t in requests)
+    assert client.answers == ["ok"] * 3
+
+
+def test_last_observation_reports_a_limit_without_claiming_success(monkeypatch):
+    client, requests = asyncio.run(exercise(monkeypatch, ["wait 0"] * 7, limit=7))
+    assert len(requests) == 7
+    assert "最后一步" in requests[-1]
+    assert len(client.answers) == 1 and "步数上限" in client.answers[0] and "尚未确认" in client.answers[0]
+    assert "等待" in client.answers[0]
+    assert not client.commands
+
+
+def test_visible_change_resets_waits_but_compression_noise_does_not():
+    from freefall.skydive.progress import TaskProgress
+
+    progress = TaskProgress()
+    wait = ActionCommand("wait", {"ms": 100}, raw="wait 100")
+    source = _jpeg(320, 200, (34, 34, 34))
+    for i, gray in enumerate([34, 35, 200, 201, 200, 201]):
+        progress.observe(wait, source)
+        source = _jpeg(320, 200, (gray, gray, gray))
+        assert bool(progress.next_hint(source)) == (i == 5)
+
+
+@pytest.mark.parametrize("outcome", ["refused", "missing", "frozen"])
+def test_unconfirmed_input_takes_priority_over_progress_hints(monkeypatch, outcome):
+    client, requests = asyncio.run(exercise(monkeypatch, ["scroll 500 500 0 5"] * 6, limit=1, outcome=outcome))
+    assert client.commands == ["scroll 320 200 0 5"] and len(requests) == 1
+    assert client.answers == ["操作未确认，已停止。"]

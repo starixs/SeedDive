@@ -35,6 +35,7 @@ from ..skydive.context import DEFAULT_SYSTEM_PROMPT, ColdMemoryStore, Compaction
 from ..skydive.dsl import ActionCommand, DSLStreamParser, StreamActionEvent, parse_dsl_line, plain_reply
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.private_replay import PrivateReplay
+from ..skydive.progress import TaskProgress
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
@@ -983,9 +984,10 @@ class QwenDirectLiveAgent:
         last_compactions = self.context.compactions
         outcome = "incomplete"
         voice_goal = ""
+        progress = TaskProgress()
 
         try:
-            for _ in range(self.max_steps):
+            for index in range(self.max_steps):
                 await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
@@ -1002,6 +1004,14 @@ class QwenDirectLiveAgent:
                     await self.s.emit("live.transcript", role="agent", text=message, final=True)
                     break
 
+                review = progress.next_hint(raw_frame.jpeg)
+                # Spend the larger image budget once per run of observations.
+                if review and (progress.waits == 3 or progress.scrolls == 3):
+                    next_tier = "inspect"
+                if index and index == self.max_steps - 1:
+                    review = (
+                        review + "\n最后一步。对照原目标说明已核实与未完成的部分，不能确认时请说明原因。"
+                    ).lstrip()
                 frame_ts = time.monotonic()
                 budget = INSPECT_TOKEN_BUDGET if next_tier == "inspect" else self.cruise_budget
                 marker = None
@@ -1031,7 +1041,7 @@ class QwenDirectLiveAgent:
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note=hint,
+                    sei_note="\n".join(filter(None, (hint, review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                 )
@@ -1049,7 +1059,7 @@ class QwenDirectLiveAgent:
                         self.stats["ws_rollovers"] += 1
                         rollover_snapshot = self.context._window_header
                 # The realtime audio path sends only explicit text on the first step.
-                step_text = turn_rec.user_text if marker is not None else pending_text
+                step_text = turn_rec.user_text if marker is not None or review else pending_text
                 speech_cursor = None
                 if rollover_snapshot:
                     step_text = (
@@ -1094,6 +1104,7 @@ class QwenDirectLiveAgent:
                 # A transcript can follow the last DSL line. Only the first
                 # response to an interruption needs to wait for response.done.
                 check_speech = interrupted and bool(step_pcm)
+                last_action: ActionCommand | None = None
 
                 async def consume(
                     events,
@@ -1105,7 +1116,7 @@ class QwenDirectLiveAgent:
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, next_tier, recalled_frame, after_click, guide_blocked
+                    nonlocal control, next_tier, recalled_frame, after_click, guide_blocked, last_action
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -1130,6 +1141,7 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         rcpt, control = await self._dispatch_dsl(ev.command, raw_frame, frame_ts)
+                        last_action = ev.command
                         if self.replay:
                             self.replay.detail("decision", action_id=ev.action_id, receipt=rcpt, control=control)
                         if control in ("failed", "cancelled", "blocked"):
@@ -1247,6 +1259,9 @@ class QwenDirectLiveAgent:
                     if self.adapter.arch == "realtime_ws":
                         await self.adapter.close()
                     break
+                # Only the last action asks for the next view. A note or move
+                # earlier in that response must not reset consecutive observations.
+                progress.observe(last_action, raw_frame.jpeg)
                 if guide_blocked and control == "continue" and not self.adapter.last_telemetry.error:
                     control = "blocked"
                     if not executed:
@@ -1322,6 +1337,13 @@ class QwenDirectLiveAgent:
                     break
             else:
                 outcome = "max_steps"
+                if not self._cancel_event.is_set() and not self._closed:
+                    await self.s.emit(
+                        "live.transcript",
+                        role="agent",
+                        text=progress.limit_message(),
+                        final=True,
+                    )
 
         finally:
             status = "cancelled" if self._cancel_event.is_set() else outcome
