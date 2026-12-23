@@ -32,7 +32,17 @@ from ..skydive.audio import (
     is_filler_transcript,
 )
 from ..skydive.context import DEFAULT_SYSTEM_PROMPT, ColdMemoryStore, CompactionPolicy, ContextManager, TurnRecord
-from ..skydive.dsl import ActionCommand, DSLStreamParser, StreamActionEvent, parse_dsl_line, plain_reply
+from ..skydive.dsl import (
+    OVERLAY_VERBS,
+    ActionCommand,
+    DSLStreamParser,
+    StreamActionEvent,
+    format_callout_text,
+    parse_dsl_line,
+    parse_dsl_preview,
+    plain_reply,
+    resolve_overlay_color,
+)
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import TaskProgress
@@ -286,14 +296,19 @@ class QwenDirectLiveAgent:
         store = ColdMemoryStore(resolved_db, encrypt=should_encrypt, reuse_frames=True)
         self._opened: tuple[str, str | None] | None = None
         self._open_mode = session.mode if self._can_open() else None
-        if system_prompt is None and self._open_mode:
+        if system_prompt is None:
             system_prompt = DEFAULT_SYSTEM_PROMPT.replace(
-                "- click X Y",
-                "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
-            ) + (
-                "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
-                "不要猜图标坐标或用快捷键。等待新画面并核实目标后再继续，结果未知不要重试。\n"
+                "- draw_label X Y TEXT",
+                '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
             )
+            if self._open_mode:
+                system_prompt = system_prompt.replace(
+                    "- click X Y",
+                    "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
+                ) + (
+                    "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
+                    "不要猜图标坐标或用快捷键。等待新画面并核实目标后再继续，结果未知不要重试。\n"
+                )
         self.context = _LiveContext(
             system_prompt=system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT,
             policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10),
@@ -937,7 +952,7 @@ class QwenDirectLiveAgent:
             return "cancelled"
         return self._authority_block_reason(authority)
 
-    async def _reject_blocked(self, reason: str) -> None:
+    async def _reject_blocked(self, reason: str, *, clear_ink: bool = False) -> None:
         self.stats["last_error"] = reason
         if self.replay:
             self.replay.detail("interruption", reason=reason)
@@ -948,6 +963,10 @@ class QwenDirectLiveAgent:
             "sharing_disabled": "当前未选择共享应用，请先开启屏幕共享后再说一次。",
             "scope_changed": "共享范围或权限已变化，请确认当前画面后再说一次。",
         }
+        if clear_ink and reason in messages:
+            # A scope can expire during generation or between two views.
+            # The old model stream can no longer be trusted to retire its ink.
+            await self.s.emit("ink.draw", shape="clear", params={})
         await self.s.emit("live.transcript", role="agent", text=messages.get(reason, "未收到屏幕画面"), final=True)
 
     async def _get_latest_frame(
@@ -984,26 +1003,39 @@ class QwenDirectLiveAgent:
                     async with asyncio.timeout(step):
                         await self._frame_arrived.wait()
 
-    async def _draw_overlay(self, cmd: ActionCommand, frame: Frame) -> None:
+    async def _draw_overlay(self, cmd: ActionCommand, frame: Frame, *, preview: bool = False) -> bool:
         """Ink uses screenshot pixels. Only the client maps these into desktop points."""
+        if cmd.verb == "clear":
+            self._streaming_ink_active = False
+            await self.s.emit("ink.draw", shape="clear", params={})
+            return True
+        if self.s.frame_hold(frame) is not None:
+            return False
         args = cmd.args
+        explicit_color = resolve_overlay_color(cmd)
+        emitted = False
 
         def xy(x: int, y: int) -> tuple[int, int]:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> None:
+            nonlocal emitted
             if getattr(self.s, "platform", None) == "windows":
-                if self.s.desktop and await self.s.desktop.show(self.s, Command(shape, params, ""), frame):
+                win_params = {**params, "color": explicit_color} if explicit_color else params
+                if self.s.desktop and await self.s.desktop.show(self.s, Command(shape, win_params, ""), frame):
+                    emitted = True
+                    if preview:
+                        self._streaming_ink_active = True
                     self.stats["draws_emitted"] += 1
                 return
-            color = "#2563eb" if shape == "text" else "#ef4444"
+            color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
+            emitted = True
+            if preview:
+                self._streaming_ink_active = True
             await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
             self.stats["draws_emitted"] += 1
 
-        if cmd.verb == "clear":
-            self._streaming_ink_active = False
-            await self.s.emit("ink.draw", shape="clear", params={})
-        elif cmd.verb == "draw_ink":
+        if cmd.verb == "draw_ink":
             points = args["points"]
             start = len(self._ink_preview.args["points"]) if self._ink_preview else 1
             for i in range(start, len(points)):
@@ -1024,7 +1056,8 @@ class QwenDirectLiveAgent:
                 radius = round(args["r"] * min(frame.width, frame.height) / 1000)
                 await emit("circle", x=x, y=y, r=max(4, radius), label=args.get("label", ""))
             elif self._ink_preview is None or args != self._ink_preview.args:
-                await emit("text", x=x, y=y, text=args["text"])
+                await emit("text", x=x, y=y, text=format_callout_text(cmd))
+        return emitted
 
     async def _handle_stream_event(self, ev: StreamActionEvent, raw_frame: Frame) -> None:
         """Preview only complete segments of the parser's current line."""
@@ -1035,7 +1068,7 @@ class QwenDirectLiveAgent:
             self._ink_preview = None
         elif ev.kind == "delta":
             self.stats["stream_deltas_emitted"] += 1
-            if ev.verb not in ("draw_ink", "draw_label"):
+            if ev.verb not in ("draw_ink", "draw_label", "callout"):
                 return
             self._ink_payload += ev.delta
             prefix = self._ink_payload
@@ -1046,12 +1079,13 @@ class QwenDirectLiveAgent:
                 # Preview only complete pairs. The next point may still lack its y.
                 coords = prefix.rstrip("0123456789.-").replace(",", " ").split()
                 prefix = " ".join(coords[: len(coords) // 2 * 2])
-            preview = parse_dsl_line(f"{ev.verb} {prefix}")
-            if preview is None or (ev.verb == "draw_label" and not preview.args["text"]):
+                preview = parse_dsl_line(f"{ev.verb} {prefix}")
+            else:
+                preview = parse_dsl_preview(f"{ev.verb} {prefix}")
+            if preview is None:
                 return
-            self._streaming_ink_active = True
-            await self._draw_overlay(preview, raw_frame)
-            self._ink_preview = preview
+            if await self._draw_overlay(preview, raw_frame, preview=True):
+                self._ink_preview = preview
         elif ev.kind == "cancelled":
             self.stats["stream_cancels_emitted"] += 1
             self._ink_payload = ""
@@ -1132,7 +1166,7 @@ class QwenDirectLiveAgent:
                     if reason == "cancelled" or self._cancel_event.is_set() or self._closed:
                         break
                     outcome = "error"
-                    await self._reject_blocked(reason)
+                    await self._reject_blocked(reason, clear_ink=index > 0)
                     break
 
                 review = progress.next_hint(raw_frame.jpeg)
@@ -1391,18 +1425,16 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(event)
                         await consume(final_events, final=True)
                     if blocked_reason is not None:
-                        if blocked_reason in ("frame_held", "sharing_disabled", "scope_changed"):
-                            # Retire ink locally. Do not consume a clear (or any
-                            # other command) from the now invalid model stream.
+                        if blocked_reason != "cancelled":
+                            # A single clear below covers the preview and committed ink.
                             self._streaming_ink_active = False
-                            await self.s.emit("ink.draw", shape="clear", params={})
                         for cev in parser.cancel(blocked_reason):
                             if self.replay:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                         if blocked_reason != "cancelled" and not self._cancel_event.is_set() and not self._closed:
                             outcome = "error"
-                            await self._reject_blocked(blocked_reason)
+                            await self._reject_blocked(blocked_reason, clear_ink=True)
                         break
                 except asyncio.CancelledError:
                     if self.replay:
@@ -1601,10 +1633,18 @@ class QwenDirectLiveAgent:
                     return f"waited({(time.monotonic() - started) * 1000:.0f}ms,{reason})", "observe"
             return f"waited({rem:.0f}ms)", "observe"
 
-        if cmd.verb in ("draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "draw_ink", "clear"):
+        if cmd.verb in OVERLAY_VERBS:
+            if cmd.verb != "clear" and self.s.frame_hold(raw_frame) is not None:
+                if self._streaming_ink_active:
+                    self._streaming_ink_active = False
+                    await self.s.emit("ink.draw", shape="clear", params={})
+                self._ink_payload = ""
+                self._ink_preview = None
+                return "frame_held", "failed"
             await self._draw_overlay(cmd, raw_frame)
             self._ink_payload = ""
             self._ink_preview = None
+            self._streaming_ink_active = False
             return "ok", "continue"
 
         # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
