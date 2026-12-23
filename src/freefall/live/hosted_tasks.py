@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 
 
-def standalone_request(text: str) -> bool:
+def standalone_request(text: str, *, scoped=False) -> bool:
     """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
     words = text.strip().rstrip("。.!！").strip()
     if re.search(
@@ -15,6 +15,20 @@ def standalone_request(text: str) -> bool:
         words,
     ):
         return False
+    if scoped:
+        # An explicit location may precede the same standalone action. This
+        # check never rewrites the transcript passed to the planner.
+        if re.search(
+            r"不要|不用|别|不能|不想|禁止|取消|是否|能否|怎么|如何|为什么|可不可以|能不能|如果|假如|或者|[。！？；]",
+            words,
+        ):
+            return False
+        words = re.sub(
+            r"^((?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s))*)"
+            r"(?:在|从|用|通过)[\w -]{1,30}?[，,]?\s*(?=打开|进入|双击|单击|点击|搜索|查找|查看|切换到|展示|演示|标注)",
+            r"\1",
+            words,
+        )
     match = re.fullmatch(
         r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)"
         r"(?:打开|进入|双击|单击|点击|搜索|查找|查看|切换到|展示|演示|标注|教我|"
@@ -136,7 +150,8 @@ class HostedTasks:
                 if unconfirmed:
                     return {"ok": False, "error": "unconfirmed_input"}
             elif op != "start":
-                if not standalone_request(turn.text) or s.sent_cmd_id in s.pending:
+                windows = getattr(s, "platform", "") == "windows" and bool(s.desktop)
+                if not standalone_request(turn.text, scoped=windows) or s.sent_cmd_id in s.pending:
                     return {"ok": False, "error": "needs_clarification"}
             if not self.current(turn):
                 return {"ok": False, "error": "task_changed"}

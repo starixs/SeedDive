@@ -2223,12 +2223,19 @@ class Session:
             await self.label("Listening")
 
     async def plan(self, b, t, routine=None, *, options=None):
+        from ..windows_timing import mark, planner_run, request_number
+
+        run_id = request_number()
+        token = planner_run.set(run_id)
+        mark("task_plan", request=run_id)
+        outcome = "error"
         candidate = None
         try:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds) as deadline:
                 await self.fresh(allow_held=True)
+                mark("task_frame", request=run_id)
                 if (
                     self.display_inbox
                     and b.display_context
@@ -2353,16 +2360,20 @@ class Session:
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
+            outcome = result.status
         except TimeoutError:
+            outcome = "timeout"
             message = with_hint("Task exceeded its time limit", slow_local_hint(self.cfg, self.platform))
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
         except asyncio.CancelledError:
+            outcome = "cancelled"
             await self._cancelled_job(t)
             raise
         except AgentActing as exc:
+            outcome = acting_code(exc)
             # Another run acts on this computer (safety/acting.py).
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -2370,6 +2381,9 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            mark("task_result", request=run_id, reason=outcome)
+            planner_run.reset(token)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -2754,6 +2768,12 @@ class Session:
                         raise ValueError("Raixis realtime requires a Raixis planner")
                     if self.capture_mode == "app" and not self.target_app:
                         raise ValueError("Select an app to share before starting Seed-Realtime")
+                if candidate == RAIXIS_REALTIME and microphone is not None and self.platform == "windows":
+                    # Prepare the planner's HTTP pool before accepting a continuous
+                    # stream of PCM. Windows can block during cold TLS setup.
+                    from .windows_ui import prepare_planner
+
+                    await prepare_planner(cfg)
                 options = {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, **options)
                 grounder = None

@@ -537,6 +537,32 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("op", ["supplement", "replace"])
+@pytest.mark.parametrize("words", ["请从工作区打开季度报告", "在工具栏里点击视图", "用侧边栏查找草稿"])
+def test_windows_idle_scoped_request_uses_complete_transcript(monkeypatch, op, words):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, messages):
+            s.platform = "windows"
+            s.desktop = SimpleNamespace(send=lambda *a, **kw: None)
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 4}))
+            request(peer, words, op=op)
+            assert (await result(peer))["ok"]
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args == (words,)
+            assert s.start.await_args.kwargs["key"] is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text", ["在列表里打开它", "在窗口上不要点击确认", "在列表里点击哪个？", "从菜单打开", "继续上一次"]
+)
+def test_scoped_fragment_is_not_a_new_task(text):
+    from freefall.live.hosted_tasks import standalone_request
+
+    assert not standalone_request(text, scoped=True)
+
+
 def test_stalled_response_releases_input_and_returns_to_local_listening(monkeypatch):
     async def run():
         async with hosted(monkeypatch) as (s, peer, messages):

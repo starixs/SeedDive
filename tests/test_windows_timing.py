@@ -48,6 +48,116 @@ def test_focus_hold_and_overlay_share_only_local_command_ids(tmp_path):
         ]
 
 
+def test_durations_are_correlated_and_redacted(tmp_path):
+    with patch.object(Path, "home", return_value=tmp_path):
+        t = Timeline("live")
+        t.start -= 1_000_000_000
+
+        def record(ms, stage, **kw):
+            t.service(dict(stage=stage, at_ns=t.start + ms * 1_000_000, **kw))
+
+        record(10, "model_request", request=1)
+        record(18, "model_request", request=2)
+        record(29, "model_aborted", request=2, status=502, reason="upstream")
+        record(21, "model_headers", request=1)
+        record(50, "model_completed", request=1)
+        record(51, "command_ready", cmd_id="c_5")
+        record(55, "command_result", cmd_id="c_5", reason="off_target_window", verb="click")
+        record(56, "command_clocks", cmd_id="c_5", clocks_ms=dict(line=5, private=1, feedback=True, total=float("nan")))
+        record(60, "command_result", cmd_id="c_7", reason="private", status="private")
+        t.close()
+    data = t.path.read_text()
+    assert "private" not in data
+    rows = json.loads(data)["events"]
+    assert [r["duration_ms"] for r in rows if "duration_ms" in r] == [11, 11, 40, 4]
+    assert rows[3]["status"] == 502 and rows[3]["reason"] == "upstream"
+    assert rows[6]["reason"] == "off_target_window" and rows[6]["verb"] == "click"
+    assert rows[7]["clocks_ms"] == {"line": 5}
+    assert "duration_ms" not in rows[-1]
+
+
+def test_failure_without_private_journal(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from freefall.providers.ark import ArkProvider, _UpstreamProviderError
+    from freefall.providers.base import ProviderError, StreamTiming
+
+    monkeypatch.setenv("STARDIVE_TIMELINE", "1")
+    monkeypatch.delenv("STARDIVE_JOURNAL", raising=False)
+
+    async def sse(*args, **kwargs):
+        assert kwargs["journal_request"][0] == "model"
+        raise ProviderError("private response", status=503)
+        yield
+
+    async def run():
+        stream = ArkProvider._stream_responses_once(
+            SimpleNamespace(base_url="https://example.invalid"),
+            headers={},
+            payload={},
+            buffered=None,
+            timing=StreamTiming(),
+            error_prefix="fixture",
+            sse=sse,
+        )
+        with pytest.raises(_UpstreamProviderError):
+            await anext(stream)
+
+    asyncio.run(run())
+    output = capsys.readouterr().out
+    assert "private" not in output
+    start, end = [json.loads(line.removeprefix("SDUI ")) for line in output.splitlines()]
+    assert start["request"] == end["request"]
+    assert end["status"] == 503 and end["reason"] == "upstream" and end["stage"] == "model_aborted"
+
+
+def test_gateway_stream_retry_requires_numeric_server_failure_before_output(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from freefall.providers.ark import ArkProvider
+    from freefall.providers.base import ProviderError, StreamTiming, blip_delay
+
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+
+    async def run(kind, code, partial=False):
+        async def stream(*args, **kwargs):
+            if partial:
+                yield {"type": "response.output_text.delta", "delta": "partial", "output_index": 0, "content_index": 0}
+            if kind == "response.created":
+                yield {"type": kind}
+            else:
+                yield {"type": kind, "response": {"error": {"code": code}}, "code": code}
+
+        source = ArkProvider._stream_responses_once(
+            SimpleNamespace(base_url="https://example.invalid"),
+            headers={},
+            payload={},
+            buffered=None,
+            timing=StreamTiming(),
+            error_prefix="fixture",
+            vendor="raixis",
+            sse=stream,
+        )
+        with pytest.raises(ProviderError) as exc:
+            async for _ in source:
+                pass
+        return blip_delay(exc.value)
+
+    for kind in ("error", "response.failed"):
+        assert asyncio.run(run(kind, 503)) is not None
+        for code in (401, 402, 403, 429, "503", "unknown"):
+            assert asyncio.run(run(kind, code)) is None
+        assert asyncio.run(run(kind, 503, partial=True)) is None
+    assert asyncio.run(run("response.refusal.done", 503)) is None
+    assert asyncio.run(run("response.incomplete", None)) is None
+    assert asyncio.run(run("response.created", None)) is not None
+    assert asyncio.run(run("response.created", None, partial=True)) is None
+
+
 def test_gateway_upload_does_not_count_proxy_tunnel():
     from contextlib import asynccontextmanager
     from types import SimpleNamespace

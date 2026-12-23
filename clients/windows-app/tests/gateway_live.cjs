@@ -159,6 +159,30 @@ const path=require("node:path"),assert=require("node:assert/strict");
        handlers.live({payload:{stream:req.stream,...m}});
      });
      assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
+     await page.evaluate(()=>{
+      report("route",{hosted:true});
+      report("transcript",{role:"user",final:true,text:"一段话"});
+     });
+     assert.match(await page.innerText("#caption"),/判断意图/);
+     await page.evaluate(()=>report("reply_only",{}));
+     assert.match(await page.innerText("#caption"),/未提交操作/);
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
+      report("speaker",{state:"other"});
+     });
+     assert.match(await page.innerText("#caption"),/任务已提交/);
+     await page.evaluate(()=>handlers.progress({payload:{event:"step",verb:"click"}}));
+     assert.match(await page.innerText("#caption"),/执行中/);
+     await page.evaluate(()=>report("review",{}));
+     assert.match(await page.innerText("#caption"),/正在复查/);
+     await page.evaluate(()=>report("task",{state:"done"}));
+     assert.match(await page.innerText("#caption"),/任务已完成/);
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
+      report("turn_error",{text:"当前画面无法核对"});
+      report("task",{state:"stopped"});
+     });
+     assert.match(await page.innerText("#caption"),/当前画面无法核对/);
     }
    await page.mouse.move(0,0);
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);

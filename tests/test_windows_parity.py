@@ -57,6 +57,50 @@ def session(monkeypatch):
     return s
 
 
+@pytest.mark.parametrize(
+    "error,reason",
+    [
+        ("off_target_window: the target app is not in front", "key_not_sent"),
+        ("off_target_window: another window came to the front while typing", "typing_interrupted"),
+        ("off_target_window", "off_target_window"),
+        ("no acknowledgement", "no_ack"),
+    ],
+)
+def test_keyboard_failure_stops_and_preserves_reason(monkeypatch, error, reason):
+    from freefall.brain.loop import Brain
+    from freefall.clock import ActionTiming
+    from freefall.commands import parse_line
+    from freefall.server import dispatch
+
+    async def run():
+        s = session(monkeypatch)
+        s.desktop, s.owner = Mock(), True
+        s.emit = AsyncMock()
+        b = s.brain(planning=True, model=FakeProvider())
+        b._check_workflow = True
+        b.task = "切换当前视图"
+        b.report = AsyncMock()
+        frame = s.ring.newest()
+        calls = []
+
+        async def refused(brain, cmd, timing, *args):
+            calls.append(cmd.verb)
+            s.sent_cmd_id = s.cmd_id
+            timing.extra.update(error=error, verdict="allow")
+
+        monkeypatch.setattr(Brain, "_dispatch", refused)
+        marks = Mock()
+        monkeypatch.setattr(dispatch, "timeline_mark", marks)
+        cmd = parse_line("press tab")
+        await b._dispatch(cmd, ActionTiming(1, 1, cmd.raw), frame)
+        assert b.killswitch.stopped
+        marks.assert_any_call("command_result", cmd_id=s.cmd_id, verb="press", reason=reason)
+        assert calls == ["press"]
+        s.tasks.close()
+
+    asyncio.run(run())
+
+
 def test_gateway_history_is_local_and_cleared_on_capture_change(monkeypatch):
     import json
 

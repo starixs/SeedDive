@@ -100,6 +100,11 @@ class _PooledClient:
             if pool is not self._pool and not pool.users and not pool.http.is_closed:
                 _retire(pool.http)
 
+    async def prepare(self) -> None:
+        """Build the TLS/proxy configuration without opening a connection."""
+        async with self._borrow():
+            pass
+
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
         async with self._borrow() as c:
             return await c.get(url, **kwargs)

@@ -9,8 +9,10 @@ import secrets
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar
 
 _requests = itertools.count(1)
+planner_run = ContextVar("windows_planner_run", default=None)
 _COMMAND = re.compile(r"c_\d{1,20}", re.ASCII)
 _NATIVE = {
     "open_lookup",
@@ -89,6 +91,51 @@ _VOICE_REASONS = {
     "aborted",
 }
 _STAGES = {
+    "planner_rejected",
+    "planner_after_rejected",
+    "planner_after_done",
+    "planner_repeat_skipped",
+    "planner_turn_retry",
+    "planner_decision_error",
+    "planner_guide_refused",
+    "planner_private_refused",
+    "planner_background_refused",
+    "planner_done_check",
+    "safety_allow",
+    "safety_deny",
+    "safety_confirm",
+    "confirmation_wait",
+    "confirmation_end",
+    "planner_pool_start",
+    "planner_pool_ready",
+    "planner_pool_failed",
+    "mic_first_packet",
+    "mic_first_voice",
+    "seed_stream_audio",
+    "seed_stream_listen_local",
+    "seed_stream_frames",
+    "seed_stream_events",
+    "seed_send_wait",
+    "seed_send_resume",
+    "seed_audio_overflow",
+    "mic_delayed",
+    "mic_recovered",
+    "mic_overflow",
+    "seed_wake",
+    "seed_connect",
+    "seed_connected",
+    "seed_connect_failed",
+    "seed_tool_submit_task",
+    "seed_reply_only",
+    "task_plan",
+    "task_frame",
+    "task_result",
+    "command_result",
+    "command_clocks",
+    "command_cancelled",
+    "post_frame_start",
+    "post_frame_ready",
+    "post_frame_missing",
     "local_asr_warm_start",
     "local_asr_warm_failed",
     "local_asr_warm_ready",
@@ -100,6 +147,9 @@ _STAGES = {
     "local_asr_failed",
     "instant_match",
     "open_visual_plan",
+    "goal_relative",
+    "goal_review_start",
+    "goal_invalid_verdict",
     "goal_activation",
     "realtime_gateway",
     "goal_skipped",
@@ -217,12 +267,63 @@ def _voice_fields(stage, details):
     return {"voice": fields} if fields else {}
 
 
-def mark(stage, *, cmd_id=None, request=None, verb=None, voice=None):
+_REASONS = frozenset(
+    """
+    done asked answered stopped failed cancelled timeout error refused incomplete limit
+    denied skipped repeated interrupted other aborted closed transport protocol upstream
+    output_limit risk_timeout risk_unavailable risk_unknown risk_threshold risk_policy
+    accepted key_not_sent typing_interrupted queue_full queue_expired filter_timeout sender_timeout
+    invalid_text unexpected_eof model_refusal stream_error stream_busy no_ack stale_target off_target_window bad_command
+    ambiguous_app unsupported_app app_not_foreground_on_display open_failed open_needs_location
+    open_not_found focus_unverified off_target_app element_disabled no_target_app input
+    modifier_held no_frame_mapping strategy_frame_advanced folder_target_changed
+    folder_target_mismatch selection_unverified no_frame missing_frame not_executed
+    step_limit turn_limit time_limit budget blocked agent_acting acting_lock unverified stuck max_turns
+    open_timeout type_target_mismatch insertion_unverified replacement_unverified target_changed
+    target_not_front stale_view target_unverified read_only_display display_answer_changed press_unverified
+""".split()
+)
+
+
+def _diagnostics(reason, status, clocks):
+    values = {}
+    if isinstance(reason, str):
+        values["reason"] = reason if reason in _REASONS else "other"
+    if type(status) is int and 100 <= status <= 599:
+        values["status"] = status
+    if isinstance(clocks, dict):
+        times = {}
+        for k in (
+            "observation",
+            "transport",
+            "inference",
+            "dispatch",
+            "app_response",
+            "feedback",
+            "line",
+            "total",
+            "queue_age",
+            "filter",
+            "send_wait",
+            "assessment",
+        ):
+            v = clocks.get(k)
+            if type(v) in (int, float) and 0 <= v <= 3_600_000:
+                times[k] = round(v, 2)
+        if times:
+            values["clocks_ms"] = times
+    return values
+
+
+def mark(stage, *, cmd_id=None, request=None, verb=None, voice=None, reason=None, status=None, clocks=None):
     """On the Python service pipe only. Nothing is added to model or controller protocols."""
     if os.environ.get("STARDIVE_TIMELINE") != "1" or stage not in _STAGES:
         return
     data = dict(event="timing", stage=stage, at_ns=time.monotonic_ns())
+    if planner_run.get() is not None:
+        data["run"] = planner_run.get()
     data.update(_voice_fields(stage, voice))
+    data.update(_diagnostics(reason, status, clocks))
     if isinstance(cmd_id, str) and _COMMAND.fullmatch(cmd_id):
         data["cmd_id"] = cmd_id
     if type(request) is int:
@@ -233,6 +334,64 @@ def mark(stage, *, cmd_id=None, request=None, verb=None, voice=None):
         print("SDUI " + json.dumps(data), flush=True)
     except (OSError, ValueError):
         pass
+
+
+_PHASES = {
+    "seed_send_resume": "seed_send_wait",
+    "mic_recovered": "mic_delayed",
+    "confirmation_end": "confirmation_wait",
+    "planner_pool_ready": "planner_pool_start",
+    "planner_pool_failed": "planner_pool_start",
+    "mic_overflow": "mic_delayed",
+    "account_ready": "account_start",
+    "account_failed": "account_start",
+    "seed_connected": "seed_connect",
+    "seed_connect_failed": "seed_connect",
+    "seed_speech_end": "seed_speech_start",
+    "seed_asr_failed": "seed_speech_start",
+    "seed_response_done": "seed_response_started",
+    "seed_interrupted": "seed_response_started",
+    "seed_tool_result": "seed_tool_submit_task",
+    "speech_end": "speech_start",
+    "filter_end": "filter_start",
+    "transcript_ready": "recording_received",
+    "fresh_ready": "fresh_requested",
+    "task_frame": "task_plan",
+    "task_result": "task_plan",
+    "dispatch": "command_ready",
+    "command_result": "command_ready",
+    "command_cancelled": "command_ready",
+    "post_frame_ready": "post_frame_start",
+    "post_frame_missing": "post_frame_start",
+    "native_ok": "native_begin",
+    "native_refused": "native_begin",
+    "no_ack": "dispatch",
+    "command_ack": "dispatch",
+    "command_rejected": "dispatch",
+    "voice_received": "voice_requested",
+    "voice_failed": "voice_requested",
+    **{
+        f"{route}_{end}": f"{route}_request"
+        for route in ("model", "asr", "assessment", "local_asr")
+        for end in ("upload_complete", "headers", "first_event", "first_text", "completed", "aborted", "failed")
+    },
+}
+_BEGIN = frozenset(_PHASES.values())
+
+
+def _duration(row, starts):
+    # Reconstruct on the sorted copy. A delayed native receipt can precede
+    # earlier pipe arrivals. Missing/truncated starts have no guessed duration.
+    event = row["event"]
+    key = row.get("cmd_id"), row.get("request")
+    if event in _BEGIN:
+        starts[event, key] = row["at_ms"]
+    begin = _PHASES.get(event)
+    if begin and (begin, key) in starts:
+        row["since"] = begin
+        row["duration_ms"] = row["at_ms"] - starts[begin, key]
+        if begin in {"seed_speech_start", "seed_response_started", "seed_connect", "seed_tool_submit_task"}:
+            del starts[begin, key]
 
 
 class Timeline:
@@ -255,7 +414,21 @@ class Timeline:
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.writer.start()
 
-    def add(self, stage, *, at=None, cmd_id=None, request=None, verb=None, legacy=None, voice=None):
+    def add(
+        self,
+        stage,
+        *,
+        at=None,
+        cmd_id=None,
+        request=None,
+        verb=None,
+        legacy=None,
+        voice=None,
+        reason=None,
+        status=None,
+        clocks=None,
+        run=None,
+    ):
         # Only internal phase names reach this method. Both pipe readers allowlist separately.
         if not isinstance(stage, str) or not re.fullmatch("[a-zA-Z0-9_]{1,64}", stage):
             return
@@ -263,7 +436,10 @@ class Timeline:
         if type(at) is not int or not self.start <= at <= now:
             at = now
         row = {"at_ms": (at - self.start) // 1_000_000, "event": stage}
+        if type(run) is int and 0 < run < 1_000_000:
+            row["run"] = run
         row.update(_voice_fields(stage, voice))
+        row.update(_diagnostics(reason, status, clocks))
         if isinstance(cmd_id, str) and _COMMAND.fullmatch(cmd_id):
             row["cmd_id"] = cmd_id
         if type(request) is int and 0 < request < 1_000_000:
@@ -290,6 +466,10 @@ class Timeline:
                 request=msg.get("request"),
                 verb=msg.get("verb"),
                 voice=msg.get("voice"),
+                reason=msg.get("reason"),
+                status=msg.get("status"),
+                clocks=msg.get("clocks_ms"),
+                run=msg.get("run"),
             )
 
     def ink(self, msg):
@@ -328,8 +508,10 @@ class Timeline:
             rows = sorted(self.rows, key=lambda r: r[0])
         previous = 0
         result = []
+        starts = {}
         for _, row in rows:
             result.append(dict(row, delta_ms=row["at_ms"] - previous))
+            _duration(result[-1], starts)
             previous = row["at_ms"]
         return {"mode": self.mode, "started_unix_ms": self.wall // 1_000_000, "events": result}
 

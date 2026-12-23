@@ -582,10 +582,16 @@ class SeedRealtimeAgent(LiveAgent):
         try:
             await pump()
         except Exception as exc:
-            self._record("stream_error", stage=pump.__name__.removeprefix("_"))
+            stage = pump.__name__.removeprefix("_")
+            timeline_mark("seed_stream_" + stage, reason="timeout" if isinstance(exc, TimeoutError) else "error")
+            self._record("stream_error", stage=stage)
             self.metrics.errors.append(f"{pump.__name__}: {type(exc).__name__}")
         if not self.closed and self.s.live is self:
             await self.s.live_stop(disconnected=True)
+
+    def audio_backpressured(self, size: int) -> bool:
+        """Let the Windows mic wait upstream instead of overrunning a paced sender."""
+        return self._pending_bytes + size > self._pending_limit or self.audio_q.full()
 
     def feed_audio(self, pcm: bytes) -> None:
         if self.closed or not pcm:
@@ -593,6 +599,7 @@ class SeedRealtimeAgent(LiveAgent):
         # Swift discards pre-ack PCM. Even digital silence is a valid packet.
         self._pending_bytes += len(pcm)
         if self._pending_bytes > self._pending_limit or self.audio_q.full():
+            timeline_mark("seed_audio_overflow")
             self._pending_bytes = self._pending_limit + 1
             if self.audio_q.empty():
                 self.audio_q.put_nowait(None)
@@ -611,6 +618,13 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening_sid != self.s.voice_session_id:
             raise VoiceContextChanged
         base = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
+        if self.s.platform == "windows" and self.s.desktop:
+            base += (
+                "\n用户在本句给出完整操作和目标时，即使先说明位置或工具，也应提交完整任务。"
+                "上次提交回执只说明任务已交给规划器，不能据此判断仍在执行或已经成功。"
+                "独立请求用 start。只有明确修订进行中的任务才用 supplement 或 replace。"
+                "不要把环境对话、残句、疑问或否定指令当成新任务。"
+            )
         extra = self.s.live_context()
         return base + ("\n\n" + extra if extra else "")
 
@@ -630,11 +644,17 @@ class SeedRealtimeAgent(LiveAgent):
                 self.backend.classify_interruption = self._classify_interruption
             self.backend.bind_voice_session(self._opening_sid)
             try:
+                timeline_mark("seed_connect")
                 await self.backend.connect(self._voice_instructions, self._tools)
             except VoiceContextChanged:
+                timeline_mark("seed_connect_failed", reason="interrupted")
                 if attempt:
                     raise
                 continue
+            except Exception as exc:
+                timeline_mark("seed_connect_failed", reason="timeout" if isinstance(exc, TimeoutError) else "error")
+                raise
+            timeline_mark("seed_connected")
             if self._opening_sid == self.s.voice_session_id:
                 break
             await self.backend.close()
@@ -716,6 +736,7 @@ class SeedRealtimeAgent(LiveAgent):
                     prefix = self._wake.feed(packet)
                     if prefix is None:
                         continue
+                    timeline_mark("seed_wake")
                     await self._open_voice()
                     active = True
                     packet = prefix
@@ -1097,7 +1118,8 @@ class SeedRealtimeAgent(LiveAgent):
             timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
             timeline_mark(
-                "seed_tool_" + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say") else "other")
+                "seed_tool_"
+                + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say", "submit_task") else "other")
             )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
@@ -1157,6 +1179,10 @@ class SeedRealtimeAgent(LiveAgent):
                 return
             elif ev.kind == "turn_complete":
                 if not self.hosted.responding:
+                    if self.hosted.ready is not None:
+                        timeline_mark("seed_reply_only")
+                        if self.s.platform == "windows" and self.s.desktop:
+                            self.s.desktop.send("live", kind="reply_only")
                     self.hosted.ready = None
                     self.hosted.resume.set()
                     audio = bytes(self.hosted.audio)

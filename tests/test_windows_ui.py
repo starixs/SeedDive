@@ -31,6 +31,8 @@ def test_desktop_confirmations_default_on_and_owned_only(monkeypatch):
 
 def test_single_use_approval_and_stale_reply(monkeypatch):
     captured = []
+    marks = []
+    monkeypatch.setattr(ui, "timeline_mark", lambda stage, **kw: marks.append((stage, kw)))
     monkeypatch.setattr(ui, "send", lambda event, **data: captured.append((event, data)))
 
     async def run():
@@ -47,6 +49,12 @@ def test_single_use_approval_and_stale_reply(monkeypatch):
         assert key not in ui._pending
         assert captured[-1] == ("dismiss", {"id": key})
         assert not await ui.ask_ui(session, "approve", 0.005)
+        assert marks == [
+            ("confirmation_wait", {}),
+            ("confirmation_end", {"reason": "denied"}),
+            ("confirmation_wait", {}),
+            ("confirmation_end", {"reason": "timeout"}),
+        ]
         assert not ui._pending
 
     asyncio.run(run())

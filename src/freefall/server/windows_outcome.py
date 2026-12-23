@@ -8,6 +8,19 @@ def literal(value: str) -> str:
     return unicodedata.normalize("NFC", value.strip()).casefold()
 
 
+def relative_target(name: str) -> bool:
+    """A position in a view is not a literal application name."""
+    return bool(
+        re.search(
+            r"第\s*[0-9零〇一二两三四五六七八九十百千]+\s*(?:个|项|条|张|行|列|幅|页|段|部|款|组|位|篇|份|首|排|$)"
+            r"|(?:最左|最右|上面|下面|左边|右边|当前页|列表里|页面上|倒数|最后一|这一|那一)"
+            r"|\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|\d+(?:st|nd|rd|th))\b",
+            name,
+            re.I,
+        )
+    )
+
+
 def activation_goal(task: str) -> str | None:
     """Only a standalone foreground request. Unknown clauses stay multi-step.
 
@@ -36,6 +49,8 @@ def activation_goal(task: str) -> str | None:
         name,
         re.I,
     ):
+        return None
+    if relative_target(name):
         return None
     target = re.escape(name)
     for clause in parts[1:]:

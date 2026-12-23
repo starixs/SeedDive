@@ -923,7 +923,18 @@ function island(){
         signal?.update();
         if(connected)say(gateway?"正在聆听 · 自动断句":"实时聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"本地监听中，说话时自动连接锐识");
         else {stopSpeech();reply="";flush();}
+      }else if(m.kind==="review"&&!gateway&&connected){
+        say("正在复查","已收到操作回执，正在核对新画面");
+      }else if(m.kind==="reply_only"&&!gateway&&connected&&!live.planning){
+        say("未提交操作",caption.lastElementChild.textContent);
+      }else if(m.kind==="task"&&!gateway&&connected){
+        live.planning=m.state==="active";
+        if(live.planning)live.problem=false;
+        if(live.planning)say("任务已提交","正在规划操作");
+        else if(m.state==="done")say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":"正在听下一句");
+        else if(m.state==="stopped"&&!live.problem)say("任务已停止","正在听下一句");
       }else if(m.kind==="speaker"){
+        if(!gateway&&live.planning)return;
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
         if(hint[m.state])say(hint[m.state],destination(p));
       }else if(m.kind==="speech"&&gateway&&connected){
@@ -950,6 +961,7 @@ function island(){
       }else if(m.kind==="turn_error"){
         stopSpeech();reply="";
         live.hearing=false;live.before=null;
+        live.problem=true;
         say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
         const result=[m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句"];
@@ -969,7 +981,8 @@ function island(){
         if(m.role==="user"&&m.final){stopSpeech();reply="";live.stale=false;live.lastAnswer="";}
         if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
-        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":"听到"):"星图锐识",m.text,
+        if(!gateway&&live.planning&&m.role==="user")return;
+        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
           m.role==="user"?"transcript_visible":m.final?"answer_visible":"");
       }else if(m.kind==="audio"&&connected&&!gateway&&prefs().read){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
@@ -1074,9 +1087,9 @@ function island(){
   listen("progress",({payload:m})=>{
     if(!busy)return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
-    if(live?.gateway&&live.connected&&m.event==="step"){
+    if(live?.connected&&m.event==="step"){
       const verb=String(m.verb||"").toLowerCase();
-      const status=[verb==="wait"?"等待中 · 可插话":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
+      const status=[verb==="wait"?"等待中 · 可插话":verb==="done"?"正在核对结果":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
       if(live.hearing)live.before=status;else say(...status,"action_visible");
       return;
     }

@@ -429,6 +429,8 @@ REFUSAL_DETAILS = {
 
 def live_problem(code, message, refusal=None):
     """The desktop may refuse an action after a valid response from the gateway."""
+    if code == "audio" and message in ("本机处理积压，已停止通话。", "本地语音过滤异常，已停止通话。"):
+        return message
     if refusal in REFUSAL_DETAILS:
         return REFUSAL_DETAILS[refusal]
     if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
@@ -453,6 +455,11 @@ def live_problem(code, message, refusal=None):
         return "目标窗口未在所选范围内或不在前台，该步已停止。"
     if refusal:
         return "本机未能执行这一步，请核对目标窗口及操作权限。"
+    if message.startswith("Model call failed"):
+        if "Raixis model stream failed" in message or "did not return a complete response" in message:
+            return "模型响应中断，请核对已执行的步骤。"
+        if "transport failed" in message:
+            return "模型连接中断，请核对网络和当前画面。"
     if message.startswith("Waiting for a fresh screen"):
         return "尚未收到新画面，请核对共享窗口后再说。"
     if message.startswith("Doubao Live skipped a long recording"):
@@ -472,12 +479,15 @@ def live_problem(code, message, refusal=None):
         "voice_task": "本次语音指令未提交，请核对当前任务。",
         "instant": "快捷操作未得到执行确认，请核对目标窗口。",
         "stopped": "本轮操作已停止，请核对已执行的步骤。",
-        "unverified": "已操作，未能从新画面确认结果。",
+        "unverified": "未能确认任务完成，请核对当前画面。",
         "max_turns": "已达到操作步骤上限，请核对当前画面。",
         "stuck": "未观察到任务进展，已停止。",
         "timeout": "本轮等待超时，请核对当前结果。",
         "audio": "本句语音处理未完成，请稍后重试。",
         "provider": "模型服务未返回有效结果。",
+        "agent_acting": "另一个任务正在操作电脑，本次指令未执行。",
+        "acting_lock": "无法取得本机操作锁，本次指令未执行。",
+        "error": "任务执行出错，请核对已执行的步骤。",
     }.get(code, "本句处理未完成，无法确定失败原因。")
 
 
@@ -845,6 +855,8 @@ class Task:
                 emit("private_context", value=msg["value"])
             elif event == "live" and self.live_id:
                 kind = msg.get("kind")
+                if kind == "reply_only":
+                    emit("live", stream=self.live_id, kind="reply_only")
                 if kind == "view" and msg.get("status") in ("stale", "ready"):
                     self.record("live_view_" + msg["status"])
                     emit("live", stream=self.live_id, kind="view", status=msg["status"])
@@ -922,6 +934,8 @@ class Task:
                 self.dismiss_prompt(ident)
             elif event in ("readback_begin", "readback_only"):
                 self.record(event)
+                if self.live_id:
+                    emit("live", stream=self.live_id, kind="review")
             elif event == "post_frame":
                 self.record("fresh_after_input" if msg.get("fresh") is True else "missing_after_input")
             elif event in ("approval_pending", "ack"):
@@ -1027,6 +1041,8 @@ class Task:
                 self.needs_input = msg.get("needs_input") is True
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
+                    if self.live_id:
+                        emit("live", stream=self.live_id, kind="task", state=msg["state"], needs_input=self.needs_input)
             elif event == "summary" and not self.live_id:
                 if text and not self.answers:
                     conversation("agent", text)
@@ -1042,6 +1058,8 @@ class Task:
                     self.timeline.add("overlay_requested", cmd_id=msg.get("cmd_id"), verb=verb)
                 emit("step", cmd_id=msg.get("cmd_id"), verb=verb, point=msg.get("point"), surface=msg.get("surface"))
             elif event == "draw":
+                if msg.get("shape") in ("box", "rect"):
+                    self.record("annotation_box")
                 if msg.get("shape") == "answer":
                     self.answer(str(msg["args"].get("text", "")), drawing=True)
                     self.reply(ident, True)
@@ -1183,7 +1201,13 @@ class Task:
         spec, label, cost, service_keys = service
         if self.provider == "raixis":
             emit("status", text="正在验证锐识账号")
-            profile = allowed_account()
+            self.record("account_start")
+            try:
+                profile = allowed_account()
+            except Exception:
+                self.record("account_failed")
+                raise
+            self.record("account_ready")
             if self.live_id:
                 text = live_route(req["speech"], profile)
                 hosted = text == "Raixis-Realtime"
