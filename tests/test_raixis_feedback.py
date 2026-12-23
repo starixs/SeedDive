@@ -151,7 +151,7 @@ def test_submit_feedback_scrubs_bearer_and_refuses_redirects(tmp_path):
         submit_feedback(
             title="t",
             description="d",
-            email="a@b.com",
+            email="a@example.com",
             store=store,
             api_base_url="https://api.raixis.com",
             transport=httpx.MockTransport(redirect_handler),
@@ -167,7 +167,7 @@ def test_submit_feedback_scrubs_bearer_and_refuses_redirects(tmp_path):
         submit_feedback(
             title="t",
             description="d",
-            email="a@b.com",
+            email="a@example.com",
             store=store,
             api_base_url="https://api.raixis.com",
             transport=httpx.MockTransport(echo_secret_422),
@@ -183,10 +183,10 @@ def test_submit_feedback_validates_fields_and_images(tmp_path):
     bad_file.write_text("not an image", encoding="utf-8")
 
     with pytest.raises(RaixisFeedbackValidationError):
-        submit_feedback(title="", description="d", email="a@b.com", store=store, use_env_token=False)
+        submit_feedback(title="", description="d", email="a@example.com", store=store, use_env_token=False)
 
     with pytest.raises(RaixisFeedbackValidationError):
-        submit_feedback(title="t", description="   ", email="a@b.com", store=store, use_env_token=False)
+        submit_feedback(title="t", description="   ", email="a@example.com", store=store, use_env_token=False)
 
     with pytest.raises(RaixisFeedbackValidationError):
         submit_feedback(title="t", description="d", email="bad-email", store=store, use_env_token=False)
@@ -195,7 +195,7 @@ def test_submit_feedback_validates_fields_and_images(tmp_path):
         submit_feedback(
             title="t",
             description="d",
-            email="a@b.com",
+            email="a@example.com",
             category="unknown",
             store=store,
             use_env_token=False,
@@ -205,7 +205,7 @@ def test_submit_feedback_validates_fields_and_images(tmp_path):
         submit_feedback(
             title="t",
             description="d",
-            email="a@b.com",
+            email="a@example.com",
             image_paths=[bad_file],
             store=store,
             use_env_token=False,
@@ -220,7 +220,7 @@ def test_submit_feedback_validates_fields_and_images(tmp_path):
         submit_feedback(
             title="t",
             description="d",
-            email="a@b.com",
+            email="a@example.com",
             image_paths=imgs,
             store=store,
             use_env_token=False,
@@ -270,7 +270,9 @@ def test_cli_feedback_stdin_json_success_validation_and_auth_error(monkeypatch, 
         raise RaixisAuthError("not signed in to Raixis", status_code=401)
 
     monkeypatch.setattr(raixis_auth, "submit_feedback", fake_unauth)
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"title": "t", "description": "d", "email": "a@b.com"})))
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"title": "t", "description": "d", "email": "a@example.com"}))
+    )
     code_auth = cli.main(["feedback", "--stdin", "--json"])
     assert code_auth == 3
     out_auth = json.loads(capsys.readouterr().out)

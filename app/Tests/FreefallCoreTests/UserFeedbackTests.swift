@@ -84,19 +84,19 @@ import Testing
     #expect(badEmail == .failure(.invalidEmail))
 
     let emptyDesc = UserFeedback.buildRaixisPayload(
-        draft: .init(title: "标题", description: "   ", email: "a@b.com"),
+        draft: .init(title: "标题", description: "   ", email: "a@example.com"),
         context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
     )
     #expect(emptyDesc == .failure(.emptyDescription))
 
     let badImg = UserFeedback.buildRaixisPayload(
-        draft: .init(title: "标题", description: "说明", email: "a@b.com", imagePaths: ["/tmp/archive.zip"]),
+        draft: .init(title: "标题", description: "说明", email: "a@example.com", imagePaths: ["/tmp/archive.zip"]),
         context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
     )
     #expect(badImg == .failure(.unsupportedImage("archive.zip")))
 
     let tooMany = UserFeedback.buildRaixisPayload(
-        draft: .init(title: "标题", description: "说明", email: "a@b.com",
+        draft: .init(title: "标题", description: "说明", email: "a@example.com",
                      imagePaths: (1...6).map { "/tmp/img\($0).png" }),
         context: ctx, appVersion: "0.7.0", macOS: "15.4", diagnosticReport: nil
     )
