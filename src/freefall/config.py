@@ -214,9 +214,13 @@ def check_base_url(vendor: str, url: str) -> None:
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
+# Complex tasks with verified local progress may extend up to the mode's hard
+# limit; the repeat detector, progress guards, and Esc twice still stop a run
+# that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
+BACKGROUND_MAX_TURNS_HARD = 10
+DRIVE_MAX_TURNS_HARD = 16
 
 
 @dataclass
@@ -442,13 +446,22 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
-    def turns_for(self, mode: str) -> int:
-        """The turn limit for a run in `mode` (dry-run, background, drive,
-        guide). The user's own max_turns wins; otherwise Drive gets more
-        turns than the other modes."""
+    def turn_limits_for(self, mode: str) -> tuple[int, int]:
+        """The (soft, hard) turn limits for a run in `mode` (dry-run,
+        background, drive, guide). The user's own max_turns caps both limits;
+        otherwise Drive and Background may extend on verified local progress
+        up to their hard limits while Guide and Dry-run stay fixed."""
         if self.max_turns > 0:
-            return self.max_turns
-        return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+            return (self.max_turns, self.max_turns)
+        if mode == "drive":
+            return (DRIVE_MAX_TURNS, DRIVE_MAX_TURNS_HARD)
+        if mode == "background":
+            return (DEFAULT_MAX_TURNS, BACKGROUND_MAX_TURNS_HARD)
+        return (DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS)
+
+    def turns_for(self, mode: str) -> int:
+        """The default/soft turn limit for a run in `mode`."""
+        return self.turn_limits_for(mode)[0]
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

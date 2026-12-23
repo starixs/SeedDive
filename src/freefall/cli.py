@@ -1168,6 +1168,7 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    soft_turns, hard_turns = cfg.turn_limits_for("drive" if live else "dry-run")
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1185,7 +1186,8 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
         config=BrainConfig(
-            max_turns=cfg.turns_for("drive" if live else "dry-run"),
+            max_turns=soft_turns,
+            max_turns_hard=hard_turns,
             max_seconds=cfg.max_seconds,
             max_tokens=cfg.max_tokens,
             frames_per_turn=cfg.frames_per_turn,

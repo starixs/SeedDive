@@ -120,6 +120,16 @@ REPEAT_NEAR_PX = 48
 REPEAT_CHANGE_LEVEL = 8
 REPEAT_AREA_SLACK_PX = 16
 REPEAT_QUIET_TURNS = 4
+# Progress-gated turn extension: require enough wall-clock headroom, reject
+# state oscillation (A -> B -> A -> B), and never auto-extend after an
+# unconfirmed send/submit/pay/delete action.
+EXTEND_MIN_REMAINING_S = 15.0
+OSCILLATION_DIFF_MAX = 1.5
+OSCILLATION_HISTORY_LIMIT = 8
+_SEND_SUBMIT = re.compile(
+    r"发送|发出|提交|发布|群发|投递|\b(?:send|submit|post|publish|dispatch)\b",
+    re.I,
+)
 # Desktop lines: a task, note or say line in the same turn may have run.
 REFUSED_STUCK = "every desktop line was refused"
 UNREAD_STUCK = "no line could be read"
@@ -197,6 +207,11 @@ def sends_keys(cmd: Command) -> bool:
 @dataclass
 class BrainConfig:
     max_turns: int = 6
+    # Optional hard ceiling above max_turns. When set higher than max_turns
+    # (and not in guide or dry-run mode), turns that make verified local
+    # progress may extend one turn at a time up to this hard cap.
+    max_turns_hard: int | None = None
+    extend_min_remaining_s: float = EXTEND_MIN_REMAINING_S
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
@@ -366,6 +381,11 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # Adaptive turn budget telemetry and sanitized continuation context.
+    base_max_turns: int = 0
+    extensions: int = 0
+    stop_detail: str = ""
+    progress_actions: list[str] = field(default_factory=list)
 
 
 class Printer:
@@ -595,6 +615,13 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self._turn_budget = self.cfg.max_turns
+        self._turn_had_error = False
+        self._turn_high_risk = False
+        self._task_done_count = 0
+        self._progress_actions: list[str] = []
+        self._state_history: list[tuple[bytes | None, tuple | None, tuple | None]] = []
+        self._last_early_checked_turn = 0
 
     # ------------------------------------------------------------------ utils
     def _progress(self, **fields: str | int | float | None) -> None:
@@ -1518,6 +1545,7 @@ class Brain:
             timing.extra["risk_ms"] = round(verdict.decision_ms or 0, 1)
             timing.extra["risk_backend"] = verdict.backend
         if verdict.action == "deny":
+            self._turn_had_error = True
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             timing.dispatched_t = self.clock.now()
@@ -1594,6 +1622,10 @@ class Brain:
             # and in dry-run nothing reaches the desktop (the app's Dry-run
             # client answers ok with no input posted).
             self._actions_run += 1
+            safe_line = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written
+            self._progress_actions = (self._progress_actions + [safe_line])[-12:]
+            if self._is_irreversible_action(cmd, verdict, frame):
+                self._turn_high_risk = True
             keys = cmd.args["keys"] if cmd.verb == "press" else []
             if not held and len(keys) == 1 and keys[0] in {"left", "right", "up", "down"}:
                 self._turn_arrows.append(keys[0])
@@ -1671,6 +1703,7 @@ class Brain:
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
+            self._turn_had_error = True
             timing.extra["error"] = res.error
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
@@ -1787,6 +1820,8 @@ class Brain:
             self.feedback.append(f"task #{cmd.args['id']} {'activated' if ok else 'not found'}")
         elif op == "done":
             ok = self.tasks.done(cmd.args["id"])
+            if ok:
+                self._task_done_count += 1
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
@@ -2014,7 +2049,7 @@ class Brain:
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=self._turn_budget,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
@@ -2677,6 +2712,268 @@ class Brain:
         right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
         return (right - left) * (bottom - top) < limit
 
+    def _is_irreversible_action(self, cmd: Command, verdict: Verdict, frame: Frame) -> bool:
+        """True when this executed mutating command may send, pay, delete, or
+        otherwise perform an irreversible side effect that must never be
+        auto-extended without verified completion."""
+        if verdict.action == "confirm":
+            return True
+        from ..commands import element_dialog, element_names
+        from ..decide.local import BACKS_OUT, normalize
+        from ..server.action_approval import _GENERIC, needs_approval
+
+        keys = chord_keys(cmd.args["keys"]) if cmd.verb == "press" else set()
+        elements: list[dict] = []
+        if cmd.verb.startswith("el_") and isinstance(cmd.args.get("element"), dict):
+            elements = [cmd.args["element"]]
+        elif cmd.verb in ("click", "double") and self.table is not None:
+            x, y = cmd.args.get("x"), cmd.args.get("y")
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                hit = self.table.at(x, y) if hasattr(self.table, "at") else None
+                if isinstance(hit, dict):
+                    elements = [hit]
+        under = ""
+        context = f"Task: {self.task}\nRecent: "
+        if needs_approval(cmd, context, under, elements, keys):
+            return True
+        # Plain text typing without a newline does not submit/send by itself.
+        if cmd.verb in ("type", "el_type") and not any(c in cmd.args.get("text", "") for c in "\r\n"):
+            return False
+        if cmd.verb in ("press", "hold", "release") and not (
+            keys & {"return", "space"} or cmd.args.get("key") == "mouse"
+        ):
+            return False
+        if cmd.verb not in ("click", "double", "drag", "el_press", "type", "el_type", "press", "hold", "release"):
+            return False
+
+        def _is_send(text: str) -> bool:
+            return bool(_SEND_SUBMIT.search(normalize(text).replace("_", " ")))
+
+        for el in elements:
+            if any(_is_send(n) for n in element_names(el)):
+                return True
+            if not BACKS_OUT.fullmatch(element_name(el)) and _is_send(element_dialog(el)):
+                return True
+        names = [element_name(el) for el in elements]
+        if names and all(n and not _GENERIC.fullmatch(n) for n in names):
+            return False
+        return _is_send(self.task)
+
+    def _thumb_bytes(self, frame: Frame | None) -> bytes | None:
+        if frame is None or not frame.jpeg:
+            return None
+        from io import BytesIO
+
+        from PIL import Image
+
+        try:
+            with Image.open(BytesIO(frame.jpeg)) as img:
+                return img.convert("L").resize((32, 18)).tobytes()
+        except Exception:
+            return None
+
+    def _element_signature(self, frame: Frame | None, table=None) -> tuple | None:
+        if frame is None:
+            return None
+        if table is not None:
+            t = table
+        else:
+            for_frame = getattr(self.elements, "for_frame", None)
+            t = for_frame(frame.width, frame.height) if callable(for_frame) else None
+        if t is None or t.frame_seq < frame.seq:
+            return None
+        return tuple(
+            (
+                el.get("role"),
+                el.get("title"),
+                el.get("label"),
+                el.get("value"),
+                el.get("enabled", True),
+                el.get("x"),
+                el.get("y"),
+                el.get("w"),
+                el.get("h"),
+            )
+            for _, el in sorted(t.elements.items())
+        )
+
+    def _app_window_signature(self, frame: Frame | None) -> tuple | None:
+        if frame is None:
+            return None
+        front = self.frontmost_app()
+        wins = frame.meta.get("windows")
+        if isinstance(wins, list):
+            wins = tuple(tuple(w) if isinstance(w, list) else w for w in wins)
+        disp = getattr(frame.display, "display_id", None)
+        reg = frame.meta.get("region")
+        if isinstance(reg, list):
+            reg = tuple(reg)
+        return (front, wins, frame.width, frame.height, disp, frame.meta.get("scale"), reg)
+
+    def _revisited_earlier_state(
+        self,
+        thumb: bytes | None,
+        elem_sig: tuple | None,
+        app_sig: tuple | None,
+    ) -> bool:
+        """True when the settled screen matches a turn at least two steps back
+        (A -> B -> A oscillation), indicating a loop instead of forward progress."""
+        earlier = self._state_history[:-1]
+        for prev_thumb, prev_elem, prev_app in earlier:
+            if elem_sig is not None and prev_elem is not None:
+                if elem_sig == prev_elem:
+                    return True
+            elif thumb is not None and prev_thumb is not None and len(thumb) == len(prev_thumb):
+                if app_sig == prev_app:
+                    mean_diff = sum(abs(a - b) for a, b in zip(thumb, prev_thumb)) / len(thumb)
+                    if mean_diff <= OSCILLATION_DIFF_MAX:
+                        return True
+        return False
+
+    def _visual_progress(
+        self,
+        frame_before: Frame | None,
+        frame_after: Frame | None,
+        changes0: int | None,
+    ) -> tuple[bool, str]:
+        """Strict local visual progress check for turn extension. Unlike the
+        repeat-to-stuck guard (which is permissive to avoid false stops),
+        extension is conservative: autonomous small animations and large
+        autonomous regions (playing video, live feeds) never justify extra turns."""
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if not moved or frame_before is None or frame_after is None or frame_after.seq <= frame_before.seq:
+            return False, "no_progress"
+        self._watch_turn()
+        frames = self._turn_frames
+
+        def same_capture(f: Frame) -> bool:
+            return (
+                (f.width, f.height) == (frame_before.width, frame_before.height)
+                and f.display == frame_before.display
+                and all(f.meta.get(k) == frame_before.meta.get(k) for k in ("display", "scale", "region", "windows"))
+            )
+
+        from io import BytesIO
+
+        from PIL import Image, ImageChops, ImageFilter, ImageOps
+
+        def decode(f: Frame):
+            with Image.open(BytesIO(f.jpeg)) as img:
+                return img.convert("RGB")
+
+        def changed(a: Image.Image, b: Image.Image) -> tuple[tuple[int, int, int, int], Image.Image] | None:
+            if a.size != b.size:
+                raise ValueError("frame size")
+            r, g, blue = ImageChops.difference(a, b).split()
+            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
+            pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
+            box = pixels.getbbox()
+            return (box, pixels.crop(box)) if box else None
+
+        def covered(pixels, x, y, allowed):
+            if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
+                return False
+            patch = allowed.crop((x, y, x + pixels.width, y + pixels.height))
+            return not ImageChops.subtract(pixels, patch).getbbox()
+
+        try:
+            base = decode(frame_before)
+            limit = self.cfg.replan_min_area * base.width * base.height
+            sx = base.width / max(1, frame_before.width)
+            slack = int(REPEAT_AREA_SLACK_PX * sx)
+            looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
+            own = []
+            for a, b in looks:
+                delta = changed(decode(a), decode(b))
+                if delta is None:
+                    continue
+                box, mask = delta
+                if mask.width * mask.height >= limit:
+                    # A large region is changing on its own (video, feed, logs).
+                    # Without structural progress, never burn extra turns on it.
+                    return False, "autonomous_large_change"
+                allowed = ImageOps.expand(mask, border=slack)
+                for radius in ((slack, 0), (0, slack)):
+                    allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
+                own.append((box[0] - slack, box[1] - slack, allowed))
+
+            anchor = (
+                frames[self._turn_acted - 1]
+                if self._turn_acted > 0 and self._turn_acted <= len(frames)
+                else frame_before
+            )
+            pending = decode(anchor) if anchor is not frame_before else base
+            post = list(frames[self._turn_acted :]) if self._turn_acted > 0 else []
+            if not any(f is frame_after for f in post):
+                post.append(frame_after)
+            saw_any_change = False
+            for f in post:
+                if not same_capture(f):
+                    return True, "visual_progress"
+                delta = changed(pending, decode(f))
+                if delta is None:
+                    continue
+                saw_any_change = True
+                box, mask = delta
+                if not own or not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
+                    return True, "visual_progress"
+            return False, ("unrelated_change_only" if saw_any_change and own else "no_progress")
+        except Exception:
+            if self._quiet_looks:
+                return False, "no_progress"
+            return (True, "visual_progress") if frame_after.jpeg != frame_before.jpeg else (False, "no_progress")
+
+    async def _assess_extension(
+        self,
+        *,
+        actions_before: int,
+        changes0: int | None,
+        frame_before: Frame | None,
+        elem_before: tuple | None,
+        app_before: tuple | None,
+        task_done_before: int,
+        thumb_after: bytes | None,
+        elem_after: tuple | None,
+        app_after: tuple | None,
+        frame_after: Frame | None,
+    ) -> tuple[bool, str]:
+        """Decide locally (0 model cost) whether this turn demonstrated genuine,
+        safe forward progress that warrants one extra turn."""
+        if self.cfg.dry_run or self.cfg.guide:
+            return False, "mode_fixed"
+        if self._stopping():
+            return False, "stopped"
+        if self._deadline is not None and (self._deadline - self.clock.now()) < self.cfg.extend_min_remaining_s:
+            return False, "low_time"
+        if self._actions_run <= actions_before or not self._turn_mutated:
+            return False, "no_action"
+        if (
+            self._refused_turn
+            or self._turn_had_error
+            or self._repeat_streak > 0
+            or self._repeat_blocked
+            or self._verify_only
+            or self._copied_this_turn
+        ):
+            return False, "turn_unclean"
+        if self._turn_high_risk:
+            return False, "high_risk_action"
+        if self._task_done_count > task_done_before:
+            return True, "task_progress"
+        structural = (app_before is not None and app_after is not None and app_after != app_before) or (
+            elem_before is not None and elem_after is not None and elem_after != elem_before
+        )
+        if structural:
+            if self._revisited_earlier_state(thumb_after, elem_after, app_after):
+                return False, "oscillation"
+            return True, "structural_progress"
+        ok, reason = self._visual_progress(frame_before, frame_after, changes0)
+        if not ok:
+            return False, reason
+        if self._revisited_earlier_state(thumb_after, elem_after, app_after):
+            return False, "oscillation"
+        return True, reason
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
@@ -3136,6 +3433,7 @@ class Brain:
                     result = RunResult("timeout", turns=result.turns, commands=count)
             self._progress(status=result.status)
             result.timings = self.timings
+            result.progress_actions = list(self._progress_actions[-12:])
             for t in self.timings:
                 self._log("timing", **t.to_dict())
             self._log(
@@ -3145,6 +3443,9 @@ class Brain:
                 turns=result.turns,
                 commands=result.commands,
                 error=result.error,
+                base_max_turns=result.base_max_turns,
+                extensions=result.extensions,
+                stop_detail=result.stop_detail,
             )
             return result
 
@@ -3196,10 +3497,30 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
+        hard_limit = (
+            self.cfg.max_turns
+            if self.cfg.guide or self.cfg.dry_run
+            else max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
+        )
+        self._turn_budget = self.cfg.max_turns
+        result.base_max_turns = self.cfg.max_turns
+        result.extensions = 0
+        result.stop_detail = ""
+        self._progress_actions = []
+        self._task_done_count = 0
+        self._last_early_checked_turn = 0
+        initial_frame = self.ring.newest() or first
+        self._state_history = [
+            (
+                self._thumb_bytes(initial_frame),
+                self._element_signature(initial_frame),
+                self._app_window_signature(initial_frame),
+            )
+        ]
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
-        while turn < self.cfg.max_turns:
+        while turn < self._turn_budget:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -3228,6 +3549,7 @@ class Brain:
             early_verified_p: float | None = None
             if (
                 self._turn_mutated
+                and self._last_early_checked_turn != turn - 1
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
@@ -3243,11 +3565,17 @@ class Brain:
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._answer_refused = self._guide_reply = False
+            self._turn_had_error = False
+            self._turn_high_risk = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._turn_points, self._repeat_blocked = [], [], []
             first = self.ring.newest()
+            elem_before = self._element_signature(first)
+            app_before = self._app_window_signature(first)
+            actions_before = self._actions_run
+            task_done_before = self._task_done_count
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
             self._turn_acted = 0
             self._turn_arrows = []
@@ -3443,7 +3771,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if turn < self._turn_budget:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -3476,7 +3804,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and turn < self._turn_budget:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
@@ -3508,6 +3836,81 @@ class Brain:
                     break
             if self._after_repeat(changes0, result):
                 break
+            frame_after = self.ring.newest()
+            wait_for = getattr(self.elements, "wait_for", None)
+            table_after = (
+                await wait_for(frame_after.seq, frame_after.width, frame_after.height, timeout=0.2)
+                if callable(wait_for) and frame_after is not None and turn >= self._turn_budget
+                else None
+            )
+            elem_after = self._element_signature(frame_after, table=table_after)
+            app_after = self._app_window_signature(frame_after)
+            thumb_after = self._thumb_bytes(frame_after)
+            if turn >= self._turn_budget:
+                # Before terminating with max_turns (or spending an extra turn
+                # beyond the soft limit), run one read-only completion check on
+                # the settled screen when the final turn acted without `done`.
+                if (
+                    self._turn_mutated
+                    and not self._refused_turn
+                    and not self._stroke_capped
+                    and not self._stopping()
+                    and not self._out_of_time()
+                    and self.cfg.early_done_threshold is not None
+                    and self.decider is not None
+                    and not self.cfg.dry_run
+                    and not self.cfg.guide
+                ):
+                    p = await self._early_done()
+                    self._last_early_checked_turn = turn
+                    self._progress(check="last_turn", score=p, threshold=self.cfg.early_done_threshold)
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
+                    if p is not None and p >= self.cfg.early_done_threshold:
+                        self._log("last_turn_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete by step_done (p={p:.2f}) after final turn"
+                        break
+                if self._turn_budget < hard_limit:
+                    can_extend, reason = await self._assess_extension(
+                        actions_before=actions_before,
+                        changes0=changes0,
+                        frame_before=first,
+                        elem_before=elem_before,
+                        app_before=app_before,
+                        task_done_before=task_done_before,
+                        thumb_after=thumb_after,
+                        elem_after=elem_after,
+                        app_after=app_after,
+                        frame_after=frame_after,
+                    )
+                    if can_extend:
+                        self._turn_budget += 1
+                        result.extensions += 1
+                        self._log(
+                            "turn_extended",
+                            turn=turn,
+                            budget=self._turn_budget,
+                            hard_limit=hard_limit,
+                            reason=reason,
+                        )
+                        self._progress(extended=result.extensions, budget=self._turn_budget, reason=reason)
+                    else:
+                        result.stop_detail = reason
+                        self._log(
+                            "turn_extend_denied",
+                            turn=turn,
+                            budget=self._turn_budget,
+                            hard_limit=hard_limit,
+                            reason=reason,
+                        )
+                        self._progress(extend_denied=reason)
+                elif hard_limit > self.cfg.max_turns:
+                    result.stop_detail = "hard_limit"
+            self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
+                -OSCILLATION_HISTORY_LIMIT:
+            ]
         return result
 
 

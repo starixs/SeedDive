@@ -274,6 +274,23 @@ def _stopped_summary(result) -> str:
     return result.summary
 
 
+def _max_turns_outcome(result) -> str:
+    """Sanitized continuation context when a planned task stops at its turn cap."""
+    turns = getattr(result, "turns", 0) or 0
+    ext = getattr(result, "extensions", 0) or 0
+    actions = getattr(result, "progress_actions", None) or []
+    parts = [f"{turns} {'turn' if turns == 1 else 'turns'}"]
+    if ext > 0:
+        parts.append(f"extended {ext}")
+    if actions:
+        sanitized = ", ".join(redact(a) for a in actions[-6:])
+        parts.append(f"ran: {sanitized}")
+    parts.append(
+        "verify current screen before continuing and do not repeat any already-completed send, payment, or deletion"
+    )
+    return f"not finished (max_turns, {'; '.join(parts)})"
+
+
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
     status in plain words, plus the error when there is one (keys scrubbed,
@@ -288,7 +305,9 @@ def failure_message(result) -> str:
             text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
         unit = "turn" if result.turns == 1 else "turns"
-        text = f"Stopped after {result.turns} {unit} without finishing"
+        ext = getattr(result, "extensions", 0) or 0
+        extra = f" (extended {ext})" if ext > 0 else ""
+        text = f"Stopped after {result.turns} {unit}{extra} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck" and (result.error or "").startswith((MIXED_STUCK, UNREAD_STUCK, REFUSED_STUCK)):
@@ -1520,7 +1539,8 @@ class Session:
             frame_ready=lambda f: self._frame_ready(f, self._fresh_cutoff),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
+                max_turns=cfg.turn_limits_for(self.mode)[0],
+                max_turns_hard=cfg.turn_limits_for(self.mode)[1],
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
@@ -2382,7 +2402,10 @@ class Session:
                 trace("feedback", cause=job.voice_cause)
             if t.id in self._conversation_tasks and self._conversation_tasks[t.id] == self.voice_context.owner:
                 summary = (result.summary or "").strip()
-                self.voice_context.remember("task", f"{t.title[:300]} — {result.status} {summary[:400]}")
+                voice_outcome = (
+                    _max_turns_outcome(result) if result.status == "max_turns" else f"{result.status} {summary[:400]}"
+                )
+                self.voice_context.remember("task", f"{t.title[:300]} — {voice_outcome[:400]}")
                 if (
                     result.status in ("done", "asked")
                     and not options
@@ -2400,13 +2423,16 @@ class Session:
                 del self._guide_history_times[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])
-                outcome = result.summary or said or result.status
-                if result.status != "done":
-                    outcome = (
-                        f"not finished ({result.status}); {outcome}"
-                        if outcome != result.status
-                        else f"not finished ({result.status})"
-                    )
+                if result.status == "max_turns":
+                    outcome = _max_turns_outcome(result)
+                else:
+                    outcome = result.summary or said or result.status
+                    if result.status != "done":
+                        outcome = (
+                            f"not finished ({result.status}); {outcome}"
+                            if outcome != result.status
+                            else f"not finished ({result.status})"
+                        )
                 self.remember(t, outcome)
             if self.desktop_memory is not None:
                 self.desktop.save_context(self)
