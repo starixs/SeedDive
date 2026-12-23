@@ -329,6 +329,11 @@ public enum ListeningGuidance {
            "Listening paused")
     }
 
+    public static var pausedCaption: String {
+        tr("不消耗 Token · 点麦克风恢复",
+           "Muted · Click mic to resume")
+    }
+
     public static var settingsHint: String {
         tr("点击小岛右侧暂停按钮即可暂停聆听并关麦。不说话时建议暂停，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可立即暂停并关麦。",
            "Click Pause on the island to pause listening and mute. Pause when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
@@ -350,14 +355,15 @@ public enum ListeningGuidance {
 /// paused listening stays completely still and uniform.
 public enum VoiceprintWaveMath {
     public static let barCount = 5
-    public static let pausedHeight = 0.22
+    /// Static frozen voiceprint silhouette shown dimmed when listening is paused.
+    public static let pausedHeights: [Double] = [0.30, 0.56, 0.72, 0.50, 0.28]
     private static let envelope: [Double] = [0.58, 0.86, 1.0, 0.86, 0.58]
     private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55, 4.75]
     private static let stillActiveHeights: [Double] = [0.42, 0.78, 0.96, 0.72, 0.40]
 
     public static func barHeights(active: Bool, level: Int?, time: Double, still: Bool = false) -> [Double] {
         guard active else {
-            return Array(repeating: pausedHeight, count: barCount)
+            return pausedHeights
         }
         if still { return stillActiveHeights }
         let clamped = Double(min(5, max(0, level ?? 0))) / 5.0

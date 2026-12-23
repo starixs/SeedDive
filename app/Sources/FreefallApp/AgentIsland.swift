@@ -177,10 +177,18 @@ struct AgentIsland: View {
 
     @ViewBuilder private var wakeHint: some View {
         if state.listeningPaused {
-            HStack(spacing: 8) {
-                Text(ListeningGuidance.pausedHeadline)
-                    .font(T.headline).lineLimit(1).minimumScaleFactor(0.85)
-                VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(ListeningGuidance.pausedHeadline)
+                        .font(phase == .invitation ? T.headline : T.title)
+                        .lineLimit(1).minimumScaleFactor(0.82)
+                    VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
+                }
+                if phase != .invitation {
+                    Text(ListeningGuidance.pausedCaption)
+                        .font(T.caption).foregroundStyle(P.ink2)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }
             }
         } else if let key = state.workingOpenShortcut {
             HStack(spacing: 6) {
@@ -407,16 +415,16 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
-            if state.live {
-                pauseListeningButton
-            } else if state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart &&
-                        !state.needsRaixisSignIn && (phase == .ready || phase == .reply) {
-                resumeListeningButton
-            }
+            let showResume = !state.live && state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart
+                && !state.needsRaixisSignIn && (phase == .ready || phase == .reply)
             if taskStop {
+                if state.live { pauseListeningButton }
                 stopTaskButton
-            } else if !state.live {
+            } else if state.live {
+                pauseListeningButton
+            } else {
                 dismiss
+                if showResume { resumeListeningButton }
             }
         }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
     }
@@ -449,10 +457,19 @@ struct AgentIsland: View {
             session.toggleLive()
         } label: {
             Image(systemName: "mic.fill")
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(isCompactPill ? Color.white.opacity(0.92) : P.ink)
+                .frame(width: 28, height: 28)
+                .background(isCompactPill ? Color.white.opacity(0.12) : P.surfaceSunken, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        isCompactPill ? Color.white.opacity(0.28) : P.hairlineStrong,
+                        lineWidth: 0.75
+                    )
+                )
+                .contentShape(Circle())
         }
-        .buttonStyle(SeedIconButton(size: 28))
+        .buttonStyle(.plain)
         .accessibilityLabel(ListeningGuidance.resumeAccessibility)
         .accessibilityHint(ListeningGuidance.resumeHelp)
         .help(ListeningGuidance.resumeHelp)

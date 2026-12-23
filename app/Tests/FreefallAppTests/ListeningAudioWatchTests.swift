@@ -1519,9 +1519,10 @@ func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     #expect(island.phase == .listening && state.live && state.hostedVoice)
     // Idle live listening hides the task-stop control so pause listening is the rightmost action.
     #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
-    #expect(island.size.width >= 412)
+    let listeningSize = island.size
+    #expect(listeningSize.width >= 412)
     let listeningView = NSHostingView(rootView: AgentIsland(session: island))
-    #expect(listeningView.fittingSize == island.size)
+    #expect(listeningView.fittingSize == listeningSize)
 
     // While a task is actually running, the compact task-stop icon appears alongside pause listening.
     client.handle(Envelope(type: EventType.taskUpdated, ts: 2, data: [
@@ -1543,11 +1544,12 @@ func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     #expect(replyView.fittingSize == island.size)
     state.answer = nil
 
-    // Pausing switches to paused state with still voiceprint and clean layout.
+    // Pausing keeps identical island geometry (no jump) with frozen voiceprint and matching circular resume button.
     island.toggleLive()
     island.refresh()
     #expect(state.listeningPaused && !state.live && island.phase == .ready)
     #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    #expect(island.size == listeningSize)
     let pausedView = NSHostingView(rootView: AgentIsland(session: island))
     #expect(pausedView.fittingSize == island.size)
 }

@@ -147,10 +147,12 @@ import Testing
         #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening"))
                 && ListeningGuidance.pauseHelp.contains(tr("不说话", "silent")))
         #expect(ListeningGuidance.pausedHeadline == tr("已暂停聆听", "Listening paused"))
+        #expect(ListeningGuidance.pausedCaption.contains(tr("麦克风", "mic")))
         #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening"))
                 && ListeningGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
         #expect(!ListeningGuidance.listeningCaption.contains("冻结"))
         #expect(!ListeningGuidance.pausedHeadline.contains("冻结"))
+        #expect(!ListeningGuidance.pausedCaption.contains("冻结"))
         #expect(!ListeningGuidance.settingsHint.contains("冻结"))
     }
 
@@ -159,7 +161,7 @@ import Testing
         let pausedB = VoiceprintWaveMath.barHeights(active: false, level: 4, time: 1.7)
         #expect(pausedA.count == 5)
         #expect(pausedA == pausedB)
-        #expect(Set(pausedA).count == 1)
+        #expect(pausedA == VoiceprintWaveMath.pausedHeights)
 
         let liveT0 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.0)
         let liveT1 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.45)
