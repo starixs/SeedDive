@@ -2016,13 +2016,16 @@ class Session:
                 voice._asr_at = None
 
             feedback_at = None
+            published = False
 
             def trace(phase, **fields):
-                nonlocal feedback_at
+                nonlocal feedback_at, published
                 if phase == "feedback":
                     feedback_at = time.monotonic()
-                if phase == "published" and feedback_at is not None:
-                    voice.timing.sample("task_to_feedback", time.monotonic() - feedback_at)
+                elif phase == "published":
+                    published = True
+                    if feedback_at is not None:
+                        voice.timing.sample("task_to_feedback", time.monotonic() - feedback_at)
                 voice._record(
                     "voice_task",
                     task_id=task_id,
@@ -2033,6 +2036,9 @@ class Session:
 
             def finished(job):
                 cause = getattr(job, "voice_cause", "cancelled" if job.cancelled() else "error")
+                # A completed plan can still fail while publishing its outcome.
+                if not published and cause in ("done", "asked"):
+                    cause = "cancelled" if job.cancelled() else "error"
                 trace("terminal", cause=cause)
 
             self.job.voice_trace = trace
