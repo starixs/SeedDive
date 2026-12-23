@@ -41,11 +41,11 @@ Got stuck during setup? Clarifying that step makes a great first pull request. Y
 | macOS 14 or later, Apple silicon | [Download for Mac (DMG)](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | Sign in with a Raixis account. Usage is billed in credits. Allow screen recording, Accessibility and microphone access as needed. |
 | Windows 10 or 11, x64 | [Windows desktop app (EXE)](https://www.starixs.com/downloads/stardive/en) | The [desktop build from main](clients/windows-app/README.md) supports Raixis. Check the version before downloading. The older 0.0.6 installer lacks Raixis sign-in. |
 
-On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.19 for Mac, press Esc twice within one second to stop the task and turn off the microphone.
+On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.20 for Mac, press Esc twice within one second to stop the task and end voice transmission.
 
 Share one app without sensitive content. In Guide, ask **“搜索框在哪儿？指给我看。”** (“Where’s the search box? Point it out.”) Switch to Dry run and ask it to type “apple” and search. Both modes can send real screen data to the model. Neither clicks or types.
 
-**Press Esc twice to end the task and turn off the mic.** In hands-free mode on Mac, Stop Task keeps the mic on. Choose Stop Listening to mute it. Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
+**Press Esc twice to stop the task and voice transmission.** In hands-free mode on Mac, Stop Task keeps the mic on. Choose Stop Listening to end voice transmission. If you started a local recording in the open-source Mac app, click the red menu bar timer to end it. Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
 
 ## Work by voice or text
 
@@ -87,11 +87,13 @@ Choose System, 简体中文 or English in Settings → General → Interface lan
 
 With Raixis hands-free voice enabled, press Shift + Command + Space to open Agent Island and wait for **Listening**. In clip mode, audio goes to Raixis after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. To keep audio on-device, enable a local speech model (SenseVoice / Qwen3-ASR) or local Whisper server in Settings → Voice (this keeps hands-free voice off). Spoken replies use the system voice. For a single question, hold Control + Space and release to send.
 
-Voice recognition does not identify the speaker. On macOS, Stop cancels the current task and keeps hands-free voice on. Use Stop Listening or Freeze Listening to turn off the mic. Press Esc twice to stop both.
+Voice recognition does not identify the speaker. On macOS, Stop cancels the current task and keeps hands-free voice on. Use Stop Listening or Freeze Listening to end transmission. Press Esc twice to stop both.
 
 **Linked displays on macOS.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
 
-**Raixis real-time voice and video on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
+**Raixis Skydive on macOS.** Open Account & Voice → Voice in the official app or Models & Voice → Voice in a self-built app. If you see Raixis · Skydive, Raixis forwards your voice and shared view to Alibaba Cloud Qwen once you confirm sharing and start listening. You can interrupt a task to correct it. Replies appear in Agent Island. Available voice services depend on your account.
+
+**Raixis live audio and video with Doubao on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
 
 ## Playing 2048 on a Mac with Raixis
 
@@ -105,7 +107,7 @@ Open [2048 Classic](https://classic.play2048.co/) in a single browser window. Di
 
 ## Upgrading and attribution
 
-The main branch contains StarDive 0.0.19. To keep using your own keys or local models, rebuild from source when updating.
+The main branch contains StarDive 0.0.20. To keep using your own keys or local models, rebuild from source when updating.
 
 StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain service are `com.starixs.StarDive`. Configure permissions and credentials for this app. Prior SeedDive or Freefall keys, history and approvals are left in their original locations. Close any service using the same port. The shared input lock prevents two versions from controlling the desktop concurrently.
 

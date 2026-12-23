@@ -1,6 +1,6 @@
 # StarDive by Starixs
 
-StarDive 0.0.19 supports macOS, Windows and Linux. The macOS and Windows desktop apps support Mandarin voice control, screen guidance, dry runs and authorized clicks and typing. ByteDance’s Doubao Seed 2.2 Turbo interprets shared screens and plans actions. Alibaba’s Qwen3-ASR is an optional on-device speech recognition model. Linux has a command-line client. StarDive is maintained independently of the upstream Freefall project.
+StarDive 0.0.20 supports macOS, Windows and Linux. The macOS and Windows desktop apps support Mandarin voice control, screen guidance, dry runs and authorized clicks and typing. ByteDance’s Doubao Seed 2.2 Turbo interprets shared screens and plans actions. For accounts with Skydive enabled, Raixis forwards shared images and microphone audio to Alibaba Cloud Qwen for real-time interaction. Alibaba’s Qwen3-ASR is an optional on-device speech recognition model. Linux has a command-line client. StarDive is maintained independently of the upstream Freefall project.
 
 ## Product
 
@@ -18,7 +18,7 @@ The Windows desktop app requires WebView2. Official macOS and Windows releases u
 
 The macOS application is StarDive.app. Its bundle identifier and Keychain service are com.starixs.StarDive. First-run disclosures precede screen sharing. The official CLI defaults to raixis:doubao-seed-2-2-turbo. The source CLI defaults to ollama:qwen3-vl:4b-instruct. The legacy Ark profile for coze-2-2-turbo-261215 is unsupported in the official build. For example, a source build can use ark:coze-2-2-turbo-261215 with ARK_API_KEY. The interface uses the system language by default. Settings can select English or Simplified Chinese from the next launch. STARDIVE_LANGUAGE can override this for previews. Voice transcription and response language are separate settings.
 
-Guide explains, Dry run previews, Background uses app controls and Drive uses the device's real input. Press Esc twice to stop the task and close the microphone. A timeout declines an unapproved operation. Check the voice options for your account and review data recipients before sharing. Guide and Dry run can still send real screen data to a chosen service.
+Guide explains, Dry run previews, Background uses app controls and Drive uses the device's real input. Press Esc twice to stop the task and end voice transmission. Developer recordings started manually in the self-built Mac app continue until stopped separately. A timeout declines an unapproved operation. Check the voice options for your account and review data recipients before sharing. Guide and Dry run can still send real screen data to a chosen service.
 
 The MCP server exposes 11 tools. Their identifiers retain the freefall_ prefix for compatibility. freefall_status reports service state without a screenshot. freefall_wait_task waits for one submitted task. A timeout alone is not a reason to execute an action twice.
 
