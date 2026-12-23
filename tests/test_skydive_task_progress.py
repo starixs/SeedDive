@@ -57,6 +57,42 @@ async def exercise(monkeypatch, replies, *, limit=16, outcome="success", utteran
     return client, requests
 
 
+@pytest.mark.parametrize("reply", ["done ok", "ok", "done"])
+def test_typing_receipt_is_not_field_readback(monkeypatch, reply):
+    replies = ["type 7", "inspect", reply, "done 下一句"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies, utterances=2))
+    assert client.commands == ['type "7"']
+    assert len(requests) == len(replies)
+    assert [i for i, text in enumerate(requests) if "核对目标输入框" in text] == [1]
+    assert "prev_receipt: type->dispatched_check_new_frame" in requests[1]
+    assert "不要重复输入" in requests[1]
+    assert client.answers == [
+        "未能核实文字是否写入目标输入框。" + ("" if reply == "done" else "\n模型回复「ok」"),
+        "下一句",
+    ]
+
+
+def test_unverified_type_keeps_followup_question(monkeypatch):
+    client, requests = asyncio.run(exercise(monkeypatch, ["type 7", "ask 输入框里显示 7 吗？"]))
+    assert client.commands == ['type "7"'] and len(requests) == 2
+    assert client.answers == ["输入框里显示 7 吗？"]
+
+
+def test_a_changed_frame_does_not_authorize_retyping_the_same_text(monkeypatch):
+    replies = ["type 7", "wait 0", 'type "7"', "done ok"]
+    client, requests = asyncio.run(exercise(monkeypatch, replies))
+    assert client.commands == ['type "7"']
+    assert len(requests) == 3
+    assert client.answers == ["操作未确认，已停止。"]
+
+
+def test_new_utterance_can_request_the_same_text_again(monkeypatch):
+    replies = ["type 7", "ask 请核对"] * 2
+    client, requests = asyncio.run(exercise(monkeypatch, replies, utterances=2))
+    assert client.commands == ['type "7"'] * 2 and len(requests) == 4
+    assert client.answers == ["请核对"] * 2
+
+
 def test_static_waits_prompt_reinspection_then_accept_new_route(monkeypatch):
     replies = ["wait 0"] * 3 + ["click 200 250", "done 看到结果"]
     client, requests = asyncio.run(exercise(monkeypatch, replies))

@@ -94,13 +94,15 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["verified"]
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
             else:
                 assert client.commands == ([] if outcome in {"no_consent", "dry-run"} else ["click 320 200"])
                 assert "false" not in client.answers
         finally:
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        if outcome == "success":
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -1116,8 +1118,11 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
             assert write["after_click"] == click["cmd_id"]
             assert write["frame_seq"] > click["frame_seq"]
             if screen == "changed" or verified:
-                assert client.answers == ["verified"]
+                assert client.answers == (
+                    ["verified"] if verified else ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                )
                 assert ("type->field_value_verified" in agent.adapter.turn_texts[-1]) is verified
+                assert ("核对目标输入框" in agent.adapter.turn_texts[-1]) is (not verified)
             else:
                 assert agent.stats["last_error"] == "effect_unknown"
         finally:
@@ -1903,7 +1908,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["ok"] and agent.stats["turns"] == 1
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert agent.stats["turns"] == 1
         finally:
             release.set()
             await agent.close()
