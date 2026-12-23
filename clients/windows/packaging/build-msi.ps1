@@ -117,12 +117,13 @@ $PsfThumbprints = @(
 )
 # Microsoft's signer for the runtime DLLs, as exact (thumbprint, name) pairs.
 # The file's own signature is "Microsoft Windows Software Compatibility
-# Publisher". Windows ships the same runtime DLLs, and on a Windows runner
-# Get-AuthenticodeSignature reported the system catalog's "Microsoft Windows"
-# signature for vcruntime140_1.dll instead. Either one is accepted.
+# Publisher". Get-AuthenticodeSignature prefers the system catalog signature
+# when present. Both DLLs in this pinned archive have also been observed with
+# the Microsoft Windows Production PCA 2026 catalog signer.
 $MsSigners = @{
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"  # Windows 11, PCA 2026
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
