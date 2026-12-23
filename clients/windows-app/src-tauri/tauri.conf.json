@@ -1,5 +1,5 @@
 {
-  "productName":"StarDive", "version":"0.0.20","identifier":"com.starixs.stardive.tauri007",
+  "productName":"StarDive", "version":"0.0.21","identifier":"com.starixs.stardive.tauri007",
   "build":{"frontendDist":"../ui"},
   "app":{"withGlobalTauri":true, "windows":[
     {"label":"main","title":"StarDive","width":900,"height":650,"minWidth":750,"minHeight":550,"center":true,"visible":false,"contentProtected":true},

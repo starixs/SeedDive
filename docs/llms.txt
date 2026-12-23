@@ -1,6 +1,6 @@
 # StarDive by Starixs
 
-StarDive 0.0.20 supports macOS, Windows and Linux. The macOS and Windows desktop apps support Mandarin voice control, screen guidance, dry runs and authorized clicks and typing. ByteDance’s Doubao Seed 2.2 Turbo interprets shared screens and plans actions. For accounts with Skydive enabled, Raixis forwards shared images and microphone audio to Alibaba Cloud Qwen for real-time interaction. Alibaba’s Qwen3-ASR is an optional on-device speech recognition model. Linux has a command-line client. StarDive is maintained independently of the upstream Freefall project.
+StarDive 0.0.21 supports macOS, Windows and Linux. The macOS and Windows desktop apps support Mandarin voice control, screen guidance, dry runs and authorized clicks and typing. ByteDance’s Doubao Seed 2.2 Turbo interprets shared screens and plans actions. For accounts with Skydive enabled, Raixis forwards shared images and microphone audio to Alibaba Cloud Qwen for real-time interaction. Alibaba’s Qwen3-ASR is an optional on-device speech recognition model. Linux has a command-line client. StarDive is maintained independently of the upstream Freefall project.
 
 ## Product
 
