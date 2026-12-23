@@ -1238,7 +1238,9 @@ class Task:
         elif focus:
             if self.cancelled.is_set():
                 raise Failure("已停止。")
-            state = prepare_bound_app(focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY"))
+            state = prepare_bound_app(
+                focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY")
+            )
             if state in ("target_restored", "target_woken"):
                 self.record(state)
             elif state == "target_other_display":
@@ -1515,9 +1517,11 @@ def run(req, extra=b""):
         action, name, text = req.get("action"), req.get("app"), req.get("text")
         try:
             current = apps()
-            valid_names = {a.get("exec") or a["label"] for a in current} | {a["label"] for a in current} | {
-                a.get("display_name") or a["label"] for a in current
-            }
+            valid_names = (
+                {a.get("exec") or a["label"] for a in current}
+                | {a["label"] for a in current}
+                | {a.get("display_name") or a["label"] for a in current}
+            )
             if action == "add" and name in valid_names and clean(text) == text.strip():
                 notes.add(name, text)
             elif action == "remove":

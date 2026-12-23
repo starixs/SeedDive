@@ -33,6 +33,7 @@ const ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
+type TimedCache<T> = OnceLock<Mutex<Option<(Instant, T)>>>;
 
 // Keep benign Start Menu shortcut telemetry allow-list identical to launch.rs.
 pub(super) fn benign_shortcut_args(args: &str) -> bool {
@@ -124,7 +125,7 @@ pub(super) fn scan_apps_folder() -> Vec<CatalogEntry> {
 
 /// Cached `shell:AppsFolder` catalog (60s TTL).
 pub(super) fn apps_folder_cached() -> Vec<CatalogEntry> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<CatalogEntry>)>>> = OnceLock::new();
+    static CACHE: TimedCache<Vec<CatalogEntry>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
         && let Some((at, entries)) = guard.as_ref()
@@ -182,7 +183,7 @@ fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value:
 
 /// Read the system default HTTP browser from Windows Registry (`http\UserChoice`), cached 60s.
 pub(super) fn default_browser_cached() -> Option<DefaultBrowser> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<DefaultBrowser>)>>> = OnceLock::new();
+    static CACHE: TimedCache<Option<DefaultBrowser>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock()
         && let Some((at, browser)) = guard.as_ref()

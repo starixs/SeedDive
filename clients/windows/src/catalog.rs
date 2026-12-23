@@ -220,7 +220,7 @@ pub struct RunningCandidate<'a> {
 /// Decide the single winning `app_key` across all matched running processes:
 /// - `Identity` strictly beats `Localized` (a localized match never beats an identity match).
 /// - If >= 2 distinct `app_key`s match at the deciding tier, returns `None` (tie = miss).
-pub fn decide_unique_app<'a, I>(matches: I) -> Option<String>
+pub fn decide_unique_app<I>(matches: I) -> Option<String>
 where
     I: IntoIterator<Item = (String, MatchTier)>,
 {

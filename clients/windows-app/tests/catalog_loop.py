@@ -93,7 +93,9 @@ def test_prepare_bound_app_background_uses_shownoactivate():
 
 
 def test_bridge_scope_maps_localized_label_to_exec_stem():
-    sample = [dict(key="10,20", label="样例聊天 · 最小化", exec="SampleChat", display_name="样例聊天", state="minimized")]
+    sample = [
+        dict(key="10,20", label="样例聊天 · 最小化", exec="SampleChat", display_name="样例聊天", state="minimized")
+    ]
     with patch.object(bridge, "apps", return_value=sample):
         exec_name, desc, pin = bridge.scope(dict(scope="app", target="10,20"))
         assert exec_name == "SampleChat"

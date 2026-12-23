@@ -150,7 +150,7 @@ def _same_app_image(registered, running):
     sep = reg_l.rfind("\\")
     if sep < 0:
         return False
-    return f"{reg_l[:sep]}\\app\\{reg_l[sep + 1:]}" == run_l
+    return f"{reg_l[:sep]}\\app\\{reg_l[sep + 1 :]}" == run_l
 
 
 def _index_catalog(entries):
@@ -167,7 +167,7 @@ def _index_catalog(entries):
             by_path.setdefault(p, entry)
             sep = p.rfind("\\")
             if sep > 0:
-                by_path.setdefault(f"{p[:sep]}\\app\\{p[sep + 1:]}", entry)
+                by_path.setdefault(f"{p[:sep]}\\app\\{p[sep + 1 :]}", entry)
         stem = entry.get("exe_stem")
         if stem:
             by_stem.setdefault(stem.lower(), entry)
@@ -248,7 +248,10 @@ def file_version_names(image_path):
                     for lang in langs:
                         p = c.c_void_p()
                         n = w.UINT()
-                        if _ver.VerQueryValueW(buf, f"\\StringFileInfo\\{lang}\\{name}", c.byref(p), c.byref(n)) and n.value:
+                        if (
+                            _ver.VerQueryValueW(buf, f"\\StringFileInfo\\{lang}\\{name}", c.byref(p), c.byref(n))
+                            and n.value
+                        ):
                             val = c.wstring_at(p.value).strip()
                             if val:
                                 return val
@@ -298,9 +301,7 @@ def _scan_apps_folder_com():
     root = c.c_void_p()
     enum = c.c_void_p()
     try:
-        hr = _shell32.SHCreateItemFromParsingName(
-            "shell:AppsFolder", None, c.byref(_IID_IShellItem), c.byref(root)
-        )
+        hr = _shell32.SHCreateItemFromParsingName("shell:AppsFolder", None, c.byref(_IID_IShellItem), c.byref(root))
         if hr >= 0 and root.value:
             bind = _vtable_fn(
                 root.value, 3, c.c_long, c.c_void_p, c.POINTER(_GUID), c.POINTER(_GUID), c.POINTER(c.c_void_p)
@@ -325,9 +326,9 @@ def _scan_apps_folder_com():
                         continue
                     get_str = _vtable_fn(info.value, 17, c.c_long, c.POINTER(_PROPERTYKEY), c.POINTER(c.c_void_p))
 
-                    def prop(pkey):
+                    def prop(pkey, read=get_str, item_ptr=info.value):
                         p = c.c_void_p()
-                        return _read_shell_pwstr(get_str(info.value, c.byref(pkey), c.byref(p)), p)
+                        return _read_shell_pwstr(read(item_ptr, c.byref(pkey), c.byref(p)), p)
 
                     app_id = prop(_PKEY_APP_ID) or ""
                     target = prop(_PKEY_TARGET)
@@ -801,7 +802,11 @@ def _wake_tray_bound(name, key, mode="background"):
         u.ShowWindowAsync(w.HWND(hidden_hwnd), cmd)
         deadline = time.monotonic() + 1.2
         while time.monotonic() < deadline:
-            if _is_visible(hidden_hwnd) and not _is_iconic(hidden_hwnd) and _window_identity(hidden_hwnd) == (name, key):
+            if (
+                _is_visible(hidden_hwnd)
+                and not _is_iconic(hidden_hwnd)
+                and _window_identity(hidden_hwnd) == (name, key)
+            ):
                 return hidden_hwnd
             time.sleep(0.015)
 
