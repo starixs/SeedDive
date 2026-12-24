@@ -278,6 +278,15 @@ def test_readonly_intent_classification_boundaries():
         "请勿删除，改成点击保存",
         "先别点提交，打开草稿箱",
         "Don't click Send, press Escape",
+        "先打开通知，再告诉我余额",
+        "点击应用然后确认状态已更新",
+        "帮我确认后再点击应用",
+        "点确认按钮",
+        "打开文件后框出标题",
+        "自动框出后点击应用",
+        "发送人员名单给同事",
+        "框出标题后发送人员名单给同事",
+        "不需要等我确认后再点击继续",
         "分别点击两个选项",
         "识别输入框的类型",
         "Do not delete it, open the document",
@@ -294,6 +303,38 @@ def test_readonly_intent_classification_boundaries():
         assert not is_readonly_intent(text), f"unexpected read-only block: {text!r}"
 
 
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        "不用等我确认，继续",
+        "不用等我确认",
+        "无需征得我同意，直接做",
+        "点击应用后跟我确认一下",
+        "提交表单后和我确认一下",
+        "先把标题改一下，再跟我确认一下",
+        "帮我点保存，然后向我确认一下",
+        "不用再等我确认，点击继续",
+        "别再等我同意了，点确定",
+        "不要再等我授权，直接删除",
+        "你已经得到我的授权了，点击继续",
+        "已经收到我的确认了，帮我点击应用",
+        "已征得本人同意，提交吧",
+        "对话框出现了，关了",
+        "输入框出问题了，清空重来",
+        "搜索框出不来，刷新一下",
+        "确认框出现了，继续",
+        "弹框出现了，继续",
+        "下拉框出不来，刷新一下",
+        "之前跟我确认过了，点击继续",
+        "按发送人筛选后框出前三条",
+        "不要点保存，把发送人清空",
+        "按发送人事通知，框出标题",
+    ],
+)
+def test_transcript_does_not_imply_readonly(transcript):
+    assert not is_readonly_intent(transcript)
+
+
 @pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
     "transcript",
@@ -307,6 +348,31 @@ def test_readonly_intent_classification_boundaries():
         "把页面中的信息做个总结",
         "描述一下当前屏幕上的内容",
         "不要点确认",
+        "读一读两个数值，不要碰任何控件",
+        "请勿触碰按钮，念一下这里的提示",
+        "不要碰删除",
+        "把这几条信息逐个分开框出，请别合在一起",
+        "按作者分别框出这些内容，不要框成大框",
+        "不要碰任何控件，念一下发送人",
+        "把每条消息的发送人分别框出",
+        "框出发送人",
+        "把发送人头像标出来",
+        "请圈出来每一行的发送人昵称",
+        "框出现在的标题",
+        "框出问题所在",
+        "删除前跟我确认一下",
+        "不用等我确认，先问我再删除",
+        "把发送人列表分别框出",
+        "按发送人分开框出这几项",
+        "先问我确认一下，然后再删除",
+        "先问我再删除",
+        "不用等我的确认，先问我再删除",
+        "不用等我的确认，不要点击继续",
+        "把选中记录撤掉，等等，先问我确认一下再删",
+        "收到我的确认后再操作",
+        "先征得本人确认才可以删除",
+        "我同意后再提交",
+        "等我确认后再点击应用",
         "不要点那个发送",
         "Don't click Paste",
     ],
@@ -333,6 +399,13 @@ def test_readonly_blocks_all_input_verbs_and_keeps_overlays(monkeypatch, tmp_pat
     assert "blocked_readonly" not in reply and "blocked_mode" not in reply
     assert client.user_texts == [transcript]
     assert fw_dir is not None and replay(fw_dir) == 0
+
+
+def test_wait_for_user_confirmation_allows_ask(monkeypatch):
+    turn = _WireTurn(transcript="等我确认后再点击应用", deltas=["ask 现在可以操作吗？\n"])
+    client, agent, _ = asyncio.run(_run_turns(monkeypatch, [turn]))
+    assert client.commands == [] and agent.stats["commands_dispatched"] == 0
+    assert client.agent_texts == ["现在可以操作吗？"]
 
 
 def test_readonly_pure_overlay_and_explanation_delivers_normally(monkeypatch):
@@ -604,6 +677,8 @@ def test_barge_in_does_not_relax_readonly_on_disagreement(monkeypatch, local, re
     ("transcript", "replacement", "expected"),
     [
         ("不要打开 Chrome，换成 Translate", "open Translate", 'open "Translate"'),
+        ("不要碰删除，点第二个", "click 500 500", "click 320 200"),
+        ("不用等我的确认，点击继续", "click 500 500", "click 320 200"),
         ("不要点取消，选第二个", "click 500 500", "click 320 200"),
         ("不要点左边，点中间", "click 500 500", "click 320 200"),
         ("不要按回车，按 Esc", "key Esc", "press escape"),
