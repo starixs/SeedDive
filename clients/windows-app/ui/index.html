@@ -106,22 +106,16 @@
 <div id="gatewayVoice" hidden>
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话 · 自动识别</option><option value="saved">使用本机声纹</option><option value="off">关闭校验</option></select></label>
 <p id="speakerHint"></p>
-<div id="speakerSetup" hidden>
-<p id="speakerStatus" role="status"></p>
-<button id="speakerEnroll">录入 6 秒</button> <button id="speakerRemove" hidden>删除本机声纹</button>
-</div>
 <p id="liveDisclosure"></p>
 </div>
 <div id="personalVoice">
-<h3>个人声纹（单次转写）</h3>
-<label>只响应我的声音<input id="ownerOnly" type="checkbox" disabled></label>
-<p>可选。首次准备从 GitHub 和 Hugging Face 下载约 30 MB 模型。录制只在本机进行，仅保存加密的声纹特征。删除声纹会关闭过滤。</p>
-<p>开启后，单次转写会先核对声纹。锐识连续语音单独使用说话人校验。短句可能被漏听。声纹不能替代身份验证。紧急停止请连按两次 Esc。</p>
+<div class="sectionHead"><h3>个人声纹</h3><span id="voiceBadge" class="badge muted">未录制 · 已关闭</span></div>
+<label>只响应我的声音<input id="ownerOnly" type="checkbox"></label>
+<p>单次录音与连续语音共用同一份本机声纹，仅需按引导词朗读 10 秒。仅在本机提取加密声纹特征，不上传、不保留原始录音。取消录制会自动关闭声纹校验。紧急停止请连按两次 Esc。</p>
 <div class="actions">
-<button id="voicePrepare" disabled>准备声纹模型</button>
-<button id="voiceRecord" hidden>开始录制</button>
-<button id="voiceCancel" hidden>取消</button>
-<button id="voiceDelete" hidden>删除声纹</button>
+<button id="voiceRecord" type="button">录制声纹（10 秒）</button>
+<button id="voiceCancel" type="button" class="regular" hidden>取消</button>
+<button id="voiceDelete" type="button" class="regular" hidden>删除声纹</button>
 </div>
 <p id="voiceMessage" role="status"></p>
 </div>
@@ -230,10 +224,18 @@
 </section>
 </article></main>
 <div id="onboardingModal" class="modalBackdrop" hidden>
-<div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="obHeading">
-<div class="modalTop"><strong id="obHeading">欢迎使用 StarDive</strong><span id="obStepTag" class="badge">第 1 步 / 共 2 步</span></div>
+<div class="modalCard modalWide" role="dialog" aria-modal="true" aria-labelledby="obHeading">
+<div class="modalTop"><strong id="obHeading">欢迎使用 StarDive</strong><span id="obStepTag" class="badge">第 1 步 / 共 3 步</span></div>
+<div id="obStepBar" class="obStepBar" aria-hidden="true"></div>
 <div id="obBody" class="modalBody"></div>
-<div class="modalFoot"><button class="regular" id="obBack" type="button" hidden>上一步</button><button class="regular" id="obClose" type="button">稍后</button><button id="obNext" type="button">继续</button></div>
+<div id="obFoot" class="modalFoot"><button class="regular" id="obBack" type="button" hidden>上一步</button><button class="regular" id="obClose" type="button">稍后</button><button id="obNext" type="button">继续</button></div>
+</div>
+</div>
+<div id="voiceWizardModal" class="modalBackdrop" hidden>
+<div class="modalCard modalWide" role="dialog" aria-modal="true" aria-labelledby="vwHeading">
+<div class="modalTop"><strong id="vwHeading">录制个人声纹向导</strong><span id="vwStageTag" class="badge">准备朗读</span></div>
+<div id="vwBody" class="modalBody"></div>
+<div id="vwFoot" class="modalFoot"></div>
 </div>
 </div>
 </body></html>

@@ -136,82 +136,309 @@ function micOptions({micDevice}=prefs()){
   if(micDevice)audio.deviceId={exact:micDevice};
   return {audio};
 }
-function voiceProfile(){
-  const toggle=$("ownerOnly"),prepare=$("voicePrepare"),record=$("voiceRecord"),
-    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage");
-  let status={},prepared=false,deleting=false,active=null,pending=false;
+const VOICE_ENROLL_SECONDS=10;
+const VOICE_SCRIPT_LINES=[
+  "「你好星图，请帮我打开桌面上的文档，",
+  "整理今天的会议纪要，再查一下明天下午的日程安排。",
+  "如果我想暂停，随时连按两次退出键。」"
+];
+function voiceProfile(hooks={}){
+  const toggle=$("ownerOnly"),record=$("voiceRecord"),
+    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage"),badge=$("voiceBadge");
+  let status={loaded:false,enrolled:false,enabled:false,broken:false,speakerSaved:false};
+  let deleting=false,active=null,pending=false,wizardCtx=null;
+  const isEnrolled=()=>Boolean(status.enrolled||status.speakerSaved);
+  const isEnabled=()=>Boolean(status.enabled&&isEnrolled());
   function render(message){
     const busy=pending||!!active;
-    toggle.disabled=busy||!status.enrolled||status.broken;
-    toggle.checked=!!status.enabled;
-    prepare.hidden=prepared||busy||deleting;
-    prepare.disabled=!status.loaded;
-    record.hidden=!prepared||busy||deleting;
-    record.textContent=status.enrolled?"重新录制":"开始录制";
-    cancel.hidden=!active&&!deleting;
-    remove.hidden=!status.enrolled||busy;
+    const enrolled=isEnrolled(), enabled=isEnabled();
+    toggle.disabled=busy||!!status.broken;
+    toggle.checked=enabled;
+    record.hidden=deleting;
+    record.disabled=busy;
+    record.textContent=enrolled?"重新录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）":"录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）";
+    cancel.hidden=!deleting;
+    remove.hidden=!enrolled||busy;
     remove.textContent=deleting?"确认删除":"删除声纹";
-    note.textContent=message||(status.broken?"声纹无法读取，请删除并重新录制。":
-      status.enabled?"已开启，本机优先核对说话人。":status.enrolled?"已录制，过滤未开启。":"未录制，默认关闭。");
+    if(badge){
+      badge.textContent=status.broken?"声纹异常":enabled?"已开启 · 双模式共用":enrolled?"已录制 · 已关闭":"未录制 · 已关闭";
+      badge.className="badge"+(enabled?" ok":status.broken?"":" muted");
+    }
+    note.textContent=message!==undefined?message:(status.broken?"声纹无法读取，请删除并重新录制。":
+      enabled?"已开启，单次录音与连续语音共用此本机声纹。":enrolled?"已在本机保存声纹，当前过滤未开启。":"未录制，当前已关闭声纹校验。");
+    hooks.onStatus?.({enrolled,enabled,broken:!!status.broken,loaded:!!status.loaded});
   }
   async function change(action,fields={}){
-    if(pending||active)return;
+    if(pending||active)return null;
     pending=true;deleting=false;
-    render(({prepare:"正在准备本机模型…",enroll:"正在本机核对声纹…"})[action]||"正在读取…");
+    render(({prepare:"正在准备本机模型…",enroll:"正在本机提取并加密保存声纹…",delete:"正在删除本机声纹…"})[action]||"正在读取声纹状态…");
+    let failed=false;
     try{
-      status={...await request("voice_profile",{action,...fields}),loaded:true};
-      if(action==="prepare")prepared=true;
-      render(action==="prepare"?"准备完成。点击录制后请独自朗读 12 秒。":"");
-    }catch(e){render(String(e));}
-    finally{pending=false;render(note.textContent);}
+      const res=await request("voice_profile",{action,...fields});
+      status={...status,...res,loaded:true};
+      if(action==="enroll"&&status.enrolled){
+        hooks.onEnrolled?.();
+      }else if(action==="delete"){
+        hooks.onDisabled?.("已删除本机声纹，声纹校验已关闭。");
+      }else if(action==="toggle"){
+        if(status.enabled)hooks.onEnabled?.();
+        else hooks.onDisabled?.();
+      }
+      render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
+    }catch(e){
+      failed=true;
+      render(String(e));
+    }finally{
+      pending=false;
+      if(failed)render(note.textContent);
+      else render();
+    }
+    return status;
   }
   function release(take){
     clearInterval(take.timer);
+    clearInterval(take.waveTimer);
     take.stream?.getTracks().forEach(t=>t.stop());
     if(take.rec?.state==="recording")take.rec.stop();
   }
+  function closeWizardModal(){
+    $("voiceWizardModal").hidden=true;
+    wizardCtx=null;
+  }
+  async function disableAll(reason){
+    const old=active;active=null;deleting=false;
+    if(old){old.cancelled=true;release(old);}
+    hooks.onDisabled?.(reason||"已取消录制，声纹校验已关闭。");
+    if(status.enabled&&!pending){
+      try{
+        const res=await request("voice_profile",{action:"toggle",enabled:false});
+        status={...status,...res,loaded:true};
+      }catch{}
+    }
+    render(reason||"已取消录制，声纹校验已关闭。");
+  }
   function reset(){
     const old=active;active=null;deleting=false;
-    if(old)release(old);
+    if(old){old.cancelled=true;release(old);}
+    if(!$("voiceWizardModal").hidden)closeWizardModal();
     if(!pending)render();
   }
-  prepare.onclick=()=>change("prepare");
-  toggle.onchange=()=>change("toggle",{enabled:toggle.checked});
+  function buildWizardUI(container,foot,opts={}){
+    container.replaceChildren();
+    if(foot)foot.replaceChildren();
+    let stage=opts.initialStage||"ready";
+    let errorText="";
+    function setStageTag(text,ok=false){
+      if(opts.stageTag){
+        opts.stageTag.textContent=text;
+        opts.stageTag.className="badge"+(ok?" ok":"");
+      }
+    }
+    const steps=document.createElement("div");steps.className="obStepBar";
+    const s1=document.createElement("div"),s2=document.createElement("div"),s3=document.createElement("div");
+    s1.innerHTML="<b>01</b><span>准备环境</span>";
+    s2.innerHTML="<b>02</b><span>朗读 "+VOICE_ENROLL_SECONDS+" 秒</span>";
+    s3.innerHTML="<b>03</b><span>本机加密完成</span>";
+    steps.append(s1,s2,s3);
+
+    const card=document.createElement("div");card.className="obScriptCard";
+    const head=document.createElement("div");head.className="obScriptHead";
+    const promptTip=document.createElement("span");promptTip.textContent="请用平时正常语速、独自连续朗读下方引导词：";
+    const timerEl=document.createElement("span");timerEl.className="obTimer";timerEl.textContent="00:"+String(VOICE_ENROLL_SECONDS).padStart(2,"0");
+    head.append(promptTip,timerEl);
+
+    const linesWrap=document.createElement("div");linesWrap.className="obScriptLines";
+    const lineEls=VOICE_SCRIPT_LINES.map(txt=>{
+      const d=document.createElement("div");d.className="obScriptLine";d.textContent=txt;linesWrap.append(d);return d;
+    });
+
+    const meter=document.createElement("div");meter.className="obMeterTrack";
+    const fill=document.createElement("div");fill.className="obMeterFill";meter.append(fill);
+
+    const meta=document.createElement("div");meta.className="obMeterMeta";
+    const waveWrap=document.createElement("span");
+    waveWrap.append("麦克风输入：");
+    const wave=document.createElement("span");wave.className="obWave";
+    const bars=Array.from({length:8},()=>{const b=document.createElement("i");wave.append(b);return b;});
+    waveWrap.append(wave);
+    const hintEl=document.createElement("span");hintEl.textContent="保持安静环境，距离麦克风 20–40 厘米";
+    meta.append(waveWrap,hintEl);
+
+    card.append(head,linesWrap,meter,meta);
+
+    const feedback=document.createElement("div");
+    container.append(steps,card,feedback);
+
+    const cancelBtn=document.createElement("button");cancelBtn.type="button";cancelBtn.className="regular";
+    cancelBtn.id="vwCancel";
+    cancelBtn.textContent="取消录制（关闭声纹）";
+    const startBtn=document.createElement("button");startBtn.type="button";startBtn.className="btnPrimary";
+    startBtn.id="vwStart";
+    startBtn.textContent="开始录制（"+VOICE_ENROLL_SECONDS+" 秒）";
+    if(foot)foot.append(cancelBtn,startBtn);
+
+    function paintWave(on){
+      bars.forEach(b=>{
+        b.style.height=(on?(24+Math.floor(Math.random()*76)):22)+"%";
+        b.style.opacity=on?"1":"0.35";
+      });
+    }
+    function paintLines(seg){
+      lineEls.forEach((el,idx)=>{
+        el.className="obScriptLine"+(seg===null?"":idx===seg?" active":idx<seg?" done":"");
+      });
+    }
+    function syncView(){
+      const idx=stage==="done"||stage==="extracting"?3:stage==="recording"?2:1;
+      [s1,s2,s3].forEach((el,i)=>{
+        el.className="obStepPill"+(i+1===idx?" active":i+1<idx?" done":"");
+      });
+      feedback.replaceChildren();
+      if(stage==="ready"){
+        setStageTag("准备朗读");
+        fill.style.width="0%";
+        timerEl.textContent="00:"+String(VOICE_ENROLL_SECONDS).padStart(2,"0");
+        hintEl.textContent="保持安静环境，距离麦克风 20–40 厘米";
+        paintLines(null);paintWave(false);
+        startBtn.hidden=false;startBtn.disabled=false;
+        startBtn.textContent="开始录制（"+VOICE_ENROLL_SECONDS+" 秒）";
+        cancelBtn.textContent="取消录制（关闭声纹）";
+      }else if(stage==="recording"){
+        setStageTag("正在录制…");
+        hintEl.textContent="请跟随高亮文字自然朗读，单次与连续语音通用";
+        startBtn.hidden=false;startBtn.disabled=true;startBtn.textContent="录制中…";
+        cancelBtn.textContent="取消录制（关闭声纹）";
+      }else if(stage==="extracting"){
+        setStageTag("提取声纹中…");
+        fill.style.width="100%";timerEl.textContent="处理中";
+        hintEl.textContent="正在本机加密提取声纹特征，原录音将立即丢弃";
+        paintLines(null);paintWave(false);
+        startBtn.hidden=false;startBtn.disabled=true;startBtn.textContent="本机保存中…";
+      }else if(stage==="done"){
+        setStageTag("已完成",true);
+        fill.style.width="100%";timerEl.textContent="完成";
+        hintEl.textContent="个人声纹已在本机加密保存，原录音已丢弃";
+        paintLines(null);paintWave(false);
+        const okBox=document.createElement("div");okBox.className="obSuccessBanner";
+        okBox.textContent="✓ 个人声纹已录制并开启！单次录音与连续语音已自动共用此声纹，无需再次录制。";
+        feedback.append(okBox);
+        startBtn.hidden=false;startBtn.disabled=false;
+        startBtn.textContent=opts.doneLabel||"完成";
+        cancelBtn.textContent="重新录制";
+      }else if(stage==="error"){
+        setStageTag("录制未完成");
+        paintLines(null);paintWave(false);
+        const errBox=document.createElement("div");errBox.className="obAlertBanner";
+        errBox.textContent=errorText||"未录到足够清晰的人声，请保持安静环境重试。";
+        feedback.append(errBox);
+        startBtn.hidden=false;startBtn.disabled=false;
+        startBtn.textContent="重新录制（"+VOICE_ENROLL_SECONDS+" 秒）";
+        cancelBtn.textContent="取消并关闭声纹";
+      }
+    }
+
+    async function beginTake(){
+      if(pending||active)return;
+      if(localStorage.getItem("state")==="处理中"){
+        errorText="请先停止小岛任务或通话后再录制声纹。";stage="error";syncView();return;
+      }
+      const take=active={cancelled:false}, chunks=[];
+      stage="recording";errorText="";syncView();
+      try{
+        take.stream=await navigator.mediaDevices.getUserMedia(micOptions());
+        if(active!==take||take.cancelled){release(take);return;}
+        take.rec=new MediaRecorder(take.stream);
+        take.rec.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
+        take.rec.onerror=()=>{
+          if(active===take){active=null;release(take);errorText="录音失败，请检查麦克风后重试。";stage="error";syncView();}
+        };
+        take.rec.onstop=async()=>{
+          release(take);
+          if(active!==take||take.cancelled)return;
+          active=null;
+          stage="extracting";syncView();
+          try{
+            const data=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(chunks).arrayBuffer());
+            const samples=data.getChannelData(0).subarray(0,VOICE_ENROLL_SECONDS*24000);
+            const pcm=Int16Array.from(samples,v=>Math.max(-1,Math.min(1,v))*32767);
+            const bytes=new Uint8Array(pcm.buffer);
+            let s="";
+            for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
+            const res=await change("enroll",{pcm:btoa(s),enabled:true});
+            if(res&&res.enrolled){
+              stage="done";syncView();
+            }else{
+              errorText=note.textContent||"声纹提取失败，请保持安静环境独自朗读 "+VOICE_ENROLL_SECONDS+" 秒。";
+              stage="error";syncView();
+            }
+          }catch{
+            errorText="未录到有效声音，请检查麦克风后重试。";stage="error";syncView();
+          }
+        };
+        const totalMs=VOICE_ENROLL_SECONDS*1000;
+        const startAt=Date.now();
+        take.rec.start();
+        paintLines(0);paintWave(true);
+        take.waveTimer=setInterval(()=>paintWave(true),120);
+        take.timer=setInterval(()=>{
+          const elapsed=Date.now()-startAt;
+          const pct=Math.min(100,(elapsed/totalMs)*100);
+          const left=Math.max(0,Math.ceil((totalMs-elapsed)/1000));
+          fill.style.width=pct.toFixed(1)+"%";
+          timerEl.textContent="00:"+String(left).padStart(2,"0");
+          paintLines(pct<34?0:pct<68?1:2);
+          if(elapsed>=totalMs){
+            clearInterval(take.timer);
+            if(take.rec?.state==="recording")take.rec.stop();
+          }
+        },80);
+      }catch{
+        if(active===take){active=null;release(take);errorText="麦克风不可用，请检查系统麦克风权限。";stage="error";syncView();}
+      }
+    }
+
+    cancelBtn.onclick=async()=>{
+      if(stage==="done"){
+        stage="ready";syncView();beginTake();return;
+      }
+      await disableAll("已取消录制，声纹校验已关闭。");
+      opts.onCancel?.();
+    };
+    startBtn.onclick=()=>{
+      if(stage==="done"){opts.onDone?.();return;}
+      beginTake();
+    };
+    syncView();
+    return {beginTake};
+  }
+  function openWizard(opts={}){
+    $("vwBody").replaceChildren();
+    $("vwFoot").replaceChildren();
+    $("voiceWizardModal").hidden=false;
+    wizardCtx=buildWizardUI($("vwBody"),$("vwFoot"),{
+      stageTag:$("vwStageTag"),
+      doneLabel:opts.doneLabel||"完成",
+      onDone:()=>{closeWizardModal();opts.onDone?.();},
+      onCancel:()=>{closeWizardModal();opts.onCancel?.();},
+    });
+  }
+  toggle.onchange=async()=>{
+    if(pending||active){toggle.checked=isEnabled();return;}
+    if(toggle.checked&&!status.enrolled){
+      toggle.checked=false;
+      openWizard();
+      return;
+    }
+    await change("toggle",{enabled:toggle.checked});
+  };
   remove.onclick=()=>{
     if(deleting)return change("delete");
     deleting=true;render("确认删除本机声纹并关闭过滤？");
   };
-  cancel.onclick=reset;
-  record.onclick=async event=>{
-    if(!event.isTrusted||pending||active||!prepared)return;
-    if(localStorage.getItem("state")==="处理中"){render("请先停止小岛任务或通话。");return;}
-    const take=active={},chunks=[];
-    render("请允许麦克风访问，准备朗读。");
-    try{
-      take.stream=await navigator.mediaDevices.getUserMedia(micOptions());
-      if(active!==take){release(take);return;}
-      take.rec=new MediaRecorder(take.stream);
-      take.rec.ondataavailable=e=>chunks.push(e.data);
-      take.rec.onerror=()=>{if(active===take){reset();render("录音失败，请重试。");}};
-      take.rec.onstop=async()=>{
-        release(take);
-        if(active!==take)return;
-        try{
-          const data=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(chunks).arrayBuffer());
-          if(active!==take)return;
-          const pcm=Int16Array.from(data.getChannelData(0).subarray(0,288000),v=>Math.max(-1,Math.min(1,v))*32767);
-          const bytes=new Uint8Array(pcm.buffer);
-          let s="";
-          for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
-          active=null;
-          await change("enroll",{pcm:btoa(s)});
-        }catch{if(active===take){reset();render("未录到有效声音，请重试。");}}
-      };
-      let left=12;
-      const prompt=()=>render("录制中 · "+left+" 秒　请朗读“今天的阳光很好，我准备整理桌面上的文件，再打开日历，安排明天下午的工作。录制结束后，我可以随时关闭语音过滤。”");
-      take.rec.start();prompt();
-      take.timer=setInterval(()=>{if(--left<=0)release(take);else prompt();},1000);
-    }catch{if(active===take){reset();render("麦克风不可用，请检查权限。");}}
+  cancel.onclick=()=>{deleting=false;render();};
+  record.onclick=event=>{
+    if(!event.isTrusted||pending||active)return;
+    openWizard();
   };
   addEventListener("pagehide",reset);
   addEventListener("visibilitychange",()=>{if(document.hidden)reset();});
@@ -219,13 +446,27 @@ function voiceProfile(){
   addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")reset();});
   listen("cancel",reset);
   listen("cancel-recording",reset);
-  return selected=>{reset();if(selected)change("status");};
+  return {
+    refresh:selected=>{reset();if(selected)change("status");},
+    openWizard,
+    mountInline:(body,foot,opts)=>buildWizardUI(body,foot,opts),
+    disableAll,
+    isEnrolled,
+    hasSpeaker:()=>Boolean(status.speakerSaved),
+    isEnabled,
+    stop:reset,
+  };
 }
 
 function settings(){
   invoke("journal_enabled").then(value=>{$("journalNotice").hidden=value!==true;}).catch(()=>{});
-  const showVoice=voiceProfile();
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
+  const voiceCtrl=voiceProfile({
+    onEnrolled:()=>{p.speaker="saved";save(p);render();},
+    onEnabled:()=>{if(p.speaker==="off"){p.speaker="saved";save(p);}render();},
+    onDisabled:()=>{p.speaker="off";save(p);render();},
+    onStatus:()=>{},
+  });
   let deviceVersion=0;
   async function listInputs(){
     const version=++deviceVersion, box=$("micDevice");
@@ -292,9 +533,9 @@ function settings(){
   const sectionToGroup=i=>i>=7?4:Math.floor(i/2);
   function page(i){
     stopPreview();
-    stopEnrollment();
+    voiceCtrl.stop();
     if(!official)clearKey();
-    showVoice(i===3&&!continuous(p));
+    voiceCtrl.refresh(i===3);
     if(i===3)updateModel();
     const group=sectionToGroup(i);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
@@ -408,7 +649,8 @@ function settings(){
     $("speechSummary").textContent=(live?"连续语音 · ":"")+
       (local?$("asrModel").selectedOptions[0].text:$("speech").selectedOptions[0].text)+"　〉";
     $("gatewayVoice").hidden=!live;
-    $("personalVoice").hidden=live;
+    $("personalVoice").hidden=false;
+    $("speaker").value=p.speaker;
     $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
       (local?"仅将转写文字、所选画面和控件":"将语音、指令、所选画面和控件")+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 结束，最长 5 分钟。";
@@ -417,10 +659,9 @@ function settings(){
         "锐识通过阿里云千问实时通道处理麦克风音频和所选画面，消耗锐识积分。前台模式可直接执行任务。点停止或连按两次 Esc 可关麦并结束共享，最长 5 分钟。":
         "本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。不说话时请暂停聆听（点停止或连按两次 Esc 关麦），避免持续消耗积分与 Token。";
     }
-    $("speakerSetup").hidden=p.speaker!=="saved";
     $("speakerHint").textContent={
       session:"请先独自说一句完整指令。识别到首句有效指令后，本机记住这位说话人，通话结束即清除。请避免旁人先开口。",
-      saved:"请独自连续说话。录入时仅在本机处理，用 Windows 加密保存声纹特征，不保留录音。仅在此模式使用。",
+      saved:"使用下方已录制的统一本机个人声纹（10 秒，与单次录音共用，不保留原录音）。",
       off:"不区分说话人。"
     }[p.speaker]+" 校验可能误判短句和重叠语音，紧急停止请连按两次 Esc。";
     const auto=local&&p.asrModel!=="sensevoice:small";
@@ -448,88 +689,12 @@ function settings(){
     b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
     $("modes").append(b);
   }
-  let enrollment=null, speakerVersion=0, hasSpeaker=false;
-  function stopEnrollment(){
-    if(enrollment){
-      enrollment.cancelled=true;
-      enrollment.stream?.getTracks().forEach(t=>t.stop());
-      if(enrollment.recorder?.state==="recording")enrollment.recorder.stop();
-    }
-  }
-  async function speakerAction(action,pcm){
-    const version=++speakerVersion;
-    $("speakerRemove").hidden=true;
-    $("speakerEnroll").disabled=true;
-    try{
-      const result=await request("speaker",{action,pcm});
-      if(version!==speakerVersion)return;
-      hasSpeaker=result.saved;
-      $("speakerStatus").textContent=result.saved?"已加密保存在本机":"尚未录入，请先录入再开始通话。";
-      $("speakerEnroll").textContent=result.saved?"重新录入 6 秒":"录入 6 秒";
-      $("speakerRemove").hidden=!result.saved;
-    }catch(e){if(version===speakerVersion){
-      $("speakerStatus").textContent=String(e);
-      $("speakerRemove").hidden=!hasSpeaker;
-    }}
-    finally{if(version===speakerVersion)$("speakerEnroll").disabled=false;}
-  }
-  $("speakerRemove").onclick=async e=>{
-    if(!e.isTrusted||enrollment)return;
-    if($("speakerRemove").textContent!=="确定删除"){
-      $("speakerRemove").textContent="确定删除";
-      setTimeout(()=>{$("speakerRemove").textContent="删除本机声纹";},4000);
-      return;
-    }
-    await speakerAction("remove");
-    $("speakerRemove").textContent="删除本机声纹";
-  };
-  $("speakerEnroll").onclick=async e=>{
-    if(!e.isTrusted)return;
-    if(enrollment){stopEnrollment();return;}
-    const job=enrollment={};
-    const status=$("speakerStatus"),btn=$("speakerEnroll");
-    $("speakerRemove").hidden=true;
-    btn.textContent="取消录入";
-    status.textContent="正在打开麦克风…";
-    try{
-      job.stream=await navigator.mediaDevices.getUserMedia(micOptions(p));
-      if(job.cancelled)return;
-      const rec=job.recorder=new MediaRecorder(job.stream),parts=[];
-      rec.ondataavailable=e=>parts.push(e.data);
-      const stopped=new Promise((resolve,reject)=>{rec.onstop=resolve;rec.onerror=reject;});
-      rec.start();
-      status.textContent="录入中，请自然说话 6 秒。";
-      job.timer=setTimeout(()=>{if(rec.state==="recording")rec.stop();},6000);
-      await stopped;
-      job.stream.getTracks().forEach(t=>t.stop());
-      if(job.cancelled)return;
-      status.textContent="正在本机提取声纹…";
-      const buffer=await new OfflineAudioContext(1,1,24000).decodeAudioData(await new Blob(parts).arrayBuffer());
-      const raw=new Uint8Array(Int16Array.from(buffer.getChannelData(0),v=>Math.max(-1,Math.min(1,v))*32767).buffer);
-      let s="";
-      for(let i=0;i<raw.length;i+=4096)s+=String.fromCharCode(...raw.subarray(i,i+4096));
-      if(!job.cancelled)await speakerAction("enroll",btoa(s));
-    }catch{status.textContent="录音未完成，请检查麦克风权限。";}
-    finally{
-      clearTimeout(job.timer);
-      job.stream?.getTracks().forEach(t=>t.stop());
-      if(job.cancelled)status.textContent="已取消录入";
-      if(btn.textContent==="取消录入")btn.textContent=hasSpeaker?"重新录入 6 秒":"录入 6 秒";
-      $("speakerRemove").hidden=!hasSpeaker;
-      enrollment=null;
-    }
-  };
-  addEventListener("pagehide",stopEnrollment);
-  document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEnrollment();});
-  listen("cancel",stopEnrollment);
-  listen("cancel-recording",stopEnrollment);
   $("speech").onchange=$("speechMode").onchange=$("asrModel").onchange=()=>{
-    stopEnrollment();
+    voiceCtrl.stop();
     const service=$("speech").value;
     p.speech=service+($("speechMode").value==="live"&&service!=="whisper-local"?"-live":"");
     p.asrModel=$("asrModel").value;
-    showVoice(!continuous(p));
-    if(continuous(p)&&p.speaker==="saved")speakerAction("read");
+    voiceCtrl.refresh(true);
     save(p);render();updateModel();
   };
   for (const b of $("uiLanguage").children){
@@ -559,11 +724,16 @@ function settings(){
   for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
-      stopEnrollment();
+      voiceCtrl.stop();
       p[id]=id==="pace"?Number(el.value):el[key];
       if(id==="micDevice")listInputs();
       if(id==="read")stopPreview();
-      if(p.speaker==="saved"&&id==="speaker")speakerAction("read");
+      if(id==="speaker"&&p.speaker==="saved"&&!voiceCtrl.hasSpeaker()){
+        voiceCtrl.openWizard({
+          onCancel:()=>{p.speaker="off";save(p);render();},
+          onDone:()=>{p.speaker="saved";save(p);render();},
+        });
+      }
       if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
@@ -1072,37 +1242,97 @@ function settings(){
     $("historyCancel").hidden=true;$("historyClear").textContent="清空";
     renderHistory();
   };
-  let obStep=1;
+  let obStep=1, obRecording=false;
   function renderOnboarding(){
-    $("obStepTag").textContent="第 "+obStep+" 步 / 共 2 步";
-    $("obBack").hidden=obStep===1;
-    $("obNext").textContent=obStep===1?"继续":"完成设置";
-    const body=$("obBody");
+    const total=3;
+    $("obStepTag").textContent="第 "+obStep+" 步 / 共 "+total+" 步";
+    const stepNames=["账号与模型","个人声纹","共享与安全"];
+    const bar=$("obStepBar");
+    bar.replaceChildren(...stepNames.map((label,i)=>{
+      const pill=document.createElement("div");
+      pill.className="obStepPill"+(i+1===obStep?" active":i+1<obStep?" done":"");
+      pill.innerHTML="<b>0"+(i+1)+"</b><span>"+label+"</span>";
+      return pill;
+    }));
+    const body=$("obBody"), foot=$("obFoot");
     body.replaceChildren();
+    if(obStep===2&&obRecording){
+      $("obHeading").textContent="录制个人声纹向导";
+      voiceCtrl.mountInline(body,foot,{
+        stageTag:$("obStepTag"),
+        doneLabel:"下一步：共享与安全",
+        onDone:()=>{obRecording=false;obStep=3;renderOnboarding();},
+        onCancel:()=>{obRecording=false;obStep=3;renderOnboarding();},
+      });
+      return;
+    }
+    $("obHeading").textContent="欢迎使用 StarDive";
+    foot.replaceChildren();
+    const backBtn=document.createElement("button");backBtn.type="button";backBtn.className="regular";backBtn.id="obBack";backBtn.textContent="上一步";
+    backBtn.hidden=obStep===1;
+    const closeBtn=document.createElement("button");closeBtn.type="button";closeBtn.className="regular";closeBtn.id="obClose";closeBtn.textContent="稍后";
+    const nextBtn=document.createElement("button");nextBtn.type="button";nextBtn.id="obNext";
+    nextBtn.textContent=obStep<total?"继续":"完成设置";
+    backBtn.onclick=()=>{obRecording=false;if(obStep>1){obStep--;renderOnboarding();}};
+    closeBtn.onclick=()=>{obRecording=false;voiceCtrl.stop();$("onboardingModal").hidden=true;};
+    nextBtn.onclick=()=>{if(obStep<total){obStep++;renderOnboarding();}else{$("onboardingModal").hidden=true;}};
+    foot.append(backBtn,closeBtn,nextBtn);
+
     if(obStep===1){
       const h=document.createElement("p");
       h.textContent=official?"第 1 步：确认星图锐识账号状态。登录后即可按积分使用桌面操作和语音服务。":"第 1 步：选择并核对当前模型服务（支持本机 Ollama、自有 API 密钥、自定义 OpenAI 兼容地址，或可选登录星图锐识账号）。";
+      const card=document.createElement("div");card.className="obSummaryCard";
       const cur=document.createElement("p");
-      cur.textContent="当前配置："+(providers[p.provider]||"尚未选择")+" · 语音："+$("speechSummary").textContent.replace("　〉","");
+      cur.textContent="当前模型服务："+(providers[p.provider]||"尚未选择");
+      const sp=document.createElement("p");
+      sp.textContent="当前语音服务："+$("speechSummary").textContent.replace("　〉","");
+      card.append(cur,sp);
       const jump=document.createElement("button");jump.type="button";jump.className="regular";jump.textContent="前往「模型与语音」修改";
       jump.onclick=()=>{$("onboardingModal").hidden=true;page(2);};
-      body.append(h,cur,jump);
+      body.append(h,card,jump);
+    }else if(obStep===2){
+      const h=document.createElement("p");
+      h.textContent="第 2 步：是否录制个人声纹，只响应你本人的声音？（可选）";
+      const sub=document.createElement("p");
+      sub.textContent="单次录音与连续语音共用同一份本机声纹，仅需按引导词朗读 "+VOICE_ENROLL_SECONDS+" 秒；如果取消或暂不录制，将自动关闭声纹校验。";
+      const grid=document.createElement("div");grid.className="obChoiceGrid";
+      const c1=document.createElement("div");c1.className="obChoiceCard primary";
+      c1.innerHTML="<strong>录制个人声纹（"+VOICE_ENROLL_SECONDS+" 秒）</strong><p>进入朗读引导向导，一次录制后单次录音与连续语音自动共用，仅本机加密存储、不上传原录音。</p>";
+      const c2=document.createElement("div");c2.className="obChoiceCard";
+      c2.innerHTML="<strong>取消 / 暂不录制</strong><p>直接关闭声纹校验并进入下一步，后续随时可在「语音」设置中重新开启并录制。</p>";
+      grid.append(c1,c2);
+      const st=document.createElement("div");st.className="obSummaryCard";
+      st.textContent="当前声纹状态："+(voiceCtrl.isEnabled()?"已开启（单次与连续语音共用）":voiceCtrl.isEnrolled()?"已录制（当前关闭）":"未录制（当前已关闭）");
+      body.append(h,sub,grid,st);
+      closeBtn.textContent="暂不录制（关闭声纹）";
+      closeBtn.onclick=async()=>{
+        await voiceCtrl.disableAll("已跳过录制，声纹校验已关闭。");
+        obStep=3;renderOnboarding();
+      };
+      nextBtn.textContent=voiceCtrl.isEnrolled()?"重新录制（"+VOICE_ENROLL_SECONDS+" 秒）":"去录制声纹（"+VOICE_ENROLL_SECONDS+" 秒）";
+      nextBtn.onclick=()=>{obRecording=true;renderOnboarding();};
+      if(voiceCtrl.isEnrolled()){
+        const keepBtn=document.createElement("button");keepBtn.type="button";keepBtn.className="regular";keepBtn.textContent="保持现状并继续";
+        keepBtn.onclick=()=>{obStep=3;renderOnboarding();};
+        foot.insertBefore(keepBtn,nextBtn);
+      }
     }else{
       const h=document.createElement("p");
-      h.textContent="第 2 步：核对共享范围与紧急停止方式。";
+      h.textContent="第 3 步：核对共享范围与紧急停止方式。";
+      const card=document.createElement("div");card.className="obSummaryCard";
       const s=document.createElement("p");
       s.textContent="当前共享范围："+(p.label||"尚未选择")+" · 操作模式："+(names[p.mode]||p.mode);
-      const tip=document.createElement("p");
+      const v=document.createElement("p");
+      v.textContent="个人声纹校验："+(voiceCtrl.isEnabled()?"已开启（10 秒统一声纹）":"已关闭");
+      card.append(s,v);
+      const tip=document.createElement("div");tip.className="obAlertBanner";
       tip.textContent="安全提示：任务执行时 Windows 会显示黄色捕获边框；连按两次 Esc 可随时停止任务并关麦。";
       const jump=document.createElement("button");jump.type="button";jump.className="regular";jump.textContent="前往「隐私与安全」修改范围";
       jump.onclick=()=>{$("onboardingModal").hidden=true;page(4);};
-      body.append(h,s,tip,jump);
+      body.append(h,card,tip,jump);
     }
   }
-  $("openOnboarding").onclick=()=>{obStep=1;renderOnboarding();$("onboardingModal").hidden=false;};
-  $("obClose").onclick=()=>{$("onboardingModal").hidden=true;};
-  $("obBack").onclick=()=>{obStep=1;renderOnboarding();};
-  $("obNext").onclick=()=>{if(obStep===1){obStep=2;renderOnboarding();}else{$("onboardingModal").hidden=true;}};
+  $("openOnboarding").onclick=()=>{obStep=1;obRecording=false;voiceCtrl.refresh(true);renderOnboarding();$("onboardingModal").hidden=false;};
   $("open").onclick=()=>{panel("hide");panel("input");};
   $("quit").onclick=$("sideQuit").onclick=()=>panel("quit");
   listen("voice-settings",()=>page(3));
@@ -1112,7 +1342,7 @@ function settings(){
   listen("cancel",()=>{$("service").textContent="已停止";});
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
   render();page(0);
-  if(p.speaker==="saved")speakerAction("read");
+  voiceCtrl.refresh(true);
   if(p.provider==="raixis")accountAction("whoami");
 }
 

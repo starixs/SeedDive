@@ -188,10 +188,42 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .historyResult{white-space:pre-wrap;background:#f7f6f3;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0;font-size:13px;line-height:1.6}
 .modalBackdrop{position:fixed;inset:0;background:#10192066;display:grid;place-items:center;z-index:50;padding:16px}
 .modalCard{width:min(540px,100%);background:#fcfbf9;border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 16px 40px #0f1b2433}
+.modalCard.modalWide{width:min(620px,100%)}
 .modalTop{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)}
 .modalBody{padding:14px 0;font-size:13px;line-height:1.7}
-.modalFoot{display:flex;justify-content:flex-end;gap:8px;padding-top:12px;border-top:1px solid var(--line)}
-.modalFoot #obNext{background:var(--accent);color:#fff}
+.modalFoot{display:flex;justify-content:flex-end;gap:8px;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
+.modalFoot #obNext,.btnPrimary{background:var(--accent)!important;color:#fff!important;border-color:var(--accent)!important}
+.obStepBar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.obStepPill{display:flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:#f7f6f3;color:#5e6c73;font-size:12px}
+.obStepPill b{font-family:Consolas,monospace;font-size:11px;padding:1px 6px;border-radius:999px;background:#e8e9e6;color:#4a5860}
+.obStepPill.active{border-color:#89c6d4;background:var(--wash);color:#005b70;font-weight:600}
+.obStepPill.active b{background:var(--accent);color:#fff}
+.obStepPill.done{border-color:#9bd2c1;background:#ebf8f3;color:#006850}
+.obStepPill.done b{background:#007a5e;color:#fff}
+.obSummaryCard{padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#fff;margin:10px 0}
+.obSummaryCard p{margin-top:4px}
+.obSummaryCard p:first-child{margin-top:0}
+.obChoiceGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}
+.obChoiceCard{padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#fff}
+.obChoiceCard.primary{border-color:#89c6d4;background:#f4fbfd}
+.obChoiceCard strong{display:block;font-size:13px;color:#1b242a;margin-bottom:6px}
+.obChoiceCard p{margin-top:4px;font-size:12px;line-height:1.6}
+.obScriptCard{padding:14px 16px;border:1px solid #c9dde2;border-radius:14px;background:#fff;margin:10px 0}
+.obScriptHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;font-size:12px;color:#546169}
+.obTimer{font-family:Consolas,monospace;font-size:15px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+.obScriptLines{display:flex;flex-direction:column;gap:6px}
+.obScriptLine{padding:7px 10px;border-radius:9px;font-size:15px;line-height:1.65;color:#1d272e;font-weight:500;transition:background .15s,color .15s}
+.obScriptLine.active{background:var(--wash);color:#005a6e;font-weight:600}
+.obScriptLine.done{color:#7c8990}
+.obMeterTrack{width:100%;height:7px;border-radius:999px;background:#e8ecee;overflow:hidden;margin-top:12px}
+.obMeterFill{height:100%;background:var(--accent);width:0%;transition:width .12s linear}
+.obMeterMeta{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;font-size:12px;color:#5a6870}
+.obWave{display:inline-flex;align-items:flex-end;gap:3px;height:14px;vertical-align:middle}
+.obWave i{display:block;width:3px;height:25%;border-radius:999px;background:var(--accent);opacity:.45;transition:height .1s,opacity .1s}
+.obSuccessBanner{padding:11px 14px;border:1px solid #8fd1bc;border-radius:12px;background:#ecf9f4;color:#00634b;font-size:13px;margin-top:10px}
+.obAlertBanner{padding:10px 14px;border:1px solid #e7c995;border-radius:12px;background:#fff7e6;color:#704617;font-size:12px;margin-top:10px}
+.badge.ok{background:#e5f7f0;color:#006d53}
+@media (max-width:560px){.obStepBar,.obChoiceGrid{grid-template-columns:1fr}}
 .quickMenu{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
 .quickModes{display:flex;align-items:center;gap:4px;flex:1;min-width:0}
 .quickMenu button{padding:5px 8px;font-size:12px;border-radius:8px;white-space:nowrap}

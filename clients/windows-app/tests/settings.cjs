@@ -53,12 +53,14 @@ const assets=path.resolve(__dirname,"../ui");
         return {saved:window.savedSpeaker??true};
       }
       if(req.op==="voice_profile"){
-        const state=window.owner??={enrolled:false,enabled:false};
+        const state=window.owner??={enrolled:false,enabled:false,speakerSaved:false};
         if(req.action==="enroll"){
-          if(atob(req.pcm).length!==576000)throw Error("wrong enrollment length");
+          if(atob(req.pcm).length!==480000)throw Error("wrong enrollment length");
           state.enrolled=true;
+          state.speakerSaved=true;
+          if(req.enabled===true)state.enabled=true;
         }
-        if(req.action==="delete")state.enrolled=state.enabled=false;
+        if(req.action==="delete")state.enrolled=state.enabled=state.speakerSaved=false;
         if(req.action==="toggle")state.enabled=req.enabled;
         return {...state};
       }
@@ -178,15 +180,13 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.inputValue("#speaker"),"session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
+  // Unified personalVoice is visible in BOTH live and single modes (no duplicate 6s setup).
+  assert.equal(await page.isVisible("#personalVoice"),true);
+  assert.equal(await page.locator("#speakerSetup").count(),0);
   await page.selectOption("#speaker","saved");
-  await page.waitForSelector("#speakerRemove");
-  await snap("speaker-saved");
-  await page.click("#speakerRemove");
-  assert.equal(await page.innerText("#speakerRemove"),"确定删除");
-  await page.click("#speakerRemove");
-  assert.match(await page.innerText("#speakerStatus"),/尚未录入/);
-  await page.selectOption("#speaker","off");
-  assert.equal(await page.isVisible("#speakerSetup"),false);
+  await page.waitForSelector("#voiceWizardModal:not([hidden])");
+  await page.click("#vwCancel");
+  assert.equal(await page.inputValue("#speaker"),"off");
   await page.selectOption("#speaker","session");
   assert.equal(await page.locator("#gatewaySpeak").count(),0);
   assert.equal(await page.locator("#realtime").count(),0);
@@ -217,33 +217,43 @@ const assets=path.resolve(__dirname,"../ui");
       stop(){this.state="inactive";queueMicrotask(()=>this.onstop());}
     };
     window.OfflineAudioContext=class {
-      async decodeAudioData(){return {getChannelData:()=>new Float32Array(288000)};}
+      async decodeAudioData(){return {getChannelData:()=>new Float32Array(240000)};}
     };
   });
-  assert.equal(await page.isVisible("#personalVoice"),false);
+  assert.equal(await page.isVisible("#personalVoice"),true);
   await page.selectOption("#speech","local");
   await page.selectOption("#speechMode","single");
   assert.equal(await page.isVisible("#personalVoice"),true);
-  assert.equal(await page.isDisabled("#ownerOnly"),true);
-  await page.click("#voicePrepare");
-  assert.equal(await page.evaluate(()=>opened),0);
   await page.click("#voiceRecord");
-  await page.click("#voiceCancel");
+  await page.waitForSelector("#voiceWizardModal:not([hidden])");
+  await page.click("#vwStart");
+  await page.click("#vwCancel");
   assert.equal(await page.evaluate(()=>owner.enrolled),false);
   assert.equal(await page.evaluate(()=>closedCount>0),true);
-  await page.click("#voiceRecord");
-  await page.evaluate(()=>capture.stop());
-  await page.waitForFunction(()=>!document.querySelector("#ownerOnly").disabled);
   assert.equal(await page.isChecked("#ownerOnly"),false);
-  await page.check("#ownerOnly");
-  await page.waitForFunction(()=>owner.enabled);
+  await page.click("#voiceRecord");
+  await page.click("#vwStart");
+  await page.evaluate(()=>capture.stop());
+  await page.waitForFunction(()=>owner.enrolled&&owner.enabled);
+  await page.click("#vwStart");
+  assert.equal(await page.isChecked("#ownerOnly"),true);
   await snap("voice-profile");
   await page.click("#voiceDelete");
   await page.click("#voiceCancel");
   assert.equal(await page.evaluate(()=>owner.enabled),true);
   await page.click("#voiceDelete");
   await page.click("#voiceDelete");
-  assert.equal(await page.evaluate(()=>owner.enrolled),false);
+  await page.waitForFunction(()=>!owner.enrolled);
+  // 3-step onboarding modal: Step 1 -> Step 2 (voiceprint prompt -> skip/close) -> Step 3
+  await page.click("#openOnboarding");
+  await page.waitForSelector("#onboardingModal:not([hidden])");
+  assert.match(await page.innerText("#obStepTag"),/第 1 步 \/ 共 3 步/);
+  await page.click("#obNext");
+  assert.match(await page.innerText("#obStepTag"),/第 2 步 \/ 共 3 步/);
+  await page.click("#obClose");
+  assert.match(await page.innerText("#obStepTag"),/第 3 步 \/ 共 3 步/);
+  await page.click("#obNext");
+  assert.equal(await page.isVisible("#onboardingModal"),false);
   // Legacy prefs (ark / deepseek / seed) auto-migrate cleanly to raixis / raixis-live on reload.
   await page.evaluate(()=>{
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"seed"});

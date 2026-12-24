@@ -178,7 +178,7 @@ class Speaker:
 
 
 def enroll(pcm):
-    if not 4 * 48000 <= len(pcm) <= 8 * 48000 or len(pcm) % 2:
+    if not 4 * 48000 <= len(pcm) <= 15 * 48000 or len(pcm) % 2:
         raise ValueError("Invalid enrollment duration")
     vad = detector()
     samples = resample(pcm)

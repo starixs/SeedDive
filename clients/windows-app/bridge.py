@@ -1776,9 +1776,10 @@ def run(req, extra=b""):
             action = req.get("action")
             if action == "enroll":
                 audio = req.get("pcm")
-                if not isinstance(audio, str) or len(audio) > 512000:
+                if not isinstance(audio, str) or len(audio) > 960000:
                     raise ValueError
-                enroll(base64.b64decode(audio, validate=True))
+                pcm_bytes = base64.b64decode(audio, validate=True)
+                enroll(pcm_bytes)
             elif action == "remove":
                 profile_path().unlink(missing_ok=True)
             elif action != "read":
@@ -1788,12 +1789,36 @@ def run(req, extra=b""):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
     if op == "voice_profile":
         from freefall.audio.windows_frontend import AudioError, profile
+        from freefall.audio.windows_speaker import enroll as speaker_enroll
+        from freefall.audio.windows_speaker import profile_path as speaker_profile_path
 
         try:
+            action = req.get("action")
             raw = req.get("pcm", "")
             if not isinstance(raw, str) or len(raw) > 960000:
                 raise AudioError("声纹录音长度无效。")
-            return profile(req.get("action"), base64.b64decode(raw, validate=True), req.get("enabled"))
+            pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
+            if action == "enroll":
+                # Unify 10-second enrollment across single-shot and continuous speech:
+                # always prepare local models on demand if needed, then write both templates.
+                try:
+                    profile("prepare")
+                except Exception:
+                    pass
+                result = profile("enroll", pcm_bytes, req.get("enabled"))
+                try:
+                    speaker_enroll(pcm_bytes)
+                except Exception:
+                    pass
+                if req.get("enabled") is True and result.get("enrolled"):
+                    result = profile("toggle", b"", True)
+                result["speakerSaved"] = speaker_profile_path().is_file()
+                return result
+            if action == "delete":
+                speaker_profile_path().unlink(missing_ok=True)
+            result = profile(action, pcm_bytes, req.get("enabled"))
+            result["speakerSaved"] = speaker_profile_path().is_file()
+            return result
         except AudioError as exc:
             raise Failure(str(exc)) from None
         except Exception:
