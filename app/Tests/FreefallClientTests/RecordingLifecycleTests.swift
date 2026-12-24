@@ -117,7 +117,7 @@ import Testing
         let last = samples(264, 0.5)  // 11 ms
         backend.onStop = { old(last) }
         mic.stop()
-        #expect(first.map(\.count) == [1_920, 48])
+        #expect(first.map(\.count) == [960, 960, 48])
         #expect(first.reduce(Data(), +) == PCMChunker.littleEndian(
             Array(repeating: 0, count: 720) + Array(repeating: 16_384, count: 264)))
 
@@ -129,7 +129,7 @@ import Testing
         fresh(samples(240, -0.25))
         mic.stop()
         fresh(last)
-        #expect(first.count == 2)
+        #expect(first.count == 3)
         #expect(second == [PCMChunker.littleEndian(Array(repeating: -8_192, count: 240))])
     }
 
@@ -139,7 +139,7 @@ import Testing
         backend.format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
         let mic = MicStreamer(backend: backend)
         func buffer(_ level: Float) throws -> AVAudioPCMBuffer {
-            let n = AVAudioFrameCount(rate / 50)
+            let n = AVAudioFrameCount(rate / 100)
             let buf = try #require(AVAudioPCMBuffer(pcmFormat: backend.format, frameCapacity: n))
             buf.frameLength = n
             for i in 0..<Int(n) { buf.floatChannelData![0][i] = level }
@@ -153,7 +153,7 @@ import Testing
             defer { if mic.running { mic.stop() } }
             let tap = try #require(backend.taps.last)
             if afterReconnect {
-                tap(try buffer(0.5))  // Half of a 40 ms packet belongs to the retired session.
+                tap(try buffer(0.5))  // Half of a 20 ms packet belongs to the retired session.
                 mic.discardPendingAudio()
             }
             tap(try buffer(-0.25))
@@ -214,7 +214,7 @@ import Testing
         try #require(stopped.wait(timeout: .now() + 3) == .success)
         let (count, captured) = lock.withLock { (levels, packets) }
         #expect(count == 3)
-        #expect(captured.map(\.count) == Array(repeating: 1_920, count: 7) + [960])
+        #expect(captured.map(\.count) == Array(repeating: 960, count: 15))
         let expected = Array<Int16>(repeating: 0, count: 4_800) + Array(repeating: 16_384, count: 2_400)
         #expect(captured.reduce(Data(), +) == PCMChunker.littleEndian(expected))
     }

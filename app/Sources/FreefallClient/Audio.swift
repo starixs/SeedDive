@@ -61,12 +61,13 @@ public final class PCMConverter {
     }
 }
 
-/// Collects samples and emits fixed-size chunks (default 40 ms at 24 kHz).
+/// Collects samples and emits fixed-size chunks (default 20 ms at 24 kHz: 480 samples / 960 bytes).
 public struct PCMChunker {
+    public static let defaultChunkMs = 20
     public let samplesPerChunk: Int
     var pending: [Int16] = []
 
-    public init(chunkMs: Int = 40, sampleRate: Int = 24_000) {
+    public init(chunkMs: Int = defaultChunkMs, sampleRate: Int = 24_000) {
         precondition((20...40).contains(chunkMs), "chunks are 20-40 ms")
         samplesPerChunk = sampleRate * chunkMs / 1000
     }

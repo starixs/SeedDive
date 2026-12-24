@@ -378,6 +378,7 @@ public final class ClientSession {
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
         if overlay != nil {
             c.append("draw")
+            c.append("ink.norm1000")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
@@ -436,7 +437,7 @@ public final class ClientSession {
 
     func receiveMedia(_ frame: MediaFrame) {
         guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, live?.provider != LiveProviders.raixisSkydive, speakLive, !stopped,
+              live != nil, !skydive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
@@ -1289,7 +1290,7 @@ public final class ClientSession {
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isSkydive(provider) {
             requestedLiveProvider = provider
         }
-        let speak = provider != LiveProviders.raixisSkydive && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        let speak = !LiveProviders.isSkydive(provider) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
         send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
@@ -1858,7 +1859,13 @@ public final class ClientSession {
                 }
                 queue += fresh.map { cmd in
                     var w = cmd
+                    let guarded = w.single_window != nil || w.private_click_seq != nil || w.after_click != nil
                     if w.frame_seq == nil && w.single_window == nil { w.frame_seq = c.frame_seq }
+                    if !guarded {
+                        if w.frame_ts == nil { w.frame_ts = c.frame_ts }
+                        if w.epoch == nil { w.epoch = c.epoch }
+                        if w.readonly_mode == nil { w.readonly_mode = c.readonly_mode }
+                    }
                     return w
                 }
                 pump()
@@ -2094,23 +2101,38 @@ public final class ClientSession {
         if let seq = i.frame_seq {
             guard frames[seq] == m, invalidThrough.map({ seq > $0 }) ?? true else { return }
         }
+        let normalized = i.coord_space == "norm_1000"
+        func mapPoint(_ x: Double, _ y: Double) -> (x: Double, y: Double) {
+            normalized ? m.normToGlobal(x, y) : m.toGlobal(x, y)
+        }
         let rect: CGRect
         var end: CGPoint?
         if i.shape == "line" || i.shape == "arrow" {
             guard let x1 = i.params["x1"]?.double, let y1 = i.params["y1"]?.double,
                   let x2 = i.params["x2"]?.double, let y2 = i.params["y2"]?.double else { return }
-            let a = m.toGlobal(x1, y1), b = m.toGlobal(x2, y2)
+            let a = mapPoint(x1, y1), b = mapPoint(x2, y2)
             rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
             end = CGPoint(x: b.x, y: b.y)
         } else {
             let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
-            let a = m.toGlobal(x, y)
+            let a = mapPoint(x, y)
             if skydive, i.shape == "circle", let radius = i.params["r"]?.double, radius > 0 {
                 // Clip the ink, not its center.
-                let (rx, ry) = m.scaleDelta(radius, radius)
+                let (rx, ry): (Double, Double)
+                if normalized {
+                    let rPt = radius * min(m.display.widthPt, m.display.heightPt) / 1000.0
+                    (rx, ry) = (rPt, rPt)
+                } else {
+                    (rx, ry) = m.scaleDelta(radius, radius)
+                }
                 rect = CGRect(x: a.x - rx, y: a.y - ry, width: 2 * rx, height: 2 * ry)
             } else if skydive, i.shape == "text" {
                 rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
+            } else if normalized {
+                let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
+                let h = i.params["h"]?.double ?? w
+                let (dw, dh) = m.normDelta(w, h)
+                rect = CGRect(x: a.x, y: a.y, width: dw, height: dh)
             } else {
                 let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
                 let h = i.params["h"]?.double ?? w
@@ -2463,6 +2485,10 @@ public final class ClientSession {
             return
         }
         if command.verb != "answer" && command.verb != "done" { readingAnswerID = nil }
+        if cmd.readonly_mode == true, command.isMutating {
+            finish(cmd, ExecOutcome(ok: false, error: "readonly_mode", via: "none"))
+            return
+        }
         let frameDeadline: Double?
         let surface = surfaceEpoch
         let windowCheck: ((ProcessIdentity) -> Executor.WindowCheck)?
@@ -2470,6 +2496,7 @@ public final class ClientSession {
             guard required, supportsSingleWindow, backend.mode == .background, cmd.mode == "background",
                   cmd.target == nil, cmd.element == nil, cmd.ax_only == nil, cmd.open_folder == nil,
                   cmd.after_click == nil, cmd.image == nil,
+                  cmd.frame_ts == nil, cmd.epoch == nil, cmd.elapsed_credit_ms == nil, cmd.readonly_mode == nil,
                   ["press left", "press right", "press up", "press down"].contains(cmd.line),
                   let seq = cmd.frame_seq, let original, original == latest, framesHeld == nil,
                   let frame = history.entries.first(where: { $0.seq == seq }), invalidThrough.map({ seq > $0 }) ?? true,
@@ -2580,7 +2607,13 @@ public final class ClientSession {
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+            let creditMs = cmd.elapsed_credit_ms.flatMap { $0.isFinite && $0 > 0 ? Int($0.rounded()) : nil } ?? 0
+            let remainingMs = max(0, ms - creditMs)
+            if remainingMs == 0 {
+                finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: clock.now()))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs)) { [weak self] in
                 guard let self, self.generation == ticket else { return }
                 self.finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: self.clock.now()))
             }

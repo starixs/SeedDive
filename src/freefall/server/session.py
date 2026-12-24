@@ -3103,7 +3103,7 @@ class Session:
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
-                        speak=speak,
+                        speak=False,
                         stream_audio_live=self.direct_live_client,
                         record_replay=record_replay,
                     )

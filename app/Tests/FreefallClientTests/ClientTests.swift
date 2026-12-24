@@ -821,6 +821,25 @@ import Testing
         #expect(peak > 14_000 && peak < 18_000)  // 0.5 full scale ~ 16384
     }
 
+    @Test func defaultChunksAre20msLittleEndianAndMediaFrameHeaderRoundTrips() throws {
+        var c = PCMChunker()
+        #expect(PCMChunker.defaultChunkMs == 20)
+        #expect(c.samplesPerChunk == 480)
+        let chunks = c.push([Int16](repeating: 0x0102, count: 2000))
+        #expect(chunks.count == 4)
+        #expect(chunks.allSatisfy { $0.count == 960 })
+        #expect(chunks[0][0] == 0x02 && chunks[0][1] == 0x01)
+        #expect(c.flush()?.count == 160)
+        #expect(c.flush() == nil)
+
+        let frame = MediaFrame(kind: .pcm16, ts: 42.25, seq: 7, payload: chunks[0])
+        let wire = frame.encoded()
+        #expect(wire.count == MediaFrame.headerSize + 960)
+        #expect(wire[0] == MediaFrame.Kind.pcm16.rawValue)
+        let decoded = try MediaFrame.decode(wire)
+        #expect(decoded == frame)
+    }
+
     @Test func chunksAre40msLittleEndian() {
         var c = PCMChunker(chunkMs: 40)
         #expect(c.samplesPerChunk == 960)
@@ -842,12 +861,13 @@ import Testing
 
     @Test func micStreamerHandlesGeneratedBuffersWithoutTheMic() {
         let mic = MicStreamer()
-        var chunks = 0
+        var sizes: [Int] = []
         var level = 0.0
-        mic.onChunk = { _ in chunks += 1 }
+        mic.onChunk = { sizes.append($0.count) }
         mic.onLevel = { level = $0 }
         mic.handle(sine(220, rate: 44_100, seconds: 0.2, amp: 0.3))
-        #expect(chunks == 4 || chunks == 5)  // 200 ms / 40 ms
+        #expect((8...10).contains(sizes.count))  // 200 ms / 20 ms minus resampler tail
+        #expect(sizes.allSatisfy { $0 == 960 })
         #expect(level > 0.5)
         #expect(!mic.running)
     }
@@ -859,13 +879,14 @@ import Testing
         buf.frameLength = n
         for ch in 0..<2 { for i in 0..<Int(n) { buf.floatChannelData![ch][i] = 0 } }
         let mic = MicStreamer()
-        var chunks = 0
+        var sizes: [Int] = []
         var level = -1.0
-        mic.onChunk = { _ in chunks += 1 }
+        mic.onChunk = { sizes.append($0.count) }
         mic.onLevel = { level = $0 }
         mic.handle(buf)
         // Silence still arrives as PCM: only missing callbacks mean a dead mic.
-        #expect(chunks == 4 || chunks == 5)
+        #expect((8...10).contains(sizes.count))
+        #expect(sizes.allSatisfy { $0 == 960 })
         #expect(level == 0)
     }
 

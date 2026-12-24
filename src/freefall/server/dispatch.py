@@ -872,6 +872,10 @@ class LiveStep:
     source: Frame
     mode: str
     after_click: str | WindowsField | None = None
+    frame_ts: float | None = None
+    epoch: int | None = None
+    elapsed_credit_ms: float | None = None
+    readonly_mode: bool | None = None
     text_target: str | WindowsField | None = None
     text_verified: bool = False
     sent: bool = False
@@ -1403,6 +1407,19 @@ class WireSink(Executor):
                 item["after_click"] = (
                     step.after_click.cmd_id if isinstance(step.after_click, WindowsField) else step.after_click
                 )
+            if (
+                verified_private is None
+                and self.strategy_guard is None
+                and not (step.after_click and s.platform == "windows")
+            ):
+                if step.frame_ts is not None:
+                    item["frame_ts"] = step.frame_ts
+                if step.epoch is not None:
+                    item["epoch"] = step.epoch
+                if step.elapsed_credit_ms is not None:
+                    item["elapsed_credit_ms"] = step.elapsed_credit_ms
+                if step.readonly_mode is not None:
+                    item["readonly_mode"] = step.readonly_mode
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:

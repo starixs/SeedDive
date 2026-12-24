@@ -1,0 +1,310 @@
+"""Phase F0 contract tests: Audio In Only lock, protocol control fields, and 0..1000 convergence."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import jsonschema
+import pytest
+from PIL import Image
+
+from freefall import raixis_auth
+from freefall.config import RAIXIS_SEED, RAIXIS_SKYDIVE, Config
+from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.server.session import HEADER, Session
+from freefall.skydive.adapters import qwen_realtime
+from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.skydive.context import CompactionPolicy, ContextManager
+from freefall.skydive.vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, scale_frame
+
+SPEC = json.loads(
+    (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
+)
+VALIDATOR = jsonschema.Draft202012Validator(SPEC)
+PIXEL_DIM_RE = re.compile(r"\b\d{3,4}\s*[x×]\s*\d{3,4}\b", re.I)
+
+
+def _jpeg(w: int, h: int, color=(230, 235, 240)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+class _RecordingWS:
+    def __init__(self, holder: list[Session | None], *, frame_size: tuple[int, int] = (1088, 704)) -> None:
+        self.messages: list[dict] = []
+        self._holder = holder
+        self._frame_size = frame_size
+
+    async def send(self, raw) -> None:
+        msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+        self.messages.append(msg)
+        if msg.get("type") == "computer.commands":
+            s = self._holder[0]
+            if s is not None:
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    s.resolve(item["cmd_id"], {"ok": True, "at": 12.6})
+                    seq = s.ring.seq + 1
+                    img = _jpeg(*self._frame_size, color=((seq * 31) % 255, 40, 80))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, 10.0 + seq, seq) + img)
+
+
+class _StubRealtimeSocket:
+    def __init__(self, replies: list[str]) -> None:
+        self._replies = list(replies)
+        self._in: list[str] = [json.dumps({"type": "session.created"})]
+        self.sent: list[dict] = []
+        self.closed = False
+
+    async def send(self, raw: str | bytes) -> None:
+        ev = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        self.sent.append(ev)
+        et = ev.get("type")
+        if et == "session.update":
+            self._in.append(json.dumps({"type": "session.updated"}))
+        elif et == "response.create":
+            txt = self._replies.pop(0) if self._replies else "done ok\n"
+            self._in.append(json.dumps({"type": "response.text.delta", "delta": txt}))
+            self._in.append(
+                json.dumps(
+                    {
+                        "type": "response.done",
+                        "response": {"status": "completed", "output": [{"id": "out_1"}], "usage": {"input_tokens": 90}},
+                    }
+                )
+            )
+
+    async def recv(self) -> str:
+        return self._in.pop(0)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _StubAdapter(ModelSessionAdapter):
+    arch = "realtime_ws"
+    model = "qwen3.8-omni-flash-realtime"
+    name = "stub:fastbrain"
+
+    def __init__(self, replies: list[str]) -> None:
+        super().__init__()
+        self._replies = list(replies)
+
+    async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
+        txt = self._replies.pop(0) if self._replies else "done ok\n"
+        self.last_telemetry = TurnTelemetry(model=self.model, arch=self.arch, audio_mode="pcm_stream", raw_text=txt)
+        yield txt
+
+
+def test_fastbrain_locks_audio_in_only_even_when_speak_requested(monkeypatch):
+    peer = _StubRealtimeSocket(["done ok\n"])
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder)
+        s = holder[0] = Session(Config(provider=RAIXIS_SEED, stt="none"), ws)
+        s.owner = True
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime", speak=True)
+        try:
+            assert isinstance(s.live, QwenDirectLiveAgent)
+            assert s.live.speak is False
+            update = next(ev for ev in peer.sent if ev.get("type") == "session.update")
+            assert update["session"]["modalities"] == ["text"]
+        finally:
+            await s.live_stop()
+
+        direct = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), speak=True)
+        assert direct.speak is False
+        await direct.close()
+
+        s.voice_session_id = "offline-voice-session"
+        hosted = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE, speak=True)
+        assert hosted.speak is False
+        await hosted.close()
+
+    asyncio.run(run())
+
+
+def test_fastbrain_zero_pixel_dimensions_sent_to_model(monkeypatch):
+    peer = _StubRealtimeSocket(
+        [
+            "scroll 500 500 0 360\n",
+            "scroll 500 500 0 360\n",
+            "scroll 500 500 0 360\n",
+            "inspect\n",
+            "click 500 500\n",
+            "done 完成\n",
+        ]
+    )
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder, frame_size=(1088, 704))
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.consent = True
+        s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline-key", max_hot_ws_turns=2)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=6)
+        await agent.start()
+        try:
+            # 1088x704 cruise frame + cursor pointer to exercise pointer normalization and inspect promotion.
+            s.media(HEADER.pack(1, 12.25, 1) + _jpeg(1088, 704))
+            agent.update_pointer(756, 491, display_origin=(0, 0), display_size=(1512, 982))
+            await agent._run_utterance(bytes(640))
+        finally:
+            await agent.close()
+
+        outbound_texts: list[str] = []
+        for ev in peer.sent:
+            if ev.get("type") == "session.update":
+                outbound_texts.append(ev["session"].get("instructions", ""))
+            elif ev.get("type") == "conversation.item.create":
+                for part in (ev.get("item") or {}).get("content") or []:
+                    if part.get("type") == "input_text":
+                        outbound_texts.append(part.get("text", ""))
+        assert outbound_texts, "expected outbound model instructions and step text"
+        for text in outbound_texts:
+            assert not PIXEL_DIM_RE.search(text), f"physical pixel dimensions leaked to model: {text!r}"
+            for forbidden in ("1088", "704", "1512", "982", "1920", "1080", "3024", "1964"):
+                assert forbidden not in text, f"pixel size {forbidden} leaked to model: {text!r}"
+
+    asyncio.run(run())
+
+    # Also verify ContextManager directly across cruise, inspect, and compaction on Retina dimensions.
+    ctx = ContextManager(policy=CompactionPolicy(max_hot_images=1, max_turns_before_compact=2))
+    cruise = scale_frame(_jpeg(3024, 1964), frame_ts=1.0, seq=1, tier="cruise", budget_tokens=CRUISE_TOKEN_BUDGET)
+    inspect = scale_frame(_jpeg(3024, 1964), frame_ts=2.0, seq=2, tier="inspect", budget_tokens=INSPECT_TOKEN_BUDGET)
+    for idx, frame in enumerate((cruise, inspect, cruise), 1):
+        rec = ctx.start_turn(user_text=f"turn {idx}", frame=frame, cursor_norm=(500, 500))
+        ctx.finish_turn(rec, "click 500 500", receipt="click->ok")
+    for msg in ctx.build_messages():
+        content = msg["content"]
+        texts = [content] if isinstance(content, str) else [p["text"] for p in content if p.get("type") == "text"]
+        for text in texts:
+            assert not PIXEL_DIM_RE.search(text), text
+            for dim in (
+                f"{cruise.width}x{cruise.height}",
+                f"{inspect.width}x{inspect.height}",
+                "3024x1964",
+            ):
+                assert dim not in text
+
+
+def test_fastbrain_wire_commands_carry_frame_ts_epoch_and_elapsed_credit_ms(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder, frame_size=(1280, 800))
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.consent = True
+        s.platform = "macos"
+        adapter = _StubAdapter(["click 500 500\n", "done ok\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=3)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 25.5, 1) + _jpeg(1280, 800))
+            await agent._run_utterance(bytes(640))
+
+            # Interrupt advances epoch monotonically; subsequent commands carry the new epoch.
+            before_epoch = agent._interrupt_seq
+            agent._interrupt_for_voice()
+            assert agent._interrupt_seq == before_epoch + 1
+            agent._cancel_event.clear()
+            adapter._replies = ["key ArrowRight\n", "done ok\n"]
+            s.media(HEADER.pack(1, 31.25, 9) + _jpeg(1280, 800, color=(10, 20, 30)))
+            await agent._run_utterance(bytes(640))
+
+            # Explicit LiveStep wait credit & readonly_mode wire pass-through.
+            from freefall.server.dispatch import LiveStep
+
+            newest = s.ring.newest()
+            assert newest is not None
+            step = LiveStep(newest, "drive", frame_ts=31.25, epoch=2, elapsed_credit_ms=140.5, readonly_mode=False)
+            await s.live_act(["wait 300"], step=step)
+        finally:
+            await agent.close()
+
+        cmd_envelopes = [m for m in ws.messages if m.get("type") == "computer.commands"]
+        assert len(cmd_envelopes) == 3
+        for env in cmd_envelopes:
+            VALIDATOR.validate(env)
+        first = cmd_envelopes[0]["data"]["cmds"][0]
+        second = cmd_envelopes[1]["data"]["cmds"][0]
+        third = cmd_envelopes[2]["data"]["cmds"][0]
+        assert first["frame_ts"] == pytest.approx(25.5)
+        assert first["epoch"] == 0
+        assert second["frame_ts"] == pytest.approx(31.25)
+        assert second["epoch"] == 1
+        assert third["frame_ts"] == pytest.approx(31.25)
+        assert third["epoch"] == 2
+        assert third["elapsed_credit_ms"] == pytest.approx(140.5)
+        assert third["readonly_mode"] is False
+
+    asyncio.run(run())
+
+
+def test_fastbrain_ink_draw_converges_to_norm1000_with_capability_and_keeps_legacy_fallback():
+    async def run(with_cap: bool, size: tuple[int, int]):
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder, frame_size=size)
+        s = holder[0] = Session(Config(stt="none"), ws)
+        s.mode = "guide"
+        s.platform = "macos"
+        if with_cap:
+            s.capabilities.add("ink.norm1000")
+        replies = [
+            'draw_box 100 200 300 150 "保存"\n'
+            'draw_circle 500 500 80 "中心"\n'
+            'draw_arrow 100 200 900 800 "去这里"\n'
+            "draw_ink 100 200 300 400 500 600\n"
+            'callout 420 280 tone=warn "核对"\n'
+            "done ok\n"
+        ]
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(replies), stream_dsl_deltas=False)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 44.5, 1) + _jpeg(*size))
+            await agent._run_utterance(bytes(640))
+        finally:
+            await agent.close()
+
+        inks = [m for m in ws.messages if m.get("type") == "ink.draw"]
+        for env in inks:
+            VALIDATOR.validate(env)
+        return [m["data"] for m in inks]
+
+    norm_a = asyncio.run(run(True, (1088, 704)))
+    norm_b = asyncio.run(run(True, (1920, 1080)))
+    # Resolution-invariant 0..1000 overlay wire payloads!
+    assert norm_a == norm_b
+    assert len(norm_a) == 6  # rect, circle, arrow, 2 ink lines, callout text
+    assert all(
+        d["coord_space"] == "norm_1000" and d["frame_ts"] == pytest.approx(44.5) and d["epoch"] == 0 for d in norm_a
+    )
+    assert norm_a[0]["params"] == {"x": 100, "y": 200, "w": 300, "h": 150, "label": "保存"}
+    assert norm_a[1]["params"] == {"x": 500, "y": 500, "r": 80, "label": "中心"}
+    assert norm_a[2]["params"] == {"x1": 100, "y1": 200, "x2": 900, "y2": 800, "label": "去这里"}
+    assert norm_a[3]["params"] == {"x1": 100, "y1": 200, "x2": 300, "y2": 400}
+    assert norm_a[4]["params"] == {"x1": 300, "y1": 400, "x2": 500, "y2": 600}
+    assert norm_a[5]["params"] == {"x": 420, "y": 280, "text": "⚠ 核对"}
+
+    legacy = asyncio.run(run(False, (1000, 500)))
+    assert all("coord_space" not in d for d in legacy)
+    assert legacy[0]["params"] == {"x": 100, "y": 100, "w": 300, "h": 75, "label": "保存"}
+    assert legacy[5]["params"] == {"x": 420, "y": 140, "text": "⚠ 核对"}

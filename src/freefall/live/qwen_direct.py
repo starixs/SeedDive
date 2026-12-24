@@ -264,7 +264,8 @@ class QwenDirectLiveAgent:
     ) -> None:
         self.s = session
         self.spec = spec
-        self.speak = speak
+        # Fast-brain defaults to Audio In Only (modalities: ["text"], no TTS/voice playback).
+        self.speak = False
         self.bypass_gate = bypass_gate
         self.max_steps = max_steps
         self.cruise_budget = cruise_budget
@@ -1176,8 +1177,17 @@ class QwenDirectLiveAgent:
                     async with asyncio.timeout(step):
                         await self._frame_arrived.wait()
 
-    async def _draw_overlay(self, cmd: ActionCommand, frame: Frame, *, preview: bool = False) -> bool:
-        """Ink uses screenshot pixels. Only the client maps these into desktop points."""
+    @staticmethod
+    def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float:
+        client_ts = frame.meta.get("client_ts")
+        if type(client_ts) in (int, float) and client_ts >= 0:
+            return float(client_ts)
+        return max(0.0, float(fallback_ts))
+
+    async def _draw_overlay(
+        self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
+    ) -> bool:
+        """Emit overlay marks. Clients with `ink.norm1000` receive 0..1000 directly."""
         if cmd.verb == "clear":
             self._streaming_ink_active = False
             cleared = await self.s.emit("ink.draw", shape="clear", params={})
@@ -1186,8 +1196,13 @@ class QwenDirectLiveAgent:
             return False
         args = cmd.args
         explicit_color = resolve_overlay_color(cmd)
+        norm_ink = getattr(self.s, "platform", None) != "windows" and "ink.norm1000" in getattr(
+            self.s, "capabilities", ()
+        )
 
         def xy(x: int, y: int) -> tuple[int, int]:
+            if norm_ink:
+                return x, y
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> bool:
@@ -1201,7 +1216,22 @@ class QwenDirectLiveAgent:
                     return False
             else:
                 color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
-                await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
+                if norm_ink:
+                    await self.s.emit(
+                        "ink.draw",
+                        shape=shape,
+                        params=params,
+                        frame_seq=frame.seq,
+                        coord_space="norm_1000",
+                        frame_ts=self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts),
+                        epoch=self._interrupt_seq,
+                        color=color,
+                        ttl_ms=8000,
+                    )
+                else:
+                    await self.s.emit(
+                        "ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000
+                    )
             if preview or cmd.verb == "draw_ink":
                 self._streaming_ink_active = True
             self.stats["draws_emitted"] += 1
@@ -1224,15 +1254,18 @@ class QwenDirectLiveAgent:
             x, y = xy(args["x"], args["y"])
             if cmd.verb == "draw_box":
                 w, h = xy(args["w"], args["h"])
-                return await emit("rect", x=x, y=y, w=max(4, w), h=max(4, h), label=args.get("label", ""))
+                min_edge = 1 if norm_ink else 4
+                return await emit("rect", x=x, y=y, w=max(min_edge, w), h=max(min_edge, h), label=args.get("label", ""))
             elif cmd.verb == "draw_circle":
-                radius = round(args["r"] * min(frame.width, frame.height) / 1000)
+                radius = args["r"] if norm_ink else round(args["r"] * min(frame.width, frame.height) / 1000)
                 return await emit("circle", x=x, y=y, r=max(4, radius), label=args.get("label", ""))
             elif self._ink_preview is None or args != self._ink_preview.args:
                 return await emit("text", x=x, y=y, text=format_callout_text(cmd))
         return True  # All segments or the full label were already previewed.
 
-    async def _handle_stream_event(self, ev: StreamActionEvent, raw_frame: Frame) -> None:
+    async def _handle_stream_event(
+        self, ev: StreamActionEvent, raw_frame: Frame, *, frame_ts: float | None = None
+    ) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
             return
@@ -1258,7 +1291,7 @@ class QwenDirectLiveAgent:
                 preview = parse_dsl_preview(f"{ev.verb} {prefix}")
             if preview is None:
                 return
-            if await self._draw_overlay(preview, raw_frame, preview=True):
+            if await self._draw_overlay(preview, raw_frame, preview=True, frame_ts=frame_ts):
                 self._ink_preview = preview
             else:
                 # A stroke may already have committed earlier segments. Never
@@ -1559,7 +1592,7 @@ class QwenDirectLiveAgent:
                             self.stats["last_error"] = ev.reason
                             return
                         if ev.kind != "ready" or ev.command is None:
-                            await self._handle_stream_event(ev, raw_frame)
+                            await self._handle_stream_event(ev, raw_frame, frame_ts=frame_ts)
                             continue
                         self._trace(
                             "action",
@@ -1922,7 +1955,11 @@ class QwenDirectLiveAgent:
 
         if cmd.verb in OVERLAY_VERBS:
             held = cmd.verb != "clear" and self.s.frame_hold(raw_frame) is not None
-            drawn = not held and self._ink_payload is not None and await self._draw_overlay(cmd, raw_frame)
+            drawn = (
+                not held
+                and self._ink_payload is not None
+                and await self._draw_overlay(cmd, raw_frame, frame_ts=frame_ts)
+            )
             if not drawn and self._streaming_ink_active:
                 await self.s.emit("ink.draw", shape="clear", params={})
             self._ink_payload = ""
@@ -1970,11 +2007,20 @@ class QwenDirectLiveAgent:
         if cmd.verb == "open" and not self._target_valid():
             return "open_unavailable", "failed"
 
+        wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
+
         if not self.bypass_gate:
             from ..server.dispatch import LiveStep
             from ..server.windows_click import PRIVATE_CLICK_WAIT_S, WindowsField
 
-            step = LiveStep(raw_frame, mode, after_click=self._clicked_field if parsed.verb == "type" else None)
+            step = LiveStep(
+                raw_frame,
+                mode,
+                after_click=self._clicked_field if parsed.verb == "type" else None,
+                frame_ts=wire_ts,
+                epoch=self._interrupt_seq,
+                readonly_mode=True if readonly else None,
+            )
             if authority is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open" or bool(self._opened)
                 step.target_valid = lambda: (
@@ -2143,6 +2189,8 @@ class QwenDirectLiveAgent:
             "line": parsed.raw,
             "seq": raw_frame.seq,
             "frame_seq": raw_frame.seq,
+            "frame_ts": wire_ts,
+            "epoch": self._interrupt_seq,
             "mode": mode,
         }
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])

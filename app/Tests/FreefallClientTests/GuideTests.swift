@@ -77,6 +77,53 @@ final class FakeSink: PCMSink {
         #expect(box.rect.origin == CGPoint(x: corner.x, y: corner.y))
     }
 
+    @MainActor @Test func qwenNorm1000InkMapsDirectlyWithoutPixelIntermediate() throws {
+        let overlay = OverlayController()
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+        #expect(session.capabilities.contains("ink.norm1000"))
+        let display = DisplayGeometry(id: 2, x: -320, y: 50, widthPt: 320, heightPt: 200, scale: 2)
+        // Deliberately non-1000 screenshot pixels (1088x704) to prove norm_1000 bypasses pixel dimensions.
+        let map = Mapping(shotW: 1088, shotH: 704, display: display)
+        session.latest = map
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+
+        session.handle(Envelope(type: EventType.inkDraw, ts: 1, data: [
+            "shape": "rect", "coord_space": "norm_1000", "frame_ts": 10.5, "epoch": 2,
+            "params": ["x": 100, "y": 200, "w": 300, "h": 150, "label": "Save"],
+        ]))
+        let rectInk = try #require(overlay.model.ink.last)
+        #expect(rectInk.rect == CGRect(x: -288, y: 90, width: 96, height: 30))
+        #expect(rectInk.text == "Save")
+
+        session.handle(Envelope(type: EventType.inkDraw, ts: 1, data: [
+            "shape": "circle", "coord_space": "norm_1000", "frame_ts": 10.5, "epoch": 2,
+            "params": ["x": 500, "y": 500, "r": 100, "label": "Center"],
+        ]))
+        let circleInk = try #require(overlay.model.ink.last)
+        #expect(abs(circleInk.rect.midX - (-160)) < 0.001)
+        #expect(abs(circleInk.rect.midY - 150) < 0.001)
+        #expect(circleInk.rect.size == CGSize(width: 40, height: 40))
+
+        session.handle(Envelope(type: EventType.inkDraw, ts: 1, data: [
+            "shape": "arrow", "coord_space": "norm_1000", "frame_ts": 10.5, "epoch": 2,
+            "params": ["x1": 100, "y1": 200, "x2": 900, "y2": 800, "label": "Here"],
+        ]))
+        let arrowInk = try #require(overlay.model.ink.last)
+        #expect(arrowInk.rect.origin == CGPoint(x: -288, y: 90))
+        #expect(arrowInk.end == CGPoint(x: -32, y: 210))
+
+        session.handle(Envelope(type: EventType.inkDraw, ts: 1, data: [
+            "shape": "text", "coord_space": "norm_1000", "frame_ts": 10.5, "epoch": 2,
+            "color": "#d97706", "params": ["x": 500, "y": 500, "text": "⚠ 检查"],
+        ]))
+        let textInk = try #require(overlay.model.ink.last)
+        #expect(textInk.rect.origin == CGPoint(x: -160, y: 150))
+        #expect(textInk.calloutTone == .warn)
+    }
+
     @MainActor @Test func smallCircleLeavesRoomForTheButtonTitle() throws {
         let ink = BuddyModel.Ink(shape: "circle", rect: CGRect(x: 12, y: 12, width: 16, height: 16),
                                  color: .blue, until: 5)
