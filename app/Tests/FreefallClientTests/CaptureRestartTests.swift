@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ScreenCaptureKit
 import Testing
@@ -317,5 +318,103 @@ import FreefallCore
         #expect(notifications == 0)
         session.captureStopped(c)
         #expect(session.captureRestart == nil && session.captureRestarts == 0)
+    }
+
+    /// Closing a MacBook lid marks displays asleep (`Displays.inventory()` returns
+    /// `nil` or marks the built-in display sleeping) before ScreenCaptureKit
+    /// finishes stopping the stream. An in-flight frame landing in that window
+    /// must be dropped without tearing down the session or forcing display review.
+    @Test func inFlightFrameDuringLidCloseDoesNotEndSingleDisplaySharing() async throws {
+        var config = SessionConfig()
+        config.captureMode = .screen
+        config.sharedDisplayID = 7
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        var topology: DisplayTopology? = nil
+        session.inventory = { topology }
+        var ended: [String] = []
+        session.events.sharingEnded = { ended.append($0) }
+        var sent = 0
+        session.events.frame = { _ in sent += 1 }
+
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        let frame = LinkedDisplayTests.frame(7)
+
+        // 1. All displays asleep / mid-reconfiguration (`inventory()` returns `nil`).
+        c.onFrame(frame)
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(ended.isEmpty && !session.stopped && sent == 0)
+
+        // 2. Clamshell lid close: built-in display 7 is sleeping while display 3 stays awake.
+        topology = DisplayTopology([
+            ScreenEndpoint(id: 3, rect: CGRect(x: -800, y: 0, width: 800, height: 500), scale: 1),
+            ScreenEndpoint(id: 7, active: false, sleeping: true, rect: CGRect(x: 0, y: 0, width: 800, height: 500), scale: 1),
+        ], main: 3)
+        c.onFrame(frame)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(ended.isEmpty && !session.stopped && sent == 0)
+
+        // 3. `screensAsleep == true` (e.g. stand-in display during lid transition).
+        session.screensAsleep = true
+        topology = DisplayTopology([
+            ScreenEndpoint(id: 3, rect: CGRect(x: -800, y: 0, width: 800, height: 500), scale: 1),
+        ], main: 3)
+        c.onFrame(frame)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(ended.isEmpty && !session.stopped && sent == 0)
+
+        // 4. Genuine awake display removal still ends sharing and requests review.
+        session.screensAsleep = false
+        c.onFrame(frame)
+        for _ in 0..<20 where ended.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(ended == ["display_changed"] && session.stopped && sent == 0)
+    }
+
+    @Test func systemSleepAndWakeNotificationsDeferAndRestoreCaptureWithoutDuplicateRestarts() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        var logs: [String] = []
+        session.events.log = { logs.append($0) }
+        let center = NotificationCenter()
+        session.watchScreens(center: center)
+
+        // Sleep arrives first, then SCStream reports stop while asleep.
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(session.screensAsleep)
+        session.captureStopped(c)
+        #expect(session.captureRestart == nil && !session.capturing && session.captureRestarts == 1)
+
+        // Paired system + display wake notifications schedule a single 1 s restart.
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!session.screensAsleep && session.captureRestart != nil && session.captureRestarts == 2)
+        #expect(logs.filter { $0.contains("the displays woke") }.count == 1)
+    }
+
+    @Test func sleepCancelsPendingSystemStopRestartUntilWake() {
+        let session = ClientSession(config: SessionConfig())
+        defer { session.close() }
+        let c = session.newCapturer()
+        session.capturer = c
+        session.capturing = true
+        let center = NotificationCenter()
+        session.watchScreens(center: center)
+
+        // Stream stops slightly before macOS delivers screensDidSleepNotification.
+        session.captureStopped(c)
+        #expect(session.captureRestart != nil && session.captureRestarts == 1)
+
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(session.screensAsleep && session.captureRestart == nil && !session.capturing && session.captureRestarts == 1)
+
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!session.screensAsleep && session.captureRestart != nil && session.captureRestarts == 2)
     }
 }

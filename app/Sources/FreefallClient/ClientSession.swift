@@ -723,14 +723,23 @@ public final class ClientSession {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
             DispatchQueue.main.async {
                 guard let self, self.captureEpoch == epoch, let source = self.capturer else { return }
+                guard !self.screensAsleep else { return }
                 // Compare the actual crop to current Quartz geometry. The
                 // capture worker may already be retargeting a private window.
-                let screens = self.inventory()?.geometries ?? []
+                let topology = self.inventory()
+                let screens = topology?.geometries ?? []
                 guard let screen = screens.first(where: { $0.id == f.display.id }),
                       ScreenCapturer.validRegion(f.display, capturedOn: screen, active: screens),
                       self.config.isPrivate || (source.options.displayID == f.display.id && screen == f.display) else {
-                    if self.config.isPrivate { self.retireDisplay() }
-                    else { self.endDisplaySharing("display_changed") }
+                    if self.config.isPrivate {
+                        self.retireDisplay()
+                    } else if topology == nil || topology?.members[f.display.id]?.sleeping == true {
+                        // Lid close / display sleep / mid-reconfiguration: drop this
+                        // late frame and let captureStopped + screensWoke recover.
+                        return
+                    } else {
+                        self.endDisplaySharing("display_changed")
+                    }
                     return
                 }
                 self.noteScreenFrame(f)
@@ -796,7 +805,9 @@ public final class ClientSession {
     var captureRestart: DispatchWorkItem?
     /// The displays sleep: a capture cannot start until they wake.
     var screensAsleep = false
+    private var wakeRestartScheduled = false
     private var screenObservers: [NSObjectProtocol] = []
+    private var screenObserverCenter: NotificationCenter?
 
     /// One second after the first stop in a row, doubling up to 30 seconds.
     static func captureRestartDelay(after restarts: Int) -> TimeInterval {
@@ -815,6 +826,12 @@ public final class ClientSession {
             return
         }
         guard captureRestart == nil else { return }
+        if screensAsleep {
+            capturing = false
+            captureRestarts = max(captureRestarts, 1)
+            events.log("capture: waiting for the displays to wake")
+            return
+        }
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
     }
 
@@ -829,13 +846,17 @@ public final class ClientSession {
     func cancelCaptureRestart() {
         captureRestart?.cancel()
         captureRestart = nil
+        wakeRestartScheduled = false
     }
 
     private func stopCaptureRetries() {
         cancelCaptureRestart()
-        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        let center = screenObserverCenter ?? NSWorkspace.shared.notificationCenter
+        screenObservers.forEach { center.removeObserver($0) }
         screenObservers.removeAll()
+        screenObserverCenter = nil
     }
 
     /// A frame got through: the last interruption is over, and the next one
@@ -871,17 +892,34 @@ public final class ClientSession {
     /// A restart while the displays sleep fails (there is nothing to capture),
     /// and the system stops no stream when they wake. So: know when they
     /// sleep, and restart as soon as they wake.
-    func watchScreens() {
+    func watchScreens(center: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         guard screenObservers.isEmpty else { return }
-        let ws = NSWorkspace.shared.notificationCenter
+        screenObserverCenter = center
         screenObservers = [
-            ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.screensAsleep = true }
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSlept()
             },
-            ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.screensWoke() }
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSlept()
+            },
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensWoke()
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensWoke()
             },
         ]
+    }
+
+    /// Displays or the Mac entered sleep: drop late frames and defer any
+    /// pending capture restart until wake.
+    func screensSlept() {
+        screensAsleep = true
+        wakeRestartScheduled = false
+        if captureRestart != nil {
+            cancelCaptureRestart()
+            capturing = false
+        }
     }
 
     /// The displays woke: a capture the system stopped, waiting or failed,
@@ -889,7 +927,9 @@ public final class ClientSession {
     func screensWoke() {
         screensAsleep = false
         guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
+        if captureRestart != nil && wakeRestartScheduled { return }
         scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
+        wakeRestartScheduled = captureRestart != nil
     }
 
     private var lastCaptureFailure: String?
