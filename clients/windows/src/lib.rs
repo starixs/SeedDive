@@ -187,6 +187,12 @@ fn desktop_launch(a: &Args) -> bool {
         && freefall_client_core::owner::from_env(&a.brain).is_some()
 }
 
+/// Only full-screen desktop Drive sessions can invoke `win::launch::activate`,
+/// so prewarm `shell:AppsFolder` and the default browser only in that scope.
+fn should_prewarm_catalog(a: &Args, desktop: bool, has_display: bool) -> bool {
+    a.private.is_none() && a.mode == freefall_client_core::protocol::Mode::Drive && desktop && has_display
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
@@ -278,6 +284,9 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     }
     let backends = win::backends(target, background)?;
     let monitor = win::monitor::Monitor::start()?;
+    if should_prewarm_catalog(a, desktop_launch(a), std::env::var_os("STARDIVE_DISPLAY").is_some()) {
+        win::catalog::prewarm_async();
+    }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     if desktop_launch(a) {
         // Closing the launcher's pipe follows the same release path as Esc twice.
@@ -449,6 +458,31 @@ mod tests {
         assert!(explained.contains("--host ::1 --port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);
+    }
+
+    #[test]
+    fn catalog_prewarm_only_runs_for_full_screen_desktop_drive_sessions() {
+        use freefall_client_core::protocol::Mode;
+
+        let base = runner::parse_args(&["--yes".into(), "--text".into(), "打开飞书".into()]).unwrap();
+        let drive_full = Args {
+            mode: Mode::Drive,
+            ..base.clone()
+        };
+        assert!(should_prewarm_catalog(&drive_full, true, true));
+        assert!(!should_prewarm_catalog(&drive_full, false, true));
+        assert!(!should_prewarm_catalog(&drive_full, true, false));
+        assert!(!should_prewarm_catalog(
+            &Args {
+                private: Some("飞书".into()),
+                ..drive_full.clone()
+            },
+            true,
+            true
+        ));
+        for mode in [Mode::Background, Mode::DryRun, Mode::Guide] {
+            assert!(!should_prewarm_catalog(&Args { mode, ..base.clone() }, true, true));
+        }
     }
 
     #[test]

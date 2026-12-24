@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-use crate::catalog::{self, CatalogEntry, DefaultBrowser, VersionNames};
+use crate::catalog::{self, CatalogEntry, DefaultBrowser, TimedSingleFlightCache, VersionNames};
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
@@ -33,7 +33,16 @@ const ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
-type TimedCache<T> = OnceLock<Mutex<Option<(Instant, T)>>>;
+
+fn apps_folder_cache() -> &'static TimedSingleFlightCache<Vec<CatalogEntry>> {
+    static CACHE: OnceLock<TimedSingleFlightCache<Vec<CatalogEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| TimedSingleFlightCache::new(CACHE_TTL))
+}
+
+fn default_browser_cache() -> &'static TimedSingleFlightCache<Option<DefaultBrowser>> {
+    static CACHE: OnceLock<TimedSingleFlightCache<Option<DefaultBrowser>>> = OnceLock::new();
+    CACHE.get_or_init(|| TimedSingleFlightCache::new(CACHE_TTL))
+}
 
 // Keep benign Start Menu shortcut telemetry allow-list identical to launch.rs.
 pub(super) fn benign_shortcut_args(args: &str) -> bool {
@@ -123,21 +132,29 @@ pub(super) fn scan_apps_folder() -> Vec<CatalogEntry> {
     entries
 }
 
-/// Cached `shell:AppsFolder` catalog (60s TTL).
+/// Cached `shell:AppsFolder` catalog (60s TTL, single-flight coalesced).
 pub(super) fn apps_folder_cached() -> Vec<CatalogEntry> {
-    static CACHE: TimedCache<Vec<CatalogEntry>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
-        && let Some((at, entries)) = guard.as_ref()
-        && at.elapsed() < CACHE_TTL
-    {
-        return entries.clone();
+    apps_folder_cache().get_or_load_if(scan_apps_folder, |entries| !entries.is_empty())
+}
+
+/// Warm both the default browser registry lookup and the `shell:AppsFolder`
+/// catalog on a dedicated background thread so the first `open` command hits
+/// warm in-memory state instead of paying cold Shell enumeration latency.
+/// Safe to call repeatedly: skips spawning when both caches are already fresh
+/// or loading, and coalesces with any overlapping foreground lookup.
+pub(crate) fn prewarm_async() {
+    if apps_folder_cache().is_fresh_or_loading() && default_browser_cache().is_fresh_or_loading() {
+        return;
     }
-    let fresh = scan_apps_folder();
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
-    }
-    fresh
+    let _ = std::thread::Builder::new().name("catalog-prewarm".into()).spawn(|| {
+        let Ok(_com) = super::initialize_com() else {
+            return;
+        };
+        freefall_client_core::timing::mark("catalog_prewarm_start");
+        let _ = default_browser_cached();
+        let _ = apps_folder_cached();
+        freefall_client_core::timing::mark("catalog_prewarm_done");
+    });
 }
 
 fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
@@ -181,21 +198,10 @@ fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value:
     (!text.is_empty()).then_some(text)
 }
 
-/// Read the system default HTTP browser from Windows Registry (`http\UserChoice`), cached 60s.
+/// Read the system default HTTP browser from Windows Registry (`http\UserChoice`),
+/// cached 60s with single-flight coalescing.
 pub(super) fn default_browser_cached() -> Option<DefaultBrowser> {
-    static CACHE: TimedCache<Option<DefaultBrowser>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
-        && let Some((at, browser)) = guard.as_ref()
-        && at.elapsed() < CACHE_TTL
-    {
-        return browser.clone();
-    }
-    let browser = read_default_browser();
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), browser.clone()));
-    }
-    browser
+    default_browser_cache().get_or_load(read_default_browser)
 }
 
 fn read_default_browser() -> Option<DefaultBrowser> {
@@ -315,6 +321,8 @@ mod tests {
 
     #[test]
     fn apps_folder_cache_accelerates_repeat_scans() {
+        use std::time::Instant;
+
         let _com = super::super::init().unwrap();
         let t0 = Instant::now();
         let first = apps_folder_cached();
@@ -327,6 +335,31 @@ mod tests {
         assert!(
             warm < Duration::from_millis(20),
             "warm cached lookup should be instant (cold={cold:?}, warm={warm:?})"
+        );
+    }
+
+    #[test]
+    fn async_prewarm_populates_catalog_for_instant_first_lookup() {
+        use std::time::Instant;
+
+        prewarm_async();
+        // Calling a second time while loading or warm is a safe no-op.
+        prewarm_async();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !apps_folder_cache().is_fresh_or_loading() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // First foreground lookup coalesces onto the background prewarm and returns entries.
+        let entries = apps_folder_cached();
+        assert!(!entries.is_empty(), "prewarmed shell:AppsFolder should not be empty");
+        // Subsequent lookup is strictly warm in memory.
+        let t0 = Instant::now();
+        let warm = apps_folder_cached();
+        let elapsed = t0.elapsed();
+        assert_eq!(entries.len(), warm.len());
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "post-prewarm lookup should be hot (elapsed={elapsed:?})"
         );
     }
 }
