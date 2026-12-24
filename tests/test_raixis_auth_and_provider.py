@@ -1850,6 +1850,11 @@ def test_raixis_provider_streams_headers_turns_payload_and_json_mode(monkeypatch
             assert req0.headers["x-seeddive-turn"] == "0"
             assert req1.headers["x-seeddive-turn"] == "1"
             assert req2.headers["x-seeddive-turn"] == "0"
+            assert req0.headers["user-agent"] == raixis_auth.USER_AGENT
+            assert req0.headers["x-stardive-version"] == raixis_auth.__version__
+            expected_plat = raixis_auth.client_platform()
+            if expected_plat is not None:
+                assert req0.headers["x-stardive-platform"] == expected_plat
 
             body0 = json.loads(req0.content)
             assert body0["model"] == "doubao-seed-2-2-turbo"
@@ -3071,3 +3076,119 @@ assert Config().base_url("raixis") == "https://test-api.raixis.com/api/seeddive/
         check=True,
         env=env,
     )
+
+
+def test_client_platform_headers_and_user_agent_formats():
+    assert raixis_auth.client_platform(platform_name="darwin") == "macos"
+    assert raixis_auth.client_platform(platform_name="win32") == "windows"
+    assert raixis_auth.client_platform(platform_name="cygwin") == "windows"
+    assert raixis_auth.client_platform(platform_name="msys") == "windows"
+    assert raixis_auth.client_platform(platform_name="linux") == "linux"
+    assert raixis_auth.client_platform(platform_name="linux2") == "linux"
+    assert raixis_auth.client_platform(platform_name="freebsd14") is None
+
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="darwin", machine="arm64") == (
+        "StarDive/0.0.21 (macOS; arm64)"
+    )
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="win32", machine="AMD64") == (
+        "StarDive/0.0.21 (Windows; x64)"
+    )
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="win32", machine="x86") == (
+        "StarDive/0.0.21 (Windows; x86)"
+    )
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="linux", machine="x86_64") == (
+        "StarDive/0.0.21 (Linux; x64)"
+    )
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="darwin", machine="") == (
+        "StarDive/0.0.21 (macOS)"
+    )
+    assert raixis_auth.client_user_agent(version="0.0.21", platform_name="freebsd14", machine="arm64") == (
+        "StarDive/0.0.21"
+    )
+
+    mac_headers = raixis_auth.client_headers(version="0.0.21", platform_name="darwin", machine="arm64")
+    assert mac_headers == {
+        "User-Agent": "StarDive/0.0.21 (macOS; arm64)",
+        "X-StarDive-Platform": "macos",
+        "X-StarDive-Version": "0.0.21",
+    }
+    win_headers = raixis_auth.client_headers(version="0.0.21", platform_name="win32", machine="AMD64")
+    assert win_headers == {
+        "User-Agent": "StarDive/0.0.21 (Windows; x64)",
+        "X-StarDive-Platform": "windows",
+        "X-StarDive-Version": "0.0.21",
+    }
+    unknown_headers = raixis_auth.client_headers(version="0.0.21", platform_name="freebsd14", machine="riscv64")
+    assert unknown_headers == {
+        "User-Agent": "StarDive/0.0.21",
+        "X-StarDive-Version": "0.0.21",
+    }
+
+
+def test_raixis_auth_and_jev_requests_send_client_platform_headers(monkeypatch):
+    import asyncio
+
+    from freefall.decide.jev import RaixisJevDecider
+
+    seen_auth: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request)
+        if request.url.path == "/api/auth/desktop/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "tok-1",
+                    "refresh_token": "ref-1",
+                    "expires_in": 3600,
+                    "token_type": "bearer",
+                },
+            )
+        if request.url.path == "/api/seeddive/v1/account":
+            return httpx.Response(200, json={"user_id": "u-1", "credits": 100})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    raixis_auth.exchange_code(
+        "code-1234567890123456",
+        "v" * 43,
+        api_base_url="https://api.raixis.com",
+        transport=transport,
+    )
+    raixis_auth.fetch_account(
+        access_token="tok-1",
+        api_base_url="https://api.raixis.com",
+        transport=transport,
+        use_env_token=False,
+    )
+
+    assert len(seen_auth) == 2
+    expected_plat = raixis_auth.client_platform()
+    for req in seen_auth:
+        assert req.headers["user-agent"] == raixis_auth.USER_AGENT
+        assert req.headers["x-stardive-version"] == raixis_auth.__version__
+        if expected_plat is not None:
+            assert req.headers["x-stardive-platform"] == expected_plat
+
+    seen_jev: list[httpx.Request] = []
+
+    async def run_jev():
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda **_kw: "jev-tok-1")
+        monkeypatch.setattr(raixis_auth, "api_base", lambda *_a: "https://api.raixis.com")
+        decider = RaixisJevDecider()
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: (seen_jev.append(req), httpx.Response(200, json={"ok": True}))[1])
+        )
+        monkeypatch.setattr(decider, "_borrow_client", lambda **_kw: (client, False))
+        try:
+            res = await decider._send("jev/decide", {"x": 1}, ())
+            assert res == {"ok": True}
+        finally:
+            await client.aclose()
+
+    asyncio.run(run_jev())
+    assert len(seen_jev) == 1
+    assert seen_jev[0].headers["user-agent"] == raixis_auth.USER_AGENT
+    assert seen_jev[0].headers["x-stardive-version"] == raixis_auth.__version__
+    if expected_plat is not None:
+        assert seen_jev[0].headers["x-stardive-platform"] == expected_plat

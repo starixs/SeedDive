@@ -207,7 +207,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             base = raixis_auth.api_base()
             token = await asyncio.to_thread(_authorize, base, self.model)
             url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
-            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self.hosted_session}
+            headers = {
+                **raixis_auth.client_headers(),
+                "Authorization": f"Bearer {token}",
+                "X-SeedDive-Session-Id": self.hosted_session,
+            }
             connect = hosted_connect  # Seed's connector refuses redirects carrying the bearer.
         else:
             url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"

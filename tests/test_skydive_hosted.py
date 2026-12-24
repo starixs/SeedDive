@@ -97,7 +97,11 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
         assert g.client.states[-1]["provider"] == SPEC
         url, headers, ws = g.calls[0]
         assert url == "wss://gateway.invalid/api/seeddive/v1/realtime?model=" + MODEL
-        assert headers == {"Authorization": "Bearer test-bearer", "X-SeedDive-Session-Id": s.voice_session_id}
+        assert headers == {
+            **auth.client_headers(),
+            "Authorization": "Bearer test-bearer",
+            "X-SeedDive-Session-Id": s.voice_session_id,
+        }
         assert ws.sent[0]["session"]["modalities"] == ["text"]
         await turn(agent, ws)
         await agent.adapter.close()

@@ -718,6 +718,7 @@ def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
         args, kw = seed._Connect.await_args
         assert args == ("wss://gateway.example/api/seeddive/v1/realtime",)
         assert kw["additional_headers"] == {
+            **raixis_auth.client_headers(),
             "Authorization": "Bearer local-bearer",
             "X-SeedDive-Session-Id": "s_localvoice",
         }

@@ -25,6 +25,7 @@ import hmac
 import json
 import math
 import os
+import platform
 import re
 import secrets
 import stat
@@ -68,7 +69,73 @@ KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0
 LOGIN_TIMEOUT_S = 300.0
-USER_AGENT = f"StarDive/{__version__}"
+
+_PLATFORM_LABELS: dict[str, tuple[str, str]] = {
+    "darwin": ("macos", "macOS"),
+    "win32": ("windows", "Windows"),
+    "cygwin": ("windows", "Windows"),
+    "msys": ("windows", "Windows"),
+    "linux": ("linux", "Linux"),
+}
+_ARCH_ALIASES: dict[str, str] = {
+    "arm64": "arm64",
+    "aarch64": "arm64",
+    "x86_64": "x64",
+    "amd64": "x64",
+    "x64": "x64",
+    "x86": "x86",
+    "i386": "x86",
+    "i686": "x86",
+}
+
+
+def client_platform(*, platform_name: str | None = None) -> str | None:
+    """Canonical coarse OS family sent to authenticated Raixis endpoints."""
+    raw = (sys.platform if platform_name is None else platform_name).strip().lower()
+    if raw.startswith("linux"):
+        return "linux"
+    mapped = _PLATFORM_LABELS.get(raw)
+    return mapped[0] if mapped is not None else None
+
+
+def _client_arch(machine: str | None = None) -> str | None:
+    raw = (platform.machine() if machine is None else machine).strip().lower()
+    return _ARCH_ALIASES.get(raw)
+
+
+def client_user_agent(
+    *,
+    version: str = __version__,
+    platform_name: str | None = None,
+    machine: str | None = None,
+) -> str:
+    """Coarse User-Agent for Raixis auth/gateway requests (version + OS + CPU arch only)."""
+    plat = client_platform(platform_name=platform_name)
+    if plat is None:
+        return f"StarDive/{version}"
+    os_label = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}[plat]
+    arch = _client_arch(machine)
+    return f"StarDive/{version} ({os_label}; {arch})" if arch else f"StarDive/{version} ({os_label})"
+
+
+def client_headers(
+    *,
+    version: str = __version__,
+    platform_name: str | None = None,
+    machine: str | None = None,
+) -> dict[str, str]:
+    """Standard client identification headers for authenticated Raixis gateway calls."""
+    headers = {
+        "User-Agent": client_user_agent(version=version, platform_name=platform_name, machine=machine),
+        "X-StarDive-Version": version,
+    }
+    plat = client_platform(platform_name=platform_name)
+    if plat is not None:
+        headers["X-StarDive-Platform"] = plat
+    return headers
+
+
+USER_AGENT = client_user_agent()
 
 _MAX_SESSION_BYTES = 64 * 1024
 _MAX_SECURITY_LINE_BYTES = 4000
@@ -619,7 +686,7 @@ def _http_client(
         follow_redirects=False,
         trust_env=not _is_loopback(host),
         transport=transport,
-        headers={"user-agent": USER_AGENT, "accept": "application/json"},
+        headers={**client_headers(), "accept": "application/json"},
     )
 
 

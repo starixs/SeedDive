@@ -133,6 +133,7 @@ class RaixisProvider(ArkProvider):
             buffered: list[str] | None = [] if transcript or json_object else None
             yielded = False
             headers = {
+                **raixis_auth.client_headers(),
                 "Authorization": f"Bearer {token}",
                 "X-SeedDive-Session-Id": self._session_id,
                 "X-SeedDive-Turn": str(turn),
