@@ -1876,10 +1876,10 @@ class QwenDirectLiveAgent:
                     elif (
                         step.readback_at is not None
                         and isinstance(step.after_click, WindowsField)
-                        and not shows_after(changed, acknowledged_at, step.readback_at)
                         and await step.after_click.only_caret_changes([raw_frame, changed])
                     ):
-                        # SetValue can also overlap a capture of the old draft.
+                        # UIA can read the new value before the first repaint.
+                        # Neither the old draft nor its blinking caret is a repaint.
                         prefer_after = step.readback_at
                     if prefer_after is not None:
                         later = await self.s.ring.wait_for(
@@ -1887,7 +1887,8 @@ class QwenDirectLiveAgent:
                                 f.seq > changed.seq
                                 and f.meta.get("meta_received")
                                 and shows_after(f, acknowledged_at, prefer_after)
-                                and (field is None or f.jpeg != changed.jpeg)
+                                and f.jpeg != changed.jpeg
+                                and (field is not None or f.jpeg != raw_frame.jpeg)
                             ),
                             min(PRIVATE_CLICK_WAIT_S, max(0, deadline - asyncio.get_running_loop().time())),
                         )

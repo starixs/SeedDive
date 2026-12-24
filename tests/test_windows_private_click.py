@@ -626,7 +626,10 @@ def test_bound_edit_out_of_range_clocks(monkeypatch, oversize):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("state", ["unchanged", "blink", "painted", "static", "after_readback"])
+@pytest.mark.parametrize(
+    "state",
+    ["unchanged", "blink", "painted", "static", "after_readback", "painted_after_readback", "blink_after_readback"],
+)
 def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state):
     from freefall.skydive.dsl import parse_dsl_line
 
@@ -637,8 +640,8 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
         s.live._clicked_field = click.text_target
         source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
         repaint = _frame_jpeg(patch=((139, 86, 175, 102), (28, 28, 28)))
-        first = {"blink": _blink(), "painted": repaint}.get(state, source.jpeg)
-        captured = 100.28 if state == "after_readback" else 100.2004
+        first = {"blink": _blink(), "painted": repaint}.get(state.removesuffix("_after_readback"), source.jpeg)
+        captured = 100.263 if state.endswith("after_readback") else 100.2004
         act, wait = s.live_act, s.ring.wait_for
         observations, waits = [], []
 
@@ -650,9 +653,10 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
         async def next_frame(predicate, timeout):
             waits.append(timeout)
             if len(waits) == 2 and state != "static":
-                # Empty frame pool can first repeat the pre-readback image.
-                await _push_frame(s, 28, first, t=100.5, meta={"captured": captured}, unchanged=True)
-                await _push_frame(s, 29, repaint, t=100.6, unchanged=True)
+                # WGC can repeat the old draft even after UIA has read back the new one.
+                await _push_frame(s, 28, first, t=100.4, meta={"captured": captured}, unchanged=True)
+                await _push_frame(s, 29, source.jpeg, t=100.5, meta={"captured": 100.28}, unchanged=True)
+                await _push_frame(s, 30, repaint, t=100.6, unchanged=True)
             return await wait(predicate, 0)
 
         monkeypatch.setattr(s, "live_act", with_intermediate)
@@ -660,8 +664,8 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
         monkeypatch.setattr(s.live, "_trace", lambda kind, **d: observations.append(d.get("evidence_seq")))
         edit = parse_dsl_line('type "test"')
         assert await s.live._dispatch_dsl(edit, source, 100.2) == ("field_value_verified", "observe")
-        assert observations[-1] == (29 if state in ("unchanged", "blink") else 27)
-        assert len(waits) == (1 if state in ("painted", "after_readback") else 2)
+        assert observations[-1] == (27 if state.startswith("painted") or state == "static" else 30)
+        assert len(waits) == (1 if state.startswith("painted") else 2)
         assert 0 < waits[-1] <= s.live.heartbeat_s
         assert len(ws.commands) == 2 and not s.live._unknown_lines
 
