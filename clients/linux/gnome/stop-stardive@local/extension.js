@@ -5,7 +5,7 @@ import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const name = 'org.gnome.Shell.Extensions.StarDiveStop';
+const name = 'org.gnome.Shell.Extensions.StarDiveStop1';
 const iface = `<node>
     <interface name="${name}">
         <method name="Arm"><arg type="s" direction="out" name="trigger"/></method>
@@ -13,7 +13,7 @@ const iface = `<node>
         <signal name="Closed"/>
     </interface>
 </node>`;
-const path = '/org/gnome/Shell/Extensions/StarDiveStop';
+const path = '/org/gnome/Shell/Extensions/StarDiveStop1';
 const key = '<Control><Super>Escape';
 
 export default class StopStarDive extends Extension {
@@ -24,7 +24,7 @@ export default class StopStarDive extends Extension {
 
     ArmAsync(_args, invocation) {
         if (this._action) {
-            invocation.return_dbus_error('org.gnome.Shell.Extensions.StarDiveStop.Busy',
+            invocation.return_dbus_error('org.gnome.Shell.Extensions.StarDiveStop1.Busy',
                 'Another session already owns the emergency shortcut');
             return;
         }
@@ -47,7 +47,7 @@ export default class StopStarDive extends Extension {
             invocation.return_value(new GLib.Variant('(s)', [key]));
         } catch (error) {
             this._release();
-            invocation.return_dbus_error('org.gnome.Shell.Extensions.StarDiveStop.Unavailable', error.message);
+            invocation.return_dbus_error('org.gnome.Shell.Extensions.StarDiveStop1.Unavailable', error.message);
         }
     }
 

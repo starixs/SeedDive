@@ -9,8 +9,10 @@ use zbus::{MatchRule, message::Type};
 
 const BUS: &str = "org.freedesktop.DBus";
 const SHELL: &str = "org.gnome.Shell";
-const INTERFACE: &str = "org.gnome.Shell.Extensions.StarDiveStop";
-const OBJECT: &str = "/org/gnome/Shell/Extensions/StarDiveStop";
+// Version 1 delivers Stop and Closed to the caller, so no broadcast
+// subscription is required. An incompatible extension must fail at Arm.
+const INTERFACE: &str = "org.gnome.Shell.Extensions.StarDiveStop1";
+const OBJECT: &str = "/org/gnome/Shell/Extensions/StarDiveStop1";
 const TRIGGER: &str = "<Control><Super>Escape";
 
 /// Close the dedicated connection on session exit, waking the reader and

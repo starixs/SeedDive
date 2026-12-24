@@ -3,5 +3,5 @@
   "name": "Stop StarDive",
   "description": "Bind Ctrl+Super+Escape during an explicitly requested StarDive background session.",
   "shell-version": ["46"],
-  "version": 1
+  "version": 2
 }

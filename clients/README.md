@@ -131,6 +131,8 @@ Linux client can use **Ctrl+Super+Escape** for Background mode. This requires
 the bundled local extension and an explicit choice for each invocation.
 The extension runs inside GNOME Shell. Review the files in
 `clients/linux/gnome/stop-stardive@local` before installing them.
+Use the extension from the same checkout as the client. An incompatible
+D-Bus interface prevents the client from starting Background mode.
 
 From the repository root, run the following commands as your desktop user.
 
