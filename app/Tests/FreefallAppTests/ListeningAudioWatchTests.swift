@@ -1795,18 +1795,22 @@ func continuousVoiceRecoversWithoutReplayingAudioAndPauseCancelsRetry() throws {
 }
 
 @MainActor @Test
-func continuousVoicePauseRequiresExplicitResume() throws {
+func continuousVoicePauseStaysMutedUntilExplicitInvokeOrToggle() throws {
     let mic = FakeMic()
     let island = doubaoIsland(mic)
     island.send(.invoke)
     try #require(island.state.live)
     island.toggleLive()
     island.send(.dismiss)
+    island.refresh()
+    // Passive refreshes never auto-resume while paused.
+    #expect(!island.state.live && island.state.listeningPaused && !island.state.canInvokeLive)
+    #expect(mic.starts == 1 && mic.stops == 1)
+    // Explicitly invoking the island (e.g. global summon shortcut) lifts the pause and resumes listening.
     island.send(.invoke)
-    #expect(!island.state.live && mic.starts == 1 && mic.stops == 1)
+    #expect(island.state.live && !island.state.listeningPaused && mic.starts == 2)
     island.toggleLive()
-    #expect(island.state.live && mic.starts == 2)
-    island.toggleLive()
+    #expect(!island.state.live && island.state.listeningPaused && mic.stops == 2)
 }
 
 @MainActor @Test

@@ -505,13 +505,23 @@ struct AgentIsland: View {
     }
 
     private var pausedCaption: String {
-        state.testRun == nil ? ListeningGuidance.pausedCaption
-            : tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
+        if state.testRun != nil {
+            return tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
+        }
+        if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+            return tr("不消耗 Token · \(key.display) 或点麦恢复", "Muted · \(key.display) or click mic")
+        }
+        return ListeningGuidance.pausedCaption
     }
 
     private var resumeHelp: String {
-        state.testRun == nil ? ListeningGuidance.resumeHelp
-            : tr("继续聆听并恢复传输。本机仍在录制。", "Resume listening and streaming. Local recording is still on.")
+        if state.testRun != nil {
+            return tr("继续聆听并恢复传输。本机仍在录制。", "Resume listening and streaming. Local recording is still on.")
+        }
+        if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+            return tr("继续聆听，开启麦克风（也可按 \(key.display) 恢复）", "Resume listening and unmute microphone (or press \(key.display))")
+        }
+        return ListeningGuidance.resumeHelp
     }
 
     private var resumeListeningButton: some View {

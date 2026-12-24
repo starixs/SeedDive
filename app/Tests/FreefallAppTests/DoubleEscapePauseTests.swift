@@ -82,13 +82,76 @@ struct DoubleEscapePauseTests {
         let view = NSHostingView(rootView: AgentIsland(session: island))
         #expect(view.fittingSize == liveSize)
 
-        // Invoking again honors the pause instead of unexpectedly reopening the mic.
+        // Summoning with the shortcut while paused lifts the pause and resumes listening immediately.
         island.send(.invoke)
-        #expect(!state.live && state.listeningPaused && island.phase == .listening && mic.starts == 1)
-
-        // Explicit resume re-opens the mic cleanly on the same unified bar.
-        island.toggleLive()
         #expect(state.live && !state.listeningPaused && island.phase == .listening && mic.starts == 2)
+    }
+
+    @Test func pausedIslandAutoDismissesAfterQuietDelayAndShortcutResumesFromHidden() async throws {
+        let suite = "DoubleEscapePauseTests.autodismiss.\(UUID().uuidString)"
+        let (island, state, client, mic, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        island.pausedDismissDelay = 0.05
+        island.isMenuOpen = { false }
+
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+        island.refresh()
+        #expect(state.live && island.phase == .listening && mic.starts == 1)
+
+        // Active listening must NEVER auto-dismiss.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(island.phase == .listening && state.live)
+
+        // Double-Esc pauses in-place, then the island auto-dismisses after the quiet delay.
+        client.userInput(.killAll)
+        island.refresh()
+        #expect(!state.live && state.listeningPaused && island.phase == .listening && mic.stops == 1)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(island.phase == .hidden && !state.live && state.listeningPaused)
+
+        // Passive wake remains blocked while paused, but explicit summon shortcut clears pause & resumes.
+        #expect(!state.canInvokeLive)
+        island.send(.invoke)
+        #expect(state.live && !state.listeningPaused && island.phase == .listening && mic.starts == 2)
+    }
+
+    @Test func pausedIslandAutoDismissRespectsHoverMenuAndTyping() async throws {
+        let suite = "DoubleEscapePauseTests.guards.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        var menuOpen = false
+        island.pausedDismissDelay = 0.05
+        island.isMenuOpen = { menuOpen }
+
+        island.send(.invoke)
+        island.hover(true)
+        island.toggleLive()
+        #expect(!state.live && state.listeningPaused && island.phase == .listening)
+
+        // Hovering keeps the paused island on screen.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(island.phase == .listening)
+
+        // Moving pointer into the open ••• menu keeps the island visible.
+        menuOpen = true
+        island.hover(false)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(island.phase == .listening)
+
+        // Typing in-place cancels auto-dismiss until returning to paused listening.
+        menuOpen = false
+        island.toggleEditing()
+        #expect(island.phase == .typing)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(island.phase == .typing)
+
+        // Exiting typing re-arms the quiet delay and tucks the island away cleanly.
+        island.toggleEditing()
+        #expect(island.phase == .listening)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(island.phase == .hidden && state.listeningPaused)
     }
 
     @Test func doubleEscapeWhileWorkingOrApprovingStopsTaskAndLandsOnPausedBar() throws {

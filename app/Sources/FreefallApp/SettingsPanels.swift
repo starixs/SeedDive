@@ -72,6 +72,10 @@ extension SettingsView {
                 SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
             }
             if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
+            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+                PreferenceHint(tr("暂停聆听后小岛片刻后会自动收起；按 \(key.display) 唤起小岛即可解除暂停并恢复聆听。",
+                                  "The island hides automatically after pausing; press \(key.display) to summon it and resume listening."))
+            }
         }
     }
 

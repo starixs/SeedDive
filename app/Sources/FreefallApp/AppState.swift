@@ -2943,9 +2943,19 @@ final class AppState: ObservableObject {
         }
     }
 
-    var canInvokeLive: Bool {
-        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision
+    var canResumeFromInvoke: Bool {
+        onboarded && !firstLook && automaticIslandVoice && !canStop && !waitingForDecision
             && !needsRaixisSignIn && !needsScreenPermissionHelp && arkCaptureIssue != ScreenCapturer.sharingStopped
+    }
+
+    var canInvokeLive: Bool {
+        canResumeFromInvoke && !listeningPaused
+    }
+
+    /// Explicit user invoke (such as the global summon shortcut) lifts a prior
+    /// pause so the island immediately resumes listening.
+    func clearListeningPause() {
+        listeningPaused = false
     }
 
     /// Returns false when automatic voice wake could not start because no

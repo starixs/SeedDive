@@ -335,8 +335,8 @@ public enum ListeningGuidance {
     }
 
     public static var settingsHint: String {
-        tr("点击小岛右侧暂停按钮即可暂停聆听并关麦。不说话时建议暂停，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可立即暂停并关麦。",
-           "Click Pause on the island to pause listening and mute. Pause when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
+        tr("点击小岛右侧暂停按钮或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起。不说话时建议暂停，避免持续消耗积分与 Token；按唤起快捷键或点麦克风可随时恢复。",
+           "Click Pause on the island or press Esc twice to pause listening and mute; the island hides automatically after a moment. Pause when silent to avoid ongoing credit and token usage; press the summon shortcut or click the mic to resume.")
     }
 
     public static var menuBarLiveHint: String {
@@ -345,8 +345,8 @@ public enum ListeningGuidance {
     }
 
     public static var menuBarPausedHint: String {
-        tr("已暂停聆听。点小岛麦克风可随时恢复。",
-           "Listening is paused. Click the microphone on the island to resume.")
+        tr("已暂停聆听。按唤起快捷键或点小岛麦克风可随时恢复。",
+           "Listening is paused. Press the summon shortcut or click the island mic to resume.")
     }
 }
 

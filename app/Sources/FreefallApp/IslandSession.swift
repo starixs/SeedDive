@@ -203,6 +203,10 @@ final class IslandSession: ObservableObject {
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
     var isTimeoutSuppressed: Bool { timeoutSuppressed }
+    private var armedTimeout: TimeInterval?
+    /// Quiet delay before a paused listening island automatically tucks away.
+    var pausedDismissDelay: TimeInterval = 6
+    var isMenuOpen: () -> Bool = { MainActor.assumeIsolated { SeedDropdownCoordinator.shared.isOpen } }
     private var panelSize: CGSize = .zero
     private var adapter: IslandInputSource?
     private var generation = UUID()
@@ -371,13 +375,18 @@ final class IslandSession: ObservableObject {
                 completion = ""
                 latestAnswer = state.answer
             }
-            if !editing, !dragging, !awaitingSpeech, state.canInvokeLive {
-                if !state.hasAvailableMicrophone() {
-                    editing = state.answer == nil
-                } else {
-                    prepareRequest()
-                    if !state.invokeLive(fallbackWhenNoMicrophone: true) {
-                        editing = true
+            if !editing, !dragging, !awaitingSpeech {
+                if state.listeningPaused && state.canResumeFromInvoke {
+                    state.clearListeningPause()
+                }
+                if state.canInvokeLive {
+                    if !state.hasAvailableMicrophone() {
+                        editing = state.answer == nil
+                    } else {
+                        prepareRequest()
+                        if !state.invokeLive(fallbackWhenNoMicrophone: true) {
+                            editing = true
+                        }
                     }
                 }
             }
@@ -539,11 +548,31 @@ final class IslandSession: ObservableObject {
         state.canStop || (phase == .reply && state.turnProgress == .question)
     }
 
+    private var isPausedListeningPhase: Bool {
+        phase == .listening && state.usesUnifiedIsland
+            && !state.live && !state.listening && !state.awaitingLiveStart
+    }
+
+    private var currentTimeout: TimeInterval? {
+        if isPausedListeningPhase { return pausedDismissDelay }
+        return phase.timeout
+    }
+
     private func armTimeout() {
         timer?.cancel()
+        timer = nil
         timeoutSuppressed = shouldSuppressTimeout
-        guard !hovering, !dragging, let delay = phase.timeout, !timeoutSuppressed else { return }
-        let timeout = DispatchWorkItem { [weak self] in self?.send(.dismiss) }
+        let delay = currentTimeout
+        armedTimeout = delay
+        guard !hovering, !dragging, let delay, !timeoutSuppressed else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.isMenuOpen() {
+                self.armTimeout()
+                return
+            }
+            self.send(.dismiss)
+        }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
@@ -562,7 +591,7 @@ final class IslandSession: ObservableObject {
         let replaced = content != payload
         guard changed || replaced else {
             if next == .ready && panelSize != size { panelSize = size; didChange(next) }
-            if timeoutSuppressed != shouldSuppressTimeout { armTimeout() }
+            if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }
         let oldSize = size
