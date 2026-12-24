@@ -3240,19 +3240,34 @@ final class AppState: ObservableObject {
     static func isTransientLiveError(_ reason: String) -> Bool {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if trimmed == "锐识实时服务暂不可用，请稍后重试。"
-            || trimmed == "锐识实时连接失败，请检查网络和登录状态。" {
+        let transientExact: Set<String> = [
+            "锐识实时服务暂不可用，请稍后重试。",
+            "锐识实时连接失败，请检查网络和登录状态。",
+            "锐识实时语音连接超时，请稍后重试。",
+            "千问实时语音连接超时，请稍后重试。",
+            "千问实时服务暂不可用，请稍后重试。",
+            "千问实时连接已断开，请重试。",
+            "千问实时响应超时，请稍后重试。",
+        ]
+        if transientExact.contains(trimmed) {
             return true
         }
         let lower = trimmed.lowercased()
         let nonRetryable = [
             "登录", "积分", "未开通", "已开通", "连接过多", "拒绝了请求", "缺少锐识语音会话",
-            "api_key", "api key", "unauthorized", "forbidden", "not signed in", "insufficient",
-            "4401", "4402", "4403", "4429", "4510",
+            "请求无效", "参数无效", "欠费", "额度不足", "密钥无效", "无权访问", "安全审核",
+            "模型不可用", "模型不存在", "请求过于频繁", "并发超限",
+            "api_key", "api key", "invalidapikey", "invalid_api_key", "unauthorized", "forbidden",
+            "not signed in", "insufficient", "arrearage", "throttling", "rate_limit", "ratelimit",
+            "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
+            "4400", "4401", "4402", "4403", "4429", "4510",
         ]
         if nonRetryable.contains(where: { lower.contains($0) }) { return false }
         if let code = CompanionNotice.extractHTTPStatus(from: trimmed) {
             return ["500", "502", "503", "504"].contains(code)
+        }
+        if ["4500", "4502", "4503", "4504"].contains(where: { lower.contains($0) }) {
+            return true
         }
         let transient = [
             "live session closed", "timed out", "timeout", "could not connect",
@@ -3340,6 +3355,24 @@ final class AppState: ObservableObject {
                 return "豆包实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
             }
             return "无法连接豆包实时语音，请检查网络或密钥后重试。"
+        }
+        if lower.contains("invalidapikey") || lower.contains("invalid_api_key") {
+            return "千问 API 密钥无效或已过期，请检查密钥设置。"
+        }
+        if lower.contains("arrearage") || lower.contains("insufficientbalance") {
+            return "千问账户欠费或额度不足，请充值后再试。"
+        }
+        if lower.contains("throttling") || lower.contains("ratelimit") || lower.contains("rate_limit") {
+            return "千问实时请求过于频繁，请稍后重试。"
+        }
+        if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
+            return "所选千问实时模型不可用，请检查模型配置。"
+        }
+        if lower.contains("datainspection") || lower.contains("content_filter") {
+            return "当前内容未通过安全审核，请换一种说法重试。"
+        }
+        if lower == "realtime_timeout" {
+            return "千问实时响应超时，请稍后重试。"
         }
         if (lower.contains("qwen") || lower.contains("dashscope")) && (lower.contains("timed out") || lower.contains("timeout")) {
             return "千问实时语音连接超时，请稍后重试。"

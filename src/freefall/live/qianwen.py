@@ -74,10 +74,16 @@ def _error(event: dict) -> str:
     # free-form message. Only return a known category to the client.
     err = event.get("error")
     code = str(err.get("code", "")).lower() if isinstance(err, dict) else ""
-    if "auth" in code or "key" in code:
+    if any(k in code for k in ("auth", "key", "forbidden", "accessdenied")):
         return "Qwen rejected the API key or its permissions"
-    if "limit" in code or "quota" in code:
+    if any(k in code for k in ("arrearage", "insufficient", "balance", "limit", "quota", "throttl")):
         return "Qwen rate limit or quota exceeded"
+    if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
+        return "Qwen safety filter blocked the request"
+    if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found")):
+        return "Qwen model is unavailable"
+    if any(k in code for k in ("invalidparameter", "invalid_request", "bad_request")):
+        return "Qwen rejected an invalid request parameter"
     return "Qwen rejected the realtime request"
 
 

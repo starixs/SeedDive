@@ -22,7 +22,12 @@ from ..commands import Command, MUTATING, parse_line
 from ..config import RAIXIS_SKYDIVE, Config, split_spec
 from ..providers.base import ProviderError
 from ..skydive.adapters.base import ModelSessionAdapter
-from ..skydive.adapters.qwen_realtime import QwenRealtimeAdapter, hosted_error
+from ..skydive.adapters.qwen_realtime import (
+    QwenRealtimeAdapter,
+    direct_error,
+    hosted_error,
+    realtime_error_message,
+)
 from ..skydive.audio import (
     CHUNK_BYTES,
     SAMPLE_RATE,
@@ -1732,6 +1737,8 @@ class QwenDirectLiveAgent:
                     message = "操作中断，请检查当前画面。"
                     if self.spec == RAIXIS_SKYDIVE:
                         message += hosted_error(exc)
+                    else:
+                        message += direct_error(exc)
                     await self._emit_reply(message, text_input=text_input)
                     if self.adapter.arch == "realtime_ws":
                         await self.adapter.close()
@@ -1792,7 +1799,10 @@ class QwenDirectLiveAgent:
                 if tel.error:
                     self.stats["last_error"] = tel.error
                     if control != "failed":
-                        await self._emit_reply("回复中断，请检查当前画面。", text_input=text_input)
+                        await self._emit_reply(
+                            realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_SKYDIVE)),
+                            text_input=text_input,
+                        )
                     if isinstance(self.adapter, QwenRealtimeAdapter):
                         await self.adapter.close()
                 raw_text = "".join(raw_chunks)

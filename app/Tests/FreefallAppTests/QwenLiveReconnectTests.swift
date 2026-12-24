@@ -169,5 +169,35 @@ struct QwenLiveReconnectTests {
 
         let hosted = AppState.localizeLiveError("锐识积分不足，请充值后恢复监听。")
         #expect(hosted == "锐识积分不足，请充值后恢复监听。")
+
+        #expect(AppState.localizeLiveError("InvalidApiKey").contains("密钥"))
+        #expect(AppState.localizeLiveError("Arrearage").contains("欠费"))
+        #expect(AppState.localizeLiveError("Throttling.RateQuota").contains("频繁"))
+        #expect(AppState.localizeLiveError("ModelNotFound").contains("模型"))
+        #expect(AppState.localizeLiveError("DataInspectionFailed").contains("安全审核"))
+        #expect(AppState.localizeLiveError("realtime_timeout").contains("超时"))
+    }
+
+    @Test func transientClassificationHandlesGranularQwenErrorCodes() {
+        #expect(AppState.isTransientLiveError("锐识实时语音连接超时，请稍后重试。"))
+        #expect(AppState.isTransientLiveError("千问实时语音连接超时，请稍后重试。"))
+        #expect(AppState.isTransientLiveError("千问实时服务暂不可用，请稍后重试。"))
+        #expect(AppState.isTransientLiveError("千问实时连接已断开，请重试。"))
+        #expect(AppState.isTransientLiveError("千问实时响应超时，请稍后重试。"))
+        #expect(AppState.isTransientLiveError("WebSocket close 4503"))
+
+        #expect(!AppState.isTransientLiveError("锐识实时语音请求无效，请更新客户端或稍后重试。"))
+        #expect(!AppState.isTransientLiveError("锐识实时请求过于频繁，请稍后重试。"))
+        #expect(!AppState.isTransientLiveError("千问 API 密钥无效或已过期，请检查密钥设置。"))
+        #expect(!AppState.isTransientLiveError("千问账户欠费或额度不足，请充值后再试。"))
+        #expect(!AppState.isTransientLiveError("当前千问 API 密钥无权访问所选实时模型，请检查模型权限。"))
+        #expect(!AppState.isTransientLiveError("所选千问实时模型不存在或未开通，请检查模型名称。"))
+        #expect(!AppState.isTransientLiveError("当前内容未通过安全审核，请换一种说法重试。"))
+        #expect(!AppState.isTransientLiveError("千问实时请求参数无效，请检查模型配置。"))
+        #expect(!AppState.isTransientLiveError("HTTP 402 Payment Required"))
+        #expect(!AppState.isTransientLiveError("HTTP 429 Too Many Requests"))
+        #expect(!AppState.isTransientLiveError("InvalidApiKey"))
+        #expect(!AppState.isTransientLiveError("Arrearage"))
+        #expect(!AppState.isTransientLiveError("DataInspectionFailed"))
     }
 }

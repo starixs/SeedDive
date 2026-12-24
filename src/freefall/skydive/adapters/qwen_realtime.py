@@ -69,6 +69,8 @@ class HostedError(ProviderError):
 def hosted_error(exc: Exception) -> str:
     if isinstance(exc, HostedError):
         return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "锐识实时语音连接超时，请稍后重试。"
     code = 0
     if isinstance(exc, ConnectionClosed) and exc.rcvd:
         code = exc.rcvd.code
@@ -77,15 +79,112 @@ def hosted_error(exc: Exception) -> str:
     elif isinstance(exc, raixis_auth.RaixisAuthError):
         code = exc.status_code or 0
     return {
+        400: "锐识实时语音请求无效，请更新客户端或稍后重试。",
         401: "锐识登录已过期，请重新登录。",
+        402: "锐识积分不足，请充值后恢复监听。",
         403: "请确认锐识账号已开通千问实时语音。",
+        429: "锐识实时请求过于频繁，请稍后重试。",
+        500: "锐识实时服务暂不可用，请稍后重试。",
+        502: "锐识实时服务暂不可用，请稍后重试。",
+        503: "锐识实时服务暂不可用，请稍后重试。",
+        504: "锐识实时服务暂不可用，请稍后重试。",
+        4400: "锐识实时语音请求无效，请更新客户端或稍后重试。",
         4401: "锐识登录已过期，请重新登录。",
         4402: "锐识积分不足，请充值后恢复监听。",
         4403: "请确认锐识账号已开通千问实时语音。",
         4429: "锐识实时连接过多，请关闭其他监听后重试。",
+        4500: "锐识实时服务暂不可用，请稍后重试。",
+        4502: "锐识实时服务暂不可用，请稍后重试。",
         4503: "锐识实时服务暂不可用，请稍后重试。",
+        4504: "锐识实时服务暂不可用，请稍后重试。",
         4510: "锐识实时服务拒绝了请求，请检查模型权限。",
     }.get(code, "锐识实时连接失败，请检查网络和登录状态。")
+
+
+def direct_error(exc: Exception) -> str:
+    """Map direct Qwen realtime transport/handshake errors to fixed, secret-free messages."""
+    if isinstance(exc, ProviderError):
+        return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "千问实时语音连接超时，请稍后重试。"
+    code = 0
+    if isinstance(exc, ConnectionClosed) and exc.rcvd:
+        code = exc.rcvd.code
+    elif isinstance(exc, InvalidStatus):
+        code = exc.response.status_code
+    mapped = {
+        400: "千问实时请求参数无效，请检查模型配置。",
+        401: "千问 API 密钥无效或已过期，请检查密钥设置。",
+        402: "千问账户欠费或额度不足，请充值后再试。",
+        403: "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。",
+        404: "所选千问实时模型不存在或未开通，请检查模型名称。",
+        429: "千问实时请求过于频繁或并发超限，请稍后重试。",
+        500: "千问实时服务暂不可用，请稍后重试。",
+        502: "千问实时服务暂不可用，请稍后重试。",
+        503: "千问实时服务暂不可用，请稍后重试。",
+        504: "千问实时服务暂不可用，请稍后重试。",
+        4400: "千问实时请求参数无效，请检查模型配置。",
+        4401: "千问 API 密钥无效或已过期，请检查密钥设置。",
+        4402: "千问账户欠费或额度不足，请充值后再试。",
+        4403: "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。",
+        4429: "千问实时请求过于频繁或并发超限，请稍后重试。",
+        4500: "千问实时服务暂不可用，请稍后重试。",
+        4502: "千问实时服务暂不可用，请稍后重试。",
+        4503: "千问实时服务暂不可用，请稍后重试。",
+        4504: "千问实时服务暂不可用，请稍后重试。",
+    }.get(code)
+    if mapped:
+        return mapped
+    if isinstance(exc, ConnectionClosed):
+        return "千问实时连接已断开，请重试。"
+    return "千问实时连接失败，请检查网络或 API 密钥后重试。"
+
+
+def _extract_error_code(error: object) -> str:
+    """Keep only a safe category/code token from a realtime error payload."""
+    if isinstance(error, dict):
+        for key in ("code", "type"):
+            val = error.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:64]
+        return "realtime_error"
+    if isinstance(error, str) and error.strip():
+        return error.strip()[:64]
+    return "realtime_error"
+
+
+def realtime_error_message(error: object, *, hosted: bool = False) -> str:
+    """Translate a realtime telemetry or protocol error code into a fixed Chinese notice."""
+    code = _extract_error_code(error).lower()
+    if code == "realtime_timeout":
+        return "千问实时响应超时，请稍后重试。"
+    if code == "response_incomplete":
+        return "千问实时回复未完整生成，请重试。"
+    if code == "response_failed":
+        return "千问实时回复生成失败，请稍后重试。"
+    if code == "response_cancelled":
+        return "回复中断，请检查当前画面。"
+    if any(k in code for k in ("invalidapikey", "authentication", "unauthorized", "invalid_api_key", "401")):
+        return "锐识登录已过期，请重新登录。" if hosted else "千问 API 密钥无效或已过期，请检查密钥设置。"
+    if any(k in code for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
+        return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
+    if any(k in code for k in ("arrearage", "insufficient", "quota", "balance", "payment", "402")):
+        return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
+    if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
+        return "当前内容未通过安全审核，请换一种说法重试。"
+    if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found", "404")):
+        return "所选千问实时模型不可用，请检查模型配置。"
+    if any(k in code for k in ("invalidparameter", "invalid_request", "bad_request", "400")):
+        return "千问实时请求参数无效，请检查模型配置。"
+    if any(k in code for k in ("accessdenied", "forbidden", "permission", "403")):
+        return (
+            "请确认锐识账号已开通千问实时语音。"
+            if hosted
+            else "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。"
+        )
+    if any(k in code for k in ("internalerror", "serviceunavailable", "server_error", "500", "502", "503", "504")):
+        return "锐识实时服务暂不可用，请稍后重试。" if hosted else "千问实时服务暂不可用，请稍后重试。"
+    return "回复中断，请检查当前画面。"
 
 
 def _authorize(base: str, model: str) -> str:
@@ -197,7 +296,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             # Only a successful reconnect can resume the preceding turn.
             # Authentication and dialing can fail before a socket exists.
             self._clear_voice_goal()
-            if isinstance(exc, asyncio.CancelledError) or self.hosted_session is None:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if self.hosted_session is None:
+                if isinstance(exc, (InvalidStatus, ConnectionClosed, TimeoutError)):
+                    raise ProviderError(direct_error(exc)) from None
                 raise
             raise HostedError(hosted_error(exc)) from None
 
@@ -661,11 +764,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
             elif et == "error":
-                err_str = str(ev.get("error") or "realtime_error")
+                raw_err = ev.get("error")
+                err_probe = str(raw_err or "realtime_error")
                 # Ignore benign delete-not-found races during pruning.
-                if "delete" in err_str.lower() or "item_id" in err_str.lower():
+                if "delete" in err_probe.lower() or "item_id" in err_probe.lower():
                     continue
-                tel.error = err_str
+                tel.error = _extract_error_code(raw_err)
                 break
 
         # A delayed transcript from the preceding response can arrive on the
