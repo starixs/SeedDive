@@ -289,11 +289,20 @@ def check_key_format(value):
     return key
 
 
-def check_catalog(provider, key):
+def direct_spec(provider, req):
+    if provider != "ark" or "arkModel" not in req:
+        return DIRECT[provider][1]
+    model = req["arkModel"]
+    if not isinstance(model, str) or not re.fullmatch(r"(?:coze-|doubao-seed-|ep-)[a-zA-Z0-9._-]{1,150}", model):
+        raise Failure("请填写方舟模型 ID 或接入点 ID，不要填写网址、密钥或 ark: 前缀。")
+    return "ark:" + model
+
+
+def check_catalog(provider, key, spec):
     """One explicit metadata request. Never expose raw headers, body or errors."""
     import httpx
 
-    label, spec, _ = DIRECT[provider]
+    label = DIRECT[provider][0]
     key = check_key_format(key)
     try:
         with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
@@ -326,13 +335,14 @@ def key_settings(req):
     if op == "status":
         return dict(saved=bool(saved_key(provider)))
     if op == "verify":
+        spec = direct_spec(provider, req)
         key = saved_key(provider)
         if not key:
             raise Failure(f"请先保存 {label} API Key。")
         check_key_format(key)
         if not confirm("验证密钥", f"使用已保存的密钥向 {label} 查询一次模型列表？不发画面或指令，不调用推理。"):
             raise Failure("已取消验证。")
-        return dict(saved=True, **check_catalog(provider, key))
+        return dict(saved=True, **check_catalog(provider, key, spec))
     path = key_path(provider)
     try:
         if op == "remove":
@@ -372,7 +382,8 @@ def task_service(provider, req):
             raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
         return f"ollama:{model}", "本机 Ollama", "由本机 Ollama 服务处理", {}
     if isinstance(provider, str) and provider in DIRECT:
-        label, spec, key_env = DIRECT[provider]
+        label, _, key_env = DIRECT[provider]
+        spec = direct_spec(provider, req)
         key = saved_key(provider)
         if not key:
             raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
@@ -407,7 +418,9 @@ def problem(message, provider="raixis"):
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
-        if re.search(r"\bArk HTTP (403|404)\b", message):
+        if re.search(r"\bArk HTTP 404\b", message):
+            return "方舟请求失败（404）。请在「模型与语音」核对北京区模型或接入点 ID 及账号权限。"
+        if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟北京区模型是否可用，以及账号的模型权限。"
         return "方舟请求未完成，请检查网络和模型服务。"
     if "upstream HTTP 401" in message:

@@ -57,6 +57,11 @@
 <p>启动 Ollama，填写已安装的视觉模型名称。指令、画面和控件信息交给本机 Ollama 服务处理，无需密钥或锐识账号。</p>
 </div>
 <div id="directPanel" hidden>
+<div id="arkOptions" hidden>
+<label for="arkModel">模型 ID 或接入点 ID<span>北京区 · 支持图片输入和 Responses</span></label>
+<input id="arkModel" type="text" autocomplete="off" spellcheck="false" aria-describedby="arkHint">
+<p id="arkHint" role="status">填写 coze-、doubao-seed- 或 ep- 开头的 ID，留空恢复默认。切换模型仍使用同一份方舟记忆。</p>
+</div>
 <label id="keyTitle" for="providerKey"></label>
 <input id="providerKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
 <div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证密钥</button><button id="keyRemove" disabled>移除密钥</button></div>

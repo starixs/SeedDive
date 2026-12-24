@@ -6,7 +6,10 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,...options},op) {return {...options,op};}
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,arkModel,...options},op) {
+  if(arkModel!==undefined&&(options.provider==="ark"||op==="ark_verify"))options.arkModel=arkModel;
+  return {...options,op};
+}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const providers = {ollama:"本机 Ollama",ark:"火山方舟北京区",deepseek:"DeepSeek",raixis:"星图锐识"};
 const directModels = {ark:"coze-2-2-turbo-261215",deepseek:"deepseek-flash"};
@@ -305,12 +308,14 @@ function settings(){
       $("raixisPanel").hidden=p.provider!=="raixis";
       $("ollamaPanel").hidden=p.provider!=="ollama";
       $("directPanel").hidden=!directModels[p.provider];
+      $("arkOptions").hidden=p.provider!=="ark";
       $("directSpeech").hidden=p.provider==="raixis"||!p.provider;
       $("speech").querySelector('[value="raixis"]').disabled=p.provider!=="raixis";
       if(directModels[p.provider]){
         const name=providers[p.provider];
         $("keyTitle").textContent=name+" API Key";
-        $("directInfo").textContent="任务、画面和控件信息直接发给 "+name+" 的 "+directModels[p.provider]+" 模型，由该服务计费。";
+        const model=(p.provider==="ark"&&p.arkModel)||directModels[p.provider];
+        $("directInfo").textContent="任务、画面和控件信息直接发给 "+name+" 的 "+model+" 模型，由该服务计费。";
       }
     }
     voice.disabled=rate.disabled=preview.disabled=!p.read;
@@ -707,20 +712,24 @@ function settings(){
     if(keyBusy||!directModels[provider])return;
     keyBusy=true;
     const data=op==="save"?{key:field.value.trim()}:{};
+    if(provider==="ark"&&op==="verify")data.arkModel=p.arkModel;
     clearKey();
     field.disabled=true;
+    $("arkModel").disabled=true;
     for(const b of $("providers").children)b.disabled=true;
     $("keyNote").textContent=op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…";
     try{
       const result=await request(provider+"_"+op,data);
       keySaved=result.saved;
       $("keyNote").textContent=result.status===200
-        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":"密钥有效，列表中未找到当前模型。请核对模型权限。")
+        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":
+          data.arkModel?.startsWith("ep-")?"密钥有效，模型列表中未找到此接入点。请在方舟控制台核对接入点和权限。":
+          "密钥有效，列表中未找到当前模型。请核对模型权限。")
         :result.status?"模型列表查询失败（HTTP "+result.status+"），请检查密钥和账号权限。"
         :keySaved?"已在本机加密保存。":"尚未保存密钥。";
     }catch(e){$("keyNote").textContent=String(e);}
     finally{
-      keyBusy=false;field.disabled=false;field.oninput();
+      keyBusy=false;field.disabled=false;field.oninput();$("arkModel").disabled=false;
       field.placeholder=keySaved?"输入新密钥可替换原密钥":"粘贴你的 "+providers[provider]+" API Key";
       for(const b of $("providers").children)b.disabled=false;
     }
@@ -742,6 +751,22 @@ function settings(){
     $("keyRemove").onclick=()=>keyAction("remove");
     $("ollamaModel").value=p.ollamaModel;
     $("ollamaModel").onchange=()=>{p.ollamaModel=$("ollamaModel").value.trim();save(p);};
+    const ark=$("arkModel"), hint=$("arkHint"), help=hint.textContent;
+    ark.placeholder=directModels.ark;
+    ark.value=p.arkModel||"";
+    ark.onchange=()=>{
+      const id=ark.value.trim();
+      if(id&&!/^(?:coze-|doubao-seed-|ep-)[a-zA-Z0-9._-]{1,150}$/.test(id)){
+        ark.value=p.arkModel||"";
+        hint.textContent="未保存，仍使用原模型。"+help;
+        return;
+      }
+      hint.textContent=help;
+      ark.value=id;
+      if(id)p.arkModel=id;else delete p.arkModel;
+      $("keyNote").textContent="模型已更新，可重新验证密钥。";
+      save(p);render();
+    };
     for(const b of $("providers").children)b.onclick=()=>{
       if(keyBusy||p.provider===b.dataset.provider)return;
       keySaved=false;box.placeholder="";clearKey();
@@ -1109,7 +1134,9 @@ function island(){
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
     const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
-    return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");
+    const parts=[mode,provider,p.target?scope:"请选择共享范围"];
+    if(p.provider==="ark")parts.push(p.arkModel||directModels.ark);
+    return parts.join(" · ");
   };
   function ready(){
     const p=prefs(), gateway=continuous(p);
@@ -1296,7 +1323,7 @@ function island(){
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
-    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])){
+    if(["scope","target","provider","ollamaModel","arkModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
     if(!p.provider||!p.target){edit(false);say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");panel("settings");return;}

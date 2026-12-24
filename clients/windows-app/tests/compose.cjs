@@ -31,13 +31,29 @@ function island(prefs,defaultAsk=false,reply,official=true,media={}){
 }
 const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+{
+  const config={...p,provider:"ark",arkModel:"ep-first"};
+  const {ids,tasks}=island(config,true,null,false);
+  ids.keyboard.onclick();
+  assert.match(ids.destination.textContent,/ep-first/);
+  ids.prompt.value="查看样例";
+  config.arkModel="ep-second";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,0,"a changed model requires reopening the editor");
+  ids.keyboard.onclick();
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks[0].arkModel,"ep-second");
+  for(const field of ["uiLanguage","dailyUpdates","confirmTimeout"])assert.ok(!(field in tasks[0]));
+  assert.equal(tasks[0].text,"查看样例");
+}
 for(const provider of ["ollama","deepseek","ark","unavailable"]){
-  const {ids,tasks}=island({...p,provider});
+  const {ids,tasks}=island({...p,provider,arkModel:"ep-local"});
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,1);
   assert.equal(tasks[0].provider,"raixis");
+  assert.ok(!("arkModel" in tasks[0]));
   assert.equal(tasks[0].text,"仅测试");
 }
 for(const provider of ["ollama","ark","deepseek","raixis","unavailable"]){

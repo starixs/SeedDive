@@ -26,7 +26,9 @@ class AccountTests(unittest.TestCase):
         with patch.dict(os.environ, STARDIVE_EDITION="official"):
             for provider in ("ollama", "ark", "deepseek", "invalid"):
                 with self.assertRaisesRegex(bridge.Failure, "锐识账号"):
-                    bridge.task_service(provider, {"edition": "opensource", "ollamaModel": "sample"})
+                    bridge.task_service(
+                        provider, {"edition": "opensource", "ollamaModel": "sample", "arkModel": "ep-demo"}
+                    )
             for op in ("ark_status", "deepseek_save", "ark_verify", "deepseek_remove"):
                 with self.assertRaisesRegex(bridge.Failure, "不支持"):
                     bridge.run(dict(op=op, edition="opensource"))
@@ -42,10 +44,59 @@ class AccountTests(unittest.TestCase):
                 bridge.task_service("ollama", {"ollamaModel": model})
 
     @patch.object(bridge, "is_official_build", return_value=False)
+    def test_ark_model_is_an_id_not_a_route_or_credential(self, _):
+        with patch.object(bridge, "saved_key", return_value="synthetic") as saved:
+            for model in (
+                "ark:ep-demo",
+                "https://example.invalid",
+                "ep-a/b",
+                "ep-x\ny",
+                "sk-sample",
+                "ep-",
+                "ep-" + "a" * 151,
+                None,
+                [],
+                "",
+            ):
+                with self.subTest(model=model), self.assertRaises(bridge.Failure):
+                    bridge.task_service("ark", {"arkModel": model})
+            saved.assert_not_called()
+            self.assertEqual(bridge.task_service("deepseek", {"arkModel": "ep-demo"})[0], bridge.DEEPSEEK_FLASH)
+            self.assertEqual(
+                bridge.task_service("ark", {"arkModel": "doubao-seed-2.0-test"})[0], "ark:doubao-seed-2.0-test"
+            )
+
+    def test_ark_not_found_hint_keeps_endpoint_private(self):
+        note = bridge.problem("Model call failed (ark:ep-private): Ark HTTP 404", "ark")
+        self.assertIn("404", note)
+        self.assertIn("接入点", note)
+        self.assertNotIn("ep-private", note)
+
+    @patch.object(bridge, "is_official_build", return_value=False)
+    def test_ark_catalog_checks_the_selected_id_without_sending_it(self, _):
+        with (
+            patch.object(bridge, "saved_key", return_value="synthetic"),
+            patch.object(bridge, "confirm", return_value=True),
+            patch("httpx.Client") as client,
+        ):
+            get = client.return_value.__enter__.return_value.get
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"data": [{"id": "ep-demo"}]}
+            self.assertTrue(bridge.run(dict(op="ark_verify", arkModel="ep-demo"))["visible"])
+            get.assert_called_once_with(
+                bridge.DEFAULT_BASE_URLS["ark"] + "/models", headers={"Authorization": "Bearer synthetic"}
+            )
+            self.assertFalse(bridge.run(dict(op="ark_verify"))["visible"])
+            with self.assertRaises(bridge.Failure):
+                bridge.run(dict(op="ark_verify", arkModel="ep-bad?query"))
+            self.assertEqual(get.call_count, 2)
+
+    @patch.object(bridge, "is_official_build", return_value=False)
     def test_model_and_key_reach_only_the_selected_service(self, _):
         for provider, spec, key in (
             ("ollama", "ollama:sample:4b", None),
             ("ark", bridge.ARK_SEED, "ARK_API_KEY"),
+            ("ark", "ark:ep-demo", "ARK_API_KEY"),
             ("deepseek", bridge.DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
         ):
             probe = "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
@@ -88,6 +139,7 @@ class AccountTests(unittest.TestCase):
                         pace=1,
                         provider=provider,
                         ollamaModel="sample:4b",
+                        **({"arkModel": "ep-demo"} if spec == "ark:ep-demo" else {}),
                     )
                 )
                 start, capture = spawn.call_args_list

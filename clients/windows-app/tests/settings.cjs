@@ -41,6 +41,7 @@ const assets=path.resolve(__dirname,"../ui");
           store[provider]=true;
         }
         if(op==="remove")store[provider]=false;
+        if(op==="verify")window.verifiedModel=req.arkModel;
         return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
@@ -101,6 +102,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#providerKey").count(),0);
+  assert.equal(await page.locator("#arkModel").count(),0);
   assert.equal(await page.locator("#seedKey").count(),0);
   assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key|豆包|Doubao/i);
   await snap("gateway");
@@ -318,12 +320,26 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-page="1"]');
   for(const provider of ["ark","deepseek"]){
     await page.click('[data-provider="'+provider+'"]');
+    assert.equal(await page.isVisible("#arkModel"),provider==="ark");
+    if(provider==="ark"){
+      assert.match(await page.innerText("#directInfo"),/coze-/);
+      await page.fill("#arkModel","sk-synthetic");
+      await page.press("#arkModel","Tab");
+      assert.equal(await page.inputValue("#arkModel"),"");
+      assert.match(await page.innerText("#arkHint"),/未保存/);
+      assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
+      await page.fill("#arkModel"," ep-demo ");
+      await page.press("#arkModel","Tab");
+      assert.match(await page.innerText("#directInfo"),/ep-demo/);
+      assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).arkModel),"ep-demo");
+    }
     assert.equal(await page.isDisabled("#keyVerify"),true);
     await page.fill("#providerKey","synthetic");
     await page.click("#keySave");
     assert.equal(await page.inputValue("#providerKey"),"");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
     await page.click("#keyVerify");
+    assert.equal(await page.evaluate(()=>window.verifiedModel),provider==="ark"?"ep-demo":undefined);
     assert.match(await page.innerText("#keyNote"),/密钥有效/);
     await snap("source-"+provider);
     await page.click("#keyRemove");
@@ -338,6 +354,12 @@ const assets=path.resolve(__dirname,"../ui");
   await page.reload();
   await page.click('[data-jump="2"]');
   assert.match(await page.innerText("#keyTitle"),/DeepSeek/);
+  await page.click('[data-provider="ark"]');
+  assert.equal(await page.inputValue("#arkModel"),"ep-demo");
+  await page.fill("#arkModel","");
+  await page.press("#arkModel","Tab");
+  assert.match(await page.innerText("#directInfo"),/coze-/);
+  assert.equal(await page.evaluate(()=>"arkModel" in JSON.parse(localStorage["prefs-oss"])),false);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   await page.click('[data-provider="ollama"]');
   assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
