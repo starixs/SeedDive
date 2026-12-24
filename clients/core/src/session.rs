@@ -546,7 +546,15 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        self.send_text_with_live_provider(text, None)
+    }
+
+    pub fn send_text_with_live_provider(&mut self, text: &str, live_provider: Option<&str>) -> Result<(), String> {
+        let mut payload = json!({ "text": text });
+        if let Some(provider) = live_provider.map(str::trim).filter(|p| !p.is_empty()) {
+            payload["live_provider"] = json!(provider);
+        }
+        self.send(ev::INPUT_TEXT_APPEND, &payload)
     }
 
     pub(crate) fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
@@ -3953,5 +3961,33 @@ mod tests {
             true
         );
         assert!(h.posted.borrow().iter().any(|(m, _)| *m == Mode::Drive));
+    }
+
+    #[test]
+    fn send_text_with_live_provider_attaches_field_only_when_present() {
+        let (mut c, mut peer, _, _) = private_click_client(true);
+        drain(&mut peer);
+
+        c.send_text("plain command").unwrap();
+        c.send_text_with_live_provider("qwen command", Some("raixis-realtime:qwen3.8-omni-flash-realtime"))
+            .unwrap();
+        c.send_text_with_live_provider("blank spec", Some("   ")).unwrap();
+
+        let frames = drain(&mut peer);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["type"], ev::INPUT_TEXT_APPEND);
+        assert_eq!(frames[0]["data"]["text"], "plain command");
+        assert!(frames[0]["data"].get("live_provider").is_none());
+
+        assert_eq!(frames[1]["type"], ev::INPUT_TEXT_APPEND);
+        assert_eq!(frames[1]["data"]["text"], "qwen command");
+        assert_eq!(
+            frames[1]["data"]["live_provider"],
+            "raixis-realtime:qwen3.8-omni-flash-realtime"
+        );
+
+        assert_eq!(frames[2]["type"], ev::INPUT_TEXT_APPEND);
+        assert_eq!(frames[2]["data"]["text"], "blank spec");
+        assert!(frames[2]["data"].get("live_provider").is_none());
     }
 }

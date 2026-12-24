@@ -279,12 +279,38 @@ def allowed_account():
     return a
 
 
+RAIXIS_QWEN_LIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
+HOSTED_QWEN_LIVE_MESSAGES = frozenset(
+    {
+        "锐识实时语音请求无效，请更新客户端或稍后重试。",
+        "锐识登录已过期，请重新登录。",
+        "锐识积分不足，请充值后恢复监听。",
+        "请确认锐识账号已开通千问实时语音。",
+        "锐识实时请求过于频繁，请稍后重试。",
+        "锐识实时连接过多，请关闭其他监听后重试。",
+        "锐识实时语音连接超时，请稍后重试。",
+        "锐识实时服务暂不可用，请稍后重试。",
+        "锐识实时服务拒绝了请求，请检查模型权限。",
+        "锐识实时连接失败，请检查网络和登录状态。",
+        "请先登录锐识账号。",
+        "当前锐识账号未开通千问实时语音。",
+    }
+)
+
+
 def live_route(speech, profile):
     # Mirror AppState.hostedVoice. Only the authenticated account can select
     # hosted A/V, never a model name or a capability supplied by the webview.
     if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
         return "Raixis-Qwen" if profile.get("qwenRealtime") is True else "Raixis-Realtime"
     return "Raixis-Live"
+
+
+def text_live_provider(provider, mode, profile):
+    """Route non-background typed commands through hosted Qwen Live when the verified account supports it."""
+    if provider == "raixis" and mode != "background" and profile and profile.get("qwenRealtime") is True:
+        return RAIXIS_QWEN_LIVE
+    return None
 
 
 def key_path(provider):
@@ -549,6 +575,9 @@ def task_service(provider, req):
 def problem(message, provider="raixis"):
     if provider == "ollama":
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。"
+    stripped = message.strip()
+    if provider == "raixis" and stripped in HOSTED_QWEN_LIVE_MESSAGES:
+        return stripped
     for notice in (
         "锐识实时语音请求无效",
         "锐识登录已过期，请重新登录",
@@ -957,9 +986,12 @@ class Task:
                 state = self.approval_error
             elif self.problem_code in ("timeout", "unverified", "stuck", "max_turns"):
                 state = self.problem_code
-            elif self.failure and self.problem_code in ("error", "provider", "model"):
+            elif self.failure and self.problem_code in ("error", "provider", "model", "task"):
                 self.record("model_error")
                 raise Failure(self.failure)
+        elif state == "connection" and self.failure and self.problem_code == "task":
+            self.record("model_error")
+            raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
             if state == "max_turns" and self.failure:
@@ -1494,6 +1526,7 @@ class Task:
         if mode == "drive" and req.get("drive") is not True:
             raise Failure("请先在安全设置中开启前台控制。")
         spec, label, cost, service_keys = service
+        profile = None
         if self.provider == "raixis":
             emit("status", text="正在验证锐识账号")
             self.record("account_start")
@@ -1508,6 +1541,9 @@ class Task:
                 hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
                 self.record("realtime_gateway" if hosted else "voice_disabled")
+        text_live = None if self.live_id else text_live_provider(self.provider, mode, profile)
+        if text_live:
+            self.record("text_qwen_live")
         self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         args = task_args(mode, app, text, island=island)
         self.record(self.provider)
@@ -1562,6 +1598,9 @@ class Task:
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
         env.pop("FREEFALL_APP_BASE_URLS", None)
+        env.pop("STARDIVE_TEXT_LIVE_PROVIDER", None)
+        if text_live:
+            env["STARDIVE_TEXT_LIVE_PROVIDER"] = text_live
         base_url = task_base_url(self.provider, req)
         if self.provider == "ollama":
             env["FREEFALL_OLLAMA_BASE_URL"] = base_url or DEFAULT_BASE_URLS["ollama"]
