@@ -17,18 +17,77 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
+import subprocess
+import sys
+import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..redact import MARK as REDACT_MARK, redact as _redact_secrets
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
 _ENC_MAGIC = b"SDENC1"
+SKYDIVE_KEYCHAIN_SERVICE = "com.starixs.StarDive"
+SKYDIVE_KEYCHAIN_ACCOUNT = "skydive-memory-key"
+_SECURITY_BIN = "/usr/bin/security"
+_SAFE_KEYCHAIN_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Context-aware sensitive patterns beyond API keys/tokens already handled by redact().
+_SENSITIVE_KV_RE = re.compile(
+    r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
+    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|cvv|cvc)\b)"
+    r"\s*(?:[:=：]|(?:是|为|填|输入)\s*)\s*)"
+    r"([^\s，。；！？、,;!?'\"<>]{3,128})",
+    re.I,
+)
+_SENSITIVE_SPACED_RE = re.compile(
+    r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|"
+    r"\b(?:password|passwd|passcode|otp|pin|cvv|cvc)\b)\s+)"
+    r"([A-Za-z0-9._@#$%^&*!+\-/]{4,128})",
+    re.I,
+)
+_SENSITIVE_INTENT_RE = re.compile(
+    r"(?:密码|口令|验证码|动态码|校验码|登录码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
+    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|api[_ -]?key|access[_ -]?token|bearer|cvv|cvc)\b)",
+    re.I,
+)
+_TYPE_LINE_RE = re.compile(r"^(\s*(?:type|输入)\s+)(.+)$", re.I | re.M)
+
+
+def sanitize_memory_text(text: str, *, redact_type_lines: bool = False) -> str:
+    """Scrub API keys, tokens, passwords, OTPs, and sensitive credentials before memory storage."""
+    if not text:
+        return text
+    cleaned = _redact_secrets(text)
+    cleaned = _SENSITIVE_KV_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    cleaned = _SENSITIVE_SPACED_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    if redact_type_lines:
+        cleaned = _TYPE_LINE_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    return cleaned
+
+
+def _sanitize_meta(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_memory_text(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_meta(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_meta(v) for v in value]
+    return value
+
+
+def _contains_sensitive_intent(text: str) -> bool:
+    return bool(text and _SENSITIVE_INTENT_RE.search(text))
 
 
 def _estimate_text_tokens(text: str) -> int:
@@ -102,22 +161,131 @@ def open_local_bytes(blob: bytes, key: bytes) -> bytes:
     return bytes(a ^ b for a, b in zip(ct, ks))
 
 
-def load_or_create_local_key(key_path: Path | None = None) -> bytes:
+def _keychain_service() -> str:
+    return os.environ.get("FREEFALL_KEYCHAIN_SERVICE", "").strip() or SKYDIVE_KEYCHAIN_SERVICE
+
+
+def _run_security(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _load_keychain_key(service: str, account: str) -> bytes | None:
+    if not (_SAFE_KEYCHAIN_ID.fullmatch(service) and _SAFE_KEYCHAIN_ID.fullmatch(account)):
+        return None
+    proc = _run_security([_SECURITY_BIN, "find-generic-password", "-s", service, "-a", account, "-w"])
+    if proc is None or proc.returncode != 0:
+        return None
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+        if len(decoded) >= 32:
+            return decoded[:32]
+    except Exception:
+        pass
+    try:
+        decoded = bytes.fromhex(raw)
+        if len(decoded) >= 32:
+            return decoded[:32]
+    except ValueError:
+        pass
+    return None
+
+
+def _save_keychain_key(service: str, account: str, key: bytes) -> bool:
+    if not (_SAFE_KEYCHAIN_ID.fullmatch(service) and _SAFE_KEYCHAIN_ID.fullmatch(account)):
+        return False
+    encoded = base64.b64encode(key).decode("ascii")
+    # Pass the secret over stdin to `security -i` so it never appears in process argv.
+    cmd = f'add-generic-password -U -s "{service}" -a "{account}" -w "{encoded}"\n'
+    proc = _run_security([_SECURITY_BIN, "-i"], input_text=cmd)
+    return proc is not None and proc.returncode == 0
+
+
+def _write_key_file_atomic(kp: Path, key: bytes) -> None:
+    kp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = kp.parent / f".{kp.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(key)
+        os.replace(tmp, kp)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _secure_unlink(kp: Path) -> None:
+    try:
+        size = kp.stat().st_size
+        if size > 0:
+            with open(kp, "r+b") as f:
+                f.write(b"\x00" * size)
+                f.flush()
+    except OSError:
+        pass
+    try:
+        kp.unlink()
+    except OSError:
+        pass
+
+
+def load_or_create_local_key(key_path: Path | None = None, *, use_keychain: bool | None = None) -> bytes:
     env_key = os.environ.get("SKYDIVE_MEMORY_KEY", "").strip()
     if env_key:
         return hashlib.sha256(env_key.encode("utf-8")).digest()
-    kp = key_path or (Path.home() / ".local" / "share" / "stardive" / ".skydive_mem.key")
-    kp.parent.mkdir(parents=True, exist_ok=True)
-    if kp.exists():
-        raw = kp.read_bytes()
+
+    if key_path is not None:
+        if key_path.exists():
+            raw = key_path.read_bytes()
+            if len(raw) >= 32:
+                return raw[:32]
+        key = os.urandom(32)
+        _write_key_file_atomic(key_path, key)
+        return key
+
+    legacy_path = Path.home() / ".local" / "share" / "stardive" / ".skydive_mem.key"
+    want_keychain = (sys.platform == "darwin") if use_keychain is None else use_keychain
+    if want_keychain:
+        service = _keychain_service()
+        existing = _load_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT)
+        if existing is not None:
+            if legacy_path.exists():
+                _secure_unlink(legacy_path)
+            return existing
+        if legacy_path.exists():
+            raw = legacy_path.read_bytes()
+            if len(raw) >= 32:
+                migrated = raw[:32]
+                if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, migrated):
+                    _secure_unlink(legacy_path)
+                return migrated
+        key = os.urandom(32)
+        if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, key):
+            return key
+        _write_key_file_atomic(legacy_path, key)
+        return key
+
+    if legacy_path.exists():
+        raw = legacy_path.read_bytes()
         if len(raw) >= 32:
             return raw[:32]
     key = os.urandom(32)
-    kp.write_bytes(key)
-    try:
-        os.chmod(kp, 0o600)
-    except OSError:
-        pass
+    _write_key_file_atomic(legacy_path, key)
     return key
 
 
@@ -195,6 +363,7 @@ class ColdMemoryStore:
         reuse_frames: bool = False,
     ) -> None:
         self.path = str(path)
+        self._lock = threading.RLock()
         self._read_uri = None if self.path == ":memory:" else Path(path).absolute().as_uri() + "?mode=ro"
         self._frame_refs: OrderedDict[tuple, str] | None = OrderedDict() if reuse_frames else None
         self._enc_key: bytes | None = (
@@ -248,31 +417,64 @@ class ColdMemoryStore:
         self.db.commit()
 
     def close(self) -> None:
-        self.db.close()
+        with self._lock:
+            self.db.close()
+
+    def purge(self, *, prefix: str = "", archive_ids: Sequence[int] = ()) -> None:
+        """Delete tasks, VFS files, history items, and blobs for this session (or entire store if unprefixed)."""
+        with self._lock, self.db:
+            if not prefix:
+                self.db.execute("DELETE FROM tasks")
+                self.db.execute("DELETE FROM files")
+                self.db.execute("DELETE FROM history_items")
+                self.db.execute("DELETE FROM history_blobs")
+                if self._frame_refs is not None:
+                    self._frame_refs.clear()
+                return
+            plen = len(prefix)
+            self.db.execute("DELETE FROM tasks WHERE substr(task_id, 1, ?) = ?", (plen, prefix))
+            self.db.execute("DELETE FROM files WHERE substr(path, 1, ?) = ?", (plen, prefix))
+            self.db.execute("DELETE FROM history_blobs WHERE substr(blob_id, 1, ?) = ?", (plen, prefix))
+            self.db.execute(
+                "DELETE FROM history_items "
+                "WHERE (frame_blob_id IS NOT NULL AND substr(frame_blob_id, 1, ?) = ?) "
+                "   OR (audio_blob_id IS NOT NULL AND substr(audio_blob_id, 1, ?) = ?)",
+                (plen, prefix, plen, prefix),
+            )
+            if archive_ids:
+                placeholders = ",".join("?" for _ in archive_ids)
+                self.db.execute(f"DELETE FROM history_items WHERE step_id IN ({placeholders})", tuple(archive_ids))
+            if self._frame_refs is not None:
+                for key in [k for k in self._frame_refs if k and k[0] == prefix]:
+                    self._frame_refs.pop(key, None)
 
     def upsert_task(self, task_id: str, title: str, status: str = "active", meta: dict[str, Any] | None = None) -> None:
         now = time.time()
-        self.db.execute(
-            """
-            INSERT INTO tasks (task_id, title, status, revision, updated_at, meta_json)
-            VALUES (?, ?, ?, 1, ?, ?)
-            ON CONFLICT(task_id) DO UPDATE SET
-                title=excluded.title,
-                status=excluded.status,
-                revision=tasks.revision + 1,
-                updated_at=excluded.updated_at,
-                meta_json=excluded.meta_json
-            """,
-            (task_id, title, status, now, json.dumps(meta or {}, ensure_ascii=False)),
-        )
-        self.db.commit()
+        safe_title = sanitize_memory_text(title)
+        safe_meta = _sanitize_meta(meta or {})
+        with self._lock:
+            self.db.execute(
+                """
+                INSERT INTO tasks (task_id, title, status, revision, updated_at, meta_json)
+                VALUES (?, ?, ?, 1, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    title=excluded.title,
+                    status=excluded.status,
+                    revision=tasks.revision + 1,
+                    updated_at=excluded.updated_at,
+                    meta_json=excluded.meta_json
+                """,
+                (task_id, safe_title, status, now, json.dumps(safe_meta, ensure_ascii=False)),
+            )
+            self.db.commit()
 
     def list_tasks(self, *, prefix: str = "") -> list[dict[str, Any]]:
-        rows = self.db.execute(
-            "SELECT task_id, title, status, revision, updated_at, meta_json FROM tasks "
-            "WHERE substr(task_id, 1, ?) = ? ORDER BY updated_at ASC",
-            (len(prefix), prefix),
-        ).fetchall()
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT task_id, title, status, revision, updated_at, meta_json FROM tasks "
+                "WHERE substr(task_id, 1, ?) = ? ORDER BY updated_at ASC",
+                (len(prefix), prefix),
+            ).fetchall()
         return [
             {
                 "task_id": r[0].removeprefix(prefix),
@@ -298,34 +500,39 @@ class ColdMemoryStore:
 
     def write_file(self, path: str, content: str) -> None:
         now = time.time()
-        stored = self._seal_text(content)
-        self.db.execute(
-            """
-            INSERT INTO files (path, content, revision, updated_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(path) DO UPDATE SET
-                content=excluded.content,
-                revision=files.revision + 1,
-                updated_at=excluded.updated_at
-            """,
-            (path, stored, now),
-        )
-        self.db.commit()
+        stored = self._seal_text(sanitize_memory_text(content))
+        with self._lock:
+            self.db.execute(
+                """
+                INSERT INTO files (path, content, revision, updated_at)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    content=excluded.content,
+                    revision=files.revision + 1,
+                    updated_at=excluded.updated_at
+                """,
+                (path, stored, now),
+            )
+            self.db.commit()
 
     def append_note(self, path: str, line: str) -> None:
-        existing = self.read_file(path) or ""
-        updated = (existing + "\n" + line).strip() if existing else line.strip()
-        self.write_file(path, updated)
+        safe_line = sanitize_memory_text(line)
+        with self._lock:
+            existing = self.read_file(path) or ""
+            updated = (existing + "\n" + safe_line).strip() if existing else safe_line.strip()
+            self.write_file(path, updated)
 
     def read_file(self, path: str) -> str | None:
-        row = self.db.execute("SELECT content FROM files WHERE path = ?", (path,)).fetchone()
+        with self._lock:
+            row = self.db.execute("SELECT content FROM files WHERE path = ?", (path,)).fetchone()
         return self._open_text(row[0]) if row else None
 
     def list_files(self, *, prefix: str = "") -> dict[str, str]:
-        rows = self.db.execute(
-            "SELECT path, content FROM files WHERE substr(path, 1, ?) = ? ORDER BY path ASC",
-            (len(prefix), prefix),
-        ).fetchall()
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT path, content FROM files WHERE substr(path, 1, ?) = ? ORDER BY path ASC",
+                (len(prefix), prefix),
+            ).fetchall()
         return {r[0].removeprefix(prefix): self._open_text(r[1]) for r in rows}
 
     def put_blob(
@@ -340,7 +547,7 @@ class ColdMemoryStore:
         src_width: int = 0,
         src_height: int = 0,
     ) -> str:
-        with self.db:
+        with self._lock, self.db:
             return self._insert_blob(blob_id, kind, mime, data, (width, height, src_width, src_height))
 
     def _insert_blob(
@@ -360,7 +567,8 @@ class ColdMemoryStore:
         return blob_id
 
     def get_blob(self, blob_id: str) -> dict[str, Any] | None:
-        return self._get_blob(self.db, blob_id)
+        with self._lock:
+            return self._get_blob(self.db, blob_id)
 
     def _get_blob(self, db: sqlite3.Connection, blob_id: str) -> dict[str, Any] | None:
         row = db.execute(
@@ -390,7 +598,11 @@ class ColdMemoryStore:
         frame = turn.frame
         key = None
         frame_blob_id = audio_blob_id = None
-        with self.db:
+        sensitive = _contains_sensitive_intent(turn.user_text)
+        safe_user = sanitize_memory_text(turn.user_text)
+        safe_assistant = sanitize_memory_text(turn.assistant_text, redact_type_lines=sensitive)
+        safe_receipt = sanitize_memory_text(turn.receipt)
+        with self._lock, self.db:
             if frame is not None:
                 size = (frame.width, frame.height, frame.src_width, frame.src_height)
                 if refs is not None:
@@ -402,7 +614,7 @@ class ColdMemoryStore:
                     )
             if turn.audio_wav:
                 audio_blob_id = self._insert_blob(f"{prefix}audio:{turn.step_id}", "audio", "audio/wav", turn.audio_wav)
-            summary = f"U: {turn.user_text[:200]} | A: {turn.assistant_text[:200]}"
+            summary = f"U: {safe_user[:200]} | A: {safe_assistant[:200]}"
             # Allocate below all existing keys in the INSERT itself, so concurrent
             # connections cannot claim the same row. Legacy steps start at one.
             cursor = self.db.execute(
@@ -412,20 +624,21 @@ class ColdMemoryStore:
                 VALUES (COALESCE(?, (SELECT COALESCE(min(step_id), 0) - 1 FROM history_items WHERE step_id < 0)),
                         ?, 'turn', ?, ?, ?, ?)
                 """,
-                (None if prefix else turn.step_id, turn.ts, summary, frame_blob_id, audio_blob_id, turn.receipt),
+                (None if prefix else turn.step_id, turn.ts, summary, frame_blob_id, audio_blob_id, safe_receipt),
             )
-        # Only live, immutable step IDs opt in. Digests stay in this session.
-        if refs is not None and key is not None:
-            assert frame_blob_id is not None
-            refs[key] = frame_blob_id
-            refs.move_to_end(key)
-            if len(refs) > 128:
-                refs.popitem(last=False)
-        assert cursor.lastrowid is not None
-        return cursor.lastrowid
+            # Only live, immutable step IDs opt in. Digests stay in this session.
+            if refs is not None and key is not None:
+                assert frame_blob_id is not None
+                refs[key] = frame_blob_id
+                refs.move_to_end(key)
+                if len(refs) > 128:
+                    refs.popitem(last=False)
+            assert cursor.lastrowid is not None
+            return cursor.lastrowid
 
     def load_step_frame(self, step_id: int) -> ScaledFrame | None:
-        return self._load_frame(self.db, step_id)
+        with self._lock:
+            return self._load_frame(self.db, step_id)
 
     def load_committed_frame(self, archive_id: int, prefix: str) -> ScaledFrame | None:
         """Use a short-lived WAL reader for an already committed live step."""
@@ -493,23 +706,50 @@ class ContextManager:
     def step_count(self) -> int:
         return self._step_counter
 
+    def _current_turn_sensitive(self) -> bool:
+        if self._goal is not None and _contains_sensitive_intent(self._goal[1]):
+            return True
+        if self._window_turns and _contains_sensitive_intent(self._window_turns[-1].user_text):
+            return True
+        return False
+
+    def clear_memory(self) -> None:
+        """Erase hot window, in-memory state, and this session's 4 SQLite tables."""
+        self._window_turns.clear()
+        self._window_header = ""
+        self._goal = None
+        self._header_goal = None
+        self._header_step = 0
+        self._live_tasks.clear()
+        self._live_notes = ""
+        self._live_actions.clear()
+        self._observed_usage = None
+        self._last_prepared_est = None
+        self.compactions = 0
+        archive_ids = list(self._archive_ids.values())
+        self._archive_ids.clear()
+        self.store.purge(prefix=self._prefix, archive_ids=archive_ids)
+
     def add_note(self, text: str) -> None:
-        note = f"[step {self._step_counter}] {text}"
+        note = f"[step {self._step_counter}] {sanitize_memory_text(text)}"
         self.store.append_note(self._prefix + "vfs/notes.md", note)
         self._live_notes = f"{self._live_notes}\n{note}"[-1200:]
 
     def set_task(self, task_id: str, title: str, status: str = "active", *, snapshot: bool = True) -> None:
-        self.store.upsert_task(self._prefix + task_id, title, status)
+        safe_title = sanitize_memory_text(title)
+        self.store.upsert_task(self._prefix + task_id, safe_title, status)
         self._live_tasks.pop(task_id, None)
         if not snapshot:
             return
-        self._live_tasks[task_id] = f"{task_id}:{status}:{title}"[:600]
+        self._live_tasks[task_id] = f"{task_id}:{status}:{safe_title}"[:600]
         if len(self._live_tasks) > 8:
             self._live_tasks.pop(next(iter(self._live_tasks)))
 
     def remember_action(self, line: str, receipt: str) -> None:
         # Keep executed lines separate from user notes and unexecuted model output.
-        self._live_actions.append(f"[step {self.step_count}] {line[:120]} -> {receipt[:64]}")
+        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive())
+        safe_receipt = sanitize_memory_text(receipt)
+        self._live_actions.append(f"[step {self.step_count}] {safe_line[:120]} -> {safe_receipt[:64]}")
 
     def live_snapshot(self) -> str:
         """Bounded session-local state, independent of the on-disk archive."""
@@ -532,7 +772,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         append_text: bool = False,
     ) -> None:
-        cleaned = user_text.strip()
+        cleaned = sanitize_memory_text(user_text.strip())
         if not cleaned and not audio_wav:
             return
         if self._goal is not None and self._goal[0] == step_id:
@@ -591,9 +831,11 @@ class ContextManager:
         return rec
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
-        turn.assistant_text = assistant_text
+        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        turn.user_text = sanitize_memory_text(turn.user_text)
+        turn.assistant_text = sanitize_memory_text(assistant_text, redact_type_lines=sensitive)
         if receipt:
-            turn.receipt = receipt
+            turn.receipt = sanitize_memory_text(receipt)
         if self._prefix:
             self._archive_ids[turn.step_id] = self.store._archive_turn(turn, self._prefix)
         else:
@@ -602,9 +844,10 @@ class ContextManager:
     def append_turn_user_text(self, text: str) -> None:
         """Append late-arriving text (e.g. ASR transcript) onto the current open turn."""
         if self._window_turns and text:
+            safe = sanitize_memory_text(text)
             cur = self._window_turns[-1]
-            cur.user_text = f"{cur.user_text}\n{text}" if cur.user_text else text
-            self._record_goal(cur.step_id, user_text=text, append_text=True)
+            cur.user_text = f"{cur.user_text}\n{safe}" if cur.user_text else safe
+            self._record_goal(cur.step_id, user_text=safe, append_text=True)
 
     def attach_turn_audio(self, audio_wav: bytes) -> None:
         """Attach one-shot WAV audio to the current open turn so prefix and rollover stay consistent."""

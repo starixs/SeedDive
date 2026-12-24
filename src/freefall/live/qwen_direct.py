@@ -31,7 +31,15 @@ from ..skydive.audio import (
     VADUtterance,
     is_filler_transcript,
 )
-from ..skydive.context import DEFAULT_SYSTEM_PROMPT, ColdMemoryStore, CompactionPolicy, ContextManager, TurnRecord
+from ..skydive.context import (
+    DEFAULT_SYSTEM_PROMPT,
+    ColdMemoryStore,
+    CompactionPolicy,
+    ContextManager,
+    TurnRecord,
+    _contains_sensitive_intent,
+    sanitize_memory_text,
+)
 from ..skydive.dsl import (
     OVERLAY_VERBS,
     ActionCommand,
@@ -157,37 +165,62 @@ class _LiveContext(ContextManager):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.writes: asyncio.Queue[tuple[int | None, Callable[[], int | None]] | None] = asyncio.Queue()
+        self.writes: asyncio.Queue[tuple[int, int | None, Callable[[], int | None]] | None] = asyncio.Queue()
         self._pending: dict[int, ScaledFrame] = {}
         self._summary = ""
         self._voice_goal = ""
+        self._rev = 0
 
     def queue_turn(self, turn: TurnRecord, text: str, receipt: str) -> None:
-        turn.assistant_text = text
-        turn.receipt = receipt
+        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        turn.user_text = sanitize_memory_text(turn.user_text)
+        turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive)
+        turn.receipt = sanitize_memory_text(receipt)
         if turn.frame is not None:
             self._pending[turn.step_id] = turn.frame
         # Frames are frozen. Don't retain the extra recalled image in the queue.
         record = replace(turn, recalled_frame=None)
-        self.writes.put_nowait((turn.step_id, partial(self.store._archive_turn, record, self._prefix)))
+        self.writes.put_nowait((self._rev, turn.step_id, partial(self.store._archive_turn, record, self._prefix)))
 
     def queue_note(self, text: str) -> None:
-        note = f"[step {self.step_count}] {text}"
+        note = f"[step {self.step_count}] {sanitize_memory_text(text)}"
         self._live_notes = f"{self._live_notes}\n{note}"[-1200:]
-        self.writes.put_nowait((None, partial(self.store.append_note, self._prefix + "vfs/notes.md", note)))
+        self.writes.put_nowait((self._rev, None, partial(self.store.append_note, self._prefix + "vfs/notes.md", note)))
 
     def queue_goal(self, title: str, status: str) -> None:
         # Only a socket rollover needs this. The warm socket retains the instruction.
+        safe_title = sanitize_memory_text(title)
         self._live_tasks.pop("voice_goal", None)
-        self._voice_goal = f"voice_goal:{status}:{title}"
-        self.writes.put_nowait((None, partial(self.store.upsert_task, self._prefix + "voice_goal", title, status)))
+        self._voice_goal = f"voice_goal:{status}:{safe_title}"
+        self.writes.put_nowait(
+            (self._rev, None, partial(self.store.upsert_task, self._prefix + "voice_goal", safe_title, status))
+        )
+
+    def clear_memory(self) -> None:
+        """Synchronously wipe hot state, queued writes, and SQLite tables."""
+        self._rev += 1
+        shutdown = False
+        while not self.writes.empty():
+            item = self.writes.get_nowait()
+            self.writes.task_done()
+            if item is None:
+                shutdown = True
+        if shutdown:
+            self.writes.put_nowait(None)
+        self._pending.clear()
+        self._summary = ""
+        self._voice_goal = ""
+        super().clear_memory()
 
     def _compact_header(self, summary: str) -> str:
         # A fresh session prefix has no earlier rows. Mirror just the tails
         # needed for rollover, including writes still waiting for SQLite.
         if summary:
-            self._summary = f"{self._summary}\n{summary}".strip()[-1200:]
-            self.writes.put_nowait((None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", summary)))
+            safe_summary = sanitize_memory_text(summary)
+            self._summary = f"{self._summary}\n{safe_summary}".strip()[-1200:]
+            self.writes.put_nowait(
+                (self._rev, None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
+            )
         parts = ["[MEMORY SNAPSHOT]"]
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
@@ -216,10 +249,17 @@ class _LiveContext(ContextManager):
         frame = await asyncio.to_thread(self.store.load_committed_frame, archive_id, self._prefix)
         return replace(frame, seq=step_id) if frame is not None else None
 
-    async def persist(self, step: int | None, write: Callable[[], int | None]) -> None:
+    async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
+        if rev != self._rev:
+            if step is not None:
+                self._pending.pop(step, None)
+            return
+
         def persist_one() -> int | None:
             # A failed INSERT can leave SQLite inside the failed transaction.
-            with self.store.db:
+            with self.store._lock, self.store.db:
+                if rev != self._rev:
+                    return None
                 return write()
 
         try:
@@ -227,8 +267,7 @@ class _LiveContext(ContextManager):
                 persist_one()
                 return
             result = await asyncio.to_thread(persist_one)
-            if step is not None:
-                assert result is not None
+            if step is not None and result is not None and rev == self._rev:
                 self._archive_ids[step] = result
         finally:
             if step is not None:
@@ -363,6 +402,7 @@ class QwenDirectLiveAgent:
         self._audio_send: asyncio.Task[bool] | None = None
         self._active_turn: asyncio.Task[None] | None = None
         self._opening: asyncio.Task[None] | None = None
+        self._revoke_tasks: set[asyncio.Task[Any]] = set()
         self._hosted_audio_error: str | None = None
         self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
@@ -801,6 +841,22 @@ class QwenDirectLiveAgent:
             self._enqueue_utterance(utt, None)
         else:
             self._speech_authority = None
+
+    def revoke_memory(self) -> None:
+        """Clear hot window, session memory state, SQLite 4 tables, and active WS goal."""
+        self.context.clear_memory()
+        self._unconfirmed = ""
+        self._unknown_lines.clear()
+        self._opened = None
+        self._clicked_field = None
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            self.adapter._clear_voice_goal()
+            if self.adapter._ws is not None:
+                with suppress(RuntimeError):
+                    loop = asyncio.get_running_loop()
+                    task = loop.create_task(self.adapter.close(abort=True))
+                    self._revoke_tasks.add(task)
+                    task.add_done_callback(self._revoke_tasks.discard)
 
     def record_takeover(self, scope: str) -> None:
         self.stats["takeovers"] += 1

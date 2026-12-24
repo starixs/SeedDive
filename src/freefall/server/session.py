@@ -1745,6 +1745,9 @@ class Session:
         self.memory = updated
         if not self.memory:
             self._history.clear()
+            for agent in (self.live, getattr(self, "_qwen_text_agent", None)):
+                if agent is not None and not isinstance(agent, SeedRealtimeAgent) and hasattr(agent, "revoke_memory"):
+                    agent.revoke_memory()
 
     @property
     def memory_on(self):
