@@ -11,8 +11,10 @@ import importlib.util
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import threading
 import types
@@ -501,6 +503,36 @@ def test_upload_oss_hotfix_publishes_archive_before_manifest_and_verifies_public
         )
         assert res["ok"] is True and res["version"] == "0.0.12.1"
         assert any(u.endswith("/stardive/stardive-hotfix.json") for u in res["verified_urls"])
+
+
+@pytest.mark.parametrize("patched", [False, True])
+def test_windows_voice_models_stay_in_the_installer_after_a_hotfix(monkeypatch, tmp_path, patched):
+    audio = ROOT / "src/freefall/audio"
+    installed = tmp_path / "Lib/site-packages"
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", types.ModuleType("sherpa_onnx"))
+    monkeypatch.setattr(sysconfig, "get_path", {"purelib": str(installed)}.__getitem__)
+    if patched:
+        monkeypatch.setenv("STARDIVE_PATCH_VERSION", "1.2.3.1")
+    else:
+        monkeypatch.delenv("STARDIVE_PATCH_VERSION", raising=False)
+
+    def load(name):
+        return runpy.run_path(str(audio / f"{name}.py"), run_name=f"freefall.audio.{name}")
+
+    frontend = load("windows_frontend")
+    speaker = load("windows_speaker")
+    expected = installed / "freefall/audio" if patched else audio
+    assert frontend["BUNDLED"] == expected / "voice_assets"
+    assert speaker["MODELS"] == expected / "speaker_models"
+    if patched:
+        for directory in (frontend["BUNDLED"], speaker["MODELS"]):
+            directory.mkdir(parents=True)
+            (directory / "silero_vad.onnx").write_bytes(b"corrupt model")
+        with pytest.raises(frontend["AudioError"]):
+            frontend["model"](frontend["BUNDLED"], "silero_vad.onnx")
+        with pytest.raises(ValueError, match="Invalid speaker model"):
+            speaker["checked"]("silero_vad.onnx")
 
 
 def test_windows_frontend_model_mirror_urls(monkeypatch):

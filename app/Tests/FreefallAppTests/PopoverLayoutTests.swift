@@ -111,6 +111,7 @@ import FreefallCore
     defer { panel.close() }
     #expect(panel.sharingType == .readOnly)
     #expect(!state.letModelSeeFreefall)
+    #expect(!state.drawingsVisible)
     let filter = OwnWindowFilter.choose(includeOwn: state.letModelSeeFreefall,
                                         drawVisible: state.drawingsVisible, drawWindows: [])
     #expect(!filter.shows(UInt32(panel.windowNumber), isOurs: true))

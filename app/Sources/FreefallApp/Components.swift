@@ -10,14 +10,15 @@ struct SeedKeycap: View {
     var lit = false
     var small = false
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.keycap, style: .continuous)
         Text(text)
-            .font(.system(size: small ? 10 : 11.5, weight: .medium, design: .monospaced))
+            .font(.system(size: small ? 10.5 : 11.5, weight: .medium, design: .monospaced))
             .foregroundStyle(lit ? P.accent : P.ink2)
-            .padding(.horizontal, small ? 5 : 7)
-            .frame(minHeight: small ? 18 : 22)
-            .background(lit ? P.tint : P.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.keycap))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.keycap)
-                .stroke(lit ? P.accent : P.hairlineStrong, lineWidth: 0.8))
+            .padding(.horizontal, small ? 6 : 8)
+            .frame(minHeight: small ? 20 : 24)
+            .background(lit ? P.tint : P.elevated, in: shape)
+            .overlay(shape.stroke(lit ? P.accent.opacity(0.45) : P.hairlineStrong, lineWidth: 0.75))
+            .shadow(color: P.shadowPaper, radius: 1, y: 1)
             .fixedSize()
     }
 }
@@ -66,7 +67,7 @@ struct ModeRail: View {
     }
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             ForEach(InputMode.allCases, id: \.self) { m in
                 let locked = m == .drive && !driveAllowed
                 let active = mode == m && !locked
@@ -78,18 +79,22 @@ struct ModeRail: View {
                         if SeedLanguage.chinese || !compact || locked {
                             Image(systemName: locked ? "lock" : m.icon)
                                 .font(.system(size: compact ? 11 : 12, weight: .medium))
+                                .foregroundStyle(active ? P.accent : locked ? P.ink3 : P.ink2)
                         }
-                        Text(m.title).font(.system(size: compact ? 11.5 : 12.5, weight: active ? .semibold : .medium))
-                            .lineLimit(1).minimumScaleFactor(0.82)
+                        Text(m.title).font(.system(size: compact ? 12 : 12.5, weight: active ? .semibold : .medium))
+                            .lineLimit(1).minimumScaleFactor(0.84)
                     }
                     .frame(maxWidth: .infinity, minHeight: compact ? 28 : 32)
-                    .foregroundStyle(active ? P.accent : locked ? P.ink3 : P.ink2)
+                    .foregroundStyle(active ? P.ink : locked ? P.ink3 : P.ink2)
                     .background {
                         let shape = RoundedRectangle(cornerRadius: Theme.Radius.segment, style: .continuous)
                         if active {
-                            shape.fill(P.tint)
-                            shape.stroke(P.accent.opacity(0.26), lineWidth: 0.75)
-                        } else if hovered == m { shape.fill(P.surface.opacity(0.62)) }
+                            shape.fill(P.elevated)
+                                .shadow(color: P.shadowPaper, radius: 3, y: 1)
+                            shape.stroke(P.hairline, lineWidth: 0.75)
+                        } else if hovered == m {
+                            shape.fill(P.elevated.opacity(0.5))
+                        }
                     }
                     .contentShape(Rectangle())
                 }
@@ -103,6 +108,7 @@ struct ModeRail: View {
             }
         }
         .padding(3)
+        .background(P.tray, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
         .animation(Theme.Motion.snappy, value: mode)
     }
 }
@@ -156,12 +162,32 @@ struct SeedPrimaryButton: ButtonStyle {
     var large = false
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: large ? 14 : 13, weight: .semibold))
-            .padding(.horizontal, large ? 20 : 14).frame(minHeight: large ? 40 : 34)
+        let shape = RoundedRectangle(cornerRadius: large ? Theme.Radius.tray : Theme.Radius.control, style: .continuous)
+        configuration.label
+            .font(.system(size: large ? 14 : 13, weight: .semibold))
+            .padding(.horizontal, large ? 20 : 16)
+            .frame(minHeight: large ? 40 : 32)
             .foregroundStyle(Color.white)
-            .background(P.primaryFill, in: RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous))
-            .brightness(configuration.isPressed ? -0.1 : 0)
-            .opacity(enabled ? 1 : 0.46)
+            .background(P.brand, in: shape)
+            .shadow(color: enabled ? P.brand.opacity(large ? 0.22 : 0.14) : .clear, radius: large ? 8 : 4, y: large ? 3 : 1)
+            .brightness(configuration.isPressed ? -0.08 : 0)
+            .opacity(enabled ? 1 : 0.44)
+            .contentShape(Rectangle())
+    }
+}
+
+struct SeedDarkButton: ButtonStyle {
+    var large = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: large ? Theme.Radius.tray : Theme.Radius.control, style: .continuous)
+        configuration.label
+            .font(.system(size: large ? 14 : 13, weight: .semibold))
+            .padding(.horizontal, large ? 20 : 16)
+            .frame(minHeight: large ? 40 : 32)
+            .foregroundStyle(P.inkInverse)
+            .background(P.ink, in: shape)
+            .opacity(enabled ? (configuration.isPressed ? 0.84 : 1) : 0.42)
             .contentShape(Rectangle())
     }
 }
@@ -170,14 +196,16 @@ struct SeedSecondaryButton: ButtonStyle {
     var large = false
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous)
-        configuration.label.font(.system(size: large ? 14 : 12.5, weight: .medium))
-            .padding(.horizontal, large ? 18 : 12)
-            .frame(minHeight: large ? 40 : 31)
+        let shape = RoundedRectangle(cornerRadius: large ? Theme.Radius.tray : Theme.Radius.control, style: .continuous)
+        configuration.label
+            .font(.system(size: large ? 14 : 12.5, weight: .medium))
+            .padding(.horizontal, large ? 16 : 12)
+            .frame(minHeight: large ? 40 : 32)
             .foregroundStyle(P.ink)
-            .background(configuration.isPressed ? P.tint : P.surface, in: shape)
-            .overlay(shape.stroke(P.hairlineStrong, lineWidth: 0.8))
-            .opacity(enabled ? 1 : 0.5)
+            .background(configuration.isPressed ? P.quiet : P.elevated, in: shape)
+            .overlay(shape.stroke(P.hairlineStrong, lineWidth: 0.75))
+            .shadow(color: P.shadowPaper, radius: 2, y: 1)
+            .opacity(enabled ? 1 : 0.48)
             .contentShape(Rectangle())
     }
 }
@@ -186,8 +214,10 @@ struct SeedActionLink: ButtonStyle {
     var color: Color = P.accent
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 12, weight: .medium))
-            .foregroundStyle(color).opacity(enabled ? (configuration.isPressed ? 0.62 : 1) : 0.48)
+        configuration.label
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(color)
+            .opacity(enabled ? (configuration.isPressed ? 0.62 : 1) : 0.45)
             .contentShape(Rectangle())
     }
 }
@@ -247,7 +277,7 @@ struct SeedFormCaption: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).font(.system(size: 14, weight: .semibold)).foregroundStyle(P.ink)
+        Text(text).font(T.section).foregroundStyle(P.ink)
             .textCase(nil).accessibilityAddTraits(.isHeader)
     }
 }
@@ -256,11 +286,13 @@ struct SeedField: ViewModifier {
     @Environment(\.isEnabled) private var enabled
     @FocusState private var focused: Bool
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         content.textFieldStyle(.plain).font(T.body).focused($focused)
-            .padding(.horizontal, 11).frame(minHeight: 34)
-            .background(P.surface, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(focused ? P.accent : P.hairlineStrong, lineWidth: focused ? 1.4 : 0.8))
-            .opacity(enabled ? 1 : 0.56)
+            .padding(.horizontal, 12).frame(minHeight: 36)
+            .background(P.elevated, in: shape)
+            .overlay(shape.stroke(focused ? P.accent : P.hairlineStrong, lineWidth: focused ? 1.5 : 0.75))
+            .shadow(color: focused ? P.accent.opacity(0.14) : P.shadowPaper, radius: focused ? 4 : 1, y: focused ? 0 : 1)
+            .opacity(enabled ? 1 : 0.52)
     }
 }
 
@@ -268,15 +300,69 @@ struct StatusTag: View {
     var text: String
     var color: Color
     var symbol: String? = nil
+    var pillFill: Color? = nil
     var body: some View {
         HStack(spacing: 5) {
             if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)) }
             else { Circle().fill(color).frame(width: 6, height: 6) }
-            Text(text).font(T.caption).lineLimit(1)
+            Text(text).font(T.caption).monospacedDigit().lineLimit(1)
         }
         .foregroundStyle(color)
-        .frame(minHeight: 22)
+        .padding(.horizontal, pillFill == nil ? 0 : 10)
+        .frame(minHeight: pillFill == nil ? 22 : 24)
+        .background {
+            if let pillFill {
+                Capsule().fill(pillFill)
+            }
+        }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Tactile grouped paper container shared by Onboarding, Settings and Sheets.
+struct SeedCard<Content: View>: View {
+    var padding: CGFloat = Theme.Space.s16
+    var fill: Color = P.surfaceSunken
+    var border: Color = P.hairline
+    var lineWidth: CGFloat = 0.75
+    var elevated = false
+    let content: Content
+
+    init(
+        padding: CGFloat = Theme.Space.s16,
+        fill: Color = P.surfaceSunken,
+        border: Color = P.hairline,
+        lineWidth: CGFloat = 0.75,
+        elevated: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.padding = padding
+        self.fill = fill
+        self.border = border
+        self.lineWidth = lineWidth
+        self.elevated = elevated
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        content
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fill, in: shape)
+            .overlay(shape.stroke(border, lineWidth: lineWidth).allowsHitTesting(false))
+            .shadow(color: elevated ? P.shadowPaper : .clear, radius: elevated ? 4 : 0, y: elevated ? 1 : 0)
+    }
+}
+
+struct SeedInsetDivider: View {
+    var leading: CGFloat = 0
+    var body: some View {
+        Rectangle()
+            .fill(P.hairline)
+            .frame(height: 0.75)
+            .padding(.leading, leading)
+            .accessibilityHidden(true)
     }
 }
 
@@ -284,7 +370,7 @@ extension View {
     func seedSurface(radius: CGFloat = Theme.Radius.card, fill: Color = P.surface) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return background(fill, in: shape)
-            .overlay(shape.stroke(P.hairline, lineWidth: 0.8).allowsHitTesting(false))
+            .overlay(shape.stroke(P.hairline, lineWidth: 0.75).allowsHitTesting(false))
     }
 }
 

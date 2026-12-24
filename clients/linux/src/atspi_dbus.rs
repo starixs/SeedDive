@@ -192,18 +192,34 @@ impl Source for DbusSource {
     }
 
     fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
-        let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
-        let position = if caret >= 0 {
-            caret
-        } else {
-            self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
-        };
-        let length = text.chars().count() as i32;
-        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the field refused the text".into())
+        // AT-SPI offsets are in characters. InsertText takes a UTF-8 byte length.
+        let character_count = |bus: &Self| bus.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
+        let before = character_count(self).map_err(|_| "bad_command: cannot verify field length")?;
+        let caret: i32 = self
+            .prop(&o.bus, &o.path, TEXT, "CaretOffset")
+            .map_err(|_| "bad_command: cannot determine the insertion point")?;
+        let position = if caret >= 0 { caret } else { before };
+        let bytes = i32::try_from(text.len()).map_err(|_| "bad_command: insertion too long")?;
+        let chars = text.chars().count() as i32;
+        let expected = before.checked_add(chars).ok_or("bad_command: insertion too long")?;
+        if before < 0 || position > before {
+            return Err("stale_target".into());
         }
+        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, bytes))?;
+        if !ok {
+            return Err("bad_command: the field refused the text".into());
+        }
+        // Verify just this range, without logging contents or repeating the edit.
+        let unknown = "bad_command: insertion unverified, check the field before any further edits";
+        if !self.info(o).is_ok_and(|i| !i.secure() && i.has("Text")) || character_count(self).ok() != Some(expected) {
+            return Err(unknown.into());
+        }
+        let inserted: String = self
+            .call(&o.bus, &o.path, TEXT, "GetText", &(position, position + chars))
+            .map_err(|_| unknown)?;
+        if inserted != text {
+            return Err(unknown.into());
+        }
+        Ok(())
     }
 }

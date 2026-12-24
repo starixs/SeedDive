@@ -62,6 +62,33 @@ public struct CompanionNotice: Equatable, Sendable {
         return nil
     }
 
+    /// Extracts a standard 3-digit HTTP status code (e.g. 401, 429, 502) from a raw error message.
+    public static func extractHTTPStatus(from message: String) -> String? {
+        guard let range = message.range(of: #"\b(?:HTTP\s+)?([45]\d{2})\b"#, options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let matched = message[range]
+        return matched.split(whereSeparator: { !$0.isNumber }).last.map(String.init)
+    }
+
+    /// Parses actual turn counts (and any automatic extension turns) from a
+    /// brain `max_turns` message like `"Stopped after 16 turns (extended 6) without finishing"`.
+    public static func maxTurnsCounts(from message: String) -> (turns: Int, extended: Int?)? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let ns = message as NSString
+        guard let match = regex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)),
+              match.range(at: 1).location != NSNotFound,
+              let turns = Int(ns.substring(with: match.range(at: 1))) else {
+            return nil
+        }
+        let extRange = match.range(at: 2)
+        let extended = extRange.location != NSNotFound ? Int(ns.substring(with: extRange)) : nil
+        return (turns, extended)
+    }
+
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
@@ -69,42 +96,90 @@ public struct CompanionNotice: Equatable, Sendable {
             return CompanionNotice(short: text, full: text)
         }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        if msg.count <= limit, !msg.isEmpty { return CompanionNotice(short: msg, full: withNextStep(msg, code: code)) }
+        if code == "max_turns", let counts = maxTurnsCounts(from: msg) {
+            if let ext = counts.extended, ext > 0 {
+                return CompanionNotice(
+                    short: tr("已执行 \(counts.turns) 步（延长 \(ext) 步）未完成",
+                              "Stopped after \(counts.turns) steps (+\(ext) ext)"),
+                    full: tr("已执行 \(counts.turns) 步（已自动延长 \(ext) 步），任务仍未完成。请先核对当前画面，再决定是否继续。",
+                             "Stopped after \(counts.turns) steps (extended \(ext)) before finishing. Check the current screen before continuing.")
+                )
+            }
+            return CompanionNotice(
+                short: tr("已执行 \(counts.turns) 步，达到步数上限",
+                          "Stopped after \(counts.turns) steps (limit)"),
+                full: tr("已执行 \(counts.turns) 步，已达当前步数上限。请先核对当前画面，再决定是否继续。",
+                         "Stopped after \(counts.turns) steps without finishing. Check the current screen before continuing.")
+            )
+        }
         let lower = msg.lowercased()
+        let model = modelProblem(lower)
+        let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
+                     "audio", "audio_busy", "audio_empty", "capture_start"]
+
+        if !SeedLanguage.chinese && msg.count <= limit && !msg.isEmpty {
+            return CompanionNotice(short: msg, full: withNextStep(msg, code: code))
+        }
+        if SeedLanguage.chinese && !msg.isEmpty && msg.range(of: "[一-鿿]", options: .regularExpression) != nil && msg.count <= limit {
+            return CompanionNotice(short: msg, full: withNextStep(msg, code: code))
+        }
+
         let short: String
         switch code {
         case "timeout":
-            short = "Took too long, so I stopped"
+            short = tr("耗时过长，已停止", "Took too long, so I stopped")
         case "stuck":
-            short = "Stuck on the same step, so I stopped"
+            short = tr("连续卡在同一操作，已停止", "Stuck on the same step, so I stopped")
         case "max_turns":
-            short = "Ran out of steps before finishing"
+            short = tr("已达最大步数，任务停止", "Ran out of steps before finishing")
         case "unverified":
-            short = "Done, but I could not confirm it"
+            short = tr("已执行，但暂无法确认结果", "Done, but I could not confirm it")
         case "instant":
-            short = "That command did not run"
+            short = tr("指令未能执行", "That command did not run")
         case "insert":
-            short = "Insert did not run"
+            short = tr("插入未执行", "Insert did not run")
         case "agent_acting":
-            short = "Another agent is acting"
+            short = tr("已有任务正在执行", "Another agent is acting")
         case "acting_lock":
-            short = "Cannot create the acting lock"
+            short = tr("无法获取操作锁", "Cannot create the acting lock")
         case "audio", "audio_busy", "audio_empty":
-            short = "I could not hear that"
+            short = tr("未能识别语音", "I could not hear that")
         case "capture_start":
-            short = "Screen capture stopped"
+            short = tr("屏幕采集已停止", "Screen capture stopped")
         default:
-            short = modelProblem(lower)?.short ?? "That did not work"
+            short = model?.short ?? tr("执行未成功", "That did not work")
+        }
+
+        if SeedLanguage.chinese {
+            if !named.contains(code), let model {
+                let statusSuffix = extractHTTPStatus(from: msg).map { "（HTTP \($0)）" } ?? ""
+                let full = model.short == model.step
+                    ? "\(model.short)\(statusSuffix)。"
+                    : "\(model.short)\(statusSuffix)。\(model.step)"
+                return CompanionNotice(short: short, full: full)
+            }
+            if msg.isEmpty || msg.range(of: "[一-鿿]", options: .regularExpression) == nil {
+                if let status = extractHTTPStatus(from: msg) {
+                    return CompanionNotice(short: short, full: "\(short)（HTTP \(status)）。")
+                }
+                if named.contains(code) {
+                    return CompanionNotice(short: short, full: short)
+                }
+                if msg.count <= limit && !msg.isEmpty {
+                    return CompanionNotice(short: msg, full: msg)
+                }
+                return CompanionNotice(short: short, full: short)
+            }
         }
         return CompanionNotice(short: short, full: withNextStep(msg.isEmpty ? short : msg, code: code))
     }
 
     /// The next step for each model failure, in the words the brain uses
     /// (providers/base.py `next_step`).
-    static let keyStep = "Re-enter the key in Settings > Models."
-    static let quotaStep = "Wait a minute or pick another model."
-    static let slowStep = "Try again, or pick a faster model."
-    static let networkStep = "Check your connection or proxy, then try again."
+    static let keyStep = tr("请在「设置 → 模型与语音」重新检查密钥。", "Re-enter the key in Settings > Models.")
+    static let quotaStep = tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")
+    static let slowStep = tr("请重试，或切换更快的模型。", "Try again, or pick a faster model.")
+    static let networkStep = tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")
 
     static func modelProblem(_ lower: String) -> (short: String, step: String)? {
         // Only the reason describes the error. Model tags can contain dates
@@ -114,16 +189,19 @@ public struct CompanionNotice: Equatable, Sendable {
             guard let end = lower.range(of: "): ") else { return nil }
             lower = lower[end.upperBound...]
             let start = "Start your local model server"
-            if lower.hasPrefix(start.lowercased() + " ") { return (start, start) }
+            if lower.hasPrefix(start.lowercased() + " ") {
+                let text = tr("请先启动本地模型服务", start)
+                return (text, text)
+            }
         }
         if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
-            return ("The model refused the key", keyStep)
+            return (tr("模型拒绝了当前密钥", "The model refused the key"), keyStep)
         } else if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") {
-            return ("The model is busy or out of quota", quotaStep)
+            return (tr("模型繁忙或额度不足", "The model is busy or out of quota"), quotaStep)
         } else if lower.contains("timed out") || lower.contains("took longer") || lower.contains("timeout") {
-            return ("The model took too long", slowStep)
+            return (tr("模型响应超时", "The model took too long"), slowStep)
         } else if lower.contains("connect") || lower.contains("network") || lower.contains("offline") {
-            return ("Could not reach the model", networkStep)
+            return (tr("无法连接到模型服务", "Could not reach the model"), networkStep)
         }
         return nil
     }
@@ -135,9 +213,10 @@ public struct CompanionNotice: Equatable, Sendable {
                      "audio", "audio_busy", "audio_empty", "capture_start"]
         guard !named.contains(code), let step = modelProblem(full.lowercased())?.step else { return full }
         let known = [step, keyStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
-                     "Try again in a minute", "Check your connection"]
+                     "Try again in a minute", "Check your connection", "重新检查密钥", "切换其他模型", "检查网络"]
         if known.contains(where: { full.contains($0) }) { return full }
-        return full + (full.hasSuffix(".") ? " " : ". ") + step
+        let sep = SeedLanguage.chinese ? (full.hasSuffix("。") ? "" : "。") : (full.hasSuffix(".") ? " " : ". ")
+        return full + sep + step
     }
 
     // MARK: - The connection to the brain
@@ -146,23 +225,25 @@ public struct CompanionNotice: Equatable, Sendable {
     public static func reconnecting(reason: String, attempt: Int, of total: Int) -> CompanionNotice {
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         return CompanionNotice(
-            short: "Lost the brain. Reconnecting",
-            full: "StarDive lost its connection to the brain" + (why.isEmpty ? "" : " (\(why))")
-                + ". It is reconnecting by itself (try \(attempt) of \(total)). Nothing runs until it is back.")
+            short: tr("连接已断开，正在重连", "Lost the brain. Reconnecting"),
+            full: tr("与桌面服务连接中断，正在自动重连（第 \(attempt)/\(total) 次）。恢复前不会执行任务。",
+                     "StarDive lost its connection to the brain" + (why.isEmpty ? "" : " (\(why))")
+                        + ". It is reconnecting by itself (try \(attempt) of \(total)). Nothing runs until it is back."))
     }
 
     /// Back after a lost connection.
     public static let reconnected = CompanionNotice(
-        short: "Back online",
-        full: "StarDive is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it.")
+        short: tr("已重新连接", "Back online"),
+        full: tr("已重新连接到桌面服务。断连前运行中的任务已停止，如需继续请重新发起。",
+                 "StarDive is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it."))
 
     /// Every try failed: the user decides what next.
     public static func gaveUp(reason: String, tries: Int) -> CompanionNotice {
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let zhDetail = (why.range(of: "[一-鿿]", options: .regularExpression) != nil) ? "（\(why)）" : ""
         return CompanionNotice(
             short: tr("无法连接运行服务", "Can't reach the desktop service"),
-            full: tr("StarDive 尝试 \(tries) 次后仍无法连接运行服务" + (why.isEmpty ? "" : "（\(why)）")
-                         + "。请检查「\(BrainLaunch.serviceSettingsPath)」中的设置，或重新发起请求。",
+            full: tr("StarDive 尝试 \(tries) 次后仍无法连接运行服务\(zhDetail)。请检查「\(BrainLaunch.serviceSettingsPath)」中的设置，或重新发起请求。",
                      "StarDive could not reach the desktop service after \(tries) tries" + (why.isEmpty ? "" : " (\(why))")
                          + ". Check \(BrainLaunch.serviceSettingsPath), or ask again to try once more."))
     }
@@ -177,23 +258,27 @@ public struct CompanionNotice: Equatable, Sendable {
     /// first, because the bubble cuts long text. For a setting it never says
     /// the voice stays here: a brain someone else started can ignore it.
     public static func liveRefused(model: LocalSpeechModel?, whisperServer: Bool) -> CompanionNotice {
-        let why = " Live streams your voice to its model."
+        let why = tr("连续语音需要向云端传输音频。", " Live streams your voice to its model.")
         if let model {
             return CompanionNotice(
-                short: "\(model.name) is picked: Live is off",
+                short: tr("已选择 \(model.name)，连续语音关闭", "\(model.name) is picked: Live is off"),
                 full: (whisperServer
-                    ? "To use Live, in Settings > Voice choose Cloud for Speech recognition and turn off Voice stays on this Mac."
-                    : "To use Live, choose Cloud instead of \(model.name) in Settings > Voice > Speech recognition.") + why)
+                    ? tr("如需开启连续语音，请在「设置 → 语音」中将转写模型改为云端并关闭本机 Whisper 服务。",
+                         "To use Live, in Settings > Voice choose Cloud for Speech recognition and turn off Voice stays on this Mac.")
+                    : tr("如需开启连续语音，请在「设置 → 语音」中将转写模型从 \(model.name) 改为云端。",
+                         "To use Live, choose Cloud instead of \(model.name) in Settings > Voice > Speech recognition.")) + why)
         }
         if whisperServer {
             return CompanionNotice(
-                short: "Voice stays on this Mac: Live is off",
-                full: "To use Live, turn off Voice stays on this Mac in Settings > Voice." + why)
+                short: tr("本机 Whisper 已开启，连续语音关闭", "Voice stays on this Mac: Live is off"),
+                full: tr("如需开启连续语音，请在「设置 → 语音」中关闭本机 Whisper 服务。",
+                         "To use Live, turn off Voice stays on this Mac in Settings > Voice.") + why)
         }
         return CompanionNotice(
-            short: "The brain keeps voice local: Live is off",
-            full: "To use Live, start the brain with a cloud --stt, or set stt in ~/.config/stardive/config.toml. "
-                + "If you just changed Settings > Voice, try again in a moment.")
+            short: tr("当前服务仅限本机转写，连续语音关闭", "The brain keeps voice local: Live is off"),
+            full: tr("如需开启连续语音，请启用云端转写设置；若刚改完语音设置，请稍后重试。",
+                     "To use Live, start the brain with a cloud --stt, or set stt in ~/.config/stardive/config.toml. "
+                        + "If you just changed Settings > Voice, try again in a moment."))
     }
 }
 
@@ -209,5 +294,92 @@ public struct ReconnectPolicy: Equatable, Sendable {
     /// Seconds before try `attempt` (1-based), or nil when every try is used.
     public func delay(before attempt: Int) -> Double? {
         attempt >= 1 && attempt <= delays.count ? delays[attempt - 1] : nil
+    }
+}
+
+/// Shared copy for pausing and resuming continuous listening so the island,
+/// tooltips, settings, and menu bar consistently explain pausing while silent
+/// to save credits and tokens.
+public enum ListeningGuidance {
+    public static var pauseAccessibility: String {
+        tr("暂停聆听", "Pause listening")
+    }
+
+    public static var resumeAccessibility: String {
+        tr("继续聆听", "Resume listening")
+    }
+
+    public static var pauseHelp: String {
+        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（连按两次 Esc 也可暂停，点麦克风即可恢复）",
+           "Pause listening and mute while silent to avoid ongoing credit and token usage (press Esc twice to pause, click the mic to resume)")
+    }
+
+    public static var resumeHelp: String {
+        tr("继续聆听，开启麦克风",
+           "Resume listening and unmute microphone")
+    }
+
+    public static var listeningCaption: String {
+        tr("不说话时点暂停，避免持续耗 Token",
+           "Click pause when silent to save tokens")
+    }
+
+    public static var pausedHeadline: String {
+        tr("暂停聆听",
+           "Listening paused")
+    }
+
+    public static var pausedCaption: String {
+        tr("不消耗 Token · 点麦克风恢复",
+           "Muted · Click mic to resume")
+    }
+
+    public static var settingsHint: String {
+        tr("点击小岛右侧暂停按钮或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起。不说话时建议暂停，避免持续消耗积分与 Token；按唤起快捷键或点麦克风可随时恢复。",
+           "Click Pause on the island or press Esc twice to pause listening and mute; the island hides automatically after a moment. Pause when silent to avoid ongoing credit and token usage; press the summon shortcut or click the mic to resume.")
+    }
+
+    public static var menuBarLiveHint: String {
+        tr("实时聆听已开启。不说话时点小岛暂停避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
+           "Live listening is on. Click Pause on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
+    }
+
+    public static var menuBarPausedHint: String {
+        tr("已暂停聆听。按唤起快捷键或点小岛麦克风可随时恢复。",
+           "Listening is paused. Press the summon shortcut or click the island mic to resume.")
+    }
+}
+
+/// Pure normalized bar-height calculator for the 5-bar island voiceprint.
+/// Active listening ripples gently even in silence and scales with mic level;
+/// paused listening stays completely still and uniform.
+public enum VoiceprintWaveMath {
+    public static let barCount = 5
+    /// Static frozen voiceprint silhouette shown dimmed when listening is paused.
+    public static let pausedHeights: [Double] = [0.30, 0.56, 0.72, 0.50, 0.28]
+    private static let envelope: [Double] = [0.58, 0.86, 1.0, 0.86, 0.58]
+    private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55, 4.75]
+    private static let stillActiveHeights: [Double] = [0.42, 0.78, 0.96, 0.72, 0.40]
+
+    public static func freeze(lastHeights: [Double]) -> [Double] {
+        guard lastHeights.count == barCount else { return pausedHeights }
+        return lastHeights.map { min(1.0, max(0.18, $0)) }
+    }
+
+    public static func barHeights(active: Bool, level: Int?, time: Double, still: Bool = false) -> [Double] {
+        guard active else {
+            return pausedHeights
+        }
+        if still { return stillActiveHeights }
+        let clamped = Double(min(5, max(0, level ?? 0))) / 5.0
+        let floor = 0.28 + clamped * 0.20
+        let swing = 0.24 + clamped * 0.48
+        return (0..<barCount).map { i in
+            let primary = 0.5 + 0.5 * sin(time * 4.6 + phaseOffsets[i])
+            let harmonic = 0.5 + 0.5 * sin(time * 7.3 - phaseOffsets[i] * 0.7)
+            let wave = primary * 0.72 + harmonic * 0.28
+            let raw = floor + swing * wave * envelope[i]
+            return min(1.0, max(0.18, raw))
+        }
     }
 }

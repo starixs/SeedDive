@@ -64,6 +64,7 @@ public final class BuddyModel: ObservableObject {
         public var id: String
         public var summary: String
         public var voice: Bool = false
+        var manualOnly = false
         public var total: Double
         public var start: Double
         /// The request keeps its own deadline even while the pointer pauses the local timer.
@@ -111,12 +112,41 @@ public final class BuddyModel: ObservableObject {
         public var color: Color
         public var until: Double
         public var text: String?
-        /// Arrow head, global points.
+        /// Arrow or stroke endpoint, in global points.
         public var end: CGPoint?
+        var intermediatePoints: [CGPoint] = []
+        public enum CalloutTone: String, Equatable, Sendable, CaseIterable {
+            case info, warn, error, ok, note
+
+            /// Recognize only the five fixed Skydive tone colors (`CALLOUT_TONE_COLORS`);
+            /// unknown or absent values fall back to `.info` (brand accent).
+            public init(wireColor: String?) {
+                switch wireColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "#d97706": self = .warn
+                case "#dc2626": self = .error
+                case "#16a34a": self = .ok
+                case "#475569": self = .note
+                default: self = .info
+                }
+            }
+
+            public var color: Color {
+                switch self {
+                case .info: Theme.Palette.brand
+                case .warn: Theme.Palette.hold
+                case .error: Theme.Palette.danger
+                case .ok: Theme.Palette.success
+                case .note: Theme.Palette.ink2
+                }
+            }
+        }
+
         /// Draw only inside these rects (the target app's windows, global
         /// points); nil draws anywhere.
         public var clip: [CGRect]?
         public var fade: Double = 0.8
+        /// Non-nil for Skydive callouts (`shape == "text"`), keeping `ink.clip` active.
+        public var calloutTone: CalloutTone? = nil
 
         public func opacity(at t: Double) -> Double {
             guard fade > 0 else { return t < until ? 1 : 0 }
@@ -258,11 +288,11 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false,
-                               requestWindow: Double? = nil) {
+                               requestWindow: Double? = nil, manualOnly: Bool = false) {
         onNeedsDisplay?()
         let window = requestWindow.map { $0.isFinite && $0 > 0 ? $0 : max(1, countdown) }
         let total = min(max(1, countdown), window ?? .infinity)
-        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock(), requestWindow: window)
+        confirm = Confirm(id: id, summary: summary, voice: voice, manualOnly: manualOnly, total: total, start: clock(), requestWindow: window)
         set(state: .waiting, text: "Waiting for you")
         Announcer.shared.announce(Confirm.spokenPrompt(summary, remaining: total), high: true)
     }
@@ -274,6 +304,7 @@ public final class BuddyModel: ObservableObject {
         let now = clock()
         // An answer can arrive before the next animation frame checks the deadline.
         let allow = approved && c.remaining(at: now) > 0
+        if allow && c.manualOnly && (source == .program || source == .voice) { return }
         if allow {
             if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
@@ -288,7 +319,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func hoverConfirm(_ inside: Bool) {
-        guard var c = confirm else { return }
+        guard var c = confirm, !c.manualOnly else { return }
         let t = clock()
         if inside, c.hoverStart == nil { c.hoverStart = t }
         if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
@@ -312,8 +343,33 @@ public final class BuddyModel: ObservableObject {
         rawLevel = next
     }
 
-    public func draw(_ i: Ink) {
+    public func draw(_ i: Ink, streaming: Bool = false) {
         onNeedsDisplay?()
+        // A growing caption or stroke should not evict earlier marks per token.
+        if streaming, var last = ink.last, last.shape == i.shape, last.clip == i.clip,
+           last.until > Self.now {
+            let sameStyle = (i.calloutTone != nil || last.calloutTone != nil)
+                ? last.calloutTone == i.calloutTone
+                : last.color == i.color
+            if i.shape == "text", last.rect == i.rect {
+                // With a trailing tone= the stream has already shown this caption as info.
+                let finishesPreview = last.calloutTone == .info && i.calloutTone != nil
+                    && last.text.map { body in
+                        !body.isEmpty && ["", "⚠ ", "✕ ", "✓ "].contains { i.text?.hasPrefix($0 + body) == true }
+                    } == true
+                if sameStyle || finishesPreview {
+                    ink[ink.count - 1] = i
+                    return
+                }
+            }
+            if sameStyle, i.shape == "line", last.end == i.rect.origin, last.intermediatePoints.count < 63 {
+                last.intermediatePoints.append(i.rect.origin)
+                last.end = i.end
+                last.until = i.until
+                ink[ink.count - 1] = last
+                return
+            }
+        }
         ink.append(i)
         if ink.count > 24 { ink.removeFirst(ink.count - 24) }
     }

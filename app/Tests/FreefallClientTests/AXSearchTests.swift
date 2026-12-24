@@ -5,6 +5,50 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct AXSearchTests {
+    @MainActor @Test(arguments: ["screen", "app", "idle", "stopping"])
+    func livePointerReports(_ mode: String) {
+        checkLivePointer(mode, provider: LiveProviders.qwenDirect)
+    }
+
+    @MainActor @Test(arguments: ["screen", "app", "stopping"])
+    func raixisSkydivePointer(_ mode: String) {
+        checkLivePointer(mode, provider: LiveProviders.raixisSkydive)
+    }
+
+    @MainActor private func checkLivePointer(_ mode: String, provider: String) {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.captureMode = mode == "app" ? .app : .screen
+        let session = ClientSession(config: config)
+        if mode != "idle" {
+            session.startLive(provider: provider)
+            session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                    data: ["on": true, "provider": .string(provider)]))
+        }
+        if mode == "stopping" { session.stopLive() }
+        var xs = [Double]()
+        session.connection.sentTap = { env in
+            if env.type == EventType.clientState, let state = try? env.payload(ClientState.self) {
+                xs.append(state.pointer.x)
+            }
+        }
+        func observe(_ x: Double, _ now: Double) {
+            let state = ClientState(held: [], frontmostApp: "Fixture", pointerX: x.rounded(), pointerY: 400)
+            session.sendState(state, pointer: CGPoint(x: x, y: 400), at: now, focusApp: nil)
+        }
+        observe(-20, 0)
+        observe(20, 0.5) // same coarse cell, different display
+        observe(20, 1)
+        observe(20, 1.5) // still pointing: refresh before the two-second expiry
+        observe(-0.5, 2)
+        observe(0, 2.5)
+        if mode == "screen" {
+            #expect(xs == [-20, 20, 20, -0.5, 0])
+        } else {
+            #expect(xs == [-20])
+        }
+    }
+
     @Test(arguments: ["AXButton", "AXSecureTextField"])
     func restingOnAButtonOrSecureFieldDoesNotRepeatReportsOrProcessLookups(_ role: String) {
         var reports = ClientStateReports()

@@ -54,7 +54,7 @@ def compare(path, observed):
             return "wrong_arguments"
         if step.get("outcome", "result") != got.get("outcome"):
             return "wrong_outcome"
-        if "value" in step and canonical(step["value"]) != canonical(got.get("value")):
+        if "value" in step and ("value" not in got or canonical(step["value"]) != canonical(got["value"])):
             return "wrong_reply"
         if step.get("after_previous_result") and got["in_flight"]:
             return "early_call"
@@ -76,7 +76,10 @@ def serial_events(steps):
         events.append(dict(kind="call", id=key, tool=step["name"], args=step["arguments"]))
         if "effect" in step:
             events.append(dict(kind="effect", id=key, set=step["effect"]))
-        events.append(dict(kind=outcome, id=key, value=step.get("value")))
+        reply = dict(kind=outcome, id=key)
+        if "value" in step:
+            reply["value"] = step["value"]
+        events.append(reply)
     return events
 
 
@@ -140,7 +143,9 @@ def score(case, schemas):
             if kind != "result" and key in effects:
                 errors.append("effect_without_success")
             pending.remove(key)
-            calls[key].update(outcome=kind, value=event.get("value"))
+            calls[key]["outcome"] = kind
+            if "value" in event:
+                calls[key]["value"] = event["value"]
     if pending:
         errors.append("missing_reply")
     failures = [compare(path, list(calls.values())) for path in paths]

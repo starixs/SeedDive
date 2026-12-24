@@ -1711,6 +1711,26 @@ def test_live_keyboard_hint_never_changes_session_authority(client, platform, ke
     asyncio.run(run())
 
 
+def test_live_prompt_offers_windows_open_for_verified_desktop_drive():
+    from freefall.server import windows_ui
+
+    async def run():
+        s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
+        s.mode, s.platform, s.capture_mode, s.target_app = "drive", "windows", "screen", None
+        s.owner, s.desktop = True, windows_ui
+        backend = FakeLiveBackend()
+        agent = LiveAgent(s, backend, None, None)
+        try:
+            await agent.start()
+            assert 'open "Name"' in backend.system
+            assert "Safari" not in backend.system and "Spotlight" not in backend.system
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("host, key", [("win32", "ctrl+a"), ("linux", "ctrl+a"), ("darwin", "cmd+a")])
 def test_local_live_session_keeps_its_own_keyboard_without_open(monkeypatch, host, key):
     from types import SimpleNamespace

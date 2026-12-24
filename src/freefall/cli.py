@@ -14,6 +14,7 @@ import textwrap
 import time
 from contextlib import aclosing, suppress
 from pathlib import Path
+from statistics import median
 from typing import Any, TextIO
 
 from freefall import __version__, app_status, raixis_auth
@@ -267,6 +268,7 @@ def _key_vendor(spec: str) -> str | None:
         "realtime": "openai",
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
+        "qwen-direct": "dashscope",
     }.get(vendor, vendor)
 
 
@@ -531,6 +533,9 @@ APP_PROVIDERS = {
     "deepseek": "deepseek",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
+    "openai compatible": "openai-compatible",
+    "openai-compatible": "openai-compatible",
+    "custom": "openai-compatible",
     "local": "ollama",
     "demo": "fake",
 }
@@ -1168,6 +1173,7 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    soft_turns, hard_turns = cfg.turn_limits_for("drive" if live else "dry-run")
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1185,7 +1191,8 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
         config=BrainConfig(
-            max_turns=cfg.turns_for("drive" if live else "dry-run"),
+            max_turns=soft_turns,
+            max_turns_hard=hard_turns,
             max_seconds=cfg.max_seconds,
             max_tokens=cfg.max_tokens,
             frames_per_turn=cfg.frames_per_turn,
@@ -1554,6 +1561,9 @@ def cmd_bench(args) -> int:
             return asyncio.run(bench_live(args, cfg))
         except KeyboardInterrupt:
             return 130
+    if args.n < 1:
+        raise ConfigError("bench capture: -n must be positive")
+
     from freefall.capture.backends import make_backend
     from freefall.capture.displays import pick_display
     from freefall.capture.gate import encode_jpeg
@@ -1585,10 +1595,9 @@ def cmd_bench(args) -> int:
         grabs.append((t1 - t0) * 1000)
         encs.append((t2 - t1) * 1000)
         sizes.append(len(jpeg))
-    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
     print(
-        f"capture {backend.name}: {img.width}x{img.height}, grab median {med(grabs):.1f} ms, "
-        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {med(sizes) // 1024} KB"
+        f"capture {backend.name}: {img.width}x{img.height}, grab median {median(grabs):.1f} ms, "
+        f"jpeg q{cfg.jpeg_quality} median {median(encs):.1f} ms, {int(median(sizes)) // 1024} KB"
     )
     if args.provider:
         for _ in range(args.provider_n):
@@ -1746,7 +1755,7 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("bench", help="measure capture and model latency, or Live mode vs the planner (bench live)")
     common(b)
     b.add_argument("target", nargs="?", default="capture", choices=["capture", "live"])
-    b.add_argument("-n", type=int, default=10)
+    b.add_argument("-n", type=int, default=10, help="number of capture samples for the medians (positive, default 10)")
     b.add_argument("--provider", help=provider_help)
     b.add_argument("--provider-n", type=int, default=3)
     lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")
@@ -1769,7 +1778,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--client", "--freefall", dest="freefall", help="path to the native client (default app/build/stardive-client)"
     )
     lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
-    lb.add_argument("--wav", help="request WAV (16-bit mono); default: generated with `say`")
+    lb.add_argument("--wav", help="complete, nonempty 16-bit mono request WAV; default: generated with `say`")
     lb.add_argument("--timeout", type=float, default=40.0, help="seconds per run")
     lb.add_argument("--pause", type=float, default=2.0, help="seconds between runs")
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
@@ -1839,6 +1848,16 @@ def build_parser() -> argparse.ArgumentParser:
     whoami = sub.add_parser("whoami", help="show the signed-in Raixis account and credit balance")
     whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
     whoami.set_defaults(func=cmd_whoami)
+
+    feedback = sub.add_parser("feedback", help="submit feedback to Raixis (reads JSON payload from stdin with --stdin)")
+    feedback.add_argument("--stdin", action="store_true", help="read a JSON payload object from stdin")
+    feedback.add_argument("--category", default="functional", help="feedback category")
+    feedback.add_argument("--title", default="", help="short feedback title")
+    feedback.add_argument("--description", default="", help="feedback details")
+    feedback.add_argument("--email", default="", help="reply email (defaults to signed-in account email)")
+    feedback.add_argument("--image", action="append", default=[], help="optional PNG/JPEG/WebP screenshot path")
+    feedback.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    feedback.set_defaults(func=cmd_feedback)
     return p
 
 
@@ -2439,6 +2458,71 @@ def cmd_logout(args) -> int:
             "note: RAIXIS_ACCESS_TOKEN is set in this shell; unset it to stop overriding saved credentials.",
             file=sys.stderr,
         )
+    return 0
+
+
+def cmd_feedback(args) -> int:
+    from . import raixis_auth
+
+    def _fail(message: str, code: int, *, status_code: int | None = None, auth_required: bool = False) -> int:
+        if args.json:
+            body: dict[str, Any] = {"ok": False, "error": message}
+            if status_code is not None:
+                body["status_code"] = status_code
+            if auth_required:
+                body["auth_required"] = True
+            print(json.dumps(body, ensure_ascii=True))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return code
+
+    if args.stdin:
+        raw = sys.stdin.read()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return _fail("invalid JSON payload on stdin", 2)
+        if not isinstance(data, dict):
+            return _fail("stdin payload must be a JSON object", 2)
+        images = data.get("images") or []
+        if not isinstance(images, list) or not all(isinstance(item, str) for item in images):
+            return _fail("images must be a list of file paths", 2)
+        kwargs: dict[str, Any] = {
+            "category": data.get("category", "functional"),
+            "title": data.get("title", ""),
+            "description": data.get("description", ""),
+            "email": data.get("email"),
+            "reproduction_steps": data.get("reproduction_steps"),
+            "expected_result": data.get("expected_result"),
+            "actual_result": data.get("actual_result"),
+            "page_url": data.get("page_url"),
+            "locale": data.get("locale", "zh"),
+            "user_agent": data.get("user_agent"),
+            "image_paths": images,
+        }
+    else:
+        kwargs = {
+            "category": args.category,
+            "title": args.title,
+            "description": args.description,
+            "email": args.email or None,
+            "image_paths": list(args.image or []),
+        }
+
+    try:
+        result = raixis_auth.submit_feedback(**kwargs)
+    except raixis_auth.RaixisFeedbackValidationError as exc:
+        return _fail(str(exc), 2)
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        status_code = exc.status_code if isinstance(exc, raixis_auth.RaixisAuthError) else None
+        msg = str(exc)
+        auth_required = status_code == 401 or "not signed in" in msg.lower()
+        return _fail(msg, 3, status_code=status_code, auth_required=auth_required)
+
+    if args.json:
+        print(json.dumps({**result, "ok": True}, ensure_ascii=True))
+        return 0
+    print(f"Feedback submitted (id={result['id']}): {result['message']}")
     return 0
 
 

@@ -170,12 +170,14 @@ public enum SystemShortcuts {
 
     /// Shown in the popover on the launch where a saved ⌃Space was changed.
     public static func movedNote(from old: Shortcut = Shortcut.defaultTalk, to new: Shortcut = fallbackTalk) -> String {
-        "Your talk shortcut is now \(new.display). macOS uses \(old.display) to switch the keyboard input source on this Mac. Change it in Settings > Shortcuts."
+        tr("说话快捷键已改为 \(new.display)（系统用 \(old.display) 切换输入法），可在「设置 → 快捷键」修改。",
+           "Your talk shortcut is now \(new.display). macOS uses \(old.display) to switch the keyboard input source on this Mac. Change it in Settings > Shortcuts.")
     }
 
     /// Shown in Settings > Shortcuts and the popover when the chosen shortcut is one macOS holds.
     public static func note(_ s: Shortcut) -> String {
-        "\(s.display) also switches the keyboard input source on this Mac. Pick another shortcut, for example \(fallbackTalk.display)."
+        tr("\(s.display) 同时会切换输入法，建议改用其他组合键（如 \(fallbackTalk.display)）。",
+           "\(s.display) also switches the keyboard input source on this Mac. Pick another shortcut, for example \(fallbackTalk.display).")
     }
 }
 
@@ -272,17 +274,17 @@ public enum ShortcutRules {
     /// Nil when `s` is fine. `other` is the other StarDive shortcut (talk vs stop).
     public static func conflict(_ s: Shortcut, other: Shortcut? = nil) -> Conflict? {
         if s.keyCode == Shortcut.escapeKeyCode {
-            return Conflict(message: "Esc is kept for stopping: Esc twice always stops everything.", blocking: true)
+            return Conflict(message: tr("Esc 固定用于急停（连按两次停止任务）。", "Esc is kept for stopping: Esc twice always stops everything."), blocking: true)
         }
         if let other, other == s {
-            return Conflict(message: "Talk and stop need different shortcuts.", blocking: true)
+            return Conflict(message: tr("说话和停止不能使用同一个快捷键。", "Talk and stop need different shortcuts."), blocking: true)
         }
         let strong = s.modifiers.subtracting([.shift])
         if strong.isEmpty && !s.isFunctionKey {
-            return Conflict(message: "Add ⌃, ⌥ or ⌘ so normal typing never triggers it.", blocking: true)
+            return Conflict(message: tr("请加上 ⌃、⌥ 或 ⌘，避免正常打字时误触。", "Add ⌃, ⌥ or ⌘ so normal typing never triggers it."), blocking: true)
         }
         if let k = table[s] {
-            return Conflict(message: "\(s.display) is used by macOS for \(k.name).", blocking: k.blocking)
+            return Conflict(message: tr("\(s.display) 已被系统占用，请更换组合键。", "\(s.display) is used by macOS for \(k.name)."), blocking: k.blocking)
         }
         return nil
     }
@@ -295,7 +297,7 @@ public enum ShortcutRules {
     /// The same rules against every other StarDive shortcut (talk, stop, open).
     public static func conflict(_ s: Shortcut, others: [Shortcut]) -> Conflict? {
         if s.keyCode != Shortcut.escapeKeyCode, others.contains(s) {
-            return Conflict(message: "\(s.display) is already a StarDive shortcut. Each one needs its own keys.", blocking: true)
+            return Conflict(message: tr("\(s.display) 已被 StarDive 其他快捷键占用，请更换。", "\(s.display) is already a StarDive shortcut. Each one needs its own keys."), blocking: true)
         }
         return conflict(s, other: nil)
     }

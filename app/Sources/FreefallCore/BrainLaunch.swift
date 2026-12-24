@@ -14,6 +14,14 @@ public enum Bailian {
     public static let live = "qwen:qwen3.8-omni-flash-realtime"
 }
 
+public enum OpenAICompatible {
+    public static let name = "OpenAI Compatible"
+    public static let vendor = "openai-compatible"
+    public static let key = "OPENAI_COMPATIBLE_API_KEY"
+    public static let defaultModel = ""
+    public static let defaultBaseURL = "http://127.0.0.1:8000/v1"
+}
+
 /// Pure logic for starting the local brain from the app: which provider spec,
 /// which keys, which command, and what to tell the user when it fails.
 /// The process itself lives in FreefallClient/BrainProcess.swift.
@@ -25,8 +33,19 @@ public enum BrainLaunch {
         public let keyAccount: String?  // Keychain account = env var name
         public let defaultModel: String
         public let keyHint: String  // where to get a key, plain words
+        public let keyOptional: Bool
         /// Replays a fixed script without looking at the screen: dry run only.
         public var scripted: Bool { vendor == "fake" }
+
+        public init(name: String, vendor: String, keyAccount: String?, defaultModel: String,
+                    keyHint: String, keyOptional: Bool = false) {
+            self.name = name
+            self.vendor = vendor
+            self.keyAccount = keyAccount
+            self.defaultModel = defaultModel
+            self.keyHint = keyHint
+            self.keyOptional = keyOptional
+        }
     }
 
     /// What a change of provider, model or key does to a running setup.
@@ -68,6 +87,9 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl-plus", keyHint: "千问 AI 平台 · maas.qianwenaiapi.com"),
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
                  defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys"),
+        Provider(name: OpenAICompatible.name, vendor: OpenAICompatible.vendor, keyAccount: OpenAICompatible.key,
+                 defaultModel: OpenAICompatible.defaultModel,
+                 keyHint: "Any OpenAI-compatible /v1 endpoint (API key optional)", keyOptional: true),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
@@ -105,11 +127,19 @@ public enum BrainLaunch {
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKeyMap: [String: String] = edition.supportsOpenAI
-            ? ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
+            ? ["qwen-direct": Bailian.key,
+               "gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
                "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY", "openai": "OPENAI_API_KEY"]
             : ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY"]
         let liveKey = liveKeyMap[liveVendor]
         if selected.vendor == "ollama" { return liveKey.map { [$0] } ?? [] }
+        if selected.vendor == OpenAICompatible.vendor {
+            var out: [String] = []
+            for a in [selected.keyAccount, liveKey].compactMap({ $0 }) where !out.contains(a) {
+                out.append(a)
+            }
+            return out
+        }
         let extraOpenAI: String? = (edition.supportsOpenAI && selected.vendor != "ark") ? "OPENAI_API_KEY" : nil
         var out: [String] = []
         for a in [selected.keyAccount, liveKey, extraOpenAI].compactMap({ $0 }) where !out.contains(a) {
@@ -140,11 +170,18 @@ public enum BrainLaunch {
     /// brain quits when the app closes its stdin, so a crashed app never
     /// leaves a brain with stale keys behind. A brain started by hand keeps
     /// its own environment; this is only the app's launch.
+    public static let appBaseURLsEnv = "FREEFALL_APP_BASE_URLS"
+
+    public static func baseURLEnvName(forVendor vendor: String) -> String {
+        "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
+    }
+
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil, providerSpec: String = "",
                                         extraEnv: [String: String] = [:], edition: AppEdition = .current) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
+        env.removeValue(forKey: appBaseURLsEnv)  // only set explicitly by the open-source app UI
         if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
             let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             env = env.filter { allowed.contains($0.key) }
@@ -153,6 +190,9 @@ public enum BrainLaunch {
         let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
+            if edition == .official && (k == appBaseURLsEnv || k.uppercased().hasSuffix("_BASE_URL")) {
+                continue
+            }
             env[k] = v
         }
         // Derive policy from the bundle even when the child uses a development
@@ -259,9 +299,10 @@ public enum BrainLaunch {
     /// in the app are not pushed to it.
     public static func externalBrainNote(brainURL: String, provider name: String, keySaved: Bool) -> String {
         let p = provider(named: name)
-        var note = "Using the brain already running at \(brainURL)."
+        var note = tr("正在连接外部服务 \(brainURL)。", "Using the brain already running at \(brainURL).")
         if let account = p.keyAccount, keySaved {
-            note += " Your \(p.name) key is saved in StarDive, but this brain was started outside the app and uses its own environment (\(account))."
+            note += tr("应用内保存的 \(p.name) 密钥不会同步给外部服务，外部服务需自行配置 \(account)。",
+                       " Your \(p.name) key is saved in StarDive, but this brain was started outside the app and uses its own environment (\(account)).")
         }
         return note
     }
@@ -553,8 +594,10 @@ public enum BrainLaunch {
         throw LaunchError.notInstalled
     }
 
-    public static let notInstalledMessage =
+    public static let notInstalledMessage = tr(
+        "未找到 StarDive 内置运行服务，请重新下载安装包或执行 make app。",
         "StarDive could not find its brain. In the StarDive folder, run: make app"
+    )
 
     /// Turn the tail of the brain's log into one plain sentence. `bundled`:
     /// the brain shipped inside the app, so the fix is a fresh download, not
@@ -563,24 +606,31 @@ public enum BrainLaunch {
         let t = logTail
         if bundled && (t.contains("No module named") || t.contains("ModuleNotFoundError")
             || t.contains("Library not loaded") || t.contains("code signature")) {
-            return "StarDive's built-in brain is damaged. Download StarDive again and replace the app."
+            return tr("StarDive 内置服务已损坏，请重新下载并替换应用。",
+                      "StarDive's built-in brain is damaged. Download StarDive again and replace the app.")
         }
         if t.contains("No module named") || t.contains("ModuleNotFoundError") {
-            return "The brain's Python setup is incomplete. In the StarDive folder, run: make app"
+            return tr("运行服务的 Python 环境不完整，请在项目目录运行 make app。",
+                      "The brain's Python setup is incomplete. In the StarDive folder, run: make app")
         }
         if t.contains("already in use") || t.contains("Address already in use") || t.contains("Errno 48") {
-            return "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings."
+            return tr("端口 \(port) 已被其他程序占用，请退出占用程序或在「\(serviceSettingsPath)」切换端口。",
+                      "Port \(port) is taken by another program. Quit it, or change the brain URL in Settings.")
         }
         if t.contains("must be private") {
-            return "The folder ~/.stardive is shared with other users. Run: chmod 700 ~/.stardive"
+            return tr("目录 ~/.stardive 权限过宽，请运行 chmod 700 ~/.stardive。",
+                      "The folder ~/.stardive is shared with other users. Run: chmod 700 ~/.stardive")
         }
         if t.contains("requires a different Python") || t.contains("SyntaxError") {
-            return "The brain needs Python 3.11 or newer. Run: make app"
+            return tr("运行服务需要 Python 3.11 或更高版本，请运行 make app。",
+                      "The brain needs Python 3.11 or newer. Run: make app")
         }
         let last = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
         if let last, !last.isEmpty {
-            return "The brain stopped: \(last.prefix(160))"
+            return tr("本机服务已退出，请查看 ~/Library/Logs/StarDive/brain.log。",
+                      "The brain stopped: \(last.prefix(160))")
         }
-        return "The brain did not start. See ~/Library/Logs/StarDive/brain.log"
+        return tr("本机服务未能启动，请查看 ~/Library/Logs/StarDive/brain.log。",
+                  "The brain did not start. See ~/Library/Logs/StarDive/brain.log")
     }
 }

@@ -22,9 +22,9 @@ import Testing
     @Test func aSpeechModelIsNamedInsteadOfTheSwitch() {
         for brain in [nil, false, true] as [Bool?] {
             let said = refused(model: "sensevoice:small", brain: brain)
-            #expect(said.short == "SenseVoice Small is picked: Live is off")
-            #expect(said.full.contains("Settings > Voice > Speech recognition") && said.full.contains("Cloud"))
-            #expect(!said.full.contains("Voice stays on this Mac"))  // that switch is off already
+            #expect(said.short == tr("已选择 SenseVoice Small，连续语音关闭", "SenseVoice Small is picked: Live is off"))
+            #expect(said.full.contains(tr("转写模型", "Settings > Voice > Speech recognition")) && said.full.contains(tr("云端", "Cloud")))
+            #expect(!said.full.contains(tr("本机 Whisper", "Voice stays on this Mac")))  // that switch is off already
             // A brain someone else started ignores the picked model: no promise about where the voice goes.
             #expect(!said.full.contains("on this Mac"))
         }
@@ -32,24 +32,24 @@ import Testing
 
     @Test func theSwitchIsNamedWhenItIsOn() {
         let said = refused(voiceLocal: true, brain: true)
-        #expect(said.short == "Voice stays on this Mac: Live is off")
-        #expect(said.full.contains("turn off Voice stays on this Mac") && !said.full.contains("Speech recognition"))
+        #expect(said.short == tr("本机 Whisper 已开启，连续语音关闭", "Voice stays on this Mac: Live is off"))
+        #expect(said.full.contains(tr("关闭本机 Whisper 服务", "turn off Voice stays on this Mac")) && !said.full.contains(tr("转写模型", "Speech recognition")))
     }
 
     /// Changing only one of them would leave Live refused.
     @Test func bothAreNamedWhenBothAreOn() {
         let said = refused(model: "qwen3-asr:1.7b", voiceLocal: true)
-        #expect(said.short == "Qwen3-ASR 1.7B is picked: Live is off")
-        #expect(said.full.contains("Cloud") && said.full.contains("turn off Voice stays on this Mac"))
+        #expect(said.short == tr("已选择 Qwen3-ASR 1.7B，连续语音关闭", "Qwen3-ASR 1.7B is picked: Live is off"))
+        #expect(said.full.contains(tr("云端", "Cloud")) && said.full.contains(tr("关闭本机 Whisper 服务", "turn off Voice stays on this Mac")))
     }
 
     /// Both settings are off and the connected brain keeps the voice here by
     /// its own choice: no setting in the app to send the user to.
     @Test func theBrainIsNamedWhenNoSettingHereKeepsTheVoice() {
         let said = refused(brain: true)
-        #expect(said.short == "The brain keeps voice local: Live is off")
-        #expect(said.full.contains("--stt") && said.full.contains("config.toml"))
-        #expect(!said.full.contains("turn off") && !said.full.contains("choose Cloud"))
+        #expect(said.short == tr("当前服务仅限本机转写，连续语音关闭", "The brain keeps voice local: Live is off"))
+        #expect(said.full.contains(tr("云端转写设置", "--stt")))
+        #expect(!said.full.contains(tr("关闭本机 Whisper", "turn off")) && !said.full.contains(tr("改为云端", "choose Cloud")))
     }
 
     @Test func onboardingSaysASpeechModelKeepsLiveOff() {

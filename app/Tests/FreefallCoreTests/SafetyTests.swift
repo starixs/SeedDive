@@ -158,4 +158,93 @@ import Testing
         h.record(seq: 4, ts: 2.5, changedRect: nil)  // unknown region still counts
         #expect(h.isStale(seq: 1, now: 3.0, point: (100, 100)))
     }
+
+    @Test func lumaGridIgnoresUnrelatedCornerBoundingBoxExpansion() {
+        var h = FrameHistory(staleMs: 1500)
+        let cols = 256, rows = 160, w = 1280, hPx = 800
+        let base = [UInt8](repeating: 200, count: cols * rows)
+        var corners = base
+        // Top-left menu bar and bottom-right status indicator change at once,
+        // inflating changedRect across the entire display while the center is untouched.
+        corners[1 * cols + 2] = 40
+        corners[155 * cols + 250] = 40
+        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, w, hPx],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        h.record(seq: 2, ts: 1.0, changedRect: [10, 5, 1245, 775],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: corners))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+        // Heartbeats keep the latest grid without falsely marking unchanged points stale.
+        h.record(seq: 3, ts: 2.0, changedRect: [])
+        #expect(!h.isStale(seq: 1, now: 3.5, point: (640, 400)))
+    }
+
+    @Test func lumaGridAllowsBlinkingCaretButCatchesRealTargetChange() {
+        var h = FrameHistory(staleMs: 1500)
+        let cols = 256, rows = 160, w = 1280, hPx = 800
+        let base = [UInt8](repeating: 240, count: cols * rows)
+        var caret = base
+        // Single vertical column (1-2px blinking caret) right at (640, 400) -> col 128, rows 79..82
+        for r in 79...82 { caret[r * cols + 128] = 30 }
+        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, w, hPx],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        h.record(seq: 2, ts: 0.5, changedRect: [640, 395, 5, 20],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: caret))
+        // Caret on in latest frame: still safe to click.
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+        // Caret blinked back off in latest frame: intermediate frame must not falsely stale it.
+        h.record(seq: 3, ts: 1.0, changedRect: [640, 395, 5, 20],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Real UI change (e.g. popup/button replacing target, 4x4 cells): MUST be stale.
+        var popup = base
+        for r in 78...81 { for c in 126...129 { popup[r * cols + c] = 50 } }
+        h.record(seq: 4, ts: 1.5, changedRect: [630, 390, 20, 20],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: popup))
+        #expect(h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Unknown changedRect (nil) still forces stale for safety.
+        h.record(seq: 5, ts: 2.0, changedRect: nil,
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        #expect(h.isStale(seq: 3, now: 3.5, point: (640, 400)))
+    }
+
+    @Test func colorPlaneGridHandlesThreePlanesAndCatchesHueFlip() {
+        var h = FrameHistory(staleMs: 1500)
+        let cols = 256, rows = 160, w = 1280, hPx = 800, cells = cols * rows
+        // 3-plane BGRA-sampled grid matching FrameGate.grid(..., color: true)
+        var base = [UInt8](repeating: 120, count: 3 * cells)
+        var corner = base
+        // Unrelated corners change across color planes
+        corner[1 * cols + 2] = 240
+        corner[2 * cells + 155 * cols + 250] = 20
+        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, w, hPx],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: base))
+        h.record(seq: 2, ts: 1.0, changedRect: [10, 5, 1245, 775],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: corner))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Single-column caret blink across color planes is still tolerated
+        var caret = base
+        for r in 79...82 {
+            caret[r * cols + 128] = 20
+            caret[cells + r * cols + 128] = 20
+            caret[2 * cells + r * cols + 128] = 20
+        }
+        h.record(seq: 3, ts: 1.2, changedRect: [640, 395, 5, 20],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: caret))
+        #expect(!h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+
+        // Pure color flip on one plane (e.g. red -> green status button, 3x3 cells) is caught
+        var hueFlip = base
+        for r in 79...81 {
+            for c in 127...129 {
+                hueFlip[cells + r * cols + c] = 220
+                hueFlip[2 * cells + r * cols + c] = 20
+            }
+        }
+        h.record(seq: 4, ts: 1.5, changedRect: [635, 395, 15, 15],
+                 grid: FrameLumaGrid(cols: cols, rows: rows, width: w, height: hPx, samples: hueFlip))
+        #expect(h.isStale(seq: 1, now: 2.5, point: (640, 400)))
+    }
 }

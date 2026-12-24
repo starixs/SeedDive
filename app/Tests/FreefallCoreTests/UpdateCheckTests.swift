@@ -63,7 +63,7 @@ import Testing
     @Test func sessionActiveMeansInstallWaits() {
         #expect(UpdateCheck.installGate(taskRunning: true) == .waitForTask(UpdateCheck.stopTaskFirst))
         #expect(UpdateCheck.installGate(taskRunning: false) == .ready)
-        #expect(UpdateCheck.stopTaskFirst.hasPrefix("Stop the current task first"))
+        #expect(UpdateCheck.stopTaskFirst.hasPrefix(tr("请先停止当前任务", "Stop the current task first")))
     }
 
     // MARK: parsing
@@ -115,7 +115,7 @@ import Testing
             guard case .failed(let why, _) = UpdateCheck.parse(Self.json("available", version: v), current: "0.2.0") else {
                 Issue.record("expected refusal for \(v)"); continue
             }
-            #expect(why.contains("not be newer"))
+            #expect(why.contains(tr("不高于当前版本", "not be newer")))
         }
     }
 

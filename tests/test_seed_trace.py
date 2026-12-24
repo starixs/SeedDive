@@ -52,6 +52,7 @@ def test_only_known_fields_and_categories_survive():
     assert error_code("no permission to post events (Accessibility)") == "post_permission_denied"
     assert error_code(f"could not create {PRIVATE} event") == "event_creation_failed"
     assert error_code(PRIVATE) == "other"
+    assert error_code(f"local_ax_guard_cancelled:{PRIVATE}") == "local_ax_guard_cancelled"
     fields = dict(
         code=PRIVATE,
         transcript=PRIVATE,

@@ -113,11 +113,14 @@ public enum PermissionRecovery {
         return lower.contains("user canceled") || lower.contains("(-128)") || lower.contains("用户已取消")
     }
 
-    /// Which resettable permissions are currently missing.
-    public static func missingResettablePermissions(from granted: InputReadiness.Permissions) -> [PermissionKind] {
+    /// Which resettable permissions are currently missing or refused despite a stale preflight.
+    public static func missingResettablePermissions(
+        from granted: InputReadiness.Permissions,
+        screenCaptureRefused: Bool = false
+    ) -> [PermissionKind] {
         var out: [PermissionKind] = []
         if !granted.accessibility { out.append(.accessibility) }
-        if !granted.screenRecordingWorks { out.append(.screenRecording) }
+        if !granted.screenRecordingWorks || screenCaptureRefused { out.append(.screenRecording) }
         return out
     }
 }

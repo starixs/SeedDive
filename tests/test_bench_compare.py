@@ -89,6 +89,27 @@ def test_unrepresentable_paired_difference_is_rejected():
         paired(speed(-1e308), speed(1e308))
 
 
+def test_speed_comparison_checks_the_plan_even_when_both_sides_lose_the_same_scenario():
+    results = {name: [dict(run=1, ok=True)] for name in ("search", "answer", "scroll", "find", "click")}
+    data = dict(args={"runs": 1, "scenario": "all"}, results=results)
+    assert paired(data, data)["delta_pp"] == 0
+
+    del results["find"]
+    comparison = paired(data, data)
+    assert comparison["warnings"] == ["missing planned rows"]
+    assert "delta_pp" not in comparison and "median_delta_ms" not in comparison
+
+    selected = cmp.normalize(data, select="search")
+    assert cmp.compare(selected, selected)["delta_pp"] == 0
+
+
+def test_speed_comparison_checks_a_named_scenario():
+    data = dict(args={"runs": 1, "scenario": "find"}, results={"search": [dict(run=1, ok=True)]})
+    assert "missing planned rows" in paired(data, data)["warnings"]
+    data["args"]["scenario"] = "search"
+    assert paired(data, data)["delta_pp"] == 0
+
+
 def test_missing_failure_is_not_an_improvement():
     a, b = clicks(), clicks()
     b["trials"].pop()

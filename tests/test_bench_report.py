@@ -36,6 +36,25 @@ def test_the_committed_page_is_what_the_raw_runs_render(report):
     )
 
 
+def test_command_preserves_custom_speed_timings(report):
+    args = report.load("speed-step9-before", report.RUNS)["args"]
+    assert report.command(args) == ".venv/bin/python scripts/bench_speed.py"
+    timings = dict(
+        exec_ms=7.5,
+        render_ms=333.25,
+        ax_ms=42.125,
+        timeout=8.25,
+        busy_ms=137.5,
+        codex_start_ms=10.25,
+        jitter=0.12345678,
+    )
+    args.update(planner="codex-stub", busy_screen=True, **timings)
+    tokens = report.command(args).split()
+    for key, value in timings.items():
+        flag = "--" + key.replace("_", "-")
+        assert float(tokens[tokens.index(flag) + 1]) == value
+
+
 def test_every_step_has_its_raw_run_and_every_run_is_shown(report):
     shown = {s.run for sec in report.SECTIONS for s in sec.steps}
     on_disk = {p.stem for p in report.RUNS.glob("*.json")}

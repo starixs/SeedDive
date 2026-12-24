@@ -11,7 +11,15 @@ enum TurnProgress: Equatable {
 extension AppState {
     var automaticIslandVoice: Bool {
         guard !voiceKeptLocal, !voiceStaysLocal, provider != "Demo" else { return false }
+        if usesSkydive { return hostedSkydive || realtimeOnWake == LiveProviders.qwenDirect }
         return usesSeedModel ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
+    }
+
+    /// Unified Agent Island pill (official edition, Qwen Live / Multi-step, and
+    /// continuous voice). Legacy `.ready` / `.invitation` / standalone typing
+    /// windows are retired in this mode.
+    var usesUnifiedIsland: Bool {
+        edition == .official || automaticIslandVoice || (usesSkydive && !voiceKeptLocal && !voiceStaysLocal)
     }
 
     func progress(_ next: TurnProgress) {
@@ -35,7 +43,7 @@ extension IslandSession {
         case .hidden, .invitation, .ready: return .idle
         case .approval: return .waiting
         case .problem: return .error
-        case .typing: return state.live ? microphoneSignal : .idle
+        case .typing: return (state.live || state.usesUnifiedIsland) ? microphoneSignal : .idle
         default: break
         }
         if state.waitingForDecision { return .waiting }
@@ -59,6 +67,7 @@ extension IslandSession {
     }
 
     private var microphoneSignal: IslandSignal {
+        if !state.live && !state.listening && !state.awaitingLiveStart && state.usesUnifiedIsland { return .idle }
         if state.menuBarMicWarning != nil { return .error }
         if state.awaitingLiveStart || (state.live && !state.liveReady) { return .waking }
         return state.micBars == nil ? .waiting : .listening

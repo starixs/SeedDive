@@ -31,9 +31,14 @@ enum PermissionActions {
                 return
             }
         case .screenRecording:
+            // Only an explicit, successful reset may clear the one-shot prompt guard
+            // so macOS registers the current bundle again in Screen Recording.
+            if forcePrompt {
+                prompted.remove(.screenRecording)
+            }
             // Recovery is navigation only. A refused or stale entry must
             // never bring back the same modal on top of System Settings.
-            if requestScreenRecording,
+            if (requestScreenRecording || forcePrompt),
                PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame),
                prompted.insert(.screenRecording).inserted {
                 _ = CGRequestScreenCaptureAccess()

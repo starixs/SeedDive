@@ -298,7 +298,8 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
             ["cmd.exe", "/d", "/c", "call", str(here / "stardive.cmd"), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="oem",
+            errors="replace",
             timeout=120,
             env=None if env is None else {**os.environ, **env},
         )

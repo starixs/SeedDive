@@ -57,7 +57,7 @@ private func ended(_ s: inout SpeechInstall) -> String? { s.ended() }
         #expect(begin(&s, "qwen3-asr:1.7b"))
         s.install(line: "progress 0.1")
         #expect(ended(&s) == nil)  // the tool exited without "ready"
-        #expect(s.state("qwen3-asr:1.7b") == .failed("The download stopped. Try again."))
+        #expect(s.state("qwen3-asr:1.7b") == .failed(tr("下载已中断，请重试。", "The download stopped. Try again.")))
     }
 
     @Test func cancelLeavesTheModelMissing() {

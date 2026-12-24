@@ -85,7 +85,7 @@ struct HistoryView: View {
         let visible = Self.detailTask(from: state.tasks, matching: query, selection: selection)
         HStack(spacing: 0) {
             index(visible?.id)
-            Rectangle().fill(P.hairline).frame(width: 1)
+            Rectangle().fill(P.hairline).frame(width: 0.75)
             if let task = visible {
                 detail(task).id(task.id)
             } else { empty }
@@ -100,39 +100,45 @@ struct HistoryView: View {
         let visible = Self.filter(state.tasks, matching: query)
         let groups = groups(for: visible)
         let completed = visible.filter(\.landed).count
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                SeedMark(size: 21)
-                Text(tr("任务记录", "History")).font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                SeedMark(size: 22)
+                Text(tr("任务记录", "History")).font(.system(size: 18, weight: .semibold)).tracking(-0.2).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !Self.searchTerm(query).isEmpty {
                     Text(tr("\(visible.count) 条结果", "\(visible.count) \(visible.count == 1 ? "match" : "matches")"))
-                        .font(T.callout).foregroundStyle(P.ink2).monospacedDigit()
+                        .font(T.caption).foregroundStyle(P.ink2).monospacedDigit()
                 } else if completed > 0 {
                     Text(tr("已完成 \(completed)/\(visible.count)", "\(completed) of \(visible.count) done"))
-                        .font(T.callout).foregroundStyle(P.ink2).monospacedDigit()
+                        .font(T.caption).foregroundStyle(P.ink2).monospacedDigit()
                 } else if !visible.isEmpty {
-                    Text("\(visible.count)").font(T.callout).foregroundStyle(P.ink2).monospacedDigit()
+                    Text("\(visible.count)").font(T.caption).foregroundStyle(P.ink2).monospacedDigit()
                 }
-            }.padding(.horizontal, 20).padding(.top, 36)
+            }.padding(.horizontal, 16).padding(.top, 36)
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(P.ink3)
-                TextField(tr("搜索任务", "Search tasks"), text: $query).textFieldStyle(.plain)
+                Image(systemName: "magnifyingglass").font(.system(size: 12.5, weight: .medium)).foregroundStyle(P.ink3)
+                TextField(tr("搜索任务", "Search tasks"), text: $query).textFieldStyle(.plain).font(T.body)
                     .accessibilityLabel(tr("搜索任务", "Search tasks"))
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(SeedIconButton(size: 20)).accessibilityLabel(tr("清除搜索", "Clear search"))
                 }
-            }.padding(.horizontal, 10).frame(height: 32).background(P.surface, in: RoundedRectangle(cornerRadius: 8)).padding(.horizontal, 16)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(P.elevated, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(P.hairlineStrong, lineWidth: 0.75))
+            .shadow(color: P.shadowPaper, radius: 1, y: 1)
+            .padding(.horizontal, 12)
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(groups, id: \.0) { group in
-                            Text(group.0).font(T.label).foregroundStyle(P.ink2).padding(.leading, 9)
-                                .padding(.top, 9).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
+                            Text(group.0).font(T.caption).foregroundStyle(P.ink3).padding(.leading, 8)
+                                .padding(.top, 12).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
                             ForEach(group.1) { task in row(task, selected: selected == task.id) }
                         }
-                    }.padding(.horizontal, 10).padding(.bottom, 16)
+                    }.padding(.horizontal, 12).padding(.bottom, 16)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .onMoveCommand { direction in
@@ -145,26 +151,37 @@ struct HistoryView: View {
                     if let id { reader.scrollTo(id) }
                 }
             }
-        }.frame(width: 276).background(P.surfaceSunken)
+        }.frame(width: 280).background(P.surfaceSunken)
     }
 
     func row(_ task: TaskRecord, selected: Bool) -> some View {
-        Button { selection = task.id } label: {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+        return Button { selection = task.id } label: {
             HStack(alignment: .top, spacing: 8) {
-                historyMark(task, on: selected ? P.tint : hover == task.id ? P.quiet : P.surfaceSunken)
+                historyMark(task, on: selected ? P.elevated : hover == task.id ? P.quiet : P.surfaceSunken)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(task.title).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? P.accent : P.ink).lineLimit(1).truncationMode(.middle)
+                    Text(task.title).font(.system(size: 13, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(P.ink).lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 4) {
-                        Text(task.started.formatted(date: .omitted, time: .shortened))
+                        Text(task.started.formatted(date: .omitted, time: .shortened)).monospacedDigit()
+                        Text("·").foregroundStyle(P.ink3)
                         Text(status(task)).foregroundStyle(isWaiting(task) ? P.hold : P.ink2)
+                        Text("·").foregroundStyle(P.ink3)
                         Text(task.modeTitle).lineLimit(1).layoutPriority(-1)
                         Spacer(minLength: 1)
                     }.font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? P.tint : hover == task.id ? P.quiet : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 10).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if selected {
+                    shape.fill(P.elevated)
+                        .shadow(color: P.shadowPaper, radius: 3, y: 1)
+                    shape.stroke(P.hairline, lineWidth: 0.75)
+                } else if hover == task.id {
+                    shape.fill(P.quiet)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).onHover { hover = $0 ? task.id : nil }.help(task.title)
@@ -174,15 +191,27 @@ struct HistoryView: View {
 
     var empty: some View {
         let noTasks = Self.searchTerm(query).isEmpty
-        return VStack(spacing: 12) {
-            Text(noTasks ? tr("还没有任务", "No tasks yet") : tr("没有匹配的任务", "No matching tasks")).font(T.title)
-            if noTasks {
-                Text(tr("从小岛发起任务后，在这里回看结果和步骤。", "Start a task in Agent Island to see its result and steps here."))
-                    .font(T.body).foregroundStyle(P.ink2)
-            } else {
+        return VStack(spacing: 16) {
+            Image(systemName: noTasks ? "clock" : "magnifyingglass")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(P.ink2)
+                .frame(width: 48, height: 48)
+                .background(P.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(P.hairline, lineWidth: 0.75))
+                .accessibilityHidden(true)
+            Text(noTasks ? tr("还没有任务记录", "No tasks yet") : tr("没有匹配的任务", "No matching tasks"))
+                .font(T.title).foregroundStyle(P.ink)
+            if noTasks, let key = state.workingOpenShortcut {
+                HStack(spacing: 8) {
+                    Text(tr("按", "Press")).font(T.callout).foregroundStyle(P.ink2)
+                    SeedKeycap(text: key.display)
+                    Text(tr("唤起小岛", "to open Agent Island")).font(T.callout).foregroundStyle(P.ink2)
+                }
+            } else if !noTasks {
                 Button(tr("清除搜索", "Clear search")) { query = "" }.buttonStyle(SeedSecondaryButton())
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func isWaiting(_ task: TaskRecord) -> Bool {
@@ -192,8 +221,6 @@ struct HistoryView: View {
     private func status(_ task: TaskRecord) -> String {
         isWaiting(task) ? tr("等你确认", "Needs approval") : task.statusTitle
     }
-
-    private var rule: some View { Rectangle().fill(P.hairline).frame(height: 1) }
 
     @ViewBuilder private func historyMark(_ task: TaskRecord, on background: Color) -> some View {
         let status = isWaiting(task) ? IslandSignal.waiting : task.historySignal
@@ -207,111 +234,144 @@ struct HistoryView: View {
 
     private func detail(_ task: TaskRecord) -> some View {
         let result = task.historyResult
+        let waiting = isWaiting(task)
+        let statusColor: Color = waiting ? P.hold : task.landed ? P.success : P.ink2
+        let statusFill: Color = waiting ? P.warning : task.landed ? P.positive : P.quiet
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                HStack(spacing: 6) {
-                    historyMark(task, on: P.surface)
-                    Text(status(task)).foregroundStyle(isWaiting(task) ? P.hold : P.ink)
-                }
-                Text(task.modeTitle)
+            HStack(spacing: 8) {
+                StatusTag(
+                    text: status(task),
+                    color: statusColor,
+                    symbol: task.landed && !waiting ? "checkmark" : nil,
+                    pillFill: statusFill
+                )
+                StatusTag(text: task.modeTitle, color: P.ink2, symbol: InputMode(rawValue: task.mode)?.icon, pillFill: P.quiet)
                 Spacer()
                 Text(task.started.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: SeedLanguage.current.rawValue))))
+                    .font(T.caption).foregroundStyle(P.ink3).monospacedDigit()
             }
-            .font(T.callout).foregroundStyle(P.ink2)
-            .padding(.horizontal, 40).padding(.top, 38).padding(.bottom, 18)
+            .padding(.horizontal, 32).padding(.top, 36).padding(.bottom, 16)
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .firstTextBaseline, spacing: 16) {
-                        Text(task.title).font(.system(size: 24, weight: .semibold))
-                            .lineSpacing(4).textSelection(.enabled).accessibilityAddTraits(.isHeader)
+                        Text(task.title).font(T.display).tracking(-0.3)
+                            .lineSpacing(Theme.Leading.compact).textSelection(.enabled).accessibilityAddTraits(.isHeader)
                         Spacer(minLength: 8)
-                        if !result.isEmpty {
-                            let copied = copyFeedback == tr("已复制", "Copied")
-                            Button {
-                                let ok = state.pasteboard.write(result)
-                                copyFeedback = ok ? tr("已复制", "Copied") : tr("复制失败", "Copy failed")
-                                if ok {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                        if copyFeedback == tr("已复制", "Copied") { copyFeedback = nil }
+                        HStack(spacing: 8) {
+                            if !result.isEmpty {
+                                let copied = copyFeedback == tr("已复制", "Copied")
+                                Button {
+                                    let ok = state.pasteboard.write(result)
+                                    copyFeedback = ok ? tr("已复制", "Copied") : tr("复制失败", "Copy failed")
+                                    if ok {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                            if copyFeedback == tr("已复制", "Copied") { copyFeedback = nil }
+                                        }
                                     }
+                                } label: {
+                                    Label(copied ? tr("已复制", "Copied") : (copyFeedback ?? tr("复制结果", "Copy result")),
+                                          systemImage: copied ? "checkmark" : "doc.on.doc")
                                 }
-                            } label: {
-                                Label(copied ? tr("已复制", "Copied") : (copyFeedback ?? tr("复制结果", "Copy result")),
-                                      systemImage: copied ? "checkmark" : "doc.on.doc")
-                                    .font(T.callout)
-                                    .foregroundStyle(copied ? P.success : P.accent)
+                                .buttonStyle(SeedSecondaryButton())
+                                .fixedSize()
                             }
-                            .buttonStyle(.plain)
-                            .fixedSize()
+                            if task.state != "active" && task.state != "queued" {
+                                Button {
+                                    let summary = tr("任务反馈（\(task.modeTitle)，\(task.steps.count) 步）",
+                                                     "Task feedback (\(task.modeTitle), \(task.steps.count) steps)")
+                                    state.showFeedback(UserFeedback.Context(
+                                        source: .history,
+                                        prefilledTitle: summary,
+                                        prefilledMode: task.mode
+                                    ))
+                                } label: {
+                                    Label(tr("反馈", "Report"), systemImage: "exclamationmark.bubble")
+                                }
+                                .buttonStyle(SeedSecondaryButton())
+                                .fixedSize()
+                                .accessibilityLabel(tr("反馈此任务问题", "Report issue with this task"))
+                            }
                         }
                     }
-                    if isWaiting(task) {
-                        Text(tr("请在 Agent Island 核对操作和对象。", "Review the action and target in Agent Island."))
-                            .foregroundStyle(P.hold)
+                    if waiting {
+                        SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+                            PreferenceHint(tr("请在 Agent Island 核对操作和对象。", "Review the action and target in Agent Island."), color: P.hold)
+                        }
                     }
                     if !result.isEmpty {
-                        Text(result).font(.system(size: 16)).lineSpacing(6).textSelection(.enabled)
+                        Text(result).font(.system(size: 15)).lineSpacing(Theme.Leading.body).textSelection(.enabled)
                     } else {
                         Text(task.state == "active" || task.state == "queued"
                              ? tr("进行中", "In progress") : tr("暂无结果", "No result"))
-                            .foregroundStyle(P.ink2)
+                            .font(T.callout).foregroundStyle(P.ink2)
                     }
                     let hasApps = !task.historyApps.isEmpty
                     let approvals = task.approvals ?? []
-                    if hasApps || !approvals.isEmpty {
-                        rule.padding(.vertical, 4)
-                        Grid(alignment: .topLeading, horizontalSpacing: 32, verticalSpacing: 16) {
-                            if hasApps {
-                                GridRow {
-                                    Text(tr("应用", "Apps")).foregroundStyle(P.ink2)
-                                    Text(task.historyApps.joined(separator: tr("、", ", ")))
-                                }
-                            }
-                            if !approvals.isEmpty {
-                                GridRow {
-                                    Text(tr("已批准", "Approved")).foregroundStyle(P.ink2)
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        ForEach(Array(approvals.enumerated()), id: \.offset) { _, approval in
-                                            HStack {
-                                                Text(approval.action.title)
-                                                if let id = approval.commandID,
-                                                   let app = task.steps.first(where: { $0.id == id })?.applicationName {
-                                                    Text(app)
-                                                }
-                                                Text(approval.date.formatted(date: .omitted, time: .standard)).foregroundStyle(P.ink2)
+                    let readableSteps = task.steps.filter { !$0.displayText.isEmpty }
+                    if hasApps || !approvals.isEmpty || !readableSteps.isEmpty {
+                        SeedCard(padding: 16) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                if hasApps || !approvals.isEmpty {
+                                    Grid(alignment: .topLeading, horizontalSpacing: 24, verticalSpacing: 12) {
+                                        if hasApps {
+                                            GridRow {
+                                                Text(tr("应用", "Apps")).foregroundStyle(P.ink2)
+                                                Text(task.historyApps.joined(separator: tr("、", ", ")))
                                             }
                                         }
+                                        if !approvals.isEmpty {
+                                            GridRow {
+                                                Text(tr("已批准", "Approved")).foregroundStyle(P.ink2)
+                                                VStack(alignment: .leading, spacing: 8) {
+                                                    ForEach(Array(approvals.enumerated()), id: \.offset) { _, approval in
+                                                        HStack(spacing: 8) {
+                                                            Text(approval.action.title)
+                                                            if let id = approval.commandID,
+                                                               let app = task.steps.first(where: { $0.id == id })?.applicationName {
+                                                                Text(app).foregroundStyle(P.ink2)
+                                                            }
+                                                            Text(approval.date.formatted(date: .omitted, time: .standard))
+                                                                .font(T.mono).foregroundStyle(P.ink3)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }.font(T.body)
+                                }
+                                if (hasApps || !approvals.isEmpty) && !readableSteps.isEmpty {
+                                    SeedInsetDivider()
+                                }
+                                if !readableSteps.isEmpty {
+                                    DisclosureGroup(tr("查看经过（\(readableSteps.count) 步）", "Steps (\(readableSteps.count))")) {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            ForEach(Array(readableSteps.enumerated()), id: \.offset) { idx, step in
+                                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                    Text("\(idx + 1).").font(T.caption).foregroundStyle(P.ink3).monospacedDigit()
+                                                        .frame(width: 24, alignment: .trailing)
+                                                    Text(step.displayText).font(T.callout).lineSpacing(Theme.Leading.compact)
+                                                        .foregroundStyle(step.status == .failed ? P.danger : P.ink2)
+                                                    Spacer(minLength: 0)
+                                                }
+                                            }
+                                        }.padding(.top, 10)
                                     }
+                                    .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
                                 }
                             }
-                        }.font(T.body)
-                    }
-                    let readableSteps = task.steps.filter { !$0.displayText.isEmpty }
-                    if !readableSteps.isEmpty {
-                        DisclosureGroup(tr("查看经过（\(readableSteps.count) 步）", "Steps (\(readableSteps.count))")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(Array(readableSteps.enumerated()), id: \.offset) { idx, step in
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text("\(idx + 1).").font(T.caption).foregroundStyle(P.ink3).monospacedDigit()
-                                            .frame(width: 22, alignment: .trailing)
-                                        Text(step.displayText).font(T.callout).foregroundStyle(step.status == .failed ? P.danger : P.ink2)
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                            }.padding(.top, 10)
                         }
-                        .font(T.callout).foregroundStyle(P.ink2)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 40).padding(.bottom, 32)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 32).padding(.bottom, 32)
             }.scrollBounceBehavior(.basedOnSize)
             if state.current?.id == task.id {
-                HStack {
+                SeedInsetDivider()
+                HStack(spacing: 12) {
                     Spacer()
                     if let decision = state.pendingDecision {
                         Button(tr("拒绝", "Decline")) { state.decline(decision) }.buttonStyle(SeedSecondaryButton())
                     }
                     StopControl(action: state.stop)
-                }.padding(.horizontal, 40).frame(height: 68).background(P.surface)
+                }.padding(.horizontal, 32).frame(height: 64).background(P.surface)
             }
         }
     }

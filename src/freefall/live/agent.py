@@ -85,8 +85,21 @@ def live_prompt(platform: str | None = None) -> str:
     return _LIVE_TEMPLATE.format(computer=computer, key="cmd+a" if platform == "macos" else "ctrl+a")
 
 
-def offers_open(session) -> bool:
+def windows_desktop_open(session) -> bool:
+    """True when a verified Windows desktop full-screen Drive session can run native `open`."""
     return (
+        not getattr(session, "local", True)
+        and live_platform(session) == "windows"
+        and session.mode == "drive"
+        and session.capture_mode == "screen"
+        and not session.target_app
+        and bool(getattr(session, "owner", False))
+        and getattr(session, "desktop", None) is not None
+    )
+
+
+def offers_open(session) -> bool:
+    return windows_desktop_open(session) or (
         not getattr(session, "local", True)
         and live_platform(session) == "macos"
         and session.mode in ("background", "drive")
@@ -386,11 +399,18 @@ class LiveAgent:
     async def start(self) -> None:
         instructions = live_prompt(live_platform(self.s))
         if offers_open(self.s):
-            instructions += (
-                '\nTo launch or switch apps, use open "Name" in act(lines), for example open "Safari". '
-                "Avoid Spotlight (cmd+space) and cmd+tab. For a visible file or folder, use its row. "
-                "Check the result before reporting success. A background app may stay behind."
-            )
+            if live_platform(self.s) == "macos":
+                instructions += (
+                    '\nTo launch or switch apps, use open "Name" in act(lines), for example open "Safari". '
+                    "Avoid Spotlight (cmd+space) and cmd+tab. For a visible file or folder, use its row. "
+                    "Check the result before reporting success. A background app may stay behind."
+                )
+            else:
+                instructions += (
+                    '\nTo launch or switch installed apps, use open "Name" in act(lines). '
+                    "Avoid pressing Win or alt+tab to switch apps. For a visible file or folder, use its row. "
+                    "Check the result before reporting success."
+                )
         live_context = getattr(self.s, "live_context", None)
         if callable(live_context) and (extra := live_context()):
             instructions = instructions + "\n\n" + extra

@@ -64,5 +64,8 @@ import Testing
 
         let allGood = InputReadiness.Permissions(screenRecording: true, accessibility: true, microphone: .allowed)
         #expect(PermissionRecovery.missingResettablePermissions(from: allGood).isEmpty)
+
+        // A stale positive preflight that ScreenCaptureKit refused must still allow resetting Screen Recording.
+        #expect(PermissionRecovery.missingResettablePermissions(from: allGood, screenCaptureRefused: true) == [.screenRecording])
     }
 }

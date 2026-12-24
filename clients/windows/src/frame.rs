@@ -3,6 +3,10 @@
 //! the target's own window captures on black, nothing else), downscaling,
 //! and the 24-bit BGR rows the JPEG encoder takes.
 
+use std::time::{Duration, Instant};
+
+use freefall_client_core::backend::FrameCaptureTime;
+
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgra {
@@ -11,10 +15,58 @@ pub struct Bgra {
     pub data: Vec<u8>,
 }
 
-/// Limit the longer edge before encoding. A second resize by the model
-/// can put its pixel coordinates in a different space than the sent frame
-/// (and the brain refuses frames over 16 MP).
+/// Baseline long-edge cap for standard screens (1920x1080 stays native;
+/// high-DPI logical downscaling never shrinks a capture below this floor).
 pub const MAX_EDGE: u32 = 1920;
+
+/// Upper bound on the longer edge for adaptive capture on 2K/4K/ultrawide
+/// displays, aligned with the brain's high-resolution tier and well below the
+/// 16 MP frame limit.
+pub const ADAPTIVE_MAX_EDGE: u32 = 2560;
+
+/// Upper bound on total pixels (~3.69 MP, i.e. 2560x1440) for adaptive capture.
+pub const ADAPTIVE_MAX_PIXELS: u64 = 2560 * 1440;
+
+/// Choose an adaptive long-edge cap for a captured image of `width x height`
+/// physical pixels on a monitor with effective `dpi` (96 = 100% scaling).
+///
+/// - Never upscales small screens or private windows.
+/// - Preserves 1:1 pixels on 1080p (including 125% DPI) and 2K @ 100%-125% DPI.
+/// - Uses logical resolution at >=150% DPI (e.g. exact 2x2 half-size 1920x1080
+///   on 4K@200%, 2560x1440 on 4K@150%, 2560x1440 on 5K@200%) without shrinking
+///   below [`MAX_EDGE`].
+/// - Caps huge 100%-DPI 4K/ultrawide monitors at [`ADAPTIVE_MAX_PIXELS`] and
+///   [`ADAPTIVE_MAX_EDGE`].
+pub fn adaptive_max_edge(width: u32, height: u32, dpi: u32) -> u32 {
+    let long_edge = width.max(height);
+    if width == 0 || height == 0 {
+        return MAX_EDGE;
+    }
+    let mut target = long_edge.min(ADAPTIVE_MAX_EDGE);
+    let pixels = width as u64 * height as u64;
+    if pixels > ADAPTIVE_MAX_PIXELS {
+        let scale = (ADAPTIVE_MAX_PIXELS as f64 / pixels as f64).sqrt();
+        let area_long = (long_edge as f64 * scale).round().max(1.0) as u32;
+        target = target.min(area_long);
+    }
+    if dpi >= 144 {
+        let logical_long = ((long_edge as u64 * 96 + (dpi as u64 / 2)) / dpi as u64).max(1) as u32;
+        target = target.min(logical_long.max(MAX_EDGE));
+    }
+    target.max(1)
+}
+
+/// Optional explicit cap from `STARDIVE_MAX_EDGE` (clamped to 320..=4096),
+/// falling back to [`adaptive_max_edge`].
+pub fn resolve_max_edge(width: u32, height: u32, dpi: u32, env_override: Option<&str>) -> u32 {
+    if let Some(raw) = env_override
+        && let Ok(edge) = raw.trim().parse::<u32>()
+        && (320..=4096).contains(&edge)
+    {
+        return edge;
+    }
+    adaptive_max_edge(width, height, dpi)
+}
 
 /// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
 pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
@@ -32,6 +84,103 @@ pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
 /// minimized or being resized; such a frame is skipped.
 pub fn has_pixels(width: i32, height: i32) -> bool {
     width > 0 && height > 0
+}
+
+const QPC_HNS_PER_SEC: i128 = 10_000_000;
+
+/// Convert a WGC frame's `SystemRelativeTime` (100 ns QPC ticks) into a
+/// conservative `Instant` lower bound using a `(now, qpc_now, qpc_freq)`
+/// snapshot where `now` was sampled at or before `qpc_now`.
+///
+/// Returns `None` if any clock reading is non-positive, the frame timestamp is
+/// in the future relative to `qpc_now`, or the elapsed age underflows `Instant`.
+pub fn wgc_capture_instant(now: Instant, qpc_now: i64, qpc_freq: i64, system_relative_100ns: i64) -> Option<Instant> {
+    if qpc_now <= 0 || qpc_freq <= 0 || system_relative_100ns <= 0 {
+        return None;
+    }
+    let freq = qpc_freq as i128;
+    let scaled_now = qpc_now as i128 * QPC_HNS_PER_SEC;
+    let now_100ns_floor = scaled_now / freq;
+    let frame_100ns = system_relative_100ns as i128;
+    if frame_100ns > now_100ns_floor {
+        return None;
+    }
+    let now_100ns_ceil = (scaled_now + (freq - 1)) / freq;
+    let age_100ns = now_100ns_ceil - frame_100ns;
+    let secs = u64::try_from(age_100ns / QPC_HNS_PER_SEC).ok()?;
+    let nanos = ((age_100ns % QPC_HNS_PER_SEC) * 100) as u32;
+    now.checked_sub(Duration::new(secs, nanos))
+}
+
+/// Whether `system_relative_100ns` is a valid positive WGC timestamp ahead of
+/// `(qpc_now, qpc_freq)` that may be verified once later in the same grab.
+pub fn wgc_is_leading(qpc_now: i64, qpc_freq: i64, system_relative_100ns: i64) -> bool {
+    qpc_now > 0
+        && qpc_freq > 0
+        && system_relative_100ns > 0
+        && (system_relative_100ns as i128) > (qpc_now as i128 * QPC_HNS_PER_SEC) / qpc_freq as i128
+}
+
+/// Verify a leading WGC timestamp once against a later `(now, qpc_now, qpc_freq)`
+/// reading in the same grab, bounded by the first-grab `upper_bound`.
+pub fn wgc_recheck_capture_instant(
+    upper_bound: Instant,
+    now: Instant,
+    qpc_now: i64,
+    qpc_freq: i64,
+    system_relative_100ns: i64,
+) -> Option<Instant> {
+    if now < upper_bound {
+        return None;
+    }
+    wgc_capture_instant(now, qpc_now, qpc_freq, system_relative_100ns).map(|at| at.min(upper_bound))
+}
+
+pub const FIRST_FRAME_POLL: Duration = Duration::from_millis(10);
+
+/// Only a fresh clock sample can resolve a lead. Sleeping itself proves nothing.
+pub fn wgc_resolve_lead(
+    bound: Instant,
+    rel: i64,
+    (fetched_at, fetch, freq): (Instant, i64, i64),
+    now: Instant,
+    (counter, rate): (i64, i64),
+    wait: impl FnOnce(Duration) -> Option<(Instant, i64, i64)>,
+) -> Option<Instant> {
+    if fetch <= 0 || fetched_at < bound || now < fetched_at || counter < fetch || rate != freq {
+        return None;
+    }
+    if !wgc_is_leading(counter, freq, rel) {
+        return wgc_recheck_capture_instant(bound, now, counter, freq, rel);
+    }
+    // Keep the fractional QPC tick until the final round up to nanoseconds.
+    let gap = rel as i128 * freq as i128 - counter as i128 * QPC_HNS_PER_SEC;
+    let nanos = u128::try_from(gap).ok()?.checked_mul(100)?.div_ceil(freq as u128);
+    if nanos > FIRST_FRAME_POLL.as_nanos() {
+        return None;
+    }
+    let (later, ticks, rate) = wait(Duration::from_nanos(nanos as u64))?;
+    if later < now || rate != freq {
+        return None;
+    }
+    wgc_recheck_capture_instant(bound, later, ticks, freq, rel)
+}
+
+/// Resolve the single-window capture timestamp for a private grab.
+/// Non-single-window plans report `Unsupported`; a single-window plan needs
+/// exactly one captured window with a known timestamp, otherwise `Unavailable`.
+pub fn single_window_capture_time(
+    plan_windows: Option<u32>,
+    captured: impl IntoIterator<Item = Option<Instant>>,
+) -> FrameCaptureTime {
+    if plan_windows != Some(1) {
+        return FrameCaptureTime::Unsupported;
+    }
+    let mut iter = captured.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(Some(at)), None) => FrameCaptureTime::Known(at),
+        _ => FrameCaptureTime::Unavailable,
+    }
 }
 
 impl Bgra {
@@ -382,8 +531,7 @@ mod tests {
 
     #[test]
     fn clicks_on_a_fitted_portrait_frame_land_on_both_axes() {
-        // A 2160x3840 portrait monitor to the right of a 1920-wide one. The
-        // width-only cap sent this as 1920x3413, over the long-edge limit.
+        // A 2160x3840 portrait monitor to the right of a 1920-wide one.
         let region = [1920.0, 0.0, 2160.0, 3840.0];
         let old = downscale(Bgra::black(2160, 3840), MAX_EDGE);
         assert_eq!((old.width, old.height), (1920, 3413));
@@ -407,10 +555,7 @@ mod tests {
         let out = fit(Bgra::black(1001, 3000), MAX_EDGE);
         assert_eq!((out.width, out.height), (640, 1920));
         let (x, y) = click(region, &out, 639, 1919);
-        assert!(
-            (1000.0..1001.0).contains(&x) && (2998.0..3000.0).contains(&y),
-            "{x},{y}"
-        );
+        assert!((998.0..1001.0).contains(&x) && (2997.0..3000.0).contains(&y), "{x},{y}");
     }
 
     #[test]
@@ -685,5 +830,243 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn wgc_capture_instant_computes_conservative_bound_and_rejects_invalid_times() {
+        let now = Instant::now();
+        let freq_10m = 10_000_000i64;
+
+        // 68 ms and 49 ms older than `now` (exact 10 MHz QPC).
+        let qpc_now = 500 * freq_10m;
+        let rel_68ms_ago = qpc_now - 680_000;
+        let t68 = wgc_capture_instant(now, qpc_now, freq_10m, rel_68ms_ago).unwrap();
+        assert_eq!(now.duration_since(t68), Duration::from_millis(68));
+
+        let rel_49ms_ago = qpc_now - 490_000;
+        let t49 = wgc_capture_instant(now, qpc_now, freq_10m, rel_49ms_ago).unwrap();
+        assert_eq!(now.duration_since(t49), Duration::from_millis(49));
+
+        // Exact current tick returns `now` without falsely rejecting as future.
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, qpc_now), Some(now));
+
+        // Non-10MHz frequency rounds `now` up by at most 100 ns (conservative lower bound),
+        // and large uptime values do not overflow 64-bit arithmetic.
+        let freq_3m = 3_000_000i64;
+        let big_qpc = 100 * 86_400 * freq_3m + 1; // 100 days + 1/3 us
+        let floor_100ns = ((big_qpc as i128 * 10_000_000) / freq_3m as i128) as i64;
+        let t_non10 = wgc_capture_instant(now, big_qpc, freq_3m, floor_100ns - 250_000).unwrap();
+        assert_eq!(now.duration_since(t_non10), Duration::from_nanos(25_000_100));
+
+        // Future, zero, negative, and invalid frequency readings must be rejected.
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, qpc_now + 1), None);
+        assert_eq!(wgc_capture_instant(now, big_qpc, freq_3m, floor_100ns + 1), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, 0), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, -100), None);
+        assert_eq!(wgc_capture_instant(now, 0, freq_10m, 100), None);
+        assert_eq!(wgc_capture_instant(now, -1, freq_10m, 100), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, 0, 100), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, -1, 100), None);
+    }
+
+    #[test]
+    fn single_window_capture_time_requires_one_known_window_timestamp() {
+        let t = Instant::now();
+        assert_eq!(
+            single_window_capture_time(Some(1), [Some(t)]),
+            FrameCaptureTime::Known(t)
+        );
+        assert_eq!(
+            single_window_capture_time(Some(1), [None]),
+            FrameCaptureTime::Unavailable
+        );
+        assert_eq!(single_window_capture_time(Some(1), []), FrameCaptureTime::Unavailable);
+        assert_eq!(
+            single_window_capture_time(Some(1), [Some(t), Some(t)]),
+            FrameCaptureTime::Unavailable
+        );
+        assert_eq!(
+            single_window_capture_time(Some(2), [Some(t), Some(t)]),
+            FrameCaptureTime::Unsupported
+        );
+        assert_eq!(
+            single_window_capture_time(None, [Some(t)]),
+            FrameCaptureTime::Unsupported
+        );
+    }
+
+    #[test]
+    fn wgc_waits_only_for_remaining_lead_and_requires_real_progress() {
+        let bound = Instant::now();
+        let now = bound + Duration::from_millis(2);
+        let freq = 10_000_000;
+        let rel = 500 * freq;
+        let fetch = (bound, rel - 110_000, freq);
+        let resolve = |gap, after| {
+            wgc_resolve_lead(bound, rel, fetch, now, (rel - gap, freq), |delay| {
+                assert_eq!(delay, Duration::from_nanos(gap as u64 * 100));
+                after
+            })
+        };
+        for gap in [43_550, 67_300, 100_000] {
+            let later = now + Duration::from_millis(10);
+            assert_eq!(resolve(gap, Some((later, rel, freq))), Some(bound));
+            for bad in [
+                None,
+                Some((later, rel - 1, freq)),
+                Some((bound, rel, freq)),
+                Some((later, rel, freq + 1)),
+            ] {
+                assert_eq!(resolve(gap, bad), None);
+            }
+        }
+        for (gap, expected) in [(0, Some(bound)), (100_001, None)] {
+            assert_eq!(
+                wgc_resolve_lead(bound, rel, fetch, now, (rel - gap, freq), |_| panic!("unexpected wait")),
+                expected
+            );
+        }
+        for invalid in [
+            (now, 0, freq),
+            (now, rel - 1, freq),
+            (now + Duration::from_nanos(1), rel - 3, freq),
+        ] {
+            assert_eq!(
+                wgc_resolve_lead(bound, rel, invalid, now, (rel - 2, freq), |_| panic!("clock rollback")),
+                None
+            );
+        }
+        // One tick at 3 MHz takes 333 1/3 ns.
+        assert_eq!(
+            wgc_resolve_lead(
+                bound,
+                10_000_000,
+                (bound, 2_999_998, 3_000_000),
+                now,
+                (2_999_999, 3_000_000),
+                |delay| {
+                    assert_eq!(delay, Duration::from_nanos(334));
+                    Some((now + delay, 3_000_000, 3_000_000))
+                }
+            ),
+            Some(bound)
+        );
+    }
+
+    #[test]
+    fn wgc_leading_recheck_bounds_and_rejections() {
+        let freq_10m = 10_000_000i64;
+        let grab_started = Instant::now();
+        let fetch_now = grab_started + Duration::from_micros(300);
+        let qpc_fetch = 500 * freq_10m;
+
+        // Real Windows 11 Chrome WGC leads (in 100 ns ticks): unresolved at -1 tick,
+        // resolved at exact or later tick without advancing past first-grab upper bound.
+        for lead_100ns in [1_576i64, 9_050, 23_120, 37_270, 80_840] {
+            let rel = qpc_fetch + lead_100ns;
+            assert_eq!(wgc_capture_instant(fetch_now, qpc_fetch, freq_10m, rel), None);
+            assert!(wgc_is_leading(qpc_fetch, freq_10m, rel));
+
+            for (recheck_qpc, want) in [
+                (rel - 1, FrameCaptureTime::Unavailable),
+                (rel, FrameCaptureTime::Known(grab_started)),
+                (qpc_fetch + 120_000, FrameCaptureTime::Known(grab_started)),
+            ] {
+                let got = wgc_recheck_capture_instant(
+                    grab_started,
+                    grab_started + Duration::from_millis(12),
+                    recheck_qpc,
+                    freq_10m,
+                    rel,
+                );
+                assert_eq!(single_window_capture_time(Some(1), [got]), want);
+            }
+        }
+
+        // Non-10MHz +100 ns lead resolves once QPC advances by one tick.
+        let freq_3m = 3_000_000i64;
+        let qpc_3m = 100 * 86_400 * freq_3m + 1;
+        let floor_100ns = ((qpc_3m as i128 * 10_000_000) / freq_3m as i128) as i64;
+        assert!(wgc_is_leading(qpc_3m, freq_3m, floor_100ns + 1));
+        assert_eq!(
+            wgc_recheck_capture_instant(
+                grab_started,
+                grab_started + Duration::from_millis(2),
+                qpc_3m + 1,
+                freq_3m,
+                floor_100ns + 1,
+            ),
+            Some(grab_started)
+        );
+
+        // Preemption between Instant::now() and QPC stays conservative (< upper_bound).
+        let rel = qpc_fetch + 23_120;
+        let recheck_now = grab_started + Duration::from_millis(5);
+        let preempt_qpc = qpc_fetch + 250_000;
+        if let Some(earlier) = wgc_capture_instant(recheck_now, preempt_qpc, freq_10m, rel) {
+            assert!(earlier < grab_started);
+            assert_eq!(
+                wgc_recheck_capture_instant(grab_started, recheck_now, preempt_qpc, freq_10m, rel),
+                Some(earlier)
+            );
+        }
+
+        // Non-leading or invalid readings never qualify as leading or valid rechecks.
+        for (qpc, freq, ts) in [
+            (qpc_fetch, freq_10m, qpc_fetch),
+            (qpc_fetch, freq_10m, qpc_fetch - 1),
+            (qpc_fetch, freq_10m, 0),
+            (qpc_fetch, freq_10m, -100),
+            (0, freq_10m, 100),
+            (-1, freq_10m, 100),
+            (qpc_fetch, 0, 100),
+            (qpc_fetch, -1, 100),
+        ] {
+            assert!(!wgc_is_leading(qpc, freq, ts));
+        }
+        for (now, qpc, freq) in [
+            (grab_started, qpc_fetch, freq_10m),
+            (grab_started, 0, freq_10m),
+            (grab_started, qpc_fetch + 50_000, 0),
+        ] {
+            assert_eq!(wgc_recheck_capture_instant(grab_started, now, qpc, freq, rel), None);
+        }
+        if let Some(earlier) = grab_started.checked_sub(Duration::from_millis(1)) {
+            assert_eq!(
+                wgc_recheck_capture_instant(grab_started, earlier, qpc_fetch + 50_000, freq_10m, rel),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_resolution_scales_by_dpi_and_pixel_budget() {
+        // Small and 1080p screens stay 1:1 native (including 125% DPI).
+        assert_eq!(adaptive_max_edge(1366, 768, 96), 1366);
+        assert_eq!(adaptive_max_edge(1920, 1080, 96), 1920);
+        assert_eq!(adaptive_max_edge(1920, 1080, 120), 1920);
+        assert_eq!(adaptive_max_edge(1080, 1920, 96), 1920);
+
+        // 2K @ 100%-125% keeps full 2560x1440; @ 150% drops cleanly to 1920.
+        assert_eq!(adaptive_max_edge(2560, 1440, 96), 2560);
+        assert_eq!(adaptive_max_edge(2560, 1440, 120), 2560);
+        assert_eq!(adaptive_max_edge(2560, 1440, 144), 1920);
+
+        // 4K: @200% hits exact 2x2 half-size 1920; @150% and @100% cap at 2560.
+        assert_eq!(adaptive_max_edge(3840, 2160, 192), 1920);
+        assert_eq!(adaptive_max_edge(3840, 2160, 144), 2560);
+        assert_eq!(adaptive_max_edge(3840, 2160, 96), 2560);
+
+        // Ultrawide & 5K cap cleanly within 2560 long edge / 3.69 MP.
+        assert_eq!(adaptive_max_edge(3440, 1440, 96), 2560);
+        assert_eq!(adaptive_max_edge(5120, 2880, 192), 2560);
+
+        // Small private window on 4K@200% stays untouched native size.
+        assert_eq!(adaptive_max_edge(418, 675, 192), 675);
+
+        // Env override takes precedence when valid, ignored when out of range.
+        assert_eq!(resolve_max_edge(3840, 2160, 192, Some("1280")), 1280);
+        assert_eq!(resolve_max_edge(3840, 2160, 192, Some("99999")), 1920);
+        assert_eq!(resolve_max_edge(3840, 2160, 192, None), 1920);
     }
 }

@@ -69,4 +69,17 @@ public struct Mapping: Equatable, Sendable {
     public func scaleDelta(_ dx: Double, _ dy: Double) -> (Double, Double) {
         (dx * display.widthPt / Double(shotW), dy * display.heightPt / Double(shotH))
     }
+
+    /// Normalized 0..1000 grid -> Quartz global points (single conversion, no pixel intermediate).
+    public func normToGlobal(_ xNorm: Double, _ yNorm: Double) -> (x: Double, y: Double) {
+        let cx = min(max(xNorm, 0), 1000)
+        let cy = min(max(yNorm, 0), 1000)
+        let gx = display.x + (cx / 1000.0) * display.widthPt
+        let gy = display.y + (cy / 1000.0) * display.heightPt
+        return ((gx * 10).rounded() / 10, (gy * 10).rounded() / 10)
+    }
+
+    public func normDelta(_ dw: Double, _ dh: Double) -> (Double, Double) {
+        (dw * display.widthPt / 1000.0, dh * display.heightPt / 1000.0)
+    }
 }

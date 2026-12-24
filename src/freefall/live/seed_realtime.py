@@ -499,7 +499,11 @@ class SeedRealtimeBackend:
             token = await asyncio.to_thread(raixis_auth.get_access_token)
             if not token:
                 raise ProviderError("请先登录锐识账号")
-            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self._hosted_session}
+            headers = {
+                **raixis_auth.client_headers(),
+                "Authorization": f"Bearer {token}",
+                "X-SeedDive-Session-Id": self._hosted_session,
+            }
         ws = None
         try:
             async with asyncio.timeout(10):
@@ -697,6 +701,7 @@ class SeedRealtimeBackend:
         if kind in (_ASR + "started", _ASR + "completed") and not self._replies.input_boundary(event):
             return []
         if kind.startswith(_ASR):
+            self.asr_item = _id(event, "item_id")
             self._observe(kind)
         if kind == _ASR + "started":
             self._new_caption = True

@@ -25,6 +25,7 @@ import hmac
 import json
 import math
 import os
+import platform
 import re
 import secrets
 import stat
@@ -42,13 +43,22 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from freefall import __version__
-from freefall.config import RAIXIS_API, RAIXIS_SEED, RAIXIS_TEST, Config, ConfigError, _is_loopback, split_spec
+from freefall.config import (
+    RAIXIS_API,
+    RAIXIS_SEED,
+    RAIXIS_SKYDIVE,
+    RAIXIS_TEST,
+    Config,
+    ConfigError,
+    _is_loopback,
+    split_spec,
+)
 from freefall.edition import is_official_build as is_official_build
 from freefall.redact import error_text, redact_provider_text
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
-RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=stardive"
 
 RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
@@ -59,7 +69,73 @@ KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0
 LOGIN_TIMEOUT_S = 300.0
-USER_AGENT = f"StarDive/{__version__}"
+
+_PLATFORM_LABELS: dict[str, tuple[str, str]] = {
+    "darwin": ("macos", "macOS"),
+    "win32": ("windows", "Windows"),
+    "cygwin": ("windows", "Windows"),
+    "msys": ("windows", "Windows"),
+    "linux": ("linux", "Linux"),
+}
+_ARCH_ALIASES: dict[str, str] = {
+    "arm64": "arm64",
+    "aarch64": "arm64",
+    "x86_64": "x64",
+    "amd64": "x64",
+    "x64": "x64",
+    "x86": "x86",
+    "i386": "x86",
+    "i686": "x86",
+}
+
+
+def client_platform(*, platform_name: str | None = None) -> str | None:
+    """Canonical coarse OS family sent to authenticated Raixis endpoints."""
+    raw = (sys.platform if platform_name is None else platform_name).strip().lower()
+    if raw.startswith("linux"):
+        return "linux"
+    mapped = _PLATFORM_LABELS.get(raw)
+    return mapped[0] if mapped is not None else None
+
+
+def _client_arch(machine: str | None = None) -> str | None:
+    raw = (platform.machine() if machine is None else machine).strip().lower()
+    return _ARCH_ALIASES.get(raw)
+
+
+def client_user_agent(
+    *,
+    version: str = __version__,
+    platform_name: str | None = None,
+    machine: str | None = None,
+) -> str:
+    """Coarse User-Agent for Raixis auth/gateway requests (version + OS + CPU arch only)."""
+    plat = client_platform(platform_name=platform_name)
+    if plat is None:
+        return f"StarDive/{version}"
+    os_label = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}[plat]
+    arch = _client_arch(machine)
+    return f"StarDive/{version} ({os_label}; {arch})" if arch else f"StarDive/{version} ({os_label})"
+
+
+def client_headers(
+    *,
+    version: str = __version__,
+    platform_name: str | None = None,
+    machine: str | None = None,
+) -> dict[str, str]:
+    """Standard client identification headers for authenticated Raixis gateway calls."""
+    headers = {
+        "User-Agent": client_user_agent(version=version, platform_name=platform_name, machine=machine),
+        "X-StarDive-Version": version,
+    }
+    plat = client_platform(platform_name=platform_name)
+    if plat is not None:
+        headers["X-StarDive-Platform"] = plat
+    return headers
+
+
+USER_AGENT = client_user_agent()
 
 _MAX_SESSION_BYTES = 64 * 1024
 _MAX_SECURITY_LINE_BYTES = 4000
@@ -610,7 +686,7 @@ def _http_client(
         follow_redirects=False,
         trust_env=not _is_loopback(host),
         transport=transport,
-        headers={"user-agent": USER_AGENT, "accept": "application/json"},
+        headers={**client_headers(), "accept": "application/json"},
     )
 
 
@@ -819,19 +895,21 @@ def get_access_token(
 
 def fetch_account(
     *,
+    access_token: str | None = None,
     store: CredentialStore | None = None,
     api_base_url: str | None = None,
     transport: httpx.BaseTransport | None = None,
     timeout: float = HTTP_TIMEOUT_S,
     use_env_token: bool = True,
 ) -> dict[str, Any]:
-    cred_store = store or default_store()
     base = api_base(api_base_url)
-    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token else ""
-    if env_token:
-        token = env_token
+    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+    if access_token is not None or env_token:
+        # A capability check must authorize exactly the bearer used for the upgrade.
+        token = access_token if access_token is not None else env_token
         can_retry = False
     else:
+        cred_store = store or default_store()
         token_or_none = get_access_token(
             store=cred_store,
             api_base_url=base,
@@ -879,7 +957,10 @@ def fetch_account(
     if not isinstance(data, dict):
         raise RaixisAuthError("account lookup failed: unexpected response shape")
     account = {k: v for k, v in data.items() if k not in {"access_token", "refresh_token"}}
-    if not account.get("recharge_url"):
+    if (
+        not account.get("recharge_url")
+        or account["recharge_url"] == "https://www.raixis.com/recharge?tab=credits&from=seeddive"
+    ):
         account["recharge_url"] = RECHARGE_URL
     return account
 
@@ -913,6 +994,215 @@ def logout(
         "logged_out": True,
         "had_session": had_session,
         "remote_revoked": remote_revoked,
+    }
+
+
+# ------------------------------------------------------------------ feedback
+
+
+FEEDBACK_CATEGORIES = frozenset({"functional", "display", "performance", "data", "account", "billing", "other"})
+FEEDBACK_LOCALES = frozenset({"zh", "en"})
+FEEDBACK_MAX_IMAGES = 5
+FEEDBACK_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_FEEDBACK_EMAIL_RE = re.compile(r"\A[^@\s]+@[^@\s]+\.[^@\s]+\Z")
+
+
+class RaixisFeedbackValidationError(ValueError):
+    """Raised when a feedback payload or image attachment fails client-side validation."""
+
+
+def _clean_optional_text(value: Any, *, field: str, limit: int) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RaixisFeedbackValidationError(f"{field} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > limit:
+        raise RaixisFeedbackValidationError(f"{field} exceeds maximum length ({limit})")
+    return stripped
+
+
+def _detect_feedback_image(path: Path) -> tuple[str, bytes, str]:
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise RaixisFeedbackValidationError(f"cannot read image {path.name}: {exc.strerror or exc}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise RaixisFeedbackValidationError(f"attachment is not a regular file: {path.name}")
+    if st.st_size <= 0:
+        raise RaixisFeedbackValidationError(f"image is empty: {path.name}")
+    if st.st_size > FEEDBACK_MAX_IMAGE_BYTES:
+        raise RaixisFeedbackValidationError("单张图片不能超过 10 MB")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise RaixisFeedbackValidationError(f"cannot read image {path.name}: {exc.strerror or exc}") from None
+    if len(data) > FEEDBACK_MAX_IMAGE_BYTES:
+        raise RaixisFeedbackValidationError("单张图片不能超过 10 MB")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        content_type, ext = "image/png", "png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        content_type, ext = "image/jpeg", "jpg"
+    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        content_type, ext = "image/webp", "webp"
+    else:
+        raise RaixisFeedbackValidationError("仅支持 PNG、JPG/JPEG、WebP 图片")
+    filename = (path.name or f"screenshot.{ext}")[:255]
+    return filename, data, content_type
+
+
+def submit_feedback(
+    *,
+    title: str,
+    description: str,
+    email: str | None = None,
+    category: str = "functional",
+    reproduction_steps: str | None = None,
+    expected_result: str | None = None,
+    actual_result: str | None = None,
+    page_url: str | None = None,
+    locale: str = "zh",
+    user_agent: str | None = None,
+    image_paths: list[str | Path] | tuple[str | Path, ...] = (),
+    access_token: str | None = None,
+    store: CredentialStore | None = None,
+    api_base_url: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = HTTP_TIMEOUT_S,
+    use_env_token: bool = True,
+) -> dict[str, str]:
+    """Submit structured feedback to the Raixis backend (`POST /api/feedback/bug`)."""
+    cat = (category or "functional").strip().lower()
+    if cat not in FEEDBACK_CATEGORIES:
+        raise RaixisFeedbackValidationError(f"unsupported feedback category: {category!r}")
+    if not isinstance(title, str) or not title.strip():
+        raise RaixisFeedbackValidationError("请填写反馈标题")
+    clean_title = title.strip()
+    if len(clean_title) > 160:
+        raise RaixisFeedbackValidationError("反馈标题不能超过 160 字")
+    if not isinstance(description, str) or not description.strip():
+        raise RaixisFeedbackValidationError("请填写详细说明")
+    clean_desc = description.strip()
+    if len(clean_desc) > 4000:
+        raise RaixisFeedbackValidationError("详细说明不能超过 4000 字")
+
+    clean_repro = _clean_optional_text(reproduction_steps, field="reproduction_steps", limit=4000)
+    clean_expected = _clean_optional_text(expected_result, field="expected_result", limit=2000)
+    clean_actual = _clean_optional_text(actual_result, field="actual_result", limit=2000)
+    clean_page_url = _clean_optional_text(page_url, field="page_url", limit=2048)
+    clean_ua = _clean_optional_text(user_agent, field="user_agent", limit=1000) or USER_AGENT
+    clean_locale = (locale or "zh").strip().lower()
+    if clean_locale not in FEEDBACK_LOCALES:
+        clean_locale = "zh"
+
+    if len(image_paths) > FEEDBACK_MAX_IMAGES:
+        raise RaixisFeedbackValidationError(f"最多上传 {FEEDBACK_MAX_IMAGES} 张图片")
+    prepared_images = [_detect_feedback_image(Path(p)) for p in image_paths]
+
+    clean_email = (email or "").strip()
+    base = api_base(api_base_url)
+    env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+    cred_store = store or default_store()
+    if access_token is not None or env_token:
+        token = access_token if access_token is not None else env_token
+        can_retry = False
+    else:
+        token_or_none = get_access_token(
+            store=cred_store,
+            api_base_url=base,
+            transport=transport,
+            timeout=timeout,
+            use_env_token=use_env_token,
+        )
+        if not token_or_none:
+            raise RaixisAuthError("not signed in to Raixis; run `stardive login`", status_code=401)
+        token = token_or_none
+        can_retry = True
+
+    if not clean_email:
+        account = fetch_account(
+            access_token=token,
+            store=cred_store,
+            api_base_url=base,
+            transport=transport,
+            timeout=timeout,
+            use_env_token=False,
+        )
+        clean_email = str(account.get("email") or "").strip()
+
+    if not clean_email or len(clean_email) > 254 or not _FEEDBACK_EMAIL_RE.match(clean_email):
+        raise RaixisFeedbackValidationError("请填写有效的联系邮箱")
+
+    payload_dict: dict[str, Any] = {
+        "category": cat,
+        "title": clean_title,
+        "description": clean_desc,
+        "email": clean_email,
+        "locale": clean_locale,
+        "user_agent": clean_ua,
+    }
+    if clean_repro is not None:
+        payload_dict["reproduction_steps"] = clean_repro
+    if clean_expected is not None:
+        payload_dict["expected_result"] = clean_expected
+    if clean_actual is not None:
+        payload_dict["actual_result"] = clean_actual
+    if clean_page_url is not None:
+        payload_dict["page_url"] = clean_page_url
+
+    payload_json = json.dumps(payload_dict, ensure_ascii=False)
+    accept_lang = "zh-CN" if clean_locale == "zh" else "en-US"
+
+    def _post(bearer: str) -> httpx.Response:
+        multipart: list[tuple[str, tuple[str | None, Any] | tuple[str, bytes, str]]] = [
+            ("payload", (None, payload_json)),
+        ]
+        for fname, raw_bytes, content_type in prepared_images:
+            multipart.append(("images", (fname, raw_bytes, content_type)))
+        try:
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                return client.post(
+                    f"{base}/api/feedback/bug",
+                    headers={
+                        "authorization": f"Bearer {bearer}",
+                        "accept-language": accept_lang,
+                        "user-agent": clean_ua,
+                    },
+                    files=multipart,
+                )
+        except httpx.HTTPError as exc:
+            raise RaixisAuthError(
+                _network_error_message(exc, action="feedback submission", secrets_to_scrub=(bearer,))
+            ) from None
+
+    resp = _post(token)
+    if resp.status_code == 401 and can_retry:
+        refreshed = refresh_saved_session(
+            store=cred_store,
+            api_base_url=base,
+            transport=transport,
+            timeout=timeout,
+            failed_access_token=token,
+        )
+        token = refreshed.access_token
+        resp = _post(token)
+
+    if resp.status_code != 200:
+        raise RaixisAuthError(
+            _http_error_message(resp, action="feedback submission", secrets_to_scrub=(token,)),
+            status_code=resp.status_code,
+        )
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RaixisAuthError("feedback submission failed: reply was not valid JSON") from None
+    if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+        raise RaixisAuthError("feedback submission failed: unexpected response shape")
+    return {
+        "id": str(data["id"]).strip(),
+        "message": str(data.get("message") or "已收到，我们会尽快处理"),
     }
 
 
@@ -1109,7 +1399,7 @@ def is_raixis_stt(spec: object) -> bool:
 def is_raixis_live_provider(spec: object) -> bool:
     if not isinstance(spec, str):
         return False
-    return not spec.strip() or is_raixis_provider(spec)
+    return not spec.strip() or spec == RAIXIS_SKYDIVE or is_raixis_provider(spec)
 
 
 def is_raixis_grounder(spec: object) -> bool:

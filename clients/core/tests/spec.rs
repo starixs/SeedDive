@@ -94,6 +94,7 @@ fn client_payloads_fit_the_spec() {
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
+            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             drive_consent: None,
             platform: Some("windows".into()),
@@ -195,6 +196,8 @@ fn client_payloads_fit_the_spec() {
         &s,
         "AXResult",
         &AxResult {
+            controls_table: None,
+            directory_options: None,
             directory_status: None,
             directory_token: None,
             open_state: Some("foreground".into()),

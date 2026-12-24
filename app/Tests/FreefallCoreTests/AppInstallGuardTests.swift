@@ -117,4 +117,44 @@ import Testing
             .init(pid: 83446, bundlePath: "\(userHome)/StarDive/app/build/StarDive.app"),
         ]))
     }
+
+    @Test func launchServicesRegistrationTargetsOnlyInstalledAppsOutsideTests() {
+        #expect(AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "/Applications/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [:]
+        ))
+        #expect(AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "\(userApps)/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [:]
+        ))
+
+        // Never register DMG mounts, translocated bundles, dev builds, CLI binaries, or test runs.
+        #expect(!AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "/Volumes/StarDive/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [:]
+        ))
+        #expect(!AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [:]
+        ))
+        #expect(!AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "\(userHome)/StarDive/app/build/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [:]
+        ))
+        #expect(!AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "/Applications/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: ["XCTestConfigurationFilePath": "/tmp/test.xctestconfiguration"]
+        ))
+        #expect(!AppInstallGuard.shouldRegisterRunningBundle(
+            bundlePath: "/Applications/StarDive.app",
+            userApplicationsDir: userApps,
+            environment: [AppInstallGuard.skipEnvKey: "1"]
+        ))
+    }
 }

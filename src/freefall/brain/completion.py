@@ -15,7 +15,46 @@ _OPEN = _POLITE + r"(?:打开|点开|进入|open\s+)"
 _BA_OPEN = _POLITE + r"把(.+?)(?:打开|点开)(?:一下)?。?"
 
 
+@dataclass(frozen=True)
+class SpokenFolder:
+    name: str
+    literal: str
+    side: str | None = None
+    app: str | None = None
+
+
+def spoken_folder(task: str) -> SpokenFolder | None:
+    """Extract constraints only from a single explicit operation, never an action sequence."""
+    words = re.sub(r"^(?:请帮我|帮我|请|麻烦你)?", "", task.strip()).removesuffix("。")
+    window = re.fullmatch(
+        r"(?:打开|进入)(?:在)?([左右上下])(?:边|面|侧|方)?(?:的)?(?:那个|这个)?"
+        r"([^，,。！？；\n]{0,100}?)窗口(?:里面|里|中|内|[，,]里面|[，,]里)(?:的)?(?:那个|这个)?(.+)",
+        words,
+    )
+    side = app = None
+    if window:
+        direction, application, name = window.groups()
+        side = {"左": "left", "右": "right", "上": "top", "下": "bottom"}[direction]
+        app = application.strip() or None
+    else:
+        inverted = re.fullmatch(r"把(?:那个|这个)?(?:…+|\.{2,}|[，,])\s*(.+文件夹)打开", words)
+        if not inverted:
+            return None
+        name = inverted[1]
+    literal = name.strip()
+    name = literal.removesuffix("文件夹").strip()
+    if (
+        not name
+        or len(name) > 250
+        or re.search(r"然后|接着|再|并|之后|等待|直到|[，,;；。！？?!/\n]|^(?:它|那个|这个|刚才那个|旁边那个)$", name)
+    ):
+        return None
+    return SpokenFolder(name, literal, side, app)
+
+
 def navigation_target(task: str) -> str | None:
+    if spoken := spoken_folder(task):
+        return spoken.name + "文件夹"
     # Opt in only for simple requests. A delay, condition or second step is
     # part of the user's instructions, never an optional observation wait.
     m = re.fullmatch(_OPEN + r"(.+?)。?", task.strip(), re.I)

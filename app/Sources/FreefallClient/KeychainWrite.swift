@@ -8,6 +8,15 @@ public enum KeychainWrite {
         if status == errSecItemNotFound { return insert() == errSecSuccess }
         return status == errSecSuccess
     }
+
+    /// Deletes and re-adds when replacing an existing item so the login Keychain
+    /// binds the item's ACL to the current app signature instead of preserving a
+    /// stale ACL from an older build.
+    public static func replace(delete: () -> OSStatus, insert: () -> OSStatus) -> Bool {
+        let removed = delete()
+        guard removed == errSecSuccess || removed == errSecItemNotFound else { return false }
+        return insert() == errSecSuccess
+    }
 }
 
 /// API keys live in the login Keychain as generic passwords (service
@@ -27,8 +36,8 @@ public enum KeychainStore {
             // Atomic insert. Even a concurrent GUI save cannot be overwritten.
             return SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
         }
-        return KeychainWrite.save(
-            update: { SecItemUpdate(query as CFDictionary, attributes as CFDictionary) },
+        return KeychainWrite.replace(
+            delete: { SecItemDelete(query as CFDictionary) },
             insert: { SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
         )
     }

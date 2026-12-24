@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全与隐私漏洞报告 / Security & Privacy Vulnerability
+    url: https://github.com/starixs/StarDive/security/advisories/new
+    about: 发现可能影响隐私、凭据或输入安全的问题？请通过私密漏洞通道报告，切勿在公开 Issue 粘贴密钥或真实桌面内容。
+  - name: 文档与使用说明 / Documentation & Guides
+    url: https://github.com/starixs/StarDive#readme
+    about: 权限配置、共享范围、模型接入与常见问题排查说明。

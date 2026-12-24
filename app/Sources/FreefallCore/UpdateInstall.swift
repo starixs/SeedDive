@@ -115,11 +115,17 @@ public enum UpdateInstall {
         case refuse(String)
     }
 
-    public static let adhocNote = "This build is not notarized. StarDive checked the signed update manifest and the "
-        + "download's SHA-256 instead. After the restart, macOS will ask you to allow Screen Recording, "
-        + "Accessibility and Microphone again."
+    public static let adhocNote = tr(
+        "当前版本未经公证，已通过签名清单与 SHA-256 校验。重启后需要重新允许屏幕录制、辅助功能与麦克风权限。",
+        "This build is not notarized. StarDive checked the signed update manifest and the "
+            + "download's SHA-256 instead. After the restart, macOS will ask you to allow Screen Recording, "
+            + "Accessibility and Microphone again."
+    )
 
-    public static let runningBroken = "Your installed StarDive's signature does not verify; reinstall from the releases page."
+    public static let runningBroken = tr(
+        "当前安装的 StarDive 签名校验未通过，请重新下载安装包。",
+        "Your installed StarDive's signature does not verify; reinstall from the releases page."
+    )
 
     /// The rule: a running Developer ID build accepts only the same team ID,
     /// and the signed manifest must name that team too. A running ad-hoc build
@@ -128,16 +134,16 @@ public enum UpdateInstall {
     public static func trust(running: Signature, candidate: Signature, manifestTeamID: String?) -> Trust {
         guard running.valid else { return .refuse(runningBroken) }
         guard candidate.valid else {
-            return .refuse("The downloaded app's code signature is broken, so it was not installed.")
+            return .refuse(tr("下载的应用代码签名已损坏，未执行安装。", "The downloaded app's code signature is broken, so it was not installed."))
         }
         if let team = running.teamID, !team.isEmpty, !running.adhoc {
             guard candidate.teamID == team, !candidate.adhoc else {
-                return .refuse("The downloaded app is signed by a different developer (\(candidate.teamID ?? "none")), "
-                    + "so it was not installed.")
+                return .refuse(tr("下载的应用由其他开发者签名（\(candidate.teamID ?? "无")），未执行安装。",
+                                  "The downloaded app is signed by a different developer (\(candidate.teamID ?? "none")), so it was not installed."))
             }
             guard manifestTeamID == team else {
-                return .refuse("The signed manifest names another developer (\(manifestTeamID ?? "none")), so the "
-                    + "update was not installed.")
+                return .refuse(tr("签名清单中的开发者不匹配（\(manifestTeamID ?? "无")），未执行安装。",
+                                  "The signed manifest names another developer (\(manifestTeamID ?? "none")), so the update was not installed."))
             }
             return .accept(note: nil)
         }
@@ -161,7 +167,7 @@ public enum UpdateInstall {
             // before mounting, so skip hdiutil's redundant image checksum pass.
             let (status, out) = Self.run(["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-plist",
                                           "-mountpoint", mountPoint.path, dmg.path])
-            if status != 0 { throw Failure("The downloaded disk image could not be opened (hdiutil \(status)).") }
+            if status != 0 { throw Failure(tr("无法打开下载的磁盘映像（hdiutil \(status)）。", "The downloaded disk image could not be opened (hdiutil \(status)).")) }
             return Self.wholeDisk(plist: out)
         }
         public func detach(_ mountPoint: URL, device: String?) {
@@ -281,10 +287,10 @@ public final class UpdateInstaller {
             // attributesOfItem does not follow a final symlink (lstat): a link
             // named StarDive.app pointing anywhere else is refused, not copied.
             guard let type = (try? fm.attributesOfItem(atPath: source.path))?[.type] as? FileAttributeType else {
-                throw UpdateInstall.Failure("The disk image has no StarDive.app, so nothing was installed.")
+                throw UpdateInstall.Failure(tr("磁盘映像中缺少 StarDive.app，未执行安装。", "The disk image has no StarDive.app, so nothing was installed."))
             }
             guard type == .typeDirectory else {
-                throw UpdateInstall.Failure("The disk image's StarDive.app is a link or a file, not an app, so nothing was installed.")
+                throw UpdateInstall.Failure(tr("磁盘映像中的 StarDive.app 不是有效应用包，未执行安装。", "The disk image's StarDive.app is a link or a file, not an app, so nothing was installed."))
             }
             try fm.copyItem(at: source, to: staged)
         } catch let f as UpdateInstall.Failure {
@@ -292,7 +298,7 @@ public final class UpdateInstaller {
             throw f
         } catch {
             try? fm.removeItem(at: staged)
-            throw UpdateInstall.Failure("Could not copy the new version next to StarDive: \(error.localizedDescription)")
+            throw UpdateInstall.Failure(tr("无法复制新版本到应用目录。", "Could not copy the new version next to StarDive: \(error.localizedDescription)"))
         }
         let note: String?
         do {
@@ -309,13 +315,13 @@ public final class UpdateInstaller {
     func check(staged: URL, runningApp: URL, expectedVersion: String, manifestTeamID: String?) throws -> String? {
         let new = Self.bundleInfo(staged), old = Self.bundleInfo(runningApp)
         guard let id = new.id, id == old.id else {
-            throw UpdateInstall.Failure("The downloaded app is not StarDive (\(new.id ?? "no bundle id")), so it was not installed.")
+            throw UpdateInstall.Failure(tr("下载的应用标识不匹配（\(new.id ?? "无")），未执行安装。", "The downloaded app is not StarDive (\(new.id ?? "no bundle id")), so it was not installed."))
         }
         guard new.version == expectedVersion else {
-            throw UpdateInstall.Failure("The downloaded app is version \(new.version ?? "?"), not \(expectedVersion), so it was not installed.")
+            throw UpdateInstall.Failure(tr("下载的应用版本为 \(new.version ?? "?")，与目标版本 \(expectedVersion) 不符，未执行安装。", "The downloaded app is version \(new.version ?? "?"), not \(expectedVersion), so it was not installed."))
         }
         if let current = old.version, !UpdateCheck.isNewer(expectedVersion, than: current) {
-            throw UpdateInstall.Failure("The update would go back to an older version, so it was not installed.")
+            throw UpdateInstall.Failure(tr("更新包版本更旧，未执行安装。", "The update would go back to an older version, so it was not installed."))
         }
         let (running, candidate) = signaturePair(runningApp: runningApp, staged: staged)
         switch UpdateInstall.trust(running: running, candidate: candidate, manifestTeamID: manifestTeamID) {
@@ -360,7 +366,7 @@ public final class UpdateInstaller {
             _ = try fm.replaceItemAt(runningApp, withItemAt: staged.app, backupItemName: backupName,
                                      options: [.withoutDeletingBackupItem])
         } catch {
-            throw UpdateInstall.Failure("Could not replace StarDive (\(error.localizedDescription)). Nothing was changed.")
+            throw UpdateInstall.Failure(tr("无法替换现有 StarDive，未作任何更改。", "Could not replace StarDive (\(error.localizedDescription)). Nothing was changed."))
         }
         if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: previousApp) }
         let state = UpdateInstall.State(fromVersion: fromVersion, toVersion: staged.version, appPath: runningApp.path,
@@ -417,7 +423,7 @@ public final class UpdateInstaller {
     /// build is deleted and the state cleared.
     public func rollback(runningApp: URL) throws {
         guard let s = load(), fm.fileExists(atPath: s.previousPath) else {
-            throw UpdateInstall.Failure("The previous version is no longer on this Mac.")
+            throw UpdateInstall.Failure(tr("本机已不存在上一版本备份。", "The previous version is no longer on this Mac."))
         }
         let previous = URL(fileURLWithPath: s.previousPath)
         let staged = Self.stagedApp(next: runningApp)
@@ -427,7 +433,7 @@ public final class UpdateInstaller {
             _ = try fm.replaceItemAt(runningApp, withItemAt: staged)
         } catch {
             try? fm.removeItem(at: staged)
-            throw UpdateInstall.Failure("Could not go back (\(error.localizedDescription)). Nothing was changed.")
+            throw UpdateInstall.Failure(tr("无法退回上一版本，未作任何更改。", "Could not go back (\(error.localizedDescription)). Nothing was changed."))
         }
         try? fm.removeItem(at: previous)
         try? fm.removeItem(at: stateURL)

@@ -58,3 +58,26 @@ def test_dollar_quotes_keep_the_same_distinct_readings(monkeypatch):
         calls.clear()
         assert gate.normalize_for_deny(text) == gate.READINGS_SEP.join(expected)
         assert len(calls) == count
+
+
+def test_repeated_bodies_are_decoded_once_per_reading(monkeypatch):
+    decode = gate._ansi_c_body
+    calls = []
+
+    def record(body, cut):
+        calls.append((body, cut))
+        return decode(body, cut)
+
+    monkeypatch.setattr(gate, "_ansi_c_body", record)
+    text = r"$'x\0y'$'\x41'$'x\0y'$'\0'$'\0'"
+    for quotes, legacy in ((True, False), (True, True), (False, False)):
+        for cut, expected in ((True, "xAx"), (False, "x_yAx_y__")):
+            calls.clear()
+            assert gate.ansi_c_strings(text, quotes, cut, legacy) == expected
+            assert calls == [(r"x\0y", cut), (r"\x41", cut), (r"\0", cut)]
+
+
+def test_unterminated_tail_is_preserved_after_a_repeated_body():
+    text = r"$'x\'y'$'x\'y'$'x\'y"
+    for quotes in (True, False):
+        assert gate.ansi_c_strings(text, quotes) == r"x_yx_y$'x\'y"

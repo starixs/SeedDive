@@ -13,7 +13,7 @@ import Testing
     // The delegate and empty-buffer completion paths follow StoneHub's
     // Freefall #1914 (5699b27). Bound the wait even if neither arrives.
     private final class Render: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
-        enum Failure: Error { case timedOut }
+        enum Failure: Error, Equatable { case timedOut }
         private let lock = NSLock()
         private var done: CheckedContinuation<Void, Error>?
         private var timeout: Task<Void, Error>?
@@ -73,12 +73,21 @@ import Testing
         var summary: (frames: Int, rate: Double, peak: Float) { lock.withLock { (frames, rate, peak) } }
     }
 
-    static func render(_ u: AVSpeechUtterance, to path: String?, limit: Duration = .seconds(15)) async throws
-        -> (frames: Int, rate: Double, peak: Float) {
-        let synth = AVSpeechSynthesizer()
+    @MainActor
+    static func render(
+        _ u: AVSpeechUtterance,
+        to path: String?,
+        limit: Duration = .seconds(15),
+        using provided: AVSpeechSynthesizer? = nil
+    ) async throws -> (frames: Int, rate: Double, peak: Float) {
+        let synth = provided ?? AVSpeechSynthesizer()
         let render = Render()
         synth.delegate = render
-        defer { withExtendedLifetime((synth, render)) {} }
+        defer {
+            synth.delegate = nil
+            _ = synth.stopSpeaking(at: .immediate)
+            withExtendedLifetime((synth, render)) {}
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { done in
                 render.start(done, limit: limit)
@@ -105,5 +114,86 @@ import Testing
         // stub, several seconds a stuck voice.
         #expect(seconds > 0.4 && seconds < 5, "rendered \(seconds) s")
         #expect(r.peak > 0.05, "peak \(r.peak): the audio is not silent")
+    }
+
+    private final class ObservedSynth: AVSpeechSynthesizer {
+        var withholdBuffers = false
+        var cancelDuringWrite = false
+        var beganWriting = false
+        var clearedDelegate = false
+        var stoppedWithDelegateDetached = false
+
+        override var delegate: (any AVSpeechSynthesizerDelegate)? {
+            didSet {
+                if delegate == nil { clearedDelegate = true }
+            }
+        }
+
+        override func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+            stoppedWithDelegateDetached = delegate == nil && boundary == .immediate
+            return super.stopSpeaking(at: boundary)
+        }
+
+        override func write(_ utterance: AVSpeechUtterance,
+                            toBufferCallback callback: @escaping AVSpeechSynthesizer.BufferCallback) {
+            beganWriting = true
+            if cancelDuringWrite {
+                // Exercise onCancel after the continuation and delegate are installed.
+                withUnsafeCurrentTask { $0?.cancel() }
+                return
+            }
+            if !withholdBuffers { super.write(utterance, toBufferCallback: callback) }
+        }
+
+        func checkCleanup() {
+            #expect(delegate == nil)
+            #expect(clearedDelegate)
+            #expect(stoppedWithDelegateDetached)
+            #expect(beganWriting)
+        }
+    }
+
+    @MainActor @Test func renderClearsDelegateAndStopsOnSuccessCancelAndTimeout() async throws {
+        let speech = SystemSpeech()
+        let wav = FileManager.default.temporaryDirectory.appendingPathComponent("spoken-reply-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: wav) }
+
+        let okSynth = ObservedSynth()
+        let okUtterance = try #require(speech.utterance(Self.reply))
+        let r = try await Self.render(okUtterance, to: wav.path, using: okSynth)
+        #expect(r.frames > 0)
+        #expect(try AVAudioFile(forReading: wav).length == Int64(r.frames))
+        okSynth.checkCleanup()
+
+        let cancelSynth = ObservedSynth()
+        cancelSynth.cancelDuringWrite = true
+        let cancelUtterance = try #require(speech.utterance(Self.reply))
+        let task = Task {
+            try await Self.render(cancelUtterance, to: nil, using: cancelSynth)
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        cancelSynth.checkCleanup()
+
+        let timeoutSynth = ObservedSynth()
+        timeoutSynth.withholdBuffers = true
+        let timeoutUtterance = try #require(speech.utterance(Self.reply))
+        await #expect(throws: Render.Failure.timedOut) {
+            _ = try await Self.render(timeoutUtterance, to: nil, limit: .milliseconds(1), using: timeoutSynth)
+        }
+        timeoutSynth.checkCleanup()
+    }
+
+    @MainActor @Test func renderCompletesOnceOnDelegateFinish() async throws {
+        let synth = AVSpeechSynthesizer()
+        let u = AVSpeechUtterance(string: Self.reply)
+        let render = Render()
+        try await withCheckedThrowingContinuation { done in
+            render.start(done, limit: .seconds(5))
+            render.speechSynthesizer(synth, didFinish: u)
+            render.speechSynthesizer(synth, didFinish: u)
+            render.speechSynthesizer(synth, didCancel: u)
+        }
     }
 }

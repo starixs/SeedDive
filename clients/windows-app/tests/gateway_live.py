@@ -2,13 +2,18 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-sys.path.insert(0, str(Path(sys.executable).parents[2]))
-import bridge
+if sys.platform == "win32":
+    sys.path.insert(0, str(Path(sys.executable).parents[2]))
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.modules["native"] = Mock()
+import bridge  # noqa: E402
 
 req = dict(
     mode="dry-run",
@@ -35,7 +40,9 @@ client.stdout = [b"SD verified\n", b"SD terminal done\n"]
 task = bridge.Task()
 task.record = Mock()
 with (
-    patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+    tempfile.TemporaryDirectory() as home,
+    patch.dict(os.environ, HOME=home, USERPROFILE=home, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+    patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True),
     patch.object(bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample", pointer=True)]),
     patch.object(bridge, "allowed_account") as account,
     patch.object(bridge, "saved_key", side_effect=AssertionError("direct credential access")),
@@ -48,7 +55,20 @@ with (
     patch.object(bridge, "emit") as emit,
 ):
     sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
-    task.run(req)
+    model = "qwen3.8-omni-flash-realtime"
+    account.return_value = bridge._profile({"credits": 30})
+    task.run(
+        dict(
+            req,
+            realtime_models=[model],
+            realtime_available=True,
+            qwenRealtime=True,
+            text="Raixis-Qwen",
+            speak=True,
+            record_replay=True,
+        )
+    )
+    emit.assert_any_call("live", stream=req["stream"], kind="route", hosted=False)
     account.assert_called_once_with()
     assert spawn.call_args_list[0].args[0][-2:] == ["--provider", bridge.RAIXIS_SEED]
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
@@ -81,13 +101,33 @@ with (
         raise AssertionError("invalid route accepted")
     assert spawn.call_count == 2
     assert "STARDIVE_WINDOWS_ASR" not in spawn.call_args_list[0].kwargs["env"]
+    for capabilities, expected in [
+        ({"realtime_available": True}, b"Raixis-Realtime"),
+        ({"realtime_available": True, "realtime_models": [model]}, b"Raixis-Qwen"),
+    ]:
+        os.environ["STARDIVE_ISLAND_INPUT"] = "1"
+        account.return_value = bridge._profile(capabilities)
+        spawn.side_effect = [service, client]
+        client.stdin.write.reset_mock()
+        emit.reset_mock()
+        live = bridge.Task()
+        live.record = Mock()
+        live.run(dict(req, speak=True, read=True, record_replay=True))
+        client.stdin.write.assert_called_once_with(b"dry-run\t" + expected + b"\n")
+        emit.assert_any_call("live", stream=req["stream"], kind="route", hosted=True)
+        assert not live.reply_voice
+        env = spawn.call_args_list[-2].kwargs["env"]
+        assert env["STARDIVE_GATEWAY_MIC"] == env["STARDIVE_FILTER_MIC"] == "1"
+        assert "STARDIVE_WINDOWS_ASR" not in env
     for spec in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b"):
         os.environ["STARDIVE_ISLAND_INPUT"] = "1"
         spawn.side_effect = [service, client]
+        client.stdin.write.reset_mock()
         local = bridge.Task()
         local.record = Mock()
         with patch("freefall.audio.windows_asr.installed", return_value=True):
             local.run({**req, "speech": "local-live", "asrModel": spec})
+        client.stdin.write.assert_called_once_with(b"dry-run\tRaixis-Live\n")
         assert spawn.call_args_list[-2].kwargs["env"]["STARDIVE_WINDOWS_ASR"] == spec
     with patch("freefall.audio.windows_asr.installed", return_value=False):
         try:
@@ -96,7 +136,7 @@ with (
             assert "下载" in str(exc)
         else:
             raise AssertionError("missing local model silently accepted")
-    assert spawn.call_count == 8
+    assert spawn.call_count == 12
 print("PASS account-only service, Windows live marker, answer, completion, mismatched routes blocked")
 
 with (
@@ -166,3 +206,28 @@ def check_local_voice():
 
 check_local_voice()
 print("PASS Whisper loopback endpoint, no gateway, no credentials and explicit language")
+
+
+def check_raixis_voice_no_confirm_popup():
+    import base64
+
+    async def fake_transcribe(model, audio):
+        assert model == bridge.RAIXIS_SEED
+        assert len(audio) == 19200
+        return "打开计算器"
+
+    with (
+        patch("freefall.audio.windows_frontend.Microphone") as microphone,
+        patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
+        patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,
+        patch.object(bridge, "confirm", side_effect=AssertionError("unexpected confirm popup")),
+    ):
+        pcm = b"\x00\x20" * 9600
+        microphone.return_value.process.return_value = pcm
+        req = {"speech": "raixis", "pcm": base64.b64encode(pcm).decode()}
+        assert bridge.transcribe_voice(req, Mock())["text"] == "打开计算器"
+        acct.assert_called_once()
+
+
+check_raixis_voice_no_confirm_popup()
+print("PASS Raixis single-utterance voice transcribes without confirm popup")

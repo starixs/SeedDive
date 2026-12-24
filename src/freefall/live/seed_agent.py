@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__, draw
 from ..audio.utterance import is_stop
@@ -31,10 +31,11 @@ from .agent import (
     act_failed,
     live_platform,
     offers_open,
+    windows_desktop_open,
 )
 from .base import LiveEvent
 from .hosted_prompt import INSTRUCTIONS as HOSTED_INSTRUCTIONS, SUBMIT
-from .hosted_tasks import HostedTasks
+from .hosted_tasks import HostedTasks, interaction
 from .local_wake import IDLE_SECONDS, PACKET, VoiceContextChanged, WakeBuffer
 from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
@@ -309,6 +310,10 @@ class SeedAction:
             self.agent._forget()
             if self.agent._mode == "drive":
                 self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
+                if windows_desktop_open(self.agent.s):
+                    from ..server import windows_click
+
+                    self.agent._opening_windows_fg = windows_click.foreground_key(windows_click.foreground())
             return
         if cmd.verb in {"click", "double"}:
             # An ACK says the click was dispatched, not where the caret landed.
@@ -436,7 +441,11 @@ class SeedRealtimeAgent(LiveAgent):
         self._pending_bytes = 0
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
+        self.confirmation = None
+        self._approval_mic = self._approval_start = None
+        self._answered_control = False
         self._last_activity = 0.0
+        self._wake_at = self._asr_at = None
         self._generation = 0
         self._memory_revoked = False
         self._pending_limit = MAX_PENDING_PCM
@@ -451,6 +460,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._duplicate_frames = 0
         self._response_displays: dict[int, int] = {}
         self._opening: tuple[str, str | None] | None = None
+        self._opening_windows_fg: Any = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
@@ -553,12 +563,72 @@ class SeedRealtimeAgent(LiveAgent):
         self._initial_seq = self.s.ring.seq
         self.loops = [asyncio.create_task(self._run(pump)) for pump in (self._events, self._frames, self._audio)]
 
+    def begin_confirmation(self, key):
+        s = self.s
+        if (
+            not self.hosted
+            or self.confirmation
+            or not s.owner
+            or "ax.controls" not in s.capabilities
+            or s.current not in s.user_tasks
+            or s.live is not self
+            or self.closed
+        ):
+            return False
+        self.confirmation = key
+        self._approval_scope = (s.current, s.job, s.mode, self._scope(), s._frame_generation, s.voice_context.owner)
+        self._approval_start = self._approval_mic = None
+        return True
+
+    def end_confirmation(self, key):
+        if self.confirmation == key:
+            self.confirmation = self._approval_mic = self._approval_start = None
+
+    def note_microphone(self, seq, pcm):
+        if getattr(self, "confirmation", None) and any(pcm) and self.s.clock.now() >= self.playing_until:
+            self._approval_mic = seq
+
+    async def _spoken_reply(self, text):
+        s, key = self.s, self.confirmation
+        start, self._approval_start = self._approval_start, None
+        self._approval_mic = None
+        self.hosted.clear()
+        self._answered_control = True
+        if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
+            s.resolve(key, False)
+            return
+        if not start or not (match := re.fullmatch(r"(允许本次|allow once)[。.!！]?", text.strip().lower())):
+            return
+        item, seq = start
+        if (
+            not item
+            or item != self.backend.asr_item
+            or seq is None
+            or s.live is not self
+            or not s.owner
+            or self._memory_revoked
+            or s.guard_tripped()
+            or s.stopping
+            or self._approval_scope
+            != (s.current, s.job, s.mode, self._scope(), s._frame_generation, s.voice_context.owner)
+            or s.clock.now() < self.playing_until
+            or key not in s.pending
+        ):
+            return
+        # Never approve on the brain. The client still needs this exact visible
+        # card and a post-settle live microphone packet, and makes the decision.
+        await s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
         if kind == "conversation.item.input_audio_transcription.started":
+            if self.confirmation:
+                self._approval_start = (self.backend.asr_item, self._approval_mic)
+                self._approval_mic = None
             timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
+            self._approval_start = self._approval_mic = None
             timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
@@ -608,6 +678,7 @@ class SeedRealtimeAgent(LiveAgent):
         super().feed_audio(pcm)
 
     def revoke_memory(self):
+        self.s.control_question = None
         self._memory_revoked = True
         self.hosted.clear()
         self._wake.reset()
@@ -737,7 +808,11 @@ class SeedRealtimeAgent(LiveAgent):
                     if prefix is None:
                         continue
                     timeline_mark("seed_wake")
+                    self._wake_at = time.monotonic()
+                    self._asr_at = None
+                    self._record("voice_wake")
                     await self._open_voice()
+                    self.timing.sample("wake_to_ready", time.monotonic() - self._wake_at)
                     active = True
                     packet = prefix
                 elif self._wake.speech(packet):
@@ -1014,10 +1089,11 @@ class SeedRealtimeAgent(LiveAgent):
             if not valid or not view.matches(frame):
                 self.metrics.frames_skipped += 1
                 continue
+            started = time.monotonic()
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
                 timeline_mark("seed_view_sent")
-            next_send = time.monotonic() + 1 / self.backend.max_fps
+            next_send = started + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
             if inbox and context_only:
@@ -1065,6 +1141,8 @@ class SeedRealtimeAgent(LiveAgent):
                     if self.s.live is self:
                         await self.s.live_stop(disconnected=True)
 
+        if self.hosted and self.s.job and not self.s.job.done():
+            self.s.job.voice_cause = cause
         await asyncio.gather(flush(), self.s.stop(), cancel_cloud())
 
     def _forget(self):
@@ -1074,6 +1152,7 @@ class SeedRealtimeAgent(LiveAgent):
             inbox.clear()
         self._encoder = ViewEncoder()
         self._opening = None
+        self._opening_windows_fg = None
         self._click = None
         self.refs.clear()
         self._views.clear()
@@ -1114,6 +1193,37 @@ class SeedRealtimeAgent(LiveAgent):
             return
         if ev.kind == "transcript_in" and ev.final:
             timeline_mark("seed_speech_end")
+            self._answered_control = False
+            if getattr(self, "confirmation", None) and not is_stop(ev.text):
+                await self._spoken_reply(ev.text)
+                return
+            # Only a final, accepted user utterance can resolve a live local offer.
+            question = getattr(self.s, "control_question", None)
+            if question and (
+                not question.valid(self.s)
+                or ev.text.strip().rstrip("。！!").lower()
+                in {"取消", "算了", "都不是", "不对", "不是", "不要", "cancel", "no"}
+            ):
+                self.s.control_question = None
+                question = None
+            if (
+                self.hosted
+                and question
+                and not is_stop(ev.text)
+                and question.valid(self.s)
+                and not self.s.turn_busy()
+                and question.proposal.choose(ev.text)
+            ):
+                self.hosted.heard(ev.text)
+                self.hosted.begin(True)
+                await self.hosted.submit("start")
+                self._answered_control = True
+                return
+        if ev.kind == "response_started" and getattr(self, "_answered_control", False):
+            self._answered_control = False
+            self.hosted.begin(False)
+            self.hosted.responding = True
+            return
         elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
             timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
@@ -1155,11 +1265,27 @@ class SeedRealtimeAgent(LiveAgent):
 
     async def _handle_event(self, ev: LiveEvent) -> None:
         if self.hosted:
+            if ev.kind == "transcript_in" and ev.text and self._wake_at is not None:
+                self.timing.sample("wake_to_asr", time.monotonic() - self._wake_at)
+                self._wake_at = None
             if ev.kind == "transcript_in" and ev.final and not is_stop(ev.text):
+                self._asr_at = time.monotonic()
                 self.hosted.heard(ev.text)
+                if local := interaction(ev.text):
+                    if local == "progress":
+                        message = (
+                            "正在等待操作回执。"
+                            if self.s.sent_cmd_id in self.s.pending
+                            else "当前任务仍在执行。"
+                            if self.s.turn_busy()
+                            else "当前没有正在执行的任务。"
+                        )
+                    else:
+                        message = "请说一下目标窗口的位置和要打开的名称。"
+                    await self.s.emit("say", text=message)
             elif ev.kind == "response_started":
                 self.hosted.begin(ev.args.get("from_speech"))
-                if ev.args.get("continuation"):
+                if ev.args.get("continuation") or (self.hosted.ready and interaction(self.hosted.ready.text)):
                     self.hosted.responding = True
             elif ev.kind in ("audio_out", "transcript_out"):
                 # Until response.done a tool can still supersede this output.
@@ -1178,6 +1304,9 @@ class SeedRealtimeAgent(LiveAgent):
                 await super()._on_event(ev)
                 return
             elif ev.kind == "turn_complete":
+                if self.hosted.ready and interaction(self.hosted.ready.text):
+                    self.hosted.ready = None
+                    self.hosted.resume.set()
                 if not self.hosted.responding:
                     if self.hosted.ready is not None:
                         timeline_mark("seed_reply_only")
@@ -1185,13 +1314,21 @@ class SeedRealtimeAgent(LiveAgent):
                             self.s.desktop.send("live", kind="reply_only")
                     self.hosted.ready = None
                     self.hosted.resume.set()
-                    audio = bytes(self.hosted.audio)
-                    self.hosted.audio.clear()
+                    # Detach rather than copy up to 90 seconds of provisional PCM.
+                    audio, self.hosted.audio = self.hosted.audio, bytearray()
+                    serial = self.hosted.serial
                     generation = self._generation
-                    for i in range(0, len(audio), 24000):
+                    if audio and self._asr_at is not None:
+                        self.timing.sample("asr_to_playback", time.monotonic() - self._asr_at)
+                        self._asr_at = None
+                    # Send a short first packet and recheck the turn after each
+                    # await, including the final packet before publishing captions.
+                    for i in range(0, len(audio), 4800):
                         if generation != self._generation or self.closed or self.s.live is not self:
                             return
-                        await super()._on_event(LiveEvent("audio_out", audio=audio[i : i + 24000]))
+                        await super()._on_event(LiveEvent("audio_out", audio=bytes(audio[i : i + 4800])))
+                        if serial != self.hosted.serial or self.closed or self.s.live is not self:
+                            return
             elif ev.kind in ("interrupted", "playback_interrupted"):
                 self.hosted.clear()
                 self.playing_until = NOT_PLAYING
@@ -1408,6 +1545,8 @@ class SeedRealtimeAgent(LiveAgent):
             outcome = result.get("error")
             if outcome not in (
                 "busy",
+                "progress",
+                "clarify_target",
                 "task_changed",
                 "unconfirmed_input",
                 "no_current_request",
@@ -1419,12 +1558,13 @@ class SeedRealtimeAgent(LiveAgent):
             timeline_mark("voice_submit_" + outcome)
             log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
-            self.hosted.resume.set()
+            if not self.hosted.pending and not self.hosted.ready:
+                self.hosted.resume.set()
             if not self.closed and outcome == "needs_clarification":
                 await self.s.emit("say", text="请说完整的操作和目标，我还没有执行这句话。")
-            elif not self.closed and outcome != "no_current_request":
+            elif not self.closed and outcome not in ("no_current_request", "progress", "clarify_target"):
                 message = {
-                    "busy": "当前任务还在进行，请说明要补充还是改做其他任务。",
+                    "busy": "当前任务仍在执行。要切换吗？如需切换，请明确说停止当前任务并说明新目标。",
                     "unconfirmed_input": "上一步的操作结果还不确定，请先确认画面。",
                     "task_changed": "当前任务已变化，请重新说明需求。",
                 }.get(outcome, "本次请求未提交，请核对当前任务。")
@@ -1672,13 +1812,18 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening is not None:
             app, bundle = self._opening
             front = self.s.state.get("frontmost_app")
-            if bundle:
+            if self._opening_windows_fg is not None:
+                from ..server import windows_click
+
+                matched = windows_click.foreground_key(windows_click.foreground()) == self._opening_windows_fg
+            elif bundle:
                 matched = self.s.state.get("frontmost_bundle") == bundle
             else:
                 matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
                 return None, "app_not_in_front"
             self._opening = None
+            self._opening_windows_fg = None
         if isinstance(cmd, Command):
             if cmd.verb in _POINTER:
                 if action.pixel_target:

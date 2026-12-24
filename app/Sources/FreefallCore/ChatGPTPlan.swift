@@ -71,11 +71,11 @@ public enum ChatGPTPlan {
     /// Nil when it worked.
     public static func signInFailure(exitCode: Int32?, timedOut: Bool, cancelled: Bool, after: SignIn) -> String? {
         if after.usable { return nil }
-        if cancelled { return "Sign-in cancelled." }
-        if timedOut { return "Sign-in took longer than 3 minutes, so it stopped. Try again." }
-        if after == .apiKey { return "Codex is still signed in with an API key. Pick \"Sign in with ChatGPT\" on the page." }
-        if let exitCode, exitCode != 0 { return "Codex could not finish signing in (exit \(exitCode)). Try again." }
-        return "Codex did not report a ChatGPT sign-in. Try again."
+        if cancelled { return tr("已取消登录。", "Sign-in cancelled.") }
+        if timedOut { return tr("登录超过 3 分钟未完成，已停止，请重试。", "Sign-in took longer than 3 minutes, so it stopped. Try again.") }
+        if after == .apiKey { return tr("Codex 当前仍使用 API 密钥，请在页面选择「Sign in with ChatGPT」。", "Codex is still signed in with an API key. Pick \"Sign in with ChatGPT\" on the page.") }
+        if let exitCode, exitCode != 0 { return tr("Codex 登录未完成（退出码 \(exitCode)），请重试。", "Codex could not finish signing in (exit \(exitCode)). Try again.") }
+        return tr("未能确认 ChatGPT 登录状态，请重试。", "Codex did not report a ChatGPT sign-in. Try again.")
     }
 
     /// The usual install folders, searched before PATH so an earlier PATH

@@ -8,7 +8,7 @@ import Testing
 /// The key check before saving: request shape and verdicts, with a stub network.
 @Suite struct KeyCheckTests {
     @Test func everyKeyProviderHasAFreeCheckWithTheKeyInAHeader() throws {
-        for p in BrainLaunch.providers where p.keyAccount != nil {
+        for p in BrainLaunch.providers where p.keyAccount != nil && !p.keyOptional {
             let r = try #require(KeyCheck.request(provider: p.name, key: " sk-test \n"), "\(p.name) has no check")
             #expect(r.httpMethod == "GET")
             #expect(r.url?.scheme == "https")
@@ -19,6 +19,39 @@ import Testing
         }
         #expect(KeyCheck.request(provider: "Local", key: "x") == nil)
         #expect(KeyCheck.request(provider: "OpenAI", key: "   ") == nil)
+        #expect(KeyCheck.plan(provider: OpenAICompatible.name, key: "sk-test", baseURL: nil) == .saveUnchecked)
+    }
+
+    @Test func openAICompatibleSupportsKeylessAndKeyedChecksWithCustomBaseURL() async {
+        var sent: [URLRequest] = []
+        let keyless = await KeyCheck.inspectCompatible(
+            baseURL: "https://gw.example/v1/chat/completions",
+            key: nil
+        ) { req in
+            sent.append(req)
+            return .init(status: 200, body: Data(#"{"data":[{"id":"qwen3-vl:8b"}]}"#.utf8))
+        }
+        #expect(keyless.reachable && keyless.verdict == .valid)
+        #expect(keyless.models.map(\.id) == ["qwen3-vl:8b"])
+        #expect(sent.last?.url?.absoluteString == "https://gw.example/v1/models")
+        #expect(sent.last?.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let keyed = await KeyCheck.inspectCompatible(
+            baseURL: "http://127.0.0.1:8000/v1/",
+            key: "sk-custom"
+        ) { req in
+            sent.append(req)
+            return .init(status: 200, body: Data(#"{"data":[{"id":"gpt-4o-mini"}]}"#.utf8))
+        }
+        #expect(keyed.reachable && keyed.verdict == .valid)
+        #expect(sent.last?.url?.absoluteString == "http://127.0.0.1:8000/v1/models")
+        #expect(sent.last?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-custom")
+
+        let rejected = await KeyCheck.inspectCompatible(baseURL: "http://remote.example/v1", key: "sk-custom") { _ in
+            Issue.record("disallowed cleartext URL must not be contacted")
+            return .init(status: 200, body: Data())
+        }
+        #expect(!rejected.reachable && rejected.verdict == .notVerified)
     }
 
     @Test func doubaoChecksTheBeijingModelListWithoutSendingUserInput() throws {

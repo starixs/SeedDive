@@ -33,14 +33,14 @@ public enum CommandBox {
     /// when it can. `systemHeld`: macOS itself acts on it (an input-source
     /// shortcut, `SystemShortcuts.holds`). `registered`: false when another
     /// app already holds it. Checked every time the shortcuts are registered.
-    public static func openShortcutProblem(open: Shortcut?, talk: Shortcut, stop: Shortcut?,
+    public static func openShortcutProblem(open: Shortcut?, talk: Shortcut?, stop: Shortcut?,
                                            systemHeld: Bool, registered: Bool = true) -> String? {
         guard let open else { return nil }
-        let fix = "Pick another in Settings > Shortcuts > Open the command box."
-        if open == talk { return "\(open.display) is your talk shortcut, so it cannot also open the command box. \(fix)" }
-        if open == stop { return "\(open.display) is your stop shortcut, so it cannot also open the command box. \(fix)" }
-        if systemHeld { return "\(open.display) switches the keyboard input source on this Mac. \(fix)" }
-        if !registered { return "\(open.display) is already used by another app. \(fix)" }
+        let fix = tr("请在「设置 → 快捷键」重新设置。", "Pick another in Settings > Shortcuts.")
+        if let talk, open == talk { return tr("\(open.display) 已用作说话快捷键，无法同时打开指令框。\(fix)", "\(open.display) is your talk shortcut, so it cannot also open the command box. \(fix)") }
+        if open == stop { return tr("\(open.display) 已用作停止快捷键，无法同时打开指令框。\(fix)", "\(open.display) is your stop shortcut, so it cannot also open the command box. \(fix)") }
+        if systemHeld { return tr("\(open.display) 被系统用于切换输入法。\(fix)", "\(open.display) switches the keyboard input source on this Mac. \(fix)") }
+        if !registered { return tr("\(open.display) 已被其他应用占用。\(fix)", "\(open.display) is already used by another app. \(fix)") }
         return nil
     }
 

@@ -15,7 +15,7 @@ import pytest
 from freefall import accounts
 from freefall.cli import agent_accounts_check
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="shell-script fakes and POSIX ownership checks")
+SHELL_FAKES = pytest.mark.skipif(sys.platform == "win32", reason="shell-script fakes and POSIX ownership checks")
 
 
 @pytest.fixture
@@ -42,6 +42,7 @@ def detect(home: Path, clis=accounts.CLIS, timeout: float = 3, **env: str) -> di
     return accounts.detect(clis, env={"HOME": str(home), "PATH": "", **env}, home=home, timeout=timeout)
 
 
+@SHELL_FAKES
 def test_signed_in_signed_out_and_missing(home):
     fake(home, "codex", '[ "$1 $2" = "login status" ] && echo "Logged in using ChatGPT" && exit 0; exit 9')
     fake(home, "claude", '[ "$1 $2" = "auth status" ] || exit 9; echo \'{"loggedIn": false}\'')
@@ -56,6 +57,7 @@ def test_missing_cli(home, monkeypatch):
     assert detect(home) == {c.id: accounts.MISSING for c in accounts.CLIS}
 
 
+@SHELL_FAKES
 def test_every_status_command(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
     fake(home, "codex", 'echo "Logged in using an API key - sk-***"')
@@ -72,6 +74,7 @@ def test_every_status_command(home, monkeypatch):
     assert "Anthropic API key" in lines[1]
 
 
+@SHELL_FAKES
 def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
     fake(home, "codex", "exec sleep 30")
@@ -89,12 +92,14 @@ def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch
     assert took < 2 * timeout - 1, f"probes ran in turn or waited past the deadline: {took:.1f}s"
 
 
+@SHELL_FAKES
 def test_the_child_gets_no_keys(home):
     fake(home, "claude", '[ -z "$ANTHROPIC_API_KEY$OPENAI_API_KEY" ] || exit 3; echo \'{"loggedIn": true}\'')
     found = detect(home, only("claude"), ANTHROPIC_API_KEY="sk-test", OPENAI_API_KEY="sk-test")
     assert found == {"claude": accounts.SIGNED_IN}
 
 
+@SHELL_FAKES
 def test_an_untrusted_cli_is_never_run(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
     marker = home / "ran"

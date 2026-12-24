@@ -5,13 +5,20 @@ from __future__ import annotations
 import re
 import uuid
 
-from ..brain.completion import directory_names, folder_shortcut, navigation_target, result_only_navigation
+from ..brain.completion import (
+    directory_names,
+    folder_shortcut,
+    navigation_target,
+    result_only_navigation,
+    spoken_folder,
+)
 from ..commands import quote
 from ..elements import parse_table
 
 
 def names_for(task):
-    raw = navigation_target(task)
+    spoken = spoken_folder(task)
+    raw = spoken.literal if spoken else navigation_target(task)
     if not raw:
         return []
     names = directory_names(raw)
@@ -42,6 +49,9 @@ class ScreenDirectory:
         if not self.valid():
             return {}, "stale"
         key = "dir_" + uuid.uuid4().hex
+        selected = getattr(self.brain, "chosen_control", None)
+        if selected and selected.role == "folder" and "directory_names" in fields:
+            fields["directory_choice"] = selected.uid
         reply = await self.s.request(key, "ax.query", timeout, query_id=key, directory_frame=frame.seq, **fields)
         if not self.valid() or not isinstance(reply, dict) or reply.get("frame") != [frame.width, frame.height]:
             return {}, "stale"
@@ -61,7 +71,16 @@ class ScreenDirectory:
         gesture = "open" if result_only_navigation(b.task) and native else "double"
         if folder_shortcut(b.task):
             gesture = "shortcut"
-        reply, status = await self.query(frame, 2.0, directory_names=names, directory_gesture=gesture)
+        fields = {}
+        spoken = spoken_folder(b.task)
+        if spoken and spoken.side:
+            if "ax.directory.window" not in self.s.capabilities:
+                self.lines = ['say "当前客户端无法核对窗口位置，请只显示目标窗口并重新指定文件夹。"']
+                return
+            fields["directory_side"] = spoken.side
+            if spoken.app:
+                fields["directory_app"] = spoken.app
+        reply, status = await self.query(frame, 2.0, directory_names=names, directory_gesture=gesture, **fields)
         token = reply.get("directory_token")
         if status == "ready" and isinstance(token, str) and re.fullmatch(r"dir_[a-zA-Z0-9-]{1,60}", token):
             try:
@@ -78,7 +97,9 @@ class ScreenDirectory:
                 and row.get("enabled") is not False
             ):
                 self.token = token
-                x, y = table.center(1, b.space)
+                # Native rows already use the captured frame. A model grid would
+                # round the hit twice and break the exact command bound to the token.
+                x, y = table.center(1, "pixels")
                 if b.cfg.guide:
                     label = "选中后按 ⌘O" if gesture == "shortcut" else "双击此文件夹"
                     self.lines = [f"point {x} {y} {quote(label)}", f"say {quote(label + '，打开后核对窗口标题。')}"]
@@ -87,7 +108,23 @@ class ScreenDirectory:
                     if b.cfg.dry_run:
                         self.lines.append('done "已预演打开步骤，未操作文件夹。"')
                 return
-        if status == "missing" and not b._named_folder and gesture != "shortcut":
+        if (
+            status in ("ambiguous", "missing")
+            and "ax.controls" in self.s.capabilities
+            and self.s.owner
+            and self.s.current in self.s.user_tasks
+        ):
+            from .controls import ask, folder_options
+
+            if options := folder_options(reply.get("directory_options")):
+                ask(self.s, options)
+        if (
+            status == "missing"
+            and not b._named_folder
+            and gesture != "shortcut"
+            and not getattr(b, "chosen_control", None)
+            and not getattr(self.s, "control_question", None)
+        ):
             return
         message = {
             "ambiguous": "找到多个匹配项，请指出要操作的窗口或文件夹。",
@@ -99,6 +136,8 @@ class ScreenDirectory:
 
     async def opened(self) -> bool | None:
         """Only missing evidence on the bound window permits visual verification."""
+        if trace := getattr(self.brain.executor, "voice_trace", None):
+            trace("verify")
         missing = False
         contradicted = False
         b = self.brain

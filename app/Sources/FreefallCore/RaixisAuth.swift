@@ -25,9 +25,11 @@ public enum RaixisAccount {
         public let rechargeURL: URL
         public let jevAvailable: Bool
         public let realtimeAvailable: Bool
+        public let skydiveAvailable: Bool
 
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
-                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false, realtimeAvailable: Bool = false) {
+                    rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false,
+                    realtimeAvailable: Bool = false, skydiveAvailable: Bool = false) {
             self.email = email
             self.displayName = displayName
             self.credits = credits
@@ -35,6 +37,7 @@ public enum RaixisAccount {
             self.rechargeURL = rechargeURL
             self.jevAvailable = jevAvailable
             self.realtimeAvailable = realtimeAvailable
+            self.skydiveAvailable = skydiveAvailable
         }
 
         public var label: String {
@@ -60,6 +63,12 @@ public enum RaixisAccount {
             }
         }
 
+        // Optional capability fields can be malformed without invalidating a login.
+        private struct Capability<T: Decodable>: Decodable {
+            let value: T?
+            init(from decoder: Decoder) { value = try? T(from: decoder) }
+        }
+
         private struct RawProfile: Decodable {
             let ok: Bool?
             let authenticated: Bool?
@@ -70,7 +79,8 @@ public enum RaixisAccount {
             let credit_debt: IntLike?
             let recharge_url: String?
             let jev_available: Bool?
-            let realtime_available: Bool?
+            let realtime_available: Capability<Bool>?
+            let realtime_models: Capability<[String]>?
         }
 
         /// Parse JSON printed by `stardive whoami --json` or `stardive login --json`.
@@ -87,7 +97,8 @@ public enum RaixisAccount {
             let creditDebt = raw.credit_debt?.value ?? 0
             let url = RaixisAccount.validatedRechargeURL(raw.recharge_url)
             return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt, rechargeURL: url,
-                           jevAvailable: raw.jev_available == true, realtimeAvailable: raw.realtime_available == true)
+                           jevAvailable: raw.jev_available == true, realtimeAvailable: raw.realtime_available?.value == true,
+                           skydiveAvailable: raw.realtime_models?.value?.contains(LiveProviders.skydiveModel) == true)
         }
     }
 
@@ -97,6 +108,12 @@ public enum RaixisAccount {
         case signingIn
         case signedIn(Profile)
         case failed(String)
+
+        public var realtimeProvider: String? {
+            guard case .signedIn(let profile) = self else { return nil }
+            if profile.skydiveAvailable { return LiveProviders.raixisSkydive }
+            return profile.realtimeAvailable ? LiveProviders.raixisRealtime : nil
+        }
 
         public var isSignedIn: Bool {
             if case .signedIn = self { return true }
@@ -190,11 +207,11 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI: Raixis only in official builds.
+    /// Providers shown in the app UI: Raixis only in official builds; optional and listed last in source builds.
     public static func visibleProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
         let raixis = BrainLaunch.provider(named: providerName, edition: edition)
         if isRaixisOnly(edition: edition) { return [raixis] }
-        return [raixis] + BrainLaunch.providers(for: edition).filter { $0.name != providerName }
+        return BrainLaunch.providers(for: edition).filter { $0.name != providerName } + [raixis]
     }
 
     /// Open-source providers (empty in Raixis-only official builds).

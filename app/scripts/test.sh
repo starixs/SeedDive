@@ -13,13 +13,18 @@ set -eu
 # KeychainStore.service still reads and writes a throwaway one.
 export FREEFALL_KEYCHAIN_SERVICE="${FREEFALL_KEYCHAIN_SERVICE:-com.starixs.StarDive.tests}"
 cd "$(dirname "$0")/.."
+# Isolate both shell paths and Foundation's memory and history locations.
+test_home=$(mktemp -d)
+trap 'rm -rf "$test_home"' EXIT
+export HOME="$test_home" CFFIXED_USER_HOME="$test_home"
+
 CLT_FW=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 CLT_LIB=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 if [ -d "$CLT_FW/Testing.framework" ] && ! xcrun --show-sdk-platform-path >/dev/null 2>&1; then
-  exec swift test \
+  set -- \
     -Xswiftc -F -Xswiftc "$CLT_FW" \
     -Xlinker -rpath -Xlinker "$CLT_FW" \
     -Xlinker -rpath -Xlinker "$CLT_LIB" \
     "$@"
 fi
-exec swift test "$@"
+swift test "$@"

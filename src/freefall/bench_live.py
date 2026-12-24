@@ -45,6 +45,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TextIO
 
+from .audio.sources import read_wav as read_pcm_wav
 from .audio.sources import resample
 from .config import Config, split_spec
 from .console import pad
@@ -117,10 +118,11 @@ def make_wav(text: str, out: Path) -> Path:
 
 def read_wav(path: Path) -> tuple[bytes, int]:
     """Use the wire rate for both speech timing and playback."""
-    with wave.open(str(path)) as w:
-        if w.getsampwidth() != 2 or w.getnchannels() != 1:
-            raise ValueError("need 16-bit mono WAV")
-        return resample(w.readframes(w.getnframes()), w.getframerate(), WIRE_RATE), WIRE_RATE
+    pcm, rate = read_pcm_wav(path, require_mono=True)
+    pcm = resample(pcm, rate, WIRE_RATE)
+    if not pcm:
+        raise ValueError("no audio samples at the wire rate")
+    return pcm, WIRE_RATE
 
 
 def voiced_span(pcm: bytes, rate: int, threshold_db: float = -40.0) -> tuple[float, float]:
@@ -775,7 +777,11 @@ async def bench_live(args, cfg: Config) -> int:
     out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="stardive-bench-"))
     out_dir.mkdir(parents=True, exist_ok=True)
     wav = Path(args.wav) if args.wav else make_wav(REQUEST, out_dir / "request.wav")
-    pcm, rate = read_wav(wav)
+    try:
+        pcm, rate = read_wav(wav)
+    except (OSError, EOFError, wave.Error, ValueError) as exc:
+        print(f"cannot read request WAV: {str(exc) or 'incomplete header'}", file=sys.stderr)
+        return 2
     span = voiced_span(pcm, rate)
     print(f"request: {wav} ({len(pcm) / 2 / rate:.2f} s, voiced {span[0]:.2f}-{span[1]:.2f} s)")
     # Offline: fake models, fake STT, local decider, no grounder. Nothing

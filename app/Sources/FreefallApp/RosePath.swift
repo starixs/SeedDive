@@ -24,6 +24,16 @@ struct RosePath {
     let points: [CGPoint]
     let length: Double
 
+    init(precomputed points: [CGPoint]) {
+        self.points = points
+        var total = 0.0
+        for i in points.indices {
+            let a = points[i], b = points[(i + 1) % points.count]
+            total += hypot(b.x - a.x, b.y - a.y)
+        }
+        self.length = max(1e-9, total)
+    }
+
     init(samples: [CGPoint], count: Int = Self.count) {
         var distances = [0.0]
         for i in samples.indices {
@@ -100,6 +110,7 @@ struct RosePath {
             return RosePath(samples: samples, count: n).points
         }
     }()
+    static let seedPath = RosePath(precomputed: seed)
 }
 
 /// One clock per visible island, kept outside the phase-specific content.
@@ -125,14 +136,94 @@ final class RoseClock {
         let first = last == nil
         last = time
         if first { appeared = time }
+        if next == .idle {
+            if first || still {
+                signal = .idle
+                motion = config
+                source = RosePath.seed
+                target = RosePath.seedPath
+                angle = 0
+                speed = 0
+                spin = 0
+                guide = 0
+                trail = 0
+                amplitude = 0
+                current.points = RosePath.seed
+                current.seedOpacity = 1
+                current.ink = 0
+                current.guide = 0
+                current.trail = 0
+                current.angle = 0
+                current.mark = nil
+                current.markOpacity = 0
+                current.scatter = 0
+                current.pulse = 0
+                current.shake = 0
+                return current
+            }
+            if signal != .idle {
+                changed = time
+                startInk = current.ink
+                leaving = current.mark
+                oldProgress = current.written
+                oldOpacity = current.markOpacity
+                source = current.points
+                target = RosePath.seedPath
+                angle = angle.remainder(dividingBy: 2 * .pi)
+                signal = .idle
+                motion = config
+            }
+            let age = max(0, time - changed)
+            let progress = min(1, age / max(0.01, config.morph))
+            // True time-reversal of idle -> active (`u` goes 1 -> 0): keep the
+            // listening ring circular while bursting into 5pt particles, then
+            // pull into SeedMark only as the ring ink fades out.
+            let u = max(0, 1 - progress)
+            let t = pow(progress, 3)
+            let fadeWindow = max(0.01, min(0.24, config.morph * 0.5))
+            current.ink = startInk * min(1, (u * config.morph) / fadeWindow)
+            current.seedOpacity = max(0, 1 - u * 2.6)
+            current.mark = leaving
+            current.written = oldProgress
+            current.markOpacity = oldOpacity * max(0, 1 - age / 0.16)
+            current.guide = guide
+            current.trail = trail * u
+            current.scatter = progress >= 1 ? 0 : sin(.pi * u) * 5
+            current.pulse = 0
+            current.shake = 0
+            if progress >= 1 {
+                angle = 0
+                speed = 0
+                spin = 0
+                trail = 0
+                amplitude = 0
+                current.points = RosePath.seed
+                current.angle = 0
+            } else {
+                let lap = max(1e-9, target?.length ?? RosePath.seedPath.length)
+                current.head = (current.head + speed * u * dt / lap).truncatingRemainder(dividingBy: 1)
+                for i in RosePath.seed.indices {
+                    current.points[i] = RosePath.blend(source[i], RosePath.seed[i], t)
+                }
+                current.angle = angle * u
+            }
+            return current
+        }
         if first || signal != next || motion != config {
+            let fromIdle = !first && signal == .idle
+            if fromIdle {
+                appeared = time
+                source = current.points
+                startInk = current.ink
+            } else {
+                startInk = current.ink
+                if !next.terminal { source = current.points }
+            }
             changed = time
-            startInk = current.ink
             leaving = current.mark
             oldProgress = current.written
             oldOpacity = current.markOpacity
             if !next.terminal {
-                source = current.points
                 target = RosePath.curve(next, motion: config)
             }
             signal = next

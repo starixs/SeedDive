@@ -1358,6 +1358,31 @@ fn client_state_never_names_another_app() {
 }
 
 #[test]
+fn capture_auto_reports_frontmost_changes_and_deduplicates_in_private_mode() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let other = TargetBinding { pid: 7, start_time: 7 };
+    *h.frontmost.borrow_mut() = Some(Some(APP));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+    // Unchanged frontmost: no duplicate client.state.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert!(brain.idle());
+    // Another app moves to front: frontmost_app transitions to null (never leaks its name).
+    *h.frontmost.borrow_mut() = Some(Some(other));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
+}
+
+#[test]
 fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
     let ids = |v: Value| -> Vec<Value> {
@@ -1612,14 +1637,17 @@ fn unsupported_directory_queries_do_not_expand_to_a_private_tree() {
     brain.expect(ev::FRAME_META);
     brain.expect(ev::AX_ELEMENTS);
     let count = h.ax_reads.borrow().len();
-    brain.say(
-        "ax.query",
+    for query in [
+        json!({"query_id":"q3", "directory_side":"right"}),
+        json!({"query_id":"q4", "directory_app":"Files"}),
         json!({"query_id":"q2", "directory_frame":1, "directory_names":["Folder"], "directory_gesture":"open"}),
-    );
-    c.pump(T).unwrap();
-    let reply = brain.expect("ax.result");
-    assert_eq!(reply["elements"], json!([]));
-    assert_eq!(h.ax_reads.borrow().len(), count);
+    ] {
+        brain.say("ax.query", query);
+        c.pump(T).unwrap();
+        let reply = brain.expect("ax.result");
+        assert_eq!(reply["elements"], json!([]));
+        assert_eq!(h.ax_reads.borrow().len(), count);
+    }
 }
 
 #[test]
@@ -1642,5 +1670,242 @@ fn a_nearby_twin_on_either_read_refuses_the_element_action() {
         let result = command(&mut brain, &mut c, json!([cmd]));
         assert_eq!(result[0]["error"], "off_target_element: more than one element matches");
         assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    }
+}
+
+type ObservedFrames = std::rc::Rc<std::cell::RefCell<Vec<(TargetBinding, [f64; 4], u32)>>>;
+type GuardedCalls = std::rc::Rc<std::cell::RefCell<Vec<(TargetBinding, u32, u32)>>>;
+
+struct PrivateClickSupportInput {
+    inner: Box<dyn Input>,
+    observed: ObservedFrames,
+    guarded: GuardedCalls,
+}
+
+impl Input for PrivateClickSupportInput {
+    fn supports_private_click(&self) -> bool {
+        true
+    }
+
+    fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
+        self.observed.borrow_mut().push((target, region, seq));
+    }
+
+    fn guarded_click(
+        &mut self,
+        _events: &[PlannedEvent],
+        target: TargetBinding,
+        source: u32,
+        latest: u32,
+    ) -> Result<&'static str, String> {
+        self.guarded.borrow_mut().push((target, source, latest));
+        Ok("pid-events")
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.inner.post(events, mode, target)
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.inner.held()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+}
+
+fn start_with_owner(
+    cfg: ClientConfig,
+    backends: freefall_client_core::backend::Backends,
+) -> (Client<MemTransport>, Brain, Value) {
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    let token = cfg.owner_token.clone();
+    let mut c = Client::new(cfg, client_end, backends);
+    let handle = std::thread::spawn(move || {
+        let create = brain.expect("session.create");
+        let mut created = json!({"session": "s_1", "brain": "freefall/0.2"});
+        if let (Some(tok), Some(nonce)) = (token.as_deref(), create["owner_nonce"].as_str()) {
+            created["owner_proof"] = json!(freefall_client_core::owner::proof(
+                tok,
+                freefall_client_core::owner::Role::Brain,
+                nonce
+            ));
+        }
+        brain.say("session.created", created);
+        (brain, create)
+    });
+    c.start(Duration::from_secs(1)).unwrap();
+    let (brain, create) = handle.join().unwrap();
+    (c, brain, create)
+}
+
+#[test]
+fn unsupported_private_click_commands_never_downgrade_or_wait() {
+    assert!(!CAPABILITIES.contains(&"input.private_click"));
+    let (backends, h) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Background;
+    cfg.owner_token = Some("owner-secret".into());
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let (mut c, mut brain, create) = start_with_owner(cfg, backends);
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(!caps.contains(&json!("input.private_click")));
+
+    for _ in 0..2 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        brain.expect(ev::AX_ELEMENTS);
+    }
+
+    let plain = json!({"cmd_id": "plain", "line": "click 640 400", "seq": 1, "frame_seq": 1, "mode": "background"});
+    for value in [
+        json!(2),
+        json!(1),
+        json!(0),
+        json!(-1),
+        json!(false),
+        json!(true),
+        Value::Null,
+        json!("2"),
+        json!(2.0),
+        json!(4_294_967_296_u64),
+    ] {
+        let mut guarded = plain.clone();
+        guarded["cmd_id"] = json!("guarded");
+        guarded["private_click_seq"] = value;
+        let r = command(&mut brain, &mut c, json!([guarded]));
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[0]["error"], "stale_target");
+        assert!(h.posted.borrow().is_empty());
+    }
+
+    // Even an invalid guarded wait is rejected immediately without delaying the queue.
+    for value in [json!(2), Value::Null, json!(false)] {
+        let wait = json!({
+            "cmd_id": "wait",
+            "line": "wait 10000",
+            "seq": 1,
+            "frame_seq": 1,
+            "private_click_seq": value,
+            "mode": "background"
+        });
+        let r = command(&mut brain, &mut c, json!([wait, plain]));
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[0]["error"], "stale_target");
+        assert_eq!(r[1]["cmd_id"], "plain");
+        assert_eq!(r[1]["ok"], true);
+    }
+    assert_eq!(h.posted.borrow().len(), 9);
+}
+
+#[test]
+fn private_click_capability_requires_windows_owner_private_background_and_backend() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for (platform, token, private, mode, supported, want) in [
+        (
+            Some("windows"),
+            Some("owner-secret"),
+            true,
+            Mode::Background,
+            true,
+            true,
+        ),
+        (Some("linux"), Some("owner-secret"), true, Mode::Background, true, false),
+        (None, Some("owner-secret"), true, Mode::Background, true, false),
+        (Some("windows"), None, true, Mode::Background, true, false),
+        (Some("windows"), Some(""), true, Mode::Background, true, false),
+        (Some("windows"), Some("   "), true, Mode::Background, true, false),
+        (
+            Some("windows"),
+            Some("owner-secret"),
+            false,
+            Mode::Background,
+            true,
+            false,
+        ),
+        (Some("windows"), Some("owner-secret"), true, Mode::DryRun, true, false),
+        (Some("windows"), Some("owner-secret"), true, Mode::Drive, true, false),
+        (Some("windows"), Some("owner-secret"), true, Mode::Guide, true, false),
+        (
+            Some("windows"),
+            Some("owner-secret"),
+            true,
+            Mode::Background,
+            false,
+            false,
+        ),
+    ] {
+        let (mut backends, h) = fakes::backends(private.then_some(APP));
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let guarded = Rc::new(RefCell::new(Vec::new()));
+        if supported {
+            backends.input = Box::new(PrivateClickSupportInput {
+                inner: backends.input,
+                observed: observed.clone(),
+                guarded: guarded.clone(),
+            });
+        }
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.platform = platform.map(str::to_owned);
+        cfg.owner_token = token.map(str::to_owned);
+        cfg.mode = mode;
+        cfg.drive_consent = mode == Mode::Drive;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+        }
+        let (mut c, mut brain, create) = start_with_owner(cfg, backends);
+        let caps = create["capabilities"].as_array().unwrap();
+        assert_eq!(
+            caps.contains(&json!("input.private_click")),
+            want,
+            "platform={platform:?} token={token:?} private={private} mode={mode:?} supported={supported}"
+        );
+        assert_eq!(create.get("capture"), want.then_some(&json!("app")));
+        if want {
+            // Without an active Raixis-Qwen live route, captures never observe private frames
+            // and private_click_seq commands are still refused while ordinary clicks keep working.
+            for _ in 0..2 {
+                assert!(c.capture_once().unwrap());
+                brain.expect("media");
+                brain.expect(ev::FRAME_META);
+                brain.expect(ev::AX_ELEMENTS);
+            }
+            assert!(observed.borrow().is_empty());
+            let r = command(
+                &mut brain,
+                &mut c,
+                json!([
+                    {"cmd_id": "g", "line": "click 640 400", "seq": 1, "frame_seq": 1, "private_click_seq": 2, "mode": "background"},
+                    {"cmd_id": "p", "line": "click 640 400", "seq": 2, "frame_seq": 2, "mode": "background"}
+                ]),
+            );
+            assert_eq!(r[0]["ok"], false);
+            assert_eq!(r[0]["error"], "stale_target");
+            assert_eq!(r[1]["ok"], true);
+            assert!(guarded.borrow().is_empty());
+            assert_eq!(h.posted.borrow().len(), 3);
+        }
     }
 }

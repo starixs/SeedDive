@@ -9,10 +9,10 @@ extension SettingsView {
             if state.raixisStatus == .signingIn {
                 Button(tr("取消登录", "Cancel sign-in")) { state.cancelRaixisSignIn() }
             } else if state.usesHostedJev {
-                Text(tr("锐识网关", "Raixis gateway")).foregroundStyle(P.accent)
+                StatusTag(text: tr("锐识网关", "Raixis gateway"), color: P.accent, pillFill: P.tint)
                 Button(tr("退出账号", "Sign out")) { state.signOutRaixis() }
             } else if state.raixisStatus.isSignedIn {
-                Text(tr("网关尚未启用", "Gateway unavailable")).foregroundStyle(P.hold)
+                StatusTag(text: tr("网关尚未启用", "Gateway unavailable"), color: P.hold, pillFill: P.warning)
                 Button(tr("刷新", "Refresh")) { state.refreshRaixisAccount(showError: true) }
             } else {
                 Button(tr("登录锐识网关", "Sign in to Raixis")) { state.signInRaixis(forJev: true) }
@@ -22,7 +22,85 @@ extension SettingsView {
         if case .failed(let error) = state.raixisStatus { PreferenceHint(error, color: P.hold) }
     }
 
+    var liveStreamNote: String {
+        let stream = state.selectedLiveProvider
+        let recipient = AppState.recipientLabel(Disclosure.recipient(spec: stream) ?? stream)
+        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「暂停聆听」或连按两次 Esc 关麦。",
+                  "Streams your voice and sends shared screen images to \(recipient). Choose Pause listening or press Esc twice to mute.")
+    }
+
+    /// Show the model from the actual voice selection, without the engine prefix.
+    var qwenVoiceModel: String? {
+        let route = state.selectedLiveProvider
+        guard route == Bailian.live || route == LiveProviders.qwenDirect else { return nil }
+        return route.split(separator: ":", maxSplits: 1).last.map(String.init)
+    }
+
+    var liveEnginePicker: SetupSegments<String> {
+        SetupSegments(
+            label: tr("连续语音模式", "Voice mode"),
+            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, tr("多步任务", "Multi-step tasks"))],
+            selection: Binding(
+                get: { state.usesSkydive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
+                set: { next in
+                    let skydive = next == LiveProviders.qwenDirect
+                    guard state.canChooseSkydive, state.usesSkydive != skydive else { return }
+                    if state.usesArk {
+                        state.skydiveForArk = skydive
+                    } else {
+                        let wakeEnabled = state.realtimeOnWake == state.selectedLiveProvider
+                        state.liveProvider = next
+                        if wakeEnabled { state.realtimeOnWake = state.selectedLiveProvider }
+                    }
+                    state.applyBrainSettings()
+                }
+            )
+        )
+    }
+
+    var voiceBusy: Bool {
+        state.live || state.wantsLive || state.awaitingLiveStart || state.listening || state.current != nil
+            || state.waitingForDecision || state.status == .connecting
+    }
+
+    var accountVoiceTitle: String {
+        if state.hostedSkydive { return tr("千问实时语音", "Qwen Live") }
+        return state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
+    }
+
+    @ViewBuilder private var voiceMode: some View {
+        PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
+            if state.canChooseSkydive {
+                liveEnginePicker.disabled(voiceBusy)
+                if let id = qwenVoiceModel {
+                    PreferenceRow(tr("实时语音模型", "Realtime voice model")) {
+                        Text(verbatim: id).font(T.mono)
+                    }
+                }
+                if state.usesSkydive {
+                    PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
+                                      "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
+                    SkydiveControls(state: state, busy: voiceBusy)
+                } else {
+                    PreferenceHint(state.provider == Bailian.name
+                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。「多步任务」会逐步检查操作结果，支持中途改口。",
+                             "Both modes use this voice model. Standard uses desktop tools. For multi-step tasks, StarDive checks each result and lets you change your request.")
+                        : tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
+                             "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
+                }
+            } else {
+                PreferenceHint(tr("当前服务不支持「多步任务」。切换到千问后，可以用语音连续操作，随时打断或改口。",
+                                  "Your current service does not support multi-step voice tasks. Switch to Qwen to use this mode."))
+                Button(tr("切换到千问并选择「多步任务」", "Use Qwen for multi-step tasks")) {
+                    state.chooseModel(Bailian.name)
+                    liveEnginePicker.selection = LiveProviders.qwenDirect
+                }.disabled(voiceBusy)
+            }
+        }
+    }
+
     @ViewBuilder var voice: some View {
+        if state.edition == .openSource && !state.usesRaixis { voiceMode }
         PreferenceGroup(tr("声音输入", "Audio input"), icon: "mic") {
             PreferenceRow(tr("麦克风", "Microphone")) {
                 let micOptions: [SeedSelectOption<String>] = {
@@ -57,7 +135,8 @@ extension SettingsView {
                 microphonesLoaded = true
             }
         }
-        PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
+        let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
+        PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
                 let languageOptions = BrainLaunch.Voice.languages.map { option in
                     let zhName = option.code == "" ? "自动检测"
@@ -75,26 +154,31 @@ extension SettingsView {
                 )
                 .frame(width: 244)
             }
-            PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
-                             tr("连接 \(BrainLaunch.Voice.localURL)，音频仅留本机并关闭连续语音",
-                                "Connects to \(BrainLaunch.Voice.localURL); audio stays local and Live stays off."),
-                             Binding(get: { state.voiceLocal }, set: { state.setVoiceLocal($0) }))
-            if let m = LocalSpeechModel.named(state.speechModel) {
-                PreferenceHint(tr("下方已选择 \(m.name)，会优先使用该模型，连续语音仍然关闭。",
-                                  "\(m.name) below takes precedence and keeps Live off even if you turn this switch off."))
+            if !isOfficial {
+                PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
+                                 tr("音频仅留本机，同时关闭连续语音。",
+                                    "Audio stays local and Live stays off."),
+                                 Binding(get: { state.voiceLocal }, set: { state.setVoiceLocal($0) }))
+                if let m = LocalSpeechModel.named(state.speechModel) {
+                    PreferenceHint(tr("下方已选择 \(m.name)，会优先使用该模型，连续语音仍然关闭。",
+                                      "\(m.name) below takes precedence and keeps Live off even if you turn this switch off."))
+                }
             }
         }
-        if LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo") {
+        if state.hostedSkydive || !state.usesSkydive && (LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo")) {
             let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
             PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
-                    PreferenceRow(tr("连续语音引擎", "Hands-free voice")) {
-                        StatusTag(text: state.hostedVoice ? tr("星图锐识 · 实时音视频", "Raixis · Live A/V") : tr("星图锐识", "Raixis"), color: P.accent, symbol: "waveform")
+                    PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
+                        StatusTag(text: accountVoiceTitle, color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
-                    PreferenceHint(state.hostedVoice ? state.seedRealtimeNote : tr("唤起小岛时自动开启连续语音，停顿后按句发给星图锐识。点「停止监听」或连按两次 Esc 关麦，回复由本机朗读。",
-                                      "Summoning the island starts hands-free voice and sends clips to Raixis on pause. Choose Stop Listening or press Esc twice to mute. Replies use the system voice."))
+                    PreferenceHint(state.hostedSkydive ? state.liveAudioNote
+                                   : state.hostedVoice
+                                   ? ListeningGuidance.settingsHint
+                                   : tr("停顿后自动发送，连按两次 Esc 关麦。",
+                                        "Sends on pause. Press Esc twice to mute."))
                 } else {
                     if ark {
                         PreferenceRow(tr("传输方式", "Delivery")) {
@@ -108,14 +192,27 @@ extension SettingsView {
                         .disabled(state.listening || state.current != nil || state.status == .connecting)
                         if state.seedRealtime {
                             jevGateway
-                            PreferenceHint(tr("在「模型与服务 → API 密钥 → 密钥归属」选择「豆包语音（Seed-Realtime）」，单独保存语音密钥。",
-                                              "In Models → API keys → Key for, select Doubao Voice (Seed-Realtime) and save its separate key."))
+                            let hasVoiceKey = state.keyIsSaved(Doubao.realtimeKey)
+                            PreferenceRow(tr("豆包语音密钥", "Doubao voice key")) {
+                                StatusTag(
+                                    text: hasVoiceKey ? tr("已配置", "Saved") : tr("未配置", "Missing"),
+                                    color: hasVoiceKey ? P.success : P.hold,
+                                    symbol: hasVoiceKey ? "checkmark" : nil,
+                                    pillFill: hasVoiceKey ? P.positive : P.warning
+                                )
+                                Button(hasVoiceKey ? tr("管理", "Manage") : tr("去配置", "Set up")) {
+                                    keyDraft = KeychainDraft()
+                                    keyCheckPhase = .idle
+                                    keyAccount = Doubao.realtimeKey
+                                    state.settingsPane = .models
+                                }
+                            }
                         }
                     }
                     PreferenceSwitch(tr("唤起小岛时自动开启连续语音", "Start hands-free voice when summoned"),
-                                     ark && state.seedRealtime ? state.seedRealtimeNote
-                                      : clips ? tr("停顿后按句发给火山方舟。点「停止监听」或连按两次 Esc 关麦。", "Sends clips to Ark on pause. Choose Stop Listening or press Esc twice to mute.")
-                                      : tr("向 \(stream) 实时传输声音。点「停止监听」或连按两次 Esc 关麦。", "Streams audio to \(stream). Choose Stop Listening or press Esc twice to mute."),
+                                     ark && state.seedRealtime ? tr("持续传输画面与声音，连按两次 Esc 停止。", "Streams screen and audio. Press Esc twice to stop.")
+                                      : clips ? tr("停顿后自动发送，连按两次 Esc 关麦。", "Sends on pause. Press Esc twice to mute.")
+                                      : liveStreamNote,
                                      Binding(get: { clips ? state.doubaoLive : state.realtimeOnWake == stream }, set: {
                                          if clips {
                                              state.doubaoLive = $0
@@ -138,11 +235,25 @@ extension SettingsView {
                 }
             }
         }
-        SpeechRecognitionSection(state: state)
+        if isOfficial && state.speechModel.isEmpty {
+            SeedCard(padding: 16) {
+                DisclosureGroup(tr("本机离线转写（可选）", "On-device transcription (optional)"), isExpanded: $showLocalSpeech) {
+                    SpeechRecognitionSection(state: state, embedded: true).padding(.top, 12)
+                }
+                .font(T.headline)
+                .foregroundStyle(P.ink)
+            }
+        } else {
+            SpeechRecognitionSection(state: state)
+        }
         spokenReplies
     }
 
     var cloudSpeechNote: String {
+        if state.hostedSkydive {
+            return tr("千问实时语音的回复在小岛显示。下方朗读设置仅适用于其他回复。",
+                      "Qwen Live shows replies in the island. Read-aloud settings apply only to other replies.")
+        }
         if state.usesSeedRealtime {
             return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",
                       "Live sessions play audio from Doubao Voice. The settings below apply to other replies.")
@@ -166,16 +277,18 @@ extension SettingsView {
                 PreferenceHint(tr("切换朗读会关闭连续语音。需要继续时请重新开启麦克风。",
                                   "Changing spoken replies stops Live. Turn the microphone back on to continue."))
             }
-            if state.usesSeedRealtime { PreferenceHint(cloudSpeechNote) }
+            if state.usesSeedRealtime || state.hostedSkydive { PreferenceHint(cloudSpeechNote) }
             let local = state.speechSettings.engine == .system
-            PreferenceRow(tr("朗读方式", "Voice engine")) {
-                if state.singlePlatform || !state.edition.supportsOpenAI {
-                    StatusTag(text: tr("本机系统语音", "On this Mac"), color: P.accent, symbol: "desktopcomputer")
-                } else {
-                    SetupSegments(label: tr("朗读方式", "Voice engine"), options: [(SpeechSettings.Engine.system, tr("本机系统语音", "On this Mac")), (.openai, "OpenAI")],
-                                  selection: $state.voiceEngine).frame(width: 264)
-                        .disabled(!state.voiceOn)
-                        .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+            if !RaixisAccount.isRaixisOnly(edition: state.edition) {
+                PreferenceRow(tr("朗读方式", "Voice engine")) {
+                    if state.singlePlatform || !state.edition.supportsOpenAI {
+                        StatusTag(text: tr("本机系统语音", "On this Mac"), color: P.accent, symbol: "desktopcomputer", pillFill: P.tint)
+                    } else {
+                        SetupSegments(label: tr("朗读方式", "Voice engine"), options: [(SpeechSettings.Engine.system, tr("本机系统语音", "On this Mac")), (.openai, "OpenAI")],
+                                      selection: $state.voiceEngine).frame(width: 264)
+                            .disabled(!state.voiceOn)
+                            .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+                    }
                 }
             }
             PreferenceRow(tr("声音", "Voice")) {
@@ -201,9 +314,74 @@ extension SettingsView {
             }.disabled(!state.voiceOn)
             if !local && !state.startingLocalService && !state.keyIsSaved("OPENAI_API_KEY") {
                 PreferenceHint(tr("添加 OpenAI 密钥前由本机朗读", "Add an OpenAI key in Models; using local speech until then"))
-            } else if state.voiceOn {
-                PreferenceHint(tr("按 Esc 停止朗读", "Press Esc to stop speaking"))
             }
+        }
+    }
+}
+
+// The key draft belongs only to this editor, never to the desktop provider.
+private struct SkydiveControls: View {
+    @ObservedObject var state: AppState
+    let busy: Bool
+    @ViewState private var draft = KeychainDraft()
+
+    var body: some View {
+        let local = state.localSkydive
+        let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
+        let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
+        if state.live {
+            PreferenceRow(state.liveReady ? tr("正在聆听", "Listening")
+                                            : tr("正在连接实时语音…", "Connecting to live voice…")) {
+                Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
+            }
+        } else if state.startingLocalService || state.status == .connecting {
+            PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
+        } else if local && (!saved || draft.replacing) {
+            PreferenceRow(tr("千问 API 密钥", "Qwen API key")) {
+                SecureField(tr("粘贴千问密钥", "Paste a Qwen key"), text: $draft.value)
+                    .modifier(SeedField()).frame(width: 236)
+                if draft.replacing {
+                    Button(tr("取消", "Cancel")) { draft = KeychainDraft() }
+                }
+                Button(tr("保存", "Save")) {
+                    if draft.save(using: { KeychainStore.save($0, account: Bailian.key) }) {
+                        state.keySaved(account: Bailian.key)
+                    }
+                }.buttonStyle(SeedPrimaryButton()).disabled(!draft.canSave)
+            }.disabled(busy)
+            if draft.saveFailed {
+                PreferenceHint(tr("未能保存千问密钥，请重试。", "Could not save the Qwen key. Try again."), color: P.danger)
+            }
+        } else {
+            PreferenceRow(local ? tr("千问密钥已保存", "Qwen key saved")
+                                : tr("使用外接服务的千问密钥", "Uses the external service’s Qwen key")) {
+                if local {
+                    Button(tr("更换密钥", "Replace key")) { draft.beginReplacement() }
+                        .buttonStyle(SeedActionLink()).disabled(busy)
+                }
+                Button(tr("开始监听", "Start listening")) {
+                    if state.onboarded { state.setLive(true) } else { state.runOnboarding() }
+                }.buttonStyle(SeedPrimaryButton()).disabled(busy || localVoice)
+            }
+        }
+        if !state.live && !draft.replacing {
+            HStack {
+                Text(state.effectiveMode.title).font(T.label).foregroundStyle(P.accent)
+                PreferenceHint(state.effectiveMode.note)
+                Spacer()
+                Button(tr("更改操作模式", "Change mode")) { state.settingsPane = .general }
+                    .buttonStyle(SeedActionLink()).fixedSize()
+            }
+        }
+        if localVoice {
+            PreferenceHint(tr("当前仅允许本机转写。关闭下方的本机转写后，才能开启连续语音。",
+                              "Local transcription is on. Turn it off below before starting live voice."), color: P.hold)
+        } else if saved {
+            PreferenceSwitch(tr("唤起小岛时自动开启聆听", "Start listening when summoned"),
+                             tr("连按两次 Esc 或点「暂停聆听」关麦。", "Press Esc twice or choose Pause listening to mute."),
+                             Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
+                                     set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))
+                .disabled(busy)
         }
     }
 }

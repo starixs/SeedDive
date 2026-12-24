@@ -1,6 +1,7 @@
 """Offline regressions for FixtureApp benchmark setup (no Mac, capture, or input)."""
 
 import asyncio
+import wave
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -48,6 +49,34 @@ def test_read_wav_preserves_speech_timing_at_wire_rate(tmp_path, source_rate):
     assert bench_live.voiced_span(pcm, rate) == pytest.approx((0.5, 1.0))
     if source_rate == 24_000:
         assert pcm == source
+
+
+@pytest.mark.parametrize(
+    ("channels", "pcm", "truncate_at", "reason"),
+    [
+        (1, bytes(960), -2, "truncated PCM WAV"),
+        (1, bytes(961), None, "incomplete final frame"),
+        (1, bytes(960), 4, "incomplete header"),
+        (1, b"", None, "no audio"),
+        (2, bytes(960), None, "mono"),
+    ],
+)
+def test_invalid_wav_stops_before_benchmark_setup(tmp_path, monkeypatch, capsys, channels, pcm, truncate_at, reason):
+    from freefall.cli import build_parser
+
+    path = tmp_path / "request.wav"
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((channels, 2, 24_000, 0, "NONE", "not compressed"))
+        audio.writeframes(pcm)
+    if truncate_at is not None:
+        path.write_bytes(path.read_bytes()[:truncate_at])
+    root = str(tmp_path)
+    args = build_parser().parse_args(
+        ["bench", "live", "--wav", str(path), "--client", root, "--fixture", root, "--out-dir", root]
+    )
+    monkeypatch.setattr(bench_live, "Bench", lambda *a, **kw: pytest.fail("started with an invalid WAV"))
+    assert asyncio.run(bench_live.bench_live(args, Config())) == 2
+    assert reason in capsys.readouterr().err
 
 
 def test_calibration_uses_target_crop_only_for_scripts(monkeypatch, tmp_path):

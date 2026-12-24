@@ -62,60 +62,78 @@ struct DisplaySelectionView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(tr("多屏联动", "Linked displays")).font(T.display).accessibilityAddTraits(.isHeader)
-            map
-            PreferenceRow(tr("操作屏", "Input display")) {
-                SeedSelect(
-                    tr("操作屏", "Input display"),
-                    selection: $active,
-                    options: layout.sources.map { SeedSelectOption($0, title: name($0)) }
-                )
-                .frame(width: 260)
+        VStack(alignment: .leading, spacing: 16) {
+            Text(tr("多屏联动", "Linked displays")).font(T.display).tracking(-0.3).accessibilityAddTraits(.isHeader)
+            SeedCard(padding: 12) {
+                map
             }
-            Text(tr("第 1 屏接收操作。勾选的其他屏幕仅供读取，镜像只共享一次。",
-                    "Screen 1 accepts input. Other checked screens are read-only. Mirrors share one view."))
-                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(layout.sources, id: \.self) { id in
-                        Toggle(isOn: Binding(get: { id == active || selected.contains(id) }, set: { on in
-                            if on { selected.insert(id) } else { selected.remove(id) }
-                        })) {
-                            HStack {
-                                Text(name(id)).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                if let i = ordered.firstIndex(of: id) {
-                                    Text(i == 0 ? tr("第 1 屏 · 操作", "1 · Input") : tr("第 \(i+1) 屏 · 只读", "\(i+1) · Read-only"))
-                                        .foregroundStyle(i == 0 ? P.accent : P.ink2)
-                                }
-                            }
-                        }.disabled(id == active || (ordered.count >= 64 && !selected.contains(id)))
+            SeedCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    PreferenceRow(tr("操作屏", "Input display")) {
+                        SeedSelect(
+                            tr("操作屏", "Input display"),
+                            selection: $active,
+                            options: layout.sources.map { SeedSelectOption($0, title: name($0)) }
+                        )
+                        .frame(width: 248)
                     }
-                }.padding(.vertical, 2)
+                    SeedInsetDivider()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(layout.sources, id: \.self) { id in
+                                Toggle(isOn: Binding(get: { id == active || selected.contains(id) }, set: { on in
+                                    if on { selected.insert(id) } else { selected.remove(id) }
+                                })) {
+                                    HStack(spacing: 8) {
+                                        Text(name(id)).font(T.body).lineLimit(1).truncationMode(.middle)
+                                        Spacer()
+                                        if let i = ordered.firstIndex(of: id) {
+                                            StatusTag(
+                                                text: i == 0 ? tr("第 1 屏 · 操作", "1 · Input") : tr("第 \(i+1) 屏 · 只读", "\(i+1) · Read-only"),
+                                                color: i == 0 ? P.accent : P.ink2,
+                                                pillFill: i == 0 ? P.tint : P.quiet
+                                            )
+                                        }
+                                    }
+                                }.disabled(id == active || (ordered.count >= 64 && !selected.contains(id)))
+                            }
+                        }.padding(.vertical, 2)
+                    }
+                    .frame(height: min(148, CGFloat(layout.sources.count) * 34 + 4))
+                }
             }
-            .frame(height: min(146, CGFloat(layout.sources.count) * 32 + 4))
-            Text(state.shownRecipients.isEmpty
-                ? tr("所选画面仅在本机处理。", "Selected views stay on this Mac.")
-                : tr("所选屏幕的可见内容可能发给\(state.recipientNames)。实时音视频打开时会持续发送画面和一路麦克风声音。",
-                     "Visible content may go to \(state.recipientNames). Live video streams selected views and one microphone."))
-                .font(T.callout).fixedSize(horizontal: false, vertical: true)
-            if state.usesSeedRealtime {
-                Text(tr("实时音视频的前台和后台模式可直接执行操作，包括发送消息。建议先选择指导或预演。",
-                        "Live video can act directly in foreground and background modes, including sending messages. Try Guide or Dry Run first."))
-                    .font(T.callout).foregroundStyle(P.hold).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(P.ink2)
+                Text(tr("数据接收方", "Recipients"))
+                    .font(T.callout)
+                    .foregroundStyle(P.ink2)
+                StatusTag(
+                    text: state.shownRecipients.isEmpty ? tr("仅本机", "This Mac only") : state.recipientNames,
+                    color: state.shownRecipients.isEmpty ? P.success : P.accent,
+                    pillFill: state.shownRecipients.isEmpty ? P.positive : P.tint
+                )
+                if state.usesSeedRealtime || state.usesSkydive {
+                    StatusTag(text: tr("含实时音视频", "Live A/V"), color: P.hold, pillFill: P.warning)
+                }
+                Spacer(minLength: 0)
             }
             if ordered.count > 64 {
-                Text(tr("最多可共享 64 个画面，请取消一块参考屏。", "Uncheck a reference screen to share at most 64 views."))
-                    .foregroundStyle(P.danger)
+                SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                    PreferenceHint(tr("最多共享 64 个画面", "Maximum 64 views"), color: P.danger)
+                }
             }
             if changed {
-                Text(tr("布局已改变，请关闭后重新选择。", "Layout changed. Close and select again."))
-                    .foregroundStyle(P.danger)
+                SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                    PreferenceHint(tr("屏幕布局已变动，请重新打开选择。", "Display layout changed. Reopen to select."), color: P.danger)
+                }
             }
-            Divider()
-            HStack {
-                Button(tr("取消", "Cancel"), action: done).keyboardShortcut(.cancelAction)
+            SeedInsetDivider()
+            HStack(spacing: 12) {
+                Button(tr("取消", "Cancel"), action: done)
+                    .buttonStyle(SeedSecondaryButton())
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(tr("确认共享 \(ordered.count) 个画面", "Share \(ordered.count) views")) {
                     guard Displays.inventory() == layout else { changed = true; return }

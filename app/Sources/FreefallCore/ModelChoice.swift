@@ -6,8 +6,10 @@ import Foundation
 /// told so in plain words, with a one-click way to a model that works.
 public enum ModelChoice {
     /// Shown wherever the Demo model is selected.
-    public static let demoNotice =
+    public static let demoNotice = tr(
+        "当前为离线演示模型，仅展示计划，不会实际操作桌面。请切换到可用模型。",
         "This is the Demo model. It is a scripted demo: it shows a plan and where it would act, but it never clicks or types. Pick a real model to get work done."
+    )
 
     /// What the popover offers when the selected model cannot do real work.
     public struct Offer: Equatable, Sendable {
@@ -30,6 +32,7 @@ public enum ModelChoice {
                                       edition: AppEdition = .openSource) -> Bool {
         let p = BrainLaunch.provider(named: name, edition: edition)
         if p.scripted { return true }
+        if p.keyOptional { return false }
         if let account = p.keyAccount { return !keySaved(account) }
         return false
     }
@@ -41,17 +44,21 @@ public enum ModelChoice {
                              keySaved: (String) -> Bool, edition: AppEdition = .openSource) -> Offer? {
         guard needsRealModel(provider: name, keySaved: keySaved, edition: edition) else { return nil }
         let p = BrainLaunch.provider(named: name, edition: edition)
-        let why = p.scripted ? demoNotice : "\(p.name) needs a key before it can work."
+        let why = p.scripted ? demoNotice : tr("请先配置 \(p.name) 的 API 密钥。", "\(p.name) needs a key before it can work.")
         if edition.supportsChatGPTPlan && chatgpt.usable {
-            return Offer(provider: ChatGPTPlan.providerName, title: "Use my ChatGPT plan",
-                         note: why + " You are signed in to ChatGPT in the Codex CLI, so StarDive can use that plan with no API key.")
+            return Offer(provider: ChatGPTPlan.providerName,
+                         title: tr("使用 ChatGPT 订阅", "Use my ChatGPT plan"),
+                         note: why + tr("检测到 Codex 已登录 ChatGPT，可免密钥直接使用。",
+                                        " You are signed in to ChatGPT in the Codex CLI, so StarDive can use that plan with no API key."))
         }
-        if let ready = BrainLaunch.providers(for: edition).first(where: { q in q.keyAccount.map(keySaved) ?? false }) {
-            return Offer(provider: ready.name, title: "Use \(ready.name)",
-                         note: why + " Your \(ready.name) key is already saved.")
+        if let ready = BrainLaunch.providers(for: edition).first(where: { q in !q.keyOptional && (q.keyAccount.map(keySaved) ?? false) }) {
+            return Offer(provider: ready.name,
+                         title: tr("改用 \(ready.name)", "Use \(ready.name)"),
+                         note: why + tr("已检测到可用的 \(ready.name) 密钥。", " Your \(ready.name) key is already saved."))
         }
-        return Offer(provider: nil, title: "Pick a real model",
-                     note: why + (p.scripted ? "" : " Paste it in Settings > Models, or pick another model."))
+        return Offer(provider: nil,
+                     title: tr("选择可用模型", "Pick a real model"),
+                     note: why + (p.scripted ? "" : tr("请在「设置 → 模型与语音」配置密钥，或切换其他模型。", " Paste it in Settings > Models, or pick another model.")))
     }
 
     /// Saving a key while the Demo model is selected selects that key's
@@ -92,7 +99,7 @@ public enum ModelChoice {
     static var keyedProviders: [BrainLaunch.Provider] { keyedProviders(for: .openSource) }
 
     static func keyedProviders(for edition: AppEdition) -> [BrainLaunch.Provider] {
-        BrainLaunch.providers(for: edition).filter { $0.keyAccount != nil }
+        BrainLaunch.providers(for: edition).filter { $0.keyAccount != nil && !$0.keyOptional }
     }
 
     /// The model a new user starts on (same rule as first_model.pick):

@@ -157,6 +157,9 @@ impl NodeInfo {
     pub fn secure(&self) -> bool {
         self.role == ROLE_PASSWORD_TEXT || role(&self.role_name).1
     }
+    pub fn can_insert(&self) -> bool {
+        !self.secure() && self.has("EditableText") && self.has("Text")
+    }
     pub fn has(&self, iface: &str) -> bool {
         self.interfaces
             .iter()
@@ -358,7 +361,7 @@ impl Walk<'_> {
             text,
             enabled,
             // A browser can expose Text for a field without offering InsertText.
-            can_type: (matches!(norm, "field" | "combobox") && !info.has("EditableText")).then_some(false),
+            can_type: (matches!(norm, "field" | "combobox") && !info.can_insert()).then_some(false),
             rect,
             dialog: !secure && is_dialog(info.role, &info.role_name),
             children: Vec::new(),
@@ -917,7 +920,7 @@ pub mod tests {
     }
 
     #[test]
-    fn text_without_editable_text_marks_only_the_unsupported_fields() {
+    fn typing_needs_both_text_interfaces() {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7)]));
         for role in ["entry", "combo box"] {
@@ -931,11 +934,18 @@ pub mod tests {
             };
             let mut expected = rows(&mut bus);
             assert!(expected[0].get("can_type").is_none());
-            // Chromium exposes Text on the search box, but no EditableText.
-            let info = &mut bus.nodes.get_mut(&key).unwrap().0;
-            info.interfaces.retain(|i| !i.ends_with(".EditableText"));
+            let interfaces = bus.nodes[&key].0.interfaces.clone();
             expected[0]["can_type"] = false.into();
-            assert_eq!(rows(&mut bus), expected);
+            for missing in [".EditableText", ".Text"] {
+                let info = &mut bus.nodes.get_mut(&key).unwrap().0;
+                info.interfaces.clone_from(&interfaces);
+                info.interfaces.retain(|i| !i.ends_with(missing));
+                let actual = rows(&mut bus);
+                assert_eq!(actual[0]["can_type"], false);
+                if missing == ".EditableText" {
+                    assert_eq!(actual, expected);
+                }
+            }
         }
     }
 

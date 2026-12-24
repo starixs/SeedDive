@@ -136,6 +136,26 @@ def test_extra_streamed_commands_do_not_leave_the_dispatcher(verb):
     b.executor.s.request.assert_not_called()
 
 
+def test_disallowed_pre_open_command_interrupts_stream_and_gives_explicit_retry_hint():
+    b = brain([])
+    b._activation_sent = False
+    b._blocked_goal = False
+    b._goal_retry = False
+    b.feedback = []
+    b._not_run = Mock()
+    b.interrupt = Mock()
+    assessment = Mock()
+    timing = NS(extra={})
+    asyncio.run(b._dispatch(NS(verb="box", args={}), timing, None, assessment))
+    assessment.cancel.assert_called_once()
+    assert timing.extra["skipped"]
+    assert b._blocked_goal is True
+    b.interrupt.assert_called_once_with("activation requires open")
+    result = NS()
+    assert not asyncio.run(b._turn_outcome(result))
+    assert 'open "Fixture"' in b.feedback[-1]
+
+
 @pytest.mark.parametrize(
     ("reply", "status"), [("confirmed", "done"), ("unknown", "unverified"), ("incomplete", "unverified")]
 )

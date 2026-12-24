@@ -187,20 +187,29 @@ class RaixisJevDecider(JevDecider):
         await super().aclose()
 
     async def _send(self, path, body, images):
+        from .. import raixis_auth
+
         token, from_cache = await self._access_token()
         url = f"{self.base_url}/{path}"
+        base_headers = raixis_auth.client_headers()
         client, ephemeral = self._borrow_client(timeout=6, follow_redirects=False)
         if ephemeral:
             async with client:
-                response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+                response = await client.post(
+                    url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
+                )
                 if response.status_code == 401 and from_cache:
                     token, _ = await self._access_token(force_refresh=True)
-                    response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+                    response = await client.post(
+                        url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
+                    )
         else:
-            response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+            response = await client.post(url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"})
             if response.status_code == 401 and from_cache:
                 token, _ = await self._access_token(force_refresh=True)
-                response = await client.post(url, json=body, headers={"Authorization": f"Bearer {token}"})
+                response = await client.post(
+                    url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
+                )
         response.raise_for_status()
         return response.json()
 

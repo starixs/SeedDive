@@ -11,8 +11,11 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "SEED_REALTIME_API_KEY", "TYPESAFE_API_KEY"])
+                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_COMPATIBLE_API_KEY",
+                                            "SEED_REALTIME_API_KEY", "TYPESAFE_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
+        #expect(BrainLaunch.spec(provider: OpenAICompatible.name, model: "gpt-4o-mini") == "openai-compatible:gpt-4o-mini")
+        #expect(BrainLaunch.provider(named: OpenAICompatible.name).keyOptional)
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
@@ -45,6 +48,30 @@ import Testing
             == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
         #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
+        #expect(BrainLaunch.brainKeyAccounts(provider: OpenAICompatible.name, liveProvider: "off") == [OpenAICompatible.key])
+        #expect(!BrainLaunch.brainKeyAccounts(provider: OpenAICompatible.name, liveProvider: "off").contains("OPENAI_API_KEY"))
+    }
+
+    @Test func childEnvironmentPassesExplicitBaseURLsOnlyInOpenSourceEdition() {
+        let base = ["PATH": "/usr/bin", BrainLaunch.appBaseURLsEnv: "ark"]
+        let extra = [
+            "FREEFALL_ARK_BASE_URL": "https://ark-gw.example/v3",
+            BrainLaunch.appBaseURLsEnv: "ark",
+        ]
+        let oss = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "k"],
+                                               providerSpec: "ark:coze-2-2-turbo-261215",
+                                               extraEnv: extra, edition: .openSource)
+        #expect(oss["FREEFALL_ARK_BASE_URL"] == "https://ark-gw.example/v3")
+        #expect(oss[BrainLaunch.appBaseURLsEnv] == "ark")
+
+        let inheritedOnly = BrainLaunch.childEnvironment(base: base, keys: [:], providerSpec: "ark:coze-2-2-turbo-261215", edition: .openSource)
+        #expect(inheritedOnly[BrainLaunch.appBaseURLsEnv] == nil)
+
+        let official = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "k"],
+                                                    providerSpec: "raixis:doubao-seed-2-2-turbo",
+                                                    extraEnv: extra, edition: .official)
+        #expect(official["FREEFALL_ARK_BASE_URL"] == nil)
+        #expect(official[BrainLaunch.appBaseURLsEnv] == nil)
     }
 
     @Test func childEnvironmentCarriesKeychainKeysAndStripsInheritedOnes() {
@@ -87,9 +114,9 @@ import Testing
 
     @Test func externalBrainNoteSaysKeysStayInTheApp() {
         let n = BrainLaunch.externalBrainNote(brainURL: "ws://127.0.0.1:8765/v1/session", provider: "OpenRouter", keySaved: true)
-        #expect(n.contains("already running") && n.contains("started outside the app") && n.contains("OPENROUTER_API_KEY"))
-        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains("outside the app"))
-        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains("key"))
+        #expect(n.contains(tr("外部服务", "already running")) && n.contains(tr("不会同步给外部服务", "started outside the app")) && n.contains("OPENROUTER_API_KEY"))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains(tr("不会同步给外部服务", "outside the app")))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains(tr("密钥", "key")))
     }
 
     @Test func redactScrubsKeysAndTokenShapes() {
@@ -190,11 +217,11 @@ import Testing
 
     @Test func aDamagedBundledBrainAsksForAFreshDownload() {
         let tail = "ModuleNotFoundError: No module named 'websockets'"
-        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("Download StarDive again"))
+        #expect(BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains(tr("重新下载", "Download StarDive again")))
         #expect(BrainLaunch.explain(logTail: "dyld: Library not loaded: @executable_path/../lib/libpython3.13.dylib",
-                                    port: 8765, bundled: true).contains("Download StarDive again"))
+                                    port: 8765, bundled: true).contains(tr("重新下载", "Download StarDive again")))
         #expect(BrainLaunch.explain(logTail: tail, port: 8765).contains("make app"))  // source builds keep their fix
-        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765, bundled: true).hasPrefix("Port 8765"))
+        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765, bundled: true).hasPrefix(tr("端口 8765", "Port 8765")))
     }
 
     @Test func theBundledBrainGetsTheVoiceArgumentsToo() throws {
@@ -257,9 +284,10 @@ import Testing
 
     @Test func explainsCommonFailuresInPlainWords() {
         #expect(BrainLaunch.explain(logTail: "ModuleNotFoundError: No module named 'websockets'", port: 8765).contains("make app"))
-        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765).hasPrefix("Port 8765 is taken"))
+        #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765).hasPrefix(tr("端口 8765 已被", "Port 8765 is taken")))
         #expect(BrainLaunch.explain(logTail: "PermissionError: ~/.stardive must be private (0700)", port: 1).contains("chmod 700"))
-        #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1) == "The brain stopped: ValueError: bad provider")
+        #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1)
+            == tr("本机服务已退出，请查看 ~/Library/Logs/StarDive/brain.log。", "The brain stopped: ValueError: bad provider"))
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
     }
 }

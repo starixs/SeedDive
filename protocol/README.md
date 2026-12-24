@@ -41,6 +41,41 @@ ignore the field and execute the original gesture. Deploy the updated
 client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.
 
+A Windows client can advertise `input.private_click` in an owner-bound
+Background session sharing one app. For Qwen real-time voice via Raixis,
+a single left click that refers to an earlier frame needs proof even
+when the JPEGs match.
+A window that covered the target may be absent from an app-only capture.
+The brain checks the entire frame sequence, the scene, the 64×64 target
+area and the control table. It sends the original
+`seq` and `frame_seq` plus `private_click_seq`, the last frame checked.
+The client requires that exact latest sequence, the original mapping and
+continuous proof of the same window. It checks the receiver and user
+takeover immediately before input. A missing or invalid proof stops the
+click. Never retry it as an ordinary click. Older clients keep the full
+image check.
+
+Windows clients that also advertise `input.bound_type` can retain a
+one-use reference to a focused, writable, non-password edit field at
+the click point. The receipt includes `text_target: "bound"` and
+`text_caret`, the insertion point in pixels of the click frame. No field
+contents leave the device in the receipt. The click's `at` records OS
+dispatch. The first view of the bound field must be captured strictly
+after the result envelope's `ts`, once the client has confirmed focus
+and the collapsed selection. The next background `type`
+names the click command in `after_click`. The brain checks every frame
+from the model's view through the latest capture. Only a blink at that
+caret can differ. Both `seq` and `frame_seq` name the last frame checked.
+If the client has already captured another frame it refuses the write.
+A changed surface, a missing frame, a new input or user takeover also
+invalidates the proof.
+
+Before editing, the client rechecks the process instance, window,
+element, focus, selection and original value. It attempts one write
+through UI Automation and reports `ax_result: "insertion_verified"`
+only after reading the expected value back from the same field.
+Reject an invalid or expired reference without posting keystrokes.
+
 For a plain arrow key that requires a single window, the brain must first
 check for `input.single_window` in this session's capabilities. Only a Mac
 client capturing one app in Background mode advertises it. Set
@@ -157,6 +192,10 @@ without this capability keep the ordinary task flow.
 Only with the advertised capability, send an ax.query with
 directory_frame and either directory_names plus directory_gesture (open, double,
 shortcut) or a previous directory_token for readback. No app override.
+Only with ax.directory.window, a lookup may narrow the existing scope by
+directory_side (left/right/top/bottom) and directory_app (local application
+name, 1–100 characters). Never drop constraints on unsupported clients.
+Neither field grants access, changes the capture binding or applies to readback.
 Screen capture searches only the input display. Private capture requires the
 live capture binding and checks its process instance before any AX read. Responses
 contain directory_status and, on a unique match, an opaque dir_ token and one
@@ -173,3 +212,43 @@ Use open_folder {table: token, n: 1} on the corresponding point, preview, double
 or select then Command-O. The client checks the process instance, window, row,
 frame and gesture again. Never replay an uncertain input. Other clients never
 advertise this capability and receive only ordinary queries.
+
+With the optional `ax.controls` capability an owner task can request
+`ax.query` with only `query_id` and `controls_frame`. The Mac answers with
+the current bound application or the frontmost application on the shared
+screen. Only hit-tested actionable controls are returned, without field values.
+Their id joins a short-lived opaque reference and the AX identifier with
+a vertical bar. The local gate checks the identifier and all label aliases.
+Only the display name, role and position go into the planner's list. A complete result has `controls_table` for one
+existing element command. No table means no authority to act on the reply.
+Requery after clarification. Never use an old number on a new table.
+Older peers keep their existing frame and element paths.
+
+Example control request is `{"query_id":"ui_example","controls_frame":41}`.
+
+Only an interactive client may advertise `ax.controls.confirm`. A single
+uncertain button or link can then use one standard authorization card for
+the named action. No proposed operation runs on a model reply alone.
+
+With both capabilities for controls and local directories a missing or
+ambiguous directory result may offer one to three opaque `directory_options`
+in local display order. A user choice resends the original scoped query with
+one `directory_choice`. The Mac revalidates the window, visible row and
+filesystem identity. Tokens never grant permission or carry paths.
+
+### Fast-brain timing, arbitration, and normalized overlays
+
+`computer.commands` (`Commands` and `WireCommand`) carries optional fields for
+fast-brain temporal fencing and arbitration: `frame_ts` (source frame timestamp
+on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
+`elapsed_credit_ms` (already elapsed time credited toward a `wait` command),
+and `readonly_mode` (when true, the client refuses mutating desktop input).
+Older clients ignore these optional fields. Strict guarded commands
+(`private_click_seq`, `single_window`, and Windows `after_click`) must omit
+them so their minimal wire proofs stay intact.
+
+Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
+`coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
+0..1000 normalized screen grid directly to display coordinates in one step.
+Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
+coordinates (`coord_space` omitted or `"pixels"`).

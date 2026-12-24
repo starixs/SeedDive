@@ -6,6 +6,11 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use freefall_client_core::lines::Button;
+use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
@@ -62,6 +67,85 @@ pub const FRAME_HOST_CLASS: &str = "ApplicationFrameWindow";
 pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
 /// The process that draws every Store app frame.
 pub const FRAME_HOST_IMAGE: &str = "ApplicationFrameHost.exe";
+
+/// Extended window style bits used to distinguish floating tool windows from
+/// taskbar-owning app windows (`WS_EX_TOOLWINDOW` without `WS_EX_APPWINDOW`).
+/// Verified against the Windows SDK constants in `win/probe.rs`.
+pub const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+pub const WS_EX_APPWINDOW_BIT: u32 = 0x0004_0000;
+
+/// True when `ex_style` marks a floating tool window that is not an app window.
+pub fn is_tool_ex_style(ex_style: u32) -> bool {
+    ex_style & WS_EX_TOOLWINDOW_BIT != 0 && ex_style & WS_EX_APPWINDOW_BIT == 0
+}
+
+/// Known auxiliary IME tool overlay classes observed in WinLab that can share
+/// a target app's PID while visible, uncloaked, non-minimized and marked as a
+/// tool window (`WS_EX_TOOLWINDOW` without `WS_EX_APPWINDOW`).
+pub const IME_TOOL_OVERLAY_CLASSES: [&str; 5] =
+    ["SoPY_Status", "MSCTFIME UI", "IME", "Default IME", "CiceroUIWndFrame"];
+
+/// True when `w` is a provable non-interactive auxiliary IME tool overlay
+/// rather than a business UIA/Proof window root.
+pub fn is_ime_tool_overlay(w: &RawWindow) -> bool {
+    w.on_screen() && w.tool && IME_TOOL_OVERLAY_CLASSES.contains(&w.class.as_str())
+}
+
+/// The target's on-screen candidate windows for UIA inspection and guarded-key
+/// receiver proof, bottom first (paint order), excluding provable auxiliary IME
+/// tool overlays.
+///
+/// Physical occlusion, pixel capture and sharing-scope checks still use
+/// [`window_infos`] and [`paint_order`] so no visible pixels are hidden.
+pub fn uia_candidate_windows<'a>(
+    raws: &'a [RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<&'a RawWindow> {
+    raws.iter()
+        .rev()
+        .filter(|w| w.on_screen() && !is_ime_tool_overlay(w))
+        .filter(|w| {
+            let (pid, _) = owner(w);
+            pid == binding.pid && start_time(pid) == Some(binding.start_time)
+        })
+        .collect()
+}
+
+/// The unique on-screen business root for guarded background key delivery,
+/// returning `(hwnd, rect)` only when exactly one non-IME, non-shell window
+/// of `binding` exists on screen.
+pub fn unique_proof_window(
+    raws: &[RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<(isize, [f64; 4])> {
+    let candidates = uia_candidate_windows(raws, binding, start_time);
+    let [win] = candidates.as_slice() else {
+        return None;
+    };
+    if is_shell_window(&win.class) {
+        return None;
+    }
+    Some((win.hwnd, win.rect()))
+}
+
+/// Resolve the foreground target for full-screen `inspect`, ignoring provable
+/// auxiliary IME tool overlays.
+pub fn inspect_foreground_target(
+    raws: &[RawWindow],
+    foreground: isize,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<TargetBinding> {
+    let w = raws
+        .iter()
+        .find(|w| w.hwnd == foreground && w.on_screen() && !is_ime_tool_overlay(w))?;
+    let (pid, _) = owner(w);
+    Some(TargetBinding {
+        pid,
+        start_time: start_time(pid)?,
+    })
+}
 
 /// Top-level windows of the Windows shell that explorer.exe owns besides its
 /// folder windows: the desktop (Progman, WorkerW), the taskbars, and the
@@ -134,9 +218,100 @@ impl RawWindow {
             && self.bounds[2] > self.bounds[0]
             && self.bounds[3] > self.bounds[1]
     }
+    /// A taskbar-minimized top-level window that can be restored before capture.
+    pub fn minimized_candidate(&self) -> bool {
+        self.visible && !self.cloaked && self.iconic && !self.tool
+    }
     pub fn rect(&self) -> [f64; 4] {
         let [l, t, r, b] = self.bounds;
         [l as f64, t as f64, (r - l) as f64, (b - t) as f64]
+    }
+}
+
+/// A matched target window for `--private`, including whether it is minimized
+/// and needs restoration before capture/UIA starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetMatch {
+    pub binding: TargetBinding,
+    pub hwnd: isize,
+    pub iconic: bool,
+}
+
+/// Local, sub-millisecond classification of a bound target's window placement
+/// on the desktop (computed purely from `EnumWindows` Z-order + foreground HWND).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPlacement {
+    /// Target has an on-screen window that currently holds foreground focus.
+    Foreground,
+    /// Target has an on-screen window in the background with no overlapping window above it.
+    BackgroundVisible,
+    /// Target has an on-screen window in the background partially or fully covered by another process.
+    BackgroundOccluded,
+    /// Target has a visible top-level window minimized to the taskbar (`IsIconic`).
+    Minimized,
+    /// Target only has cloaked windows (another virtual desktop or suspended Store app).
+    Cloaked,
+    /// Process is alive, but has no visible/minimized/cloaked top-level window (e.g. tray-hidden).
+    Hidden,
+    /// Target process is no longer running (or its PID was reused).
+    NotRunning,
+}
+
+fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Classify a bound target's placement from `EnumWindows` (topmost first) and
+/// `GetForegroundWindow`, without touching any model or UIA tree.
+pub fn classify_placement(
+    raws: &[RawWindow],
+    target: TargetBinding,
+    foreground_hwnd: isize,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> WindowPlacement {
+    if start_time(target.pid) != Some(target.start_time) {
+        return WindowPlacement::NotRunning;
+    }
+    let mut above_other: Vec<[i32; 4]> = Vec::new();
+    let mut best_background: Option<WindowPlacement> = None;
+    let mut saw_minimized = false;
+    let mut saw_cloaked = false;
+
+    for w in raws {
+        let (pid, core_hwnd) = owner(w);
+        let is_mine = pid == target.pid && start_time(pid) == Some(target.start_time);
+        if is_mine {
+            if w.on_screen() {
+                if foreground_hwnd != 0 && (w.hwnd == foreground_hwnd || core_hwnd == foreground_hwnd) {
+                    return WindowPlacement::Foreground;
+                }
+                let occluded = above_other.iter().any(|r| rects_overlap(*r, w.bounds));
+                let state = if occluded {
+                    WindowPlacement::BackgroundOccluded
+                } else {
+                    WindowPlacement::BackgroundVisible
+                };
+                if best_background.is_none() || state == WindowPlacement::BackgroundVisible {
+                    best_background = Some(state);
+                }
+            } else if w.iconic && w.visible && !w.cloaked {
+                saw_minimized = true;
+            } else if w.cloaked {
+                saw_cloaked = true;
+            }
+        } else if w.on_screen() && !w.tool && !is_shell_window(&w.class) {
+            above_other.push(w.bounds);
+        }
+    }
+
+    if let Some(bg) = best_background {
+        bg
+    } else if saw_minimized {
+        WindowPlacement::Minimized
+    } else if saw_cloaked {
+        WindowPlacement::Cloaked
+    } else {
+        WindowPlacement::Hidden
     }
 }
 
@@ -267,7 +442,7 @@ const TERMINAL: &str = "WindowsTerminal";
 
 /// Names Private mode never binds, whatever is on screen: each one draws
 /// windows that belong to other programs.
-fn refusal(name: &str) -> Option<String> {
+pub fn refusal(name: &str) -> Option<String> {
     // Windows Terminal holds many tabs, each running its own program, so
     // binding it could show or type into the wrong tab (public #919).
     if exe_matches(name, TERMINAL) {
@@ -297,6 +472,104 @@ fn refusal(name: &str) -> Option<String> {
 const MAX_CONSIDERED: usize = 40;
 /// The most characters of a window title a no-match report shows.
 const MAX_TITLE: usize = 60;
+
+/// Find the best matching on-screen or taskbar-minimized window for `--private`.
+///
+/// Prefers on-screen windows over minimized ones, and when `expected` is set
+/// (`STARDIVE_BOUND_INSTANCE`), prefers that exact process instance. Refuses
+/// `WindowsTerminal` and `ApplicationFrameHost` both by requested name and by
+/// resolved executable path so localized aliases can never bypass the boundary.
+pub fn find_target_candidate(
+    raws: &[RawWindow],
+    name: &str,
+    expected: Option<TargetBinding>,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    matches: &dyn Fn(u32, &str) -> bool,
+) -> Result<Option<TargetMatch>, String> {
+    if let Some(refused) = refusal(name) {
+        return Err(refused);
+    }
+    let mut best_on_screen: Option<TargetMatch> = None;
+    let mut best_minimized: Option<TargetMatch> = None;
+    for w in raws {
+        if !w.on_screen() && !w.minimized_candidate() {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        let Some(st) = start_time(pid) else { continue };
+        let Some(path) = image(pid) else { continue };
+        if !matches(pid, &path) {
+            continue;
+        }
+        if let Some(refused) = refusal(&path) {
+            return Err(refused);
+        }
+        let binding = TargetBinding { pid, start_time: st };
+        let candidate = TargetMatch {
+            binding,
+            hwnd: w.hwnd,
+            iconic: w.iconic,
+        };
+        if expected == Some(binding) {
+            if !w.iconic {
+                return Ok(Some(candidate));
+            }
+            if best_minimized.is_none_or(|b| b.binding != binding) {
+                best_minimized = Some(candidate);
+            }
+            continue;
+        }
+        if !w.iconic {
+            best_on_screen.get_or_insert(candidate);
+        } else {
+            best_minimized.get_or_insert(candidate);
+        }
+    }
+    if let Some(exp) = expected
+        && let Some(min_match) = best_minimized
+        && min_match.binding == exp
+    {
+        return Ok(Some(min_match));
+    }
+    Ok(best_on_screen.or(best_minimized))
+}
+
+/// Format the diagnostic no-match report for `--private NAME`.
+pub fn format_no_target(
+    raws: &[RawWindow],
+    name: &str,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> String {
+    let missing = format!("no visible window of an app named {name:?}; start it first");
+    let terminal = raws.iter().any(|w| {
+        if !w.on_screen() {
+            return false;
+        }
+        let (pid, _) = owner(w);
+        start_time(pid).is_some() && image(pid).is_some_and(|p| exe_matches(&p, TERMINAL))
+    });
+    let base = if terminal && !exe_matches(name, TERMINAL) {
+        let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        format!(
+            "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+             Terminal shows it inside a window whose tabs can hold other programs. Start it in \
+             a console window of its own (conhost.exe {stem}) and try again"
+        )
+    } else {
+        missing
+    };
+    let lines = considered(raws, start_time, image, title);
+    if lines.is_empty() {
+        return format!("{base}. No visible window was found at all");
+    }
+    format!(
+        "{base}. Windows considered (titles can name your files; edit them before sharing this):\n{}",
+        lines.join("\n")
+    )
+}
 
 /// [`find_target`] over the raw window list. When no window matches, the
 /// error lists the visible top-level windows that were considered (title,
@@ -867,6 +1140,66 @@ mod shell_tests {
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
     }
+
+    #[test]
+    fn find_target_candidate_includes_minimized_and_enforces_refusal() {
+        use super::*;
+        let make_raw = |hwnd: isize, pid: u32, bounds: [i32; 4]| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        };
+        let mut min_notepad = make_raw(10, 100, [-32000, -32000, -31840, -31972]);
+        min_notepad.iconic = true;
+        let vis_other = make_raw(11, 200, [0, 0, 800, 600]);
+        let start = |pid: u32| Some(pid as u64 * 10);
+        let image = |pid: u32| {
+            Some(match pid {
+                100 => r"C:\Windows\System32\notepad.exe".to_string(),
+                200 => r"C:\Program Files\Other\other.exe".to_string(),
+                300 => r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe".to_string(),
+                _ => return None,
+            })
+        };
+        let found = find_target_candidate(
+            &[vis_other.clone(), min_notepad.clone()],
+            "记事本",
+            None,
+            &start,
+            &image,
+            &|_, p| exe_matches(p, "notepad"),
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            Some(TargetMatch {
+                binding: TargetBinding {
+                    pid: 100,
+                    start_time: 1000
+                },
+                hwnd: 10,
+                iconic: true,
+            })
+        );
+        // On-screen window of the same app beats a minimized one.
+        let vis_notepad = make_raw(12, 100, [10, 10, 500, 400]);
+        let found = find_target_candidate(
+            &[min_notepad.clone(), vis_notepad.clone()],
+            "记事本",
+            None,
+            &start,
+            &image,
+            &|_, p| exe_matches(p, "notepad"),
+        )
+        .unwrap();
+        assert_eq!(found.map(|m| (m.hwnd, m.iconic)), Some((12, false)));
+        // Even a localized alias that resolves to WindowsTerminal.exe is refused.
+        let term = make_raw(30, 300, [0, 0, 800, 600]);
+        let err = find_target_candidate(&[term], "终端", None, &start, &image, &|pid, _| pid == 300).unwrap_err();
+        assert!(err.contains("cannot share Windows Terminal"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -897,5 +1230,986 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+}
+
+/// Maximum frames retained for guarded private-mode clicks.
+pub const MAX_PRIVATE_FRAMES: usize = 16;
+/// Maximum age of the source frame for a guarded private-mode click.
+pub const MAX_PRIVATE_FRAME_AGE: Duration = Duration::from_secs(5);
+
+/// Minimal OS window proof for one private-mode frame (local memory only:
+/// no titles, pixels, control text, or external process identities).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateWindowSnapshot {
+    pub target: TargetBinding,
+    pub hwnd: isize,
+    pub bounds: [i32; 4],
+    pub monitor: (isize, [i32; 4]),
+    pub epoch: (u64, u64),
+    pub occluders: Vec<[i32; 4]>,
+}
+
+impl PrivateWindowSnapshot {
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.hwnd == other.hwnd
+            && self.bounds == other.bounds
+            && self.monitor == other.monitor
+            && self.epoch == other.epoch
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PrivateFrameEntry {
+    seq: u32,
+    snapshot: PrivateWindowSnapshot,
+    region: [f64; 4],
+    observed_at: Duration,
+}
+
+/// Bounded in-memory ring of consecutive private-frame window proofs.
+#[derive(Debug, Default, Clone)]
+pub struct PrivateFrameHistory {
+    frames: VecDeque<PrivateFrameEntry>,
+}
+
+impl PrivateFrameHistory {
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    /// Elapsed time on the tracker's clock, including the last OS recheck.
+    pub fn deadline(&self, source: u32) -> Option<Duration> {
+        let index = source.checked_sub(self.frames.front()?.seq)?;
+        self.frames
+            .get(index as usize)?
+            .observed_at
+            .checked_add(MAX_PRIVATE_FRAME_AGE)
+    }
+
+    pub fn record(&mut self, seq: u32, snapshot: PrivateWindowSnapshot, region: [f64; 4], observed_at: Duration) {
+        if seq == 0 || !bounds_intersect_region(snapshot.bounds, region) {
+            self.frames.clear();
+            return;
+        }
+        if let Some(last) = self.frames.back() {
+            let consecutive = last.seq.checked_add(1) == Some(seq)
+                && observed_at >= last.observed_at
+                && last.snapshot.same_identity(&snapshot);
+            if !consecutive {
+                self.frames.clear();
+            }
+        }
+        while let Some(front) = self.frames.front() {
+            let expired = observed_at
+                .checked_sub(front.observed_at)
+                .is_none_or(|age| age > MAX_PRIVATE_FRAME_AGE);
+            if expired {
+                self.frames.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.frames.push_back(PrivateFrameEntry {
+            seq,
+            snapshot,
+            region,
+            observed_at,
+        });
+        while self.frames.len() > MAX_PRIVATE_FRAMES {
+            self.frames.pop_front();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        target: TargetBinding,
+        source: u32,
+        latest: u32,
+        point: (f64, f64),
+        pixel: (i32, i32),
+        live: &PrivateWindowSnapshot,
+        now: Duration,
+    ) -> bool {
+        if source == 0 || latest <= source || live.target != target {
+            return false;
+        }
+        if !rect_contains_point(live.bounds, pixel.0, pixel.1) || is_occluded(&live.occluders, pixel.0, pixel.1) {
+            return false;
+        }
+        let (Some(first), Some(last)) = (self.frames.front(), self.frames.back()) else {
+            return false;
+        };
+        // `record` guarantees consecutive seqs, monotonic observed_at, and identical
+        // window identity across `self.frames`, so `latest` must equal the final entry.
+        if last.seq != latest || source < first.seq || !last.snapshot.same_identity(live) {
+            return false;
+        }
+        let start_idx = (source - first.seq) as usize;
+        if now < last.observed_at || self.deadline(source).is_none_or(|end| now > end) {
+            return false;
+        }
+        self.frames.iter().skip(start_idx).all(|frame| {
+            region_contains_point(frame.region, point.0, point.1)
+                && !is_occluded(&frame.snapshot.occluders, pixel.0, pixel.1)
+        })
+    }
+}
+
+/// Parse a plain unmodified single left click into `(x, y, floor_x, floor_y)`.
+pub fn private_click_point(events: &[PlannedEvent]) -> Option<(f64, f64, i32, i32)> {
+    let [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ] = events
+    else {
+        return None;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (fx, fy) = (x.floor(), y.floor());
+    let range = i32::MIN as f64..=i32::MAX as f64;
+    if !range.contains(&fx) || !range.contains(&fy) {
+        return None;
+    }
+    Some((*x, *y, fx as i32, fy as i32))
+}
+
+/// Unique standard on-screen window of `binding`, returning `(hwnd, bounds)`.
+/// Reuses [`unique_proof_window`] and rejects floating tool windows.
+pub fn private_proof_window(
+    raws: &[RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<(isize, [i32; 4])> {
+    let (hwnd, _) = unique_proof_window(raws, binding, start_time)?;
+    let raw = raws.iter().find(|w| w.hwnd == hwnd)?;
+    if raw.tool || !raw.on_screen() {
+        return None;
+    }
+    Some((hwnd, raw.bounds))
+}
+
+/// A detached IME status tool can appear when an edit gains focus. It must
+/// not expand the crop of a proven single business window. This narrows only
+/// the capture plan. Painting, occlusion and hit testing still see every HWND.
+#[cfg(any(windows, test))]
+pub(crate) fn bound_capture_windows(
+    mut raws: Vec<RawWindow>,
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<WindowInfo> {
+    if let Some((_, root)) = private_proof_window(&raws, binding, start_time) {
+        raws.retain(|w| w.pid != binding.pid || !is_ime_tool_overlay(w) || rects_overlap(w.bounds, root));
+    }
+    window_infos(&raws, start_time).into_iter().map(|(_, w)| w).collect()
+}
+
+/// The indicator explicitly identified by the desktop process launching this session.
+#[derive(Clone, Copy)]
+pub struct BoundInk {
+    pub hwnd: isize,
+    pub owner: TargetBinding,
+}
+
+impl BoundInk {
+    pub fn matches(self, window: &RawWindow, start: Option<u64>, style: u32) -> bool {
+        // WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT.
+        const REQUIRED: u32 = 0x0800_0000 | 0x0008_0000 | 0x20;
+        self.hwnd == window.hwnd
+            && self.owner.pid == window.pid
+            && Some(self.owner.start_time) == start
+            && style & REQUIRED == REQUIRED
+    }
+}
+
+/// Clipped rectangles of every on-screen window above `target_hwnd` in z-order.
+pub fn occluder_rects(raws: &[RawWindow], target_hwnd: isize, target_bounds: [i32; 4]) -> Option<Vec<[i32; 4]>> {
+    let idx = raws.iter().position(|w| w.hwnd == target_hwnd)?;
+    let mut out = Vec::new();
+    for w in &raws[..idx] {
+        if !w.on_screen() {
+            continue;
+        }
+        let l = w.bounds[0].max(target_bounds[0]);
+        let t = w.bounds[1].max(target_bounds[1]);
+        let r = w.bounds[2].min(target_bounds[2]);
+        let b = w.bounds[3].min(target_bounds[3]);
+        if r > l && b > t {
+            out.push([l, t, r, b]);
+        }
+    }
+    Some(out)
+}
+
+fn rect_contains_point(rect: [i32; 4], x: i32, y: i32) -> bool {
+    rect[0] <= x && x < rect[2] && rect[1] <= y && y < rect[3]
+}
+
+/// True when any recorded occluder covers `(x, y)`.
+pub fn is_occluded(occluders: &[[i32; 4]], x: i32, y: i32) -> bool {
+    occluders.iter().any(|&r| rect_contains_point(r, x, y))
+}
+
+fn valid_region(region: [f64; 4]) -> bool {
+    region.iter().all(|v| v.is_finite()) && region[2] > 0.0 && region[3] > 0.0
+}
+
+fn region_contains_point(region: [f64; 4], x: f64, y: f64) -> bool {
+    valid_region(region) && x >= region[0] && x < region[0] + region[2] && y >= region[1] && y < region[1] + region[3]
+}
+
+fn bounds_intersect_region(bounds: [i32; 4], region: [f64; 4]) -> bool {
+    bounds[2] > bounds[0]
+        && bounds[3] > bounds[1]
+        && valid_region(region)
+        && (bounds[0] as f64) < region[0] + region[2]
+        && (bounds[2] as f64) > region[0]
+        && (bounds[1] as f64) < region[1] + region[3]
+        && (bounds[3] as f64) > region[1]
+}
+
+/// True when `monitor` is valid and matches optional `STARDIVE_DISPLAY` spec.
+pub fn monitor_matches_spec(monitor: (isize, [i32; 4]), spec: Option<&str>) -> bool {
+    if monitor.0 == 0 || monitor.1[2] <= monitor.1[0] || monitor.1[3] <= monitor.1[1] {
+        return false;
+    }
+    let Some(spec) = spec else {
+        return true;
+    };
+    let parts: Vec<&str> = spec.split(',').collect();
+    match parts.as_slice() {
+        [h] => h.parse::<isize>().ok() == Some(monitor.0),
+        [h, l, t, r, b] => {
+            h.parse::<isize>().ok() == Some(monitor.0)
+                && l.parse::<i32>().ok() == Some(monitor.1[0])
+                && t.parse::<i32>().ok() == Some(monitor.1[1])
+                && r.parse::<i32>().ok() == Some(monitor.1[2])
+                && b.parse::<i32>().ok() == Some(monitor.1[3])
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod ime_overlay_tests {
+    use super::*;
+
+    fn fixture_win(hwnd: isize, pid: u32, class: &str, tool: bool, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            cloaked: false,
+            iconic: false,
+            tool,
+            bounds,
+            class: class.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn known_ime_tool_overlay_is_excluded_from_uia_and_proof_but_kept_for_capture() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        // WinLab observation: FreefallFixture + same-PID SoPY_Status visible tool window.
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        for class in IME_TOOL_OVERLAY_CLASSES {
+            let ime = fixture_win(200, 42, class, true, [2363, 1312, 2561, 1393]);
+            assert!(is_ime_tool_overlay(&ime), "{class} should be an IME tool overlay");
+            let raws = [ime.clone(), main.clone()];
+
+            // UIA / Proof candidate list sees only the business root.
+            let candidates = uia_candidate_windows(&raws, target, &start);
+            assert_eq!(
+                candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                vec![100],
+                "{class}: UIA candidates must exclude IME overlay"
+            );
+            assert_eq!(
+                unique_proof_window(&raws, target, &start),
+                Some((100, [120.0, 120.0, 440.0, 200.0])),
+                "{class}: receiver proof must keep unique business root"
+            );
+
+            // Physical occlusion, pixel capture and sharing scope MUST keep both windows.
+            let infos = window_infos(&raws, &start);
+            let painted: Vec<isize> = paint_order(&infos, target).into_iter().map(|(h, _)| h).collect();
+            assert_eq!(
+                painted,
+                vec![100, 200],
+                "{class}: capture/occlusion paint_order must still keep the IME overlay"
+            );
+        }
+
+        // An IME overlay alone is never a business root or foreground inspect target.
+        let ime_only = [fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393])];
+        assert!(uia_candidate_windows(&ime_only, target, &start).is_empty());
+        assert_eq!(unique_proof_window(&ime_only, target, &start), None);
+        assert_eq!(inspect_foreground_target(&ime_only, 200, &start), None);
+
+        // Non-visible, cloaked, iconic or empty-bounds windows do not match the
+        // visible IME tool overlay predicate, nor do case/prefix variants.
+        let mut hidden = ime_only[0].clone();
+        hidden.visible = false;
+        assert!(!is_ime_tool_overlay(&hidden));
+        let mut cloaked = ime_only[0].clone();
+        cloaked.cloaked = true;
+        assert!(!is_ime_tool_overlay(&cloaked));
+        let mut iconic = ime_only[0].clone();
+        iconic.iconic = true;
+        assert!(!is_ime_tool_overlay(&iconic));
+        let mut empty = ime_only[0].clone();
+        empty.bounds = [10, 10, 10, 10];
+        assert!(!is_ime_tool_overlay(&empty));
+        let mut wrong_case = ime_only[0].clone();
+        wrong_case.class = "sopy_status".into();
+        assert!(!is_ime_tool_overlay(&wrong_case));
+    }
+
+    #[test]
+    fn bound_capture_keeps_the_root_stable_only_for_a_detached_ime_tool() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid| Some(u64::from(pid) * 100);
+        let main = fixture_win(100, 42, "Editor", false, [4, 732, 1268, 1376]);
+        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
+        let plan = |raws| bound_capture_windows(raws, target, &start);
+        let root = plan(vec![main.clone()]);
+        assert_eq!(root.len(), 1);
+        for class in IME_TOOL_OVERLAY_CLASSES {
+            let aux = RawWindow {
+                class: class.into(),
+                ..ime.clone()
+            };
+            assert_eq!(plan(vec![aux, main.clone()]), root);
+        }
+        let overlapping = RawWindow {
+            bounds: [1267, 740, 1300, 880],
+            ..ime.clone()
+        };
+        let pair = vec![overlapping, main.clone()];
+        assert_eq!(
+            occluder_rects(&pair, main.hwnd, main.bounds),
+            Some(vec![[1267, 740, 1268, 880]])
+        );
+        let mut mixed = pair.clone();
+        mixed.push(fixture_win(300, 42, "MSCTFIME UI", true, ime.bounds));
+        let both = plan(pair);
+        assert_eq!(both.len(), 2);
+        assert_eq!(plan(mixed), both);
+        for other in [
+            RawWindow {
+                tool: false,
+                ..ime.clone()
+            },
+            RawWindow {
+                class: "Palette".into(),
+                ..ime.clone()
+            },
+            RawWindow { pid: 24, ..ime.clone() },
+        ] {
+            assert_eq!(plan(vec![other, main.clone()]).len(), 2);
+        }
+        let popup = fixture_win(300, 42, "Dialog", false, [300, 800, 500, 900]);
+        assert_eq!(plan(vec![ime.clone(), popup, main.clone()]).len(), 3);
+        assert_eq!(plan(vec![ime.clone()]).len(), 1);
+        let stale = TargetBinding {
+            start_time: 1,
+            ..target
+        };
+        assert_eq!(bound_capture_windows(vec![ime, main], stale, &start).len(), 2);
+    }
+
+    #[test]
+    fn real_popup_coexisting_with_main_and_ime_stays_ambiguous() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let popup = fixture_win(101, 42, "#32770", false, [200, 160, 480, 300]);
+        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
+        let raws = [ime, popup, main];
+
+        let candidates = uia_candidate_windows(&raws, target, &start);
+        assert_eq!(
+            candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            vec![100, 101],
+            "real popup must remain in UIA candidates while IME overlay is dropped"
+        );
+        assert_eq!(
+            unique_proof_window(&raws, target, &start),
+            None,
+            "real popup alongside main window must still reject guarded-key uniqueness"
+        );
+    }
+
+    #[test]
+    fn unknown_floating_tool_window_is_never_excluded() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let palette = fixture_win(201, 42, "FloatingToolPalette", true, [600, 120, 760, 320]);
+        assert!(!is_ime_tool_overlay(&palette));
+        let raws = [palette, main];
+
+        let candidates = uia_candidate_windows(&raws, target, &start);
+        assert_eq!(candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(), vec![100, 201]);
+        assert_eq!(unique_proof_window(&raws, target, &start), None);
+    }
+
+    #[test]
+    fn ordinary_or_appwindow_with_ime_class_name_is_never_excluded() {
+        assert!(is_tool_ex_style(WS_EX_TOOLWINDOW_BIT));
+        assert!(!is_tool_ex_style(0));
+        assert!(!is_tool_ex_style(WS_EX_APPWINDOW_BIT));
+        assert!(!is_tool_ex_style(WS_EX_TOOLWINDOW_BIT | WS_EX_APPWINDOW_BIT));
+
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+
+        for (label, ex_style) in [
+            ("ordinary window", 0),
+            ("WS_EX_APPWINDOW only", WS_EX_APPWINDOW_BIT),
+            (
+                "WS_EX_TOOLWINDOW + WS_EX_APPWINDOW",
+                WS_EX_TOOLWINDOW_BIT | WS_EX_APPWINDOW_BIT,
+            ),
+        ] {
+            for class in IME_TOOL_OVERLAY_CLASSES {
+                let same_class = fixture_win(202, 42, class, is_tool_ex_style(ex_style), [700, 120, 960, 320]);
+                assert!(
+                    !is_ime_tool_overlay(&same_class),
+                    "{label} with class {class} must not be excluded"
+                );
+                let raws = [same_class, main.clone()];
+                let candidates = uia_candidate_windows(&raws, target, &start);
+                assert_eq!(
+                    candidates.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+                    vec![100, 202],
+                    "{label} with class {class} must stay in UIA candidates"
+                );
+                assert_eq!(
+                    unique_proof_window(&raws, target, &start),
+                    None,
+                    "{label} with class {class} must preserve multi-window refusal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_business_windows_and_shell_only_remain_rejected() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let win1 = fixture_win(100, 42, "FreefallFixture", false, [120, 120, 560, 320]);
+        let win2 = fixture_win(102, 42, "FreefallFixture", false, [600, 120, 1040, 320]);
+        let raws = [win2, win1];
+
+        assert_eq!(
+            uia_candidate_windows(&raws, target, &start)
+                .iter()
+                .map(|w| w.hwnd)
+                .collect::<Vec<_>>(),
+            vec![100, 102]
+        );
+        assert_eq!(unique_proof_window(&raws, target, &start), None);
+
+        // A shell window alone is still rejected by receiver proof.
+        let shell_only = [fixture_win(300, 42, "Progman", false, [0, 0, 1920, 1080])];
+        assert_eq!(unique_proof_window(&shell_only, target, &start), None);
+    }
+
+    #[test]
+    fn store_app_frame_plus_ime_overlay_keeps_frame_unique() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid: u32| Some(pid as u64 * 100);
+        let frame = RawWindow {
+            hwnd: 500,
+            pid: 900,
+            visible: true,
+            bounds: [100, 100, 600, 500],
+            class: FRAME_HOST_CLASS.into(),
+            frame_host: true,
+            hosted: vec![(CORE_WINDOW_CLASS.into(), 42, 501)],
+            ..Default::default()
+        };
+        let ime = fixture_win(200, 42, "MSCTFIME UI", true, [2363, 1312, 2561, 1393]);
+        let raws = [ime, frame];
+
+        assert_eq!(
+            unique_proof_window(&raws, target, &start),
+            Some((500, [100.0, 100.0, 500.0, 400.0]))
+        );
+        let infos = window_infos(&raws, &start);
+        assert_eq!(
+            paint_order(&infos, target)
+                .into_iter()
+                .map(|(h, _)| h)
+                .collect::<Vec<_>>(),
+            vec![500, 200]
+        );
+    }
+}
+
+#[cfg(test)]
+mod private_click_tests {
+    use super::*;
+
+    const REGION: [f64; 4] = [92.0, 92.0, 416.0, 316.0];
+    const PT: (f64, f64) = (250.5, 250.5);
+    const PX: (i32, i32) = (250, 250);
+
+    fn target() -> TargetBinding {
+        TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        }
+    }
+
+    fn raw(hwnd: isize, pid: u32, class: &str, tool: bool, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            cloaked: false,
+            iconic: false,
+            tool,
+            bounds,
+            class: class.into(),
+            ..Default::default()
+        }
+    }
+
+    fn snap(occluders: Vec<[i32; 4]>) -> PrivateWindowSnapshot {
+        PrivateWindowSnapshot {
+            target: target(),
+            hwnd: 100,
+            bounds: [100, 100, 500, 400],
+            monitor: (7, [0, 0, 1920, 1080]),
+            epoch: (3, 9),
+            occluders,
+        }
+    }
+
+    fn history(entries: &[(u32, u64, Vec<[i32; 4]>)]) -> PrivateFrameHistory {
+        let mut hist = PrivateFrameHistory::default();
+        for (seq, ms, occluders) in entries {
+            hist.record(*seq, snap(occluders.clone()), REGION, Duration::from_millis(*ms));
+        }
+        hist
+    }
+
+    fn verify_at(
+        hist: &PrivateFrameHistory,
+        source: u32,
+        latest: u32,
+        live: &PrivateWindowSnapshot,
+        now_ms: u64,
+    ) -> bool {
+        hist.verify(target(), source, latest, PT, PX, live, Duration::from_millis(now_ms))
+    }
+
+    fn left_click(x: f64, y: f64) -> Vec<PlannedEvent> {
+        vec![
+            PlannedEvent::MouseMove { x, y },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ]
+    }
+
+    #[test]
+    fn private_click_point_accepts_only_plain_single_left_click() {
+        assert_eq!(
+            private_click_point(&left_click(250.5, 200.25)),
+            Some((250.5, 200.25, 250, 200))
+        );
+        assert_eq!(
+            private_click_point(&left_click(-120.2, -0.1)),
+            Some((-120.2, -0.1, -121, -1))
+        );
+        let rejected = [
+            left_click(f64::NAN, 10.0),
+            left_click(f64::INFINITY, 10.0),
+            left_click(1e20, 10.0),
+            vec![],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Right },
+                PlannedEvent::MouseUp { button: Button::Right },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Middle },
+                PlannedEvent::MouseUp { button: Button::Middle },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: 20.0, y: 20.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            vec![
+                PlannedEvent::KeyDown { key: "alt".into() },
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::KeyUp { key: "alt".into() },
+            ],
+        ];
+        for events in rejected {
+            assert_eq!(private_click_point(&events), None, "must reject {events:?}");
+        }
+    }
+
+    #[test]
+    fn private_proof_window_rejects_multi_window_tool_and_shell() {
+        let t = target();
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = raw(100, 42, "Fixture", false, [100, 100, 500, 400]);
+        let second = raw(101, 42, "Fixture", false, [520, 100, 920, 400]);
+        let ime = raw(200, 42, "SoPY_Status", true, [1700, 1000, 1900, 1060]);
+        let tool_only = raw(201, 42, "FloatingPalette", true, [100, 100, 300, 200]);
+        let shell = raw(300, 42, "Shell_TrayWnd", false, [0, 1040, 1920, 1080]);
+
+        assert_eq!(
+            private_proof_window(&[ime, main.clone()], t, &start),
+            Some((100, [100, 100, 500, 400]))
+        );
+        assert_eq!(private_proof_window(&[second, main.clone()], t, &start), None);
+        assert_eq!(private_proof_window(&[tool_only], t, &start), None);
+        assert_eq!(private_proof_window(&[shell], t, &start), None);
+        let replaced = |pid: u32| (pid == 42).then_some(9999);
+        assert_eq!(private_proof_window(&[main], t, &replaced), None);
+    }
+
+    #[test]
+    fn valid_chain_requires_latest_after_source_and_equal_to_last_frame() {
+        let live = snap(vec![]);
+        // External window only touches corner away from PX.
+        let hist = history(&[
+            (10, 1000, vec![[100, 100, 150, 150]]),
+            (11, 1500, vec![]),
+            (12, 2000, vec![]),
+        ]);
+
+        assert!(verify_at(&hist, 10, 12, &live, 2100));
+        assert!(verify_at(&hist, 10, 12, &live, 6000)); // exact 5000ms from source=10
+
+        // A newer observed frame (12) must reject latest=11 even when stable.
+        assert!(!verify_at(&hist, 10, 11, &live, 2100));
+        // latest must be strictly greater than source (single-frame proof rejected).
+        assert!(!verify_at(&hist, 12, 12, &live, 2100));
+        let single = history(&[(10, 1000, vec![])]);
+        assert!(!verify_at(&single, 10, 10, &live, 1100));
+
+        // Half-open right/bottom edges are outside bounds.
+        assert!(!hist.verify(
+            target(),
+            10,
+            12,
+            (500.0, 250.0),
+            (500, 250),
+            &live,
+            Duration::from_millis(2100)
+        ));
+        assert!(!hist.verify(
+            target(),
+            10,
+            12,
+            (250.0, 400.0),
+            (250, 400),
+            &live,
+            Duration::from_millis(2100)
+        ));
+    }
+
+    #[test]
+    fn rejects_source_intermediate_latest_and_live_occlusion() {
+        let cover = vec![[200, 200, 300, 300]];
+        let clean = snap(vec![]);
+
+        let source_occ = history(&[(10, 1000, cover.clone()), (11, 1500, vec![])]);
+        assert!(!verify_at(&source_occ, 10, 11, &clean, 1600));
+
+        let mid_occ = history(&[(10, 1000, vec![]), (11, 1500, cover.clone()), (12, 2000, vec![])]);
+        assert!(!verify_at(&mid_occ, 10, 12, &clean, 2100));
+
+        let latest_occ = history(&[(10, 1000, vec![]), (11, 1500, cover.clone())]);
+        assert!(!verify_at(&latest_occ, 10, 11, &clean, 1600));
+
+        let live_occ = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        assert!(!verify_at(&live_occ, 10, 11, &snap(cover), 1600));
+    }
+
+    #[test]
+    fn only_the_bound_click_through_indicator_can_be_ignored() {
+        let ink = BoundInk {
+            hwnd: 205,
+            owner: target(),
+        };
+        let mut w = raw(205, 42, "Tauri Window", false, [100, 100, 500, 400]);
+        let flags = 0x080c_0138;
+        assert!(ink.matches(&w, Some(4200), flags));
+        for missing in [0x20, 0x80000, 0x8000000] {
+            assert!(!ink.matches(&w, Some(4200), flags & !missing));
+        }
+        assert!(!ink.matches(&w, None, flags));
+        assert!(!ink.matches(&w, Some(4201), flags));
+        w.hwnd += 1;
+        assert!(!ink.matches(&w, Some(4200), flags));
+        w.hwnd -= 1;
+        w.pid += 1;
+        assert!(!ink.matches(&w, Some(4200), flags));
+    }
+
+    #[test]
+    fn private_deadline_follows_the_source_not_the_newest_frame() {
+        let h = history(&[(10, 40, vec![]), (11, 2000, vec![]), (12, 4000, vec![])]);
+        assert_eq!(h.deadline(9), None);
+        assert_eq!(h.deadline(13), None);
+        assert_eq!(h.deadline(10), Some(Duration::from_millis(5040)));
+        assert_eq!(h.deadline(11), Some(Duration::from_millis(7000)));
+        assert!(verify_at(&h, 10, 12, &snap(vec![]), 5040));
+        assert!(!verify_at(&h, 10, 12, &snap(vec![]), 5041));
+    }
+
+    #[test]
+    fn occluder_rects_blocks_every_on_screen_window_above_target() {
+        let target_win = raw(100, 42, "Fixture", false, [100, 100, 500, 400]);
+        let above_ext = raw(200, 99, "Notepad", false, [50, 150, 300, 300]);
+        let above_overlay = raw(201, 88, "Overlay", true, [320, 150, 420, 300]);
+        let above_ime = raw(205, 42, "SoPY_Status", true, [420, 300, 520, 420]);
+        let mut above_hidden = raw(202, 99, "Hidden", false, [100, 100, 500, 400]);
+        above_hidden.visible = false;
+        let mut above_cloaked = raw(203, 99, "Cloaked", false, [100, 100, 500, 400]);
+        above_cloaked.cloaked = true;
+        let below_ext = raw(204, 99, "Behind", false, [100, 100, 500, 400]);
+        let raws = [
+            above_overlay,
+            above_hidden,
+            above_cloaked,
+            above_ime,
+            above_ext,
+            target_win,
+            below_ext,
+        ];
+
+        let rects = occluder_rects(&raws, 100, [100, 100, 500, 400]).unwrap();
+        assert_eq!(
+            rects,
+            vec![[320, 150, 420, 300], [420, 300, 500, 400], [100, 150, 300, 300]]
+        );
+        assert!(is_occluded(&rects, 250, 250));
+        assert!(is_occluded(&rects, 350, 200));
+        assert!(is_occluded(&rects, 450, 350));
+        assert!(!is_occluded(&rects, 310, 250));
+        assert_eq!(occluder_rects(&raws, 999, [100, 100, 500, 400]), None);
+    }
+
+    #[test]
+    fn rejects_skipped_frames_mutations_expiry_capacity_and_region_drift() {
+        let clean = snap(vec![]);
+
+        // Skipped frame 11 breaks chain 10..=12.
+        let skipped = history(&[(10, 1000, vec![]), (12, 1500, vec![])]);
+        assert!(!verify_at(&skipped, 10, 12, &clean, 1600));
+
+        // Clear drops prior frames.
+        let mut cleared = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        cleared.clear();
+        assert!(!verify_at(&cleared, 10, 11, &clean, 1600));
+
+        // Duplicate seq resets prior chain 10; fresh consecutive 11..=12 succeeds.
+        let mut dup = history(&[(10, 1000, vec![]), (11, 1500, vec![]), (11, 1600, vec![])]);
+        assert!(!verify_at(&dup, 10, 11, &clean, 1700));
+        assert!(!verify_at(&dup, 11, 11, &clean, 1700));
+        dup.record(12, clean.clone(), REGION, Duration::from_millis(1800));
+        assert!(verify_at(&dup, 11, 12, &clean, 1900));
+
+        // Mutations in bounds, hwnd, monitor handle/rect, input/motion epoch, or process identity.
+        let hist = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        let mut mutations = Vec::new();
+        for mutator in [
+            (|s: &mut PrivateWindowSnapshot| s.bounds = [101, 100, 501, 400]) as fn(&mut _),
+            |s| s.hwnd = 101,
+            |s| s.monitor = (8, [0, 0, 1920, 1080]),
+            |s| s.monitor = (7, [0, 0, 2560, 1440]),
+            |s| s.epoch = (4, 9),
+            |s| s.epoch = (3, 10),
+        ] {
+            let mut s = snap(vec![]);
+            mutator(&mut s);
+            mutations.push(s);
+        }
+        for mutated in &mutations {
+            assert!(!verify_at(&hist, 10, 11, mutated, 1600));
+        }
+        let replaced = TargetBinding {
+            pid: 42,
+            start_time: 9999,
+        };
+        assert!(!hist.verify(replaced, 10, 11, PT, PX, &clean, Duration::from_millis(1600)));
+
+        // Invalid seq order, zero seq, future latest, expiry (> 5s), and backwards clock.
+        for (source, latest, now_ms) in [
+            (0, 11, 1600),
+            (11, 10, 1600),
+            (10, 12, 1600),
+            (10, 11, 6001),
+            (10, 11, 1499),
+            (10, 11, 999),
+        ] {
+            assert!(!verify_at(&hist, source, latest, &clean, now_ms));
+        }
+
+        // Intermediate frame whose shared region no longer covers the click point fails.
+        let mut reg = history(&[(10, 1000, vec![])]);
+        reg.record(
+            11,
+            clean.clone(),
+            [100.0, 100.0, 100.0, 100.0],
+            Duration::from_millis(1500),
+        );
+        assert!(!verify_at(&reg, 10, 11, &clean, 1600));
+
+        // Capacity cap: 16 frames max (17th evicts 1st).
+        let mut cap = PrivateFrameHistory::default();
+        for seq in 1..=17u32 {
+            cap.record(seq, clean.clone(), REGION, Duration::from_millis(seq as u64 * 100));
+        }
+        assert!(!verify_at(&cap, 1, 17, &clean, 1800));
+        assert!(verify_at(&cap, 2, 17, &clean, 1800));
+    }
+
+    #[test]
+    fn monitor_matches_spec_enforces_selected_display() {
+        let m = (12345, [0, 0, 1920, 1080]);
+        assert!(monitor_matches_spec(m, None));
+        assert!(monitor_matches_spec(m, Some("12345")));
+        assert!(monitor_matches_spec(m, Some("12345,0,0,1920,1080")));
+        for bad in [Some("99999"), Some("12345,0,0,2560,1440"), Some("bad"), Some("")] {
+            assert!(!monitor_matches_spec(m, bad));
+        }
+        assert!(!monitor_matches_spec((0, [0, 0, 1920, 1080]), None));
+        assert!(!monitor_matches_spec((12345, [0, 0, 0, 1080]), None));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn raw(hwnd: isize, pid: u32, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classifies_all_local_window_states_from_z_order_and_foreground() {
+        let target = TargetBinding {
+            pid: 10,
+            start_time: 100,
+        };
+        let start = |pid: u32| Some(pid as u64 * 10);
+        let other = raw(1, 20, [0, 0, 500, 500]);
+        let mine = raw(2, 10, [100, 100, 600, 600]);
+        let aside = raw(3, 10, [600, 0, 1000, 500]);
+
+        // Foreground
+        assert_eq!(
+            classify_placement(&[mine.clone(), other.clone()], target, 2, &start),
+            WindowPlacement::Foreground
+        );
+        // Background occluded (other overlaps mine in Z-order)
+        assert_eq!(
+            classify_placement(&[other.clone(), mine.clone()], target, 1, &start),
+            WindowPlacement::BackgroundOccluded
+        );
+        // Background visible (no overlap with higher window)
+        assert_eq!(
+            classify_placement(&[other.clone(), aside.clone()], target, 1, &start),
+            WindowPlacement::BackgroundVisible
+        );
+        // Minimized in taskbar
+        let mut min = mine.clone();
+        min.iconic = true;
+        assert_eq!(
+            classify_placement(&[other.clone(), min], target, 1, &start),
+            WindowPlacement::Minimized
+        );
+        // Cloaked (other virtual desktop / suspended UWP)
+        let mut cloaked = mine.clone();
+        cloaked.cloaked = true;
+        assert_eq!(
+            classify_placement(&[other.clone(), cloaked], target, 1, &start),
+            WindowPlacement::Cloaked
+        );
+        // Tray-hidden (process alive, no visible window)
+        let mut hidden = mine.clone();
+        hidden.visible = false;
+        assert_eq!(
+            classify_placement(&[other.clone(), hidden], target, 1, &start),
+            WindowPlacement::Hidden
+        );
+        assert_eq!(
+            classify_placement(std::slice::from_ref(&other), target, 1, &start),
+            WindowPlacement::Hidden
+        );
+        // Not running / PID reused
+        let reused = TargetBinding {
+            pid: 10,
+            start_time: 999,
+        };
+        assert_eq!(
+            classify_placement(std::slice::from_ref(&mine), reused, 2, &start),
+            WindowPlacement::NotRunning
+        );
+        // Store app CoreWindow foreground matches too
+        let mut frame = raw(50, 500, [0, 0, 400, 300]);
+        frame.class = FRAME_HOST_CLASS.into();
+        frame.frame_host = true;
+        frame.hosted = vec![(CORE_WINDOW_CLASS.into(), 10, 51)];
+        assert_eq!(
+            classify_placement(&[frame], target, 51, &start),
+            WindowPlacement::Foreground
+        );
     }
 }

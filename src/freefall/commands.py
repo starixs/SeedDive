@@ -221,7 +221,6 @@ Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
-_SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
 
 def _unquote(text: str) -> str:
@@ -258,8 +257,83 @@ def _unterminated_quote(text: str) -> bool:
     return True
 
 
+def _normalize_smart_quotes(line: str) -> str:
+    """Normalize outer curly quotes to ASCII quotes while preserving inner
+    curly quotes (e.g. Chinese “...” inside an ASCII-quoted string or nested
+    inside outer curly quotes)."""
+    out: list[str] = []
+    in_quote: str | None = None
+    curly_depth = 0
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if in_quote in ("'", '"'):
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if in_quote == "curly_double":
+            if ch in "“„":
+                curly_depth += 1
+                out.append(ch)
+            elif ch == "”":
+                curly_depth -= 1
+                if curly_depth == 0:
+                    in_quote = None
+                    out.append('"')
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if in_quote == "curly_single":
+            if ch == "‘":
+                curly_depth += 1
+                out.append(ch)
+            elif ch == "’":
+                curly_depth -= 1
+                if curly_depth == 0:
+                    in_quote = None
+                    out.append("'")
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        delim_ok = i == 0 or line[i - 1] in " \t:(,="
+        if ch == '"' and delim_ok:
+            in_quote = '"'
+            out.append(ch)
+        elif ch == "'" and delim_ok:
+            in_quote = "'"
+            out.append(ch)
+        elif ch in "“„" and delim_ok:
+            in_quote = "curly_double"
+            curly_depth = 1
+            out.append('"')
+        elif ch == "‘" and delim_ok:
+            in_quote = "curly_single"
+            curly_depth = 1
+            out.append("'")
+        elif ch in "“”„":
+            out.append('"')
+        elif ch in "‘’":
+            out.append("'")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _clean(line: str) -> str:
-    s = line.translate(_SMART).strip()
+    s = _normalize_smart_quotes(line).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20

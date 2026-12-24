@@ -1,9 +1,24 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Instant;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
+
+/// Conservative capture timestamp reported by a backend for its last
+/// single-window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCaptureTime {
+    /// This capture backend does not report per-frame capture timestamps.
+    Unsupported,
+    /// Conservative capture instant of the pixels returned by the last single-window grab.
+    Known(Instant),
+    /// The backend tracks frame timestamps, but the last frame's timestamp was
+    /// unavailable, invalid, or in the future; never treat it as freshly captured.
+    Unavailable,
+}
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -34,10 +49,26 @@ pub trait Capture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// Windows for capture planning and rechecking in a bound input session.
+    fn bound_capture_windows(&self) -> Vec<WindowInfo> {
+        self.windows()
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Non-blocking check for whether the OS capture stream has a newer frame
+    /// ready since the last `grab`. Backends that support change-gated capture
+    /// (Windows WGC) override this so the runner can push updates at up to 4 FPS
+    /// while keeping a 1-second heartbeat when the screen is idle.
+    fn has_pending_frame(&mut self) -> bool {
+        false
+    }
+    /// Request a conservative capture time with this single-window frame.
+    fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
+        self.grab(display, plan)
+            .map(|frame| (frame, FrameCaptureTime::Unsupported))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +87,31 @@ pub enum ElementSource {
     Object(String, String, &'static [&'static str]),
 }
 
+/// A local one-shot reference. Implementations never return the draft or
+/// fall back to keystrokes, even when verification fails after a write.
+pub trait BoundText {
+    fn caret(&self) -> [u32; 4];
+    fn valid(&self) -> bool;
+    /// Return the instant of the actual write, before the synchronous readback.
+    fn insert(self: Box<Self>, text: &str) -> Result<Instant, String>;
+}
+
 pub trait Accessibility {
+    fn supports_bound_type(&self) -> bool {
+        false
+    }
+
+    /// Bind only the focused edit at the global click point. No edit at the
+    /// point is distinct from a known edit whose safety cannot be established.
+    fn bind_text(
+        &mut self,
+        _target: TargetBinding,
+        _mapping: crate::plan::Mapping,
+        _point: [f64; 2],
+    ) -> Result<Option<Box<dyn BoundText>>, String> {
+        Ok(None)
+    }
+
     /// Resolve a row against the most recent tree, including candidates
     /// beyond the numbered table. An ambiguous row is never actionable.
     fn element_source(&self, _element: &AxElement) -> ElementSource {
@@ -89,6 +144,11 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Take the timestamp sampled immediately before the last actual UIA
+    /// dispatch, clearing it so it cannot be reused by a later command.
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -98,6 +158,35 @@ pub struct Inspection {
 }
 
 pub trait Input {
+    fn supports_private_click(&self) -> bool {
+        false
+    }
+
+    /// Record the physical window for this private frame before the grab.
+    fn observe_private_frame(&mut self, _target: TargetBinding, _region: [f64; 4], _seq: u32) {}
+
+    fn reset_private_frames(&mut self) {}
+
+    /// Keep the bound field on its native window. No fallback to screen input.
+    fn post_native_background(
+        &mut self,
+        _events: &[PlannedEvent],
+        _target: TargetBinding,
+    ) -> Result<&'static str, String> {
+        Err("focus_unverified".into())
+    }
+
+    /// Verify the original receiver through the latest shared frame and post once.
+    fn guarded_click(
+        &mut self,
+        _events: &[PlannedEvent],
+        _target: TargetBinding,
+        _source: u32,
+        _latest: u32,
+    ) -> Result<&'static str, String> {
+        Err("stale_target".into())
+    }
+
     fn supports_guarded_keys(&self) -> bool {
         false
     }
@@ -154,6 +243,11 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    /// Take the timestamp sampled immediately before the last actual OS/UIA
+    /// input dispatch, clearing it so it cannot be reused by a later command.
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        None
     }
 }
 

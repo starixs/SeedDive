@@ -38,10 +38,43 @@ enum Shots {
             let session = IslandSession(state: state, preview: .ready)
             w = IslandPanel(session: session)
             w.setContentSize(session.size)
-        case "settings", "privacy":
+        case "permission-guide":
+            let guideState = PermissionGuideState(
+                focus: .accessibility,
+                grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)
+            )
+            let vm = PermissionGuideViewModel(
+                guide: guideState,
+                dragBundleURL: URL(fileURLWithPath: "/Applications/StarDive.app")
+            )
+            let host = NSHostingView(rootView: PermissionGuideView(model: vm).environment(\.onboardingStatic, true))
+            let size = PermissionGuideController.panelSize
+            w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.contentView = host
+        case "settings", "privacy", "settings-about":
             if name == "privacy" { state.settingsPane = .privacy }
+            if name == "settings-about" { state.settingsPane = .about }
             w = AppWindows.window(SettingsView(state: state).environment(\.onboardingStatic, true),
                                   title: tr("设置", "Settings"))
+        case "feedback-official":
+            let official = AppState(store: AppState.store, edition: .official)
+            official.quietSessions = true
+            official.raixisStatus = .signedIn(.init(email: "demo@example.com", displayName: "StarDive Demo", credits: 120))
+            official.keyIsSaved = { _ in true }
+            let ctx = UserFeedback.Context(source: .problem, prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
+                                           prefilledProblem: tr("未能在目标应用中定位输入框。", "Could not locate input field in target app."))
+            w = AppWindows.window(FeedbackView(state: official, context: ctx).environment(\.onboardingStatic, true),
+                                  title: tr("提交反馈", "Send feedback"))
+        case "feedback-oss":
+            let oss = AppState(store: AppState.store, edition: .openSource)
+            oss.quietSessions = true
+            oss.raixisStatus = .signedOut
+            oss.keyIsSaved = { _ in true }
+            let ctx = UserFeedback.Context(source: .menuBar)
+            w = AppWindows.window(FeedbackView(state: oss, context: ctx).environment(\.onboardingStatic, true),
+                                  title: tr("反馈与报障", "Feedback & issues"))
         case "popover", "popover-demo":
             if name == "popover-demo" {  // the Demo model with a Codex CLI signed in
                 state.provider = "Demo"

@@ -16,6 +16,7 @@ import numpy as np
 import sherpa_onnx as so
 
 from ..raixis_auth import _windows_session_bytes
+from . import _bundled_audio_dir
 
 RATE = 24_000
 PACKET = 2048
@@ -44,7 +45,7 @@ MODEL_FALLBACKS = {
     ),
 }
 HOME = Path.home() / ".stardive" / "voice-filter-v1"
-BUNDLED = Path(__file__).parent / "voice_assets"
+BUNDLED = _bundled_audio_dir() / "voice_assets"
 
 
 def _tls_context() -> ssl.SSLContext:

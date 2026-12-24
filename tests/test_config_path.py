@@ -46,12 +46,15 @@ def test_a_regular_config_file_still_loads(tmp_path):
 
 
 def test_the_default_paths_still_skip_what_is_not_a_file(tmp_path, monkeypatch):
-    # ~/.config/stardive/config.toml as a directory is ignored, not an error:
+    # A configured default path that is a directory is ignored, not an error:
     # only an explicit --config is refused.
-    monkeypatch.setenv("HOME", str(tmp_path))
-    (tmp_path / ".config" / "stardive" / "config.toml").mkdir(parents=True)
-    monkeypatch.chdir(tmp_path)
+    user_config = tmp_path / ".config" / "stardive" / "config.toml"
+    user_config.mkdir(parents=True)
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [user_config])
     assert load_config().fps == 4.0
+    user_config.rmdir()
+    user_config.write_text("fps = 9\n", encoding="utf-8")
+    assert load_config().fps == 9.0
 
 
 def test_a_missing_config_still_says_it_does_not_exist(tmp_path):

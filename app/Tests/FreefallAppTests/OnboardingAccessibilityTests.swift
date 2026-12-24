@@ -10,24 +10,34 @@ import Testing
 @MainActor
 @Test func onboardingTextMeetsAAContrastInLightAndDark() {
     #expect(abs(SetupTheme.contrast(0x000000, 0xFFFFFF) - 21) < 0.01)
-    for p in SetupTheme.textPairs {
-        let light = SetupTheme.contrast(p.text.light, p.on.light)
-        let dark = SetupTheme.contrast(p.text.dark, p.on.dark)
-        #expect(light >= 4.5, "\(p.name), light: \(light)")
-        #expect(dark >= 4.5, "\(p.name), dark: \(dark)")
+    let savedVariant = Theme.variant
+    defer { Theme.variant = savedVariant }
+    for variant in Theme.Variant.allCases {
+        Theme.variant = variant
+        for p in SetupTheme.textPairs {
+            let light = SetupTheme.contrast(p.text.light, p.on.light)
+            let dark = SetupTheme.contrast(p.text.dark, p.on.dark)
+            #expect(light >= 4.5, "\(variant.rawValue) \(p.name), light: \(light)")
+            #expect(dark >= 4.5, "\(variant.rawValue) \(p.name), dark: \(dark)")
+        }
     }
 }
 
 @MainActor
 @Test func heroTextAndControlsStandOut() {
-    // Check the text on the setup index in each appearance.
-    for stop in SetupTheme.skyLight { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.light, stop) >= 4.5) }
-    for stop in SetupTheme.skyDark { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.dark, stop) >= 4.5) }
-    // Buttons and selected borders against the page: 3:1 for non-text (WCAG 1.4.11).
-    #expect(SetupTheme.contrast(SetupTheme.actionHex.light, SetupTheme.surfaceHex.light) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.actionHex.dark, SetupTheme.surfaceHex.dark) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.okHex.light, SetupTheme.cardHex.light) >= 3)
-    #expect(SetupTheme.contrast(SetupTheme.okHex.dark, SetupTheme.cardHex.dark) >= 3)
+    let savedVariant = Theme.variant
+    defer { Theme.variant = savedVariant }
+    for variant in Theme.Variant.allCases {
+        Theme.variant = variant
+        // Check the text on the setup index in each appearance.
+        for stop in SetupTheme.skyLight { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.light, stop) >= 4.5) }
+        for stop in SetupTheme.skyDark { #expect(SetupTheme.contrast(SetupTheme.heroInkHex.dark, stop) >= 4.5) }
+        // Buttons and selected borders against the page: 3:1 for non-text (WCAG 1.4.11).
+        #expect(SetupTheme.contrast(SetupTheme.actionHex.light, SetupTheme.surfaceHex.light) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.actionHex.dark, SetupTheme.surfaceHex.dark) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.okHex.light, SetupTheme.cardHex.light) >= 3)
+        #expect(SetupTheme.contrast(SetupTheme.okHex.dark, SetupTheme.cardHex.dark) >= 3)
+    }
 }
 
 // MARK: - VoiceOver labels on every screen
@@ -79,11 +89,11 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
-    .agent: ["第 1 步，共 2 步，模型与接入方式", "接入方式，锐识账号", "接入方式，自有密钥或本地模型", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
+    .agent: ["第 1 步，共 2 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
     .share: ["第 2 步，共 2 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并完成"],
 ] : [
-    .agent: ["Step 1 of 2: Model & connection", "Connection: Raixis account", "Connection: API key or local model", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 2: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
     .share: ["Step 2 of 2: Permissions & sharing", "StarDive sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",

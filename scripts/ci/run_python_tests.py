@@ -73,6 +73,7 @@ def _run_shard(
     basetemp = basetemp_root / f"shard-{idx}"
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     rel_files = [str(p.relative_to(ROOT)) for p in files]
     if coverage_dir is not None:
         env["COVERAGE_FILE"] = str(coverage_dir / f".coverage.shard{idx}")
@@ -101,7 +102,7 @@ def _run_shard(
             *rel_files,
         ]
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace")
     elapsed = time.monotonic() - t0
     return idx, elapsed, proc
 
@@ -127,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--coverage-dir", type=Path, default=ROOT / ".scratch" / "coverage")
     args = ap.parse_args(argv)
 
+    args.basetemp = args.basetemp.resolve()
+    args.coverage_dir = args.coverage_dir.resolve()
     tests_dir = args.tests_dir.resolve()
     if not tests_dir.is_relative_to(ROOT):
         ap.error("--tests-dir must be inside the checkout")

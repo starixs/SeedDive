@@ -31,7 +31,18 @@ _EVENTS = {
     "session.closed",
     "error",
 }
-_EXTERNAL = ("capture_to_send", "encode", "tool", "takeover_to_flush", "action_ack")
+_EXTERNAL = (
+    "wake_to_ready",
+    "wake_to_asr",
+    "asr_to_playback",
+    "asr_to_task",
+    "task_to_feedback",
+    "capture_to_send",
+    "encode",
+    "tool",
+    "takeover_to_flush",
+    "action_ack",
+)
 _TIMINGS = (
     *_EXTERNAL,
     "audio_send_interval",

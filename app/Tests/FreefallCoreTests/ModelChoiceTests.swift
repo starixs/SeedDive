@@ -7,16 +7,16 @@ import Testing
     let noKeys: (String) -> Bool = { _ in false }
 
     @Test func demoSaysPlainlyThatItNeverActs() {
-        #expect(ModelChoice.demoNotice.contains("Demo model"))
-        #expect(ModelChoice.demoNotice.contains("never clicks or types"))
+        #expect(ModelChoice.demoNotice.contains(tr("离线演示模型", "Demo model")))
+        #expect(ModelChoice.demoNotice.contains(tr("不会实际操作", "never clicks or types")))
         #expect(ModelChoice.needsRealModel(provider: "Demo", keySaved: { _ in true }))
     }
 
     @Test func demoWithCodexSignedInOffersTheChatGPTPlan() {
         let offer = ModelChoice.offer(provider: "Demo", chatgpt: .chatgpt, keySaved: noKeys)
         #expect(offer?.provider == ChatGPTPlan.providerName)
-        #expect(offer?.title == "Use my ChatGPT plan")
-        #expect(offer?.note.contains("never clicks or types") == true)
+        #expect(offer?.title == tr("使用 ChatGPT 订阅", "Use my ChatGPT plan"))
+        #expect(offer?.note.contains(tr("不会实际操作", "never clicks or types")) == true)
     }
 
     @Test func chatGPTPlanIsOfferedOnlyWithAChatGPTSignIn() {
@@ -24,27 +24,27 @@ import Testing
             let offer = ModelChoice.offer(provider: "Demo", chatgpt: state, keySaved: noKeys)
             #expect(offer != nil, "\(state)")
             #expect(offer?.provider == nil, "\(state)")
-            #expect(offer?.title == "Pick a real model", "\(state)")
+            #expect(offer?.title == tr("选择可用模型", "Pick a real model"), "\(state)")
         }
     }
 
     @Test func demoWithASavedKeyOffersThatProvider() {
         let offer = ModelChoice.offer(provider: "Demo", chatgpt: .missing, keySaved: { $0 == "GEMINI_API_KEY" })
         #expect(offer?.provider == "Gemini")
-        #expect(offer?.title == "Use Gemini")
+        #expect(offer?.title == tr("改用 Gemini", "Use Gemini"))
     }
 
     @Test func missingKeyWithCodexSignedInOffersTheChatGPTPlan() {
         let offer = ModelChoice.offer(provider: "OpenAI", chatgpt: .chatgpt, keySaved: noKeys)
         #expect(offer?.provider == ChatGPTPlan.providerName)
-        #expect(offer?.note.contains("OpenAI needs a key") == true)
+        #expect(offer?.note.contains(tr("配置 OpenAI 的 API 密钥", "OpenAI needs a key")) == true)
     }
 
     @Test func missingKeyWithoutCodexPointsAtSettings() {
         let offer = ModelChoice.offer(provider: "OpenAI", chatgpt: .signedOut, keySaved: noKeys)
         #expect(offer != nil)
         #expect(offer?.provider == nil)
-        #expect(offer?.note.contains("Settings > Models") == true)
+        #expect(offer?.note.contains(tr("设置 → 模型与语音", "Settings > Models")) == true)
     }
 
     @Test func aWorkingModelGetsNoOffer() {

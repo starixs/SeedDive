@@ -150,7 +150,7 @@ public enum UpdateCheck {
         var error: String?
     }
 
-    public static let unreadable = "StarDive could not read the update check's answer. Try again later."
+    public static let unreadable = tr("无法读取更新检查结果，请稍后再试。", "StarDive could not read the update check's answer. Try again later.")
 
     /// Parse the one JSON object `update check|download --json` prints. Any
     /// surprise is a plain failure, and an offer that is not strictly newer
@@ -162,9 +162,9 @@ public enum UpdateCheck {
         }
         let releases = raw.releases_url.flatMap(URL.init(string:))
         switch raw.status {
-        case "up_to_date": return .upToDate(raw.message ?? "StarDive is up to date.")
-        case "no_key": return .noKey(raw.message ?? "This build cannot verify updates.", releasesURL: releases)
-        case "no_build": return .noBuild(raw.message ?? "There is no build for this Mac.")
+        case "up_to_date": return .upToDate(raw.message ?? tr("StarDive 已是最新版本。", "StarDive is up to date."))
+        case "no_key": return .noKey(raw.message ?? tr("当前构建不支持自动验证更新。", "This build cannot verify updates."), releasesURL: releases)
+        case "no_build": return .noBuild(raw.message ?? tr("暂无适用于当前 Mac 的版本。", "There is no build for this Mac."))
         case "error": return .failed(raw.error ?? unreadable, releases: releases)
         case "available", "downloaded", "applied":
             let kind = raw.kind ?? "installer"
@@ -177,7 +177,7 @@ public enum UpdateCheck {
                 guard PatchVersion(v) != nil else { return .failed(unreadable, releases: releases) }
             }
             guard isNewerPatch(v, than: current) else {
-                return .failed("The update would not be newer than \(current), so it was refused.", releases: releases)
+                return .failed(tr("安装包版本不高于当前版本 \(current)，已拒绝安装。", "The update would not be newer than \(current), so it was refused."), releases: releases)
             }
             let fileOrDir = raw.status == "applied" ? raw.patch_dir : raw.path
             let offer = Offer(current: current, version: v, tag: tag, notesURL: raw.notes_url.flatMap(URL.init(string:)),
@@ -296,7 +296,7 @@ public enum UpdateCheck {
         case waitForTask(String)
     }
 
-    public static let stopTaskFirst = "Stop the current task first. StarDive restarts to install the update."
+    public static let stopTaskFirst = tr("请先停止当前任务，StarDive 需要重启以安装更新。", "Stop the current task first. StarDive restarts to install the update.")
 
     /// Restarting stops the brain and the session: never while a task runs.
     public static func installGate(taskRunning: Bool) -> InstallGate {
@@ -373,7 +373,7 @@ public enum UpdateCheck {
 
         public func check(current: String, timeout: TimeInterval = 60) -> Outcome {
             guard let d = run(UpdateCheck.checkArguments(current: current), timeout: timeout) else {
-                return .failed("The update check did not finish. Try again later.", releases: nil)
+                return .failed(tr("检查更新超时或失败，请稍后重试。", "The update check did not finish. Try again later."), releases: nil)
             }
             return UpdateCheck.parse(d, current: current)
         }
@@ -382,7 +382,7 @@ public enum UpdateCheck {
                                     timeout: TimeInterval = 60) -> Outcome {
             let args = UpdateCheck.checkWithHotfixArguments(current: current, shellVersion: shellVersion, patchRoot: patchRoot)
             guard let d = run(args, timeout: timeout) else {
-                return .failed("The update check did not finish. Try again later.", releases: nil)
+                return .failed(tr("检查更新超时或失败，请稍后重试。", "The update check did not finish. Try again later."), releases: nil)
             }
             return UpdateCheck.parse(d, current: current)
         }
@@ -391,7 +391,7 @@ public enum UpdateCheck {
                              progress: @escaping (Int64, Int64) -> Void = { _, _ in }) -> Outcome {
             guard let d = run(UpdateCheck.downloadArguments(current: current, to: dir), timeout: timeout,
                               progress: progress) else {
-                return .failed("The download did not finish. Try again later.", releases: nil)
+                return .failed(tr("更新包下载未完成，请稍后重试。", "The download did not finish. Try again later."), releases: nil)
             }
             return UpdateCheck.parse(d, current: current)
         }
@@ -401,7 +401,7 @@ public enum UpdateCheck {
                                 progress: @escaping (Int64, Int64) -> Void = { _, _ in }) -> Outcome {
             let args = UpdateCheck.applyHotfixArguments(current: current, shellVersion: shellVersion, patchRoot: patchRoot)
             guard let d = run(args, timeout: timeout, progress: progress) else {
-                return .failed("The quick update did not finish. Try again later.", releases: nil)
+                return .failed(tr("快速更新未完成，请稍后重试。", "The quick update did not finish. Try again later."), releases: nil)
             }
             return UpdateCheck.parse(d, current: current)
         }

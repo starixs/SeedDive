@@ -54,6 +54,24 @@ def test_dependency_requires_the_previous_reply(schemas):
     assert bench.score(case, schemas)["errors"] == ["early_call"]
 
 
+@pytest.mark.parametrize("serial", [False, True])
+def test_explicit_null_requires_a_recorded_reply_value(schemas, serial):
+    step = dict(tool="records.lookup", args={"record_id": "R2"}, value=None)
+    case = dict(id="empty", route="fixture", paths=[[step]], goal={})
+    if serial:
+        reply = dict(name=step["tool"], arguments=step["args"], outcome="result")
+        case["serial"] = [reply]
+    else:
+        reply = dict(kind="result", id="a")
+        case["events"] = [dict(kind="call", id="a", tool=step["tool"], args=step["args"]), reply]
+
+    assert bench.score(case, schemas)["errors"] == ["wrong_reply"]
+    reply["value"] = None
+    assert bench.score(case, schemas)["passed"]
+    del step["value"], reply["value"]
+    assert bench.score(case, schemas)["passed"]
+
+
 def test_misrouted_replies_do_not_pass(schemas):
     case = samples()[2]
     case["events"][-1]["id"], case["events"][-2]["id"] = "b", "a"
