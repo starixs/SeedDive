@@ -558,6 +558,50 @@ def test_bound_field_tracks_the_verified_click_frame_not_the_older_model_view(mo
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("in_flight", [False, True])
+@pytest.mark.parametrize("first_table", ["unchanged", "new", "replaced", "missing"])
+def test_bound_edit_tracks_table_continuity_from_the_click_reply(monkeypatch, first_table, in_flight):
+    async def run():
+        s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.12})
+        receive = s.receive
+
+        async def with_pending_frame(raw):
+            if json.loads(raw)["type"] == "computer.command.results" and len(ws.commands) == 1:
+                await _push_frame(s, 26, _frame_jpeg(), t=100.05, unchanged=True)
+                assert s.private_table_span is None
+            await receive(raw)
+
+        if in_flight:
+            monkeypatch.setattr(s, "receive", with_pending_frame)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        assert click.text_target and click.text_target.seq == 25
+        # The model may first see the painted field *after* a table reset.
+        # A new table on the very first post-click frame is still valid.
+        seq = 27 if in_flight else 26
+        keep = first_table in ("unchanged", "new")
+        table = "t1" if first_table == "unchanged" else "t2"
+        await _push_frame(
+            s,
+            seq,
+            _frame_jpeg(),
+            t=100.2,
+            table="t2" if first_table == "new" else "t1",
+            unchanged=first_table != "new",
+            send_elements=first_table != "missing",
+        )
+        source = await _push_frame(s, seq + 1, _frame_jpeg(), t=100.4, table=table, unchanged=keep)
+        await _push_frame(s, seq + 2, _frame_jpeg(), t=100.6, table=table, unchanged=True)
+        edit = LiveStep(source, "background", after_click=click.text_target)
+        await s.live_act(['type "draft"'], step=edit)
+        if keep:
+            assert edit.text_verified and len(ws.commands) == 2
+        else:
+            assert not edit.sent and len(ws.commands) == 1
+
+    asyncio.run(run())
+
+
 def _blink():
     return _frame_jpeg(patch=((139, 80, 140, 109), (12, 12, 12)))
 

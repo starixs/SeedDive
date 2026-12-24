@@ -387,6 +387,7 @@ class WindowsField:
     seq: int
     ready_at: float
     caret: tuple[int, int, int, int]
+    first_table_seq: int
 
     @classmethod
     def from_click(
@@ -412,7 +413,11 @@ class WindowsField:
         x, y, w, h = rect
         if not (1 <= w <= 4 and 1 <= h <= 128 and 0 <= x <= frame.width - w and 0 <= y <= frame.height - h):
             return None
-        return cls(item["cmd_id"], frame.seq, float(ready_at), (x, y, w, h))
+        # Session ignores tables received while the click is in flight.
+        # Keep the actual click frame for timing and geometry checks.
+        table = session.elements.latest
+        first = max(frame.seq, table.frame_seq if table is not None else 0) + 1
+        return cls(item["cmd_id"], frame.seq, float(ready_at), (x, y, w, h), first)
 
     def _click_frame(self, session: Session) -> Frame | None:
         return next((f for f in session.ring.latest(PRIVATE_CLICK_MAX_FRAMES) if f.seq == self.seq), None)
@@ -422,6 +427,11 @@ class WindowsField:
             return False
         captured = source.meta.get("captured")
         if not (source.seq > self.seq and isinstance(captured, float) and captured > self.ready_at):
+            return False
+        # A table reset before the model sees the focused field also
+        # invalidates the client's one-shot reference.
+        span = session.private_table_span
+        if span is not None and span[1] > self.first_table_seq:
             return False
         click = self._click_frame(session)
         if click is None or not _no_held_input(session):
