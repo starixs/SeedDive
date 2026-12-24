@@ -257,11 +257,7 @@ impl CdpClient {
             match cmd {
                 CdpCommand::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
                 CdpCommand::Call { method, params } => {
-                    let typ = params
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let typ = params.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let cc = params.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(0);
                     if let Err(e) = cdp_rpc(conn, method, params) {
                         cdp_debug(format!("rpc {method} type={typ} clickCount={cc} err: {e}"));
@@ -343,10 +339,7 @@ fn point_hits_password_field(conn: &mut CachedConn, css_x: f64, css_y: f64) -> R
         "Runtime.evaluate",
         json!({ "expression": expr, "returnByValue": true }),
     )?;
-    Ok(res
-        .pointer("/result/value")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
+    Ok(res.pointer("/result/value").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 fn resolve_active_target<'a>(
@@ -435,21 +428,18 @@ fn connect_loopback_ws_with_timeout(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
-    let (ws, _) =
-        tungstenite::client::client(ws_url, stream).map_err(|e| format!("cdp: ws handshake: {e}"))?;
+    let (ws, _) = tungstenite::client::client(ws_url, stream).map_err(|e| format!("cdp: ws handshake: {e}"))?;
     Ok(ws)
 }
 
 fn fetch_json_list(port: u16) -> Result<Vec<CdpTarget>, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, CDP_CONNECT_TIMEOUT)
-        .map_err(|e| format!("cdp: connect json/list: {e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, CDP_CONNECT_TIMEOUT).map_err(|e| format!("cdp: connect json/list: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(CDP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CDP_IO_TIMEOUT));
-    let req = format!(
-        "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("cdp: write json/list: {e}"))?;
@@ -498,12 +488,10 @@ fn fetch_json_list(port: u16) -> Result<Vec<CdpTarget>, String> {
             raw.extend_from_slice(&chunk[..n]);
         }
         let body = &raw[header_end..raw.len().min(target_total)];
-        return serde_json::from_slice::<Vec<CdpTarget>>(body)
-            .map_err(|e| format!("cdp: parse json/list: {e}"));
+        return serde_json::from_slice::<Vec<CdpTarget>>(body).map_err(|e| format!("cdp: parse json/list: {e}"));
     }
     let _ = stream.read_to_end(&mut raw);
-    serde_json::from_slice::<Vec<CdpTarget>>(&raw[header_end..])
-        .map_err(|e| format!("cdp: parse json/list: {e}"))
+    serde_json::from_slice::<Vec<CdpTarget>>(&raw[header_end..]).map_err(|e| format!("cdp: parse json/list: {e}"))
 }
 
 fn top_window_title(target: TargetBinding) -> Option<String> {
@@ -601,9 +589,7 @@ fn collect_same_image_family(target_pid: u32, image_path: &str) -> HashSet<u32> 
         let _ = CloseHandle(snap);
     }
 
-    let same_image = |pid: u32| -> bool {
-        probe::image_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(image_path))
-    };
+    let same_image = |pid: u32| -> bool { probe::image_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(image_path)) };
 
     // Walk up to the root process of THIS instance (same executable image).
     let mut root = target_pid;

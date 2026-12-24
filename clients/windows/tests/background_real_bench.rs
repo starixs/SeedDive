@@ -110,16 +110,18 @@ fn wait_for_window(pid: u32, timeout: Duration) -> Option<(isize, TargetBinding)
     None
 }
 
-fn wait_for_window_by_exe_after(exe_stem: &str, existing_pids: &[u32], timeout: Duration) -> Option<(isize, TargetBinding)> {
+fn wait_for_window_by_exe_after(
+    exe_stem: &str,
+    existing_pids: &[u32],
+    timeout: Duration,
+) -> Option<(isize, TargetBinding)> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         for (h, info) in probe::windows() {
             if !info.on_screen || existing_pids.contains(&info.owner.pid) {
                 continue;
             }
-            if probe::image_path(info.owner.pid)
-                .is_some_and(|p| freefall_windows::winlist::exe_matches(&p, exe_stem))
-            {
+            if probe::image_path(info.owner.pid).is_some_and(|p| freefall_windows::winlist::exe_matches(&p, exe_stem)) {
                 return Some((h, info.owner));
             }
         }
@@ -132,8 +134,7 @@ fn existing_pids_for(exe_stem: &str) -> Vec<u32> {
     probe::windows()
         .into_iter()
         .filter(|(_, info)| {
-            probe::image_path(info.owner.pid)
-                .is_some_and(|p| freefall_windows::winlist::exe_matches(&p, exe_stem))
+            probe::image_path(info.owner.pid).is_some_and(|p| freefall_windows::winlist::exe_matches(&p, exe_stem))
         })
         .map(|(_, info)| info.owner.pid)
         .collect()
@@ -222,7 +223,9 @@ fn read_clipboard() -> String {
         .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
         .output()
         .expect("powershell Get-Clipboard");
-    String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string()
+    String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
 }
 
 fn clear_clipboard() {
@@ -366,8 +369,14 @@ fn handle_http(mut stream: TcpStream, states: &Arc<Mutex<HashMap<String, PageSta
             return;
         }
         st.seq = seq;
-        st.btn_clicks = kv.get("btn_clicks").and_then(|v| v.parse().ok()).unwrap_or(st.btn_clicks);
-        st.dbl_clicks = kv.get("dbl_clicks").and_then(|v| v.parse().ok()).unwrap_or(st.dbl_clicks);
+        st.btn_clicks = kv
+            .get("btn_clicks")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(st.btn_clicks);
+        st.dbl_clicks = kv
+            .get("dbl_clicks")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(st.dbl_clicks);
         if let Some(v) = kv.get("input_val") {
             st.input_val = v.clone();
         }
@@ -376,7 +385,10 @@ fn handle_http(mut stream: TcpStream, states: &Arc<Mutex<HashMap<String, PageSta
         }
         st.sel_start = kv.get("sel_start").and_then(|v| v.parse().ok()).unwrap_or(st.sel_start);
         st.sel_end = kv.get("sel_end").and_then(|v| v.parse().ok()).unwrap_or(st.sel_end);
-        st.scroll_top = kv.get("scroll_top").and_then(|v| v.parse().ok()).unwrap_or(st.scroll_top);
+        st.scroll_top = kv
+            .get("scroll_top")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(st.scroll_top);
         if let Some(c) = kv.get("chords") {
             st.chords = if c.is_empty() {
                 Vec::new()
@@ -794,8 +806,7 @@ fn real_app_background_benchmark_suite() {
         guard.track_child(child);
 
         let (ch_hwnd, ch_binding) =
-            wait_for_window_by_exe_after("chrome", &before_pids, Duration::from_secs(12))
-                .expect("chrome window");
+            wait_for_window_by_exe_after("chrome", &before_pids, Duration::from_secs(12)).expect("chrome window");
         move_window(ch_hwnd, 420, 80, 800, 620);
         let _ = wait_page_ready(&states, "chrome1", Duration::from_secs(10)).expect("chrome1 page ready");
         thread::sleep(Duration::from_millis(500));
@@ -858,7 +869,8 @@ fn real_app_background_benchmark_suite() {
             via: format!("{res:?}"),
             ms,
             verified: res.is_ok()
-                && (st.chords.iter().any(|c| c == "ctrl+a") || (st.sel_start == 0 && st.sel_end == zh.chars().count() as i64)),
+                && (st.chords.iter().any(|c| c == "ctrl+a")
+                    || (st.sel_start == 0 && st.sel_end == zh.chars().count() as i64)),
             detail: format!("sel=({},{}) chords={:?}", st.sel_start, st.sel_end, st.chords),
             fg_ok,
             cursor_ok,
@@ -945,8 +957,7 @@ fn real_app_background_benchmark_suite() {
         guard.track_child(child);
 
         let (ed_hwnd, ed_binding) =
-            wait_for_window_by_exe_after("msedge", &before_pids, Duration::from_secs(12))
-                .expect("edge window");
+            wait_for_window_by_exe_after("msedge", &before_pids, Duration::from_secs(12)).expect("edge window");
         move_window(ed_hwnd, 420, 80, 842, 642);
         let _ = wait_page_ready(&states, "edge_active", Duration::from_secs(10)).expect("edge_active ready");
         thread::sleep(Duration::from_millis(450));
@@ -1047,8 +1058,7 @@ fn real_app_background_benchmark_suite() {
     let feishu_before: Vec<(u32, u64)> = probe::windows()
         .into_iter()
         .filter(|(_, info)| {
-            probe::image_path(info.owner.pid)
-                .is_some_and(|p| freefall_windows::winlist::exe_matches(&p, "Feishu"))
+            probe::image_path(info.owner.pid).is_some_and(|p| freefall_windows::winlist::exe_matches(&p, "Feishu"))
         })
         .map(|(_, info)| (info.owner.pid, info.owner.start_time))
         .collect();
@@ -1091,8 +1101,7 @@ app.whenReady().then(() => {{
         guard.track_child(child);
 
         let (el_hwnd, el_binding) =
-            wait_for_window_by_exe_after("electron", &before_pids, Duration::from_secs(12))
-                .expect("electron window");
+            wait_for_window_by_exe_after("electron", &before_pids, Duration::from_secs(12)).expect("electron window");
         move_window(el_hwnd, 420, 80, 822, 622);
         let _ = wait_page_ready(&states, "electron1", Duration::from_secs(10)).expect("electron1 ready");
         thread::sleep(Duration::from_millis(450));
@@ -1103,12 +1112,8 @@ app.whenReady().then(() => {{
         thread::sleep(Duration::from_millis(120));
 
         // 4a-1: Click #btn in occluded Electron
-        let (res, ms, fg_ok, cursor_ok) = run_bg_op(
-            &mut input,
-            el_binding,
-            &click_at(el_st.btn_px.0, el_st.btn_px.1),
-            260,
-        );
+        let (res, ms, fg_ok, cursor_ok) =
+            run_bg_op(&mut input, el_binding, &click_at(el_st.btn_px.0, el_st.btn_px.1), 260);
         let st = page_state(&states, "electron1");
         logs.push(OpLog {
             case: "Case4a-Electron43(Occl)",
@@ -1157,8 +1162,7 @@ app.whenReady().then(() => {{
         let feishu_after: Vec<(u32, u64)> = probe::windows()
             .into_iter()
             .filter(|(_, info)| {
-                probe::image_path(info.owner.pid)
-                    .is_some_and(|p| freefall_windows::winlist::exe_matches(&p, "Feishu"))
+                probe::image_path(info.owner.pid).is_some_and(|p| freefall_windows::winlist::exe_matches(&p, "Feishu"))
             })
             .map(|(_, info)| (info.owner.pid, info.owner.start_time))
             .collect();

@@ -479,10 +479,7 @@ mod tests {
         let out = fit(Bgra::black(1001, 3000), MAX_EDGE);
         assert_eq!((out.width, out.height), (427, 1280));
         let (x, y) = click(region, &out, 426, 1279);
-        assert!(
-            (998.0..1001.0).contains(&x) && (2997.0..3000.0).contains(&y),
-            "{x},{y}"
-        );
+        assert!((998.0..1001.0).contains(&x) && (2997.0..3000.0).contains(&y), "{x},{y}");
     }
 
     #[test]

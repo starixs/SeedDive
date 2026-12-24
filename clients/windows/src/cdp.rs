@@ -370,11 +370,7 @@ pub fn cdp_key_info(name: &str, mods: Modifiers) -> Result<CdpKeyInfo, String> {
     match (chars.next(), chars.next()) {
         (Some(ch), None) if ch.is_ascii_alphabetic() => {
             let upper = ch.to_ascii_uppercase();
-            let key_str = if mods.shift {
-                upper.to_string()
-            } else {
-                ch.to_string()
-            };
+            let key_str = if mods.shift { upper.to_string() } else { ch.to_string() };
             let text = (!mods.ctrl && !mods.alt).then(|| key_str.clone());
             Ok(CdpKeyInfo {
                 key: key_str,
@@ -757,7 +753,10 @@ mod tests {
             parse_debug_port_from_cmdline(r#""H:\Feishu\Feishu.exe" --remote-debugging-port 58123"#),
             Some(58123)
         );
-        assert_eq!(parse_debug_port_from_cmdline(r#""H:\Feishu\Feishu.exe" --start_time=123"#), None);
+        assert_eq!(
+            parse_debug_port_from_cmdline(r#""H:\Feishu\Feishu.exe" --start_time=123"#),
+            None
+        );
         assert_eq!(parse_debug_port_from_cmdline("--remote-debugging-port=0"), None);
         assert_eq!(parse_debug_port_from_cmdline("--remote-debugging-port=99999"), None);
 
@@ -775,7 +774,7 @@ mod tests {
             r"C:\Windows\System32\ApplicationFrameHost.exe",
             r"C:\Windows\System32\cmd.exe",
             r"C:\Program Files\PowerShell\7\pwsh.exe",
-            r"C:\Users\u\AppData\Local\1Password\app\8\1Password.exe",
+            r"C:\Program Files\1Password\app\8\1Password.exe",
             r"C:\Program Files\Bitwarden\Bitwarden.exe",
             r"C:\Program Files\KeePassXC\KeePassXC.exe",
         ] {
@@ -921,8 +920,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmds.len(), 4);
-        assert!(matches!(&cmds[0], CdpCommand::Call { method: "Input.insertText", params } if params["text"] == "飞书"));
-        assert!(matches!(&cmds[3], CdpCommand::Call { method: "Input.insertText", params } if params["text"] == "2048"));
+        assert!(
+            matches!(&cmds[0], CdpCommand::Call { method: "Input.insertText", params } if params["text"] == "飞书")
+        );
+        assert!(
+            matches!(&cmds[3], CdpCommand::Call { method: "Input.insertText", params } if params["text"] == "2048")
+        );
 
         // Ctrl+A -> modifiers=2 + commands=["selectAll"]
         let cmds = plan_cdp_commands(
