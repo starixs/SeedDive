@@ -428,10 +428,20 @@ final class AppState: ObservableObject {
     @Published var updateDaily: Bool { didSet { defaults.set(updateDaily, forKey: "updateDailyCheck") } }
     /// Set by the update controller: one line in the popover when the daily check found a release.
     @Published var updateNote: String?
+    /// Live update action state mirrored from UpdateController so Settings shows an explicit
+    /// Check for Updates button with real-time progress and rollback support.
+    @Published var updateMenuTitle: String?
+    @Published var updateMenuEnabled = true
+    @Published var updateRollbackVersion: String?
+    var updateActionTitle: String { updateMenuTitle ?? tr("检查更新…", "Check for Updates…") }
     /// Told after each brain start (updates: two failures in a row offer the previous version).
     var brainHealth: (Bool) -> Void = { _ in }
     /// The popover's "Download…" on the update note (set by the app delegate).
     var openUpdate: () -> Void = {}
+    /// Triggered by Settings' "Check for Updates…" button (keeps Settings open).
+    var checkForUpdates: () -> Void = {}
+    /// Triggered by Settings' rollback action when a previous version is stored.
+    var rollbackUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
     @Published var voiceLocal: Bool { didSet { if voiceLocal != oldValue { endDoubaoLive() }; defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).

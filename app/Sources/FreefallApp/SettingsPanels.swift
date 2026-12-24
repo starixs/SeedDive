@@ -13,6 +13,27 @@ extension SettingsView {
             if let launchNote { PreferenceHint(launchNote) }
             PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
                              tr("仅检查新版本，下载前会先询问。", "Notifies on new releases; never downloads without asking."), $state.updateDaily)
+            PreferenceRow(tr("软件更新", "Software update")) {
+                HStack(spacing: 8) {
+                    Text("v\(StarDive.version)")
+                        .font(T.mono)
+                        .foregroundStyle(P.ink3)
+                    Button(state.updateActionTitle) {
+                        state.checkForUpdates()
+                    }
+                    .disabled(!state.updateMenuEnabled)
+                }
+            }
+            if let note = state.updateNote {
+                PreferenceHint(note, color: P.accent)
+            }
+            if let old = state.updateRollbackVersion {
+                Button(tr("退回 StarDive \(old)…", "Go back to StarDive \(old)…")) {
+                    state.rollbackUpdate()
+                }
+                .buttonStyle(SeedActionLink())
+                .disabled(!state.updateMenuEnabled)
+            }
         }
         .onAppear {
             guard !preview else { return }
@@ -421,6 +442,10 @@ extension SettingsView {
                         .font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
                 }
                 Spacer()
+                Button(state.updateActionTitle) {
+                    state.checkForUpdates()
+                }
+                .disabled(!state.updateMenuEnabled)
             }
         }
         PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
