@@ -2172,8 +2172,6 @@ def transcribe_voice(req, timeline):
         # The desktop switch names one specific local service. Ignore CLI overrides.
         os.environ.pop("FREEFALL_WHISPER_LOCAL_BASE_URL", None)
     if req.get("speech") == "raixis":
-        if not confirm("语音转写", "仅将本次录音发送给星图锐识转为文字？可能消耗积分。"):
-            raise Failure("已取消转写")
         allowed_account()
         model = RAIXIS_SEED
     timeline.add("asr_request" if model == RAIXIS_SEED else "local_asr_request")
@@ -2201,8 +2199,7 @@ if __name__ == "__main__":
     try:
         request, extra = read_request()
         if request.get("op") == "voice":
-            # Cloud speech can spend another minute waiting for consent.
-            limit = 110 if request.get("speech") == "raixis" else 45
+            limit = 60 if request.get("speech") == "raixis" else 45
             threading.Thread(target=watch_voice, args=(limit, extra), daemon=True).start()
         elif request.get("op") in ({"asr_model", "logout"} | WATCH_KEY_OPS):
             threading.Thread(target=watch_shutdown, daemon=True).start()

@@ -110,8 +110,43 @@ pub enum Vk {
     NeedsLayout(char),
 }
 
+fn canonical_key(key: &str) -> &str {
+    match key {
+        "command" | "meta" | "super" | "windows" | "⌘" => "cmd",
+        "rightwin" | "rightwindows" => "rightcmd",
+        "rightalt" => "rightoption",
+        "rightctrl" => "rightcontrol",
+        "alt" | "opt" | "⌥" => "option",
+        "ctrl" | "ctl" | "⌃" => "control",
+        "⇧" => "shift",
+        "enter" | "ret" | "↩" => "return",
+        "esc" => "escape",
+        "backspace" | "bksp" => "delete",
+        "del" => "forwarddelete",
+        "pgup" | "page_up" => "pageup",
+        "pgdn" | "page_down" => "pagedown",
+        "arrowleft" | "arrow_left" | "leftarrow" => "left",
+        "arrowright" | "arrow_right" | "rightarrow" => "right",
+        "arrowup" | "arrow_up" | "uparrow" => "up",
+        "arrowdown" | "arrow_down" | "downarrow" => "down",
+        "spacebar" => "space",
+        "minus" => "-",
+        "equal" | "equals" => "=",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" => "'",
+        "backtick" | "grave" => "`",
+        "plus" => "+",
+        other => other,
+    }
+}
+
 pub fn virtual_key(key: &str) -> Result<Vk, String> {
-    let k = key.to_ascii_lowercase();
+    let lower = key.trim().to_ascii_lowercase();
+    let k = canonical_key(&lower);
     if let Some((_, vk)) = NAMED.iter().find(|(n, _)| *n == k) {
         return Ok(Vk::Code(*vk));
     }
@@ -134,7 +169,8 @@ pub const EXTENDED_VKS: [u16; 16] = [
 ];
 
 pub fn is_extended(key: &str) -> bool {
-    EXTENDED.contains(&key.to_ascii_lowercase().as_str())
+    let lower = key.trim().to_ascii_lowercase();
+    EXTENDED.contains(&canonical_key(&lower))
 }
 
 /// A global pixel to SendInput's 0..65535 absolute space over the virtual
@@ -673,6 +709,18 @@ mod tests {
         assert!(virtual_key("f13").is_err());
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
+        assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
+        assert_eq!(virtual_key("arrow_up").unwrap(), Vk::Code(0x26));
+        assert_eq!(virtual_key("ArrowRight").unwrap(), Vk::Code(0x27));
+        assert_eq!(virtual_key("ArrowDown").unwrap(), Vk::Code(0x28));
+        assert!(is_extended("ArrowLeft") && is_extended("arrow_up"));
+        assert_eq!(virtual_key("del").unwrap(), Vk::Code(0x2E));
+        assert!(is_extended("del"));
+        assert_eq!(virtual_key("pgup").unwrap(), Vk::Code(0x21));
+        assert_eq!(virtual_key("page_down").unwrap(), Vk::Code(0x22));
+        assert_eq!(virtual_key("command").unwrap(), Vk::Code(0x5B));
+        assert_eq!(virtual_key("spacebar").unwrap(), Vk::Code(0x20));
+        assert_eq!(virtual_key("plus").unwrap(), Vk::NeedsLayout('+'));
         for k in EXTENDED {
             let Vk::Code(vk) = virtual_key(k).unwrap() else {
                 panic!("{k}")

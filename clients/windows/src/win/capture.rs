@@ -35,6 +35,7 @@ use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, Interface};
 
@@ -658,8 +659,24 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d, upper_bound)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+    fn display_dpi(&self, display: u32) -> u32 {
+        let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize) else {
+            return 96;
+        };
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        // SAFETY: plain out-parameter query on a monitor handle from EnumDisplayMonitors.
+        if unsafe { GetDpiForMonitor(m.handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() && dpi_x >= 96 {
+            dpi_x
+        } else {
+            96
+        }
+    }
+
+    fn encode(&self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+        let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
+        let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
+        let img = frame::fit(img, max_edge);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
@@ -797,11 +814,12 @@ impl WinCapture {
         plan: &CapturePlan,
         grab_started: Instant,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
+        let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display, grab_started)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return Ok((self.encode(img, None)?, FrameCaptureTime::Unsupported, None));
+            return Ok((self.encode(img, dpi, None)?, FrameCaptureTime::Unsupported, None));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -860,7 +878,7 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((self.encode(img, Some(target))?, single_window_time, pending))
+        Ok((self.encode(img, dpi, Some(target))?, single_window_time, pending))
     }
 }
 

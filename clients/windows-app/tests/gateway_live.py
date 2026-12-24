@@ -206,3 +206,28 @@ def check_local_voice():
 
 check_local_voice()
 print("PASS Whisper loopback endpoint, no gateway, no credentials and explicit language")
+
+
+def check_raixis_voice_no_confirm_popup():
+    import base64
+
+    async def fake_transcribe(model, audio):
+        assert model == bridge.RAIXIS_SEED
+        assert len(audio) == 19200
+        return "打开计算器"
+
+    with (
+        patch("freefall.audio.windows_frontend.Microphone") as microphone,
+        patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
+        patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,
+        patch.object(bridge, "confirm", side_effect=AssertionError("unexpected confirm popup")),
+    ):
+        pcm = b"\x00\x20" * 9600
+        microphone.return_value.process.return_value = pcm
+        req = {"speech": "raixis", "pcm": base64.b64encode(pcm).decode()}
+        assert bridge.transcribe_voice(req, Mock())["text"] == "打开计算器"
+        acct.assert_called_once()
+
+
+check_raixis_voice_no_confirm_popup()
+print("PASS Raixis single-utterance voice transcribes without confirm popup")
