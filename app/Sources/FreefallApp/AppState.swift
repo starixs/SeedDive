@@ -2168,13 +2168,14 @@ final class AppState: ObservableObject {
             self.liveReady = matched
             if self.live && self.usesSkydive {
                 self.audioWatchLock.withLock {
-                    if matched, let start = self.qwenOpeningAudio {
+                    self.streamGeneration &+= 1
+                    if matched {
                         self.audioTarget = s
-                        if !start.isEmpty {
+                        if let start = self.qwenOpeningAudio, !start.isEmpty {
                             self.audioSeq &+= 1
                             s.sendAudio(start, seq: self.audioSeq)
                         }
-                    } else if !matched {
+                    } else {
                         self.audioTarget = nil
                     }
                     self.qwenOpeningAudio = nil
@@ -2211,13 +2212,14 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
-                if self.retrySeedStream(l, client: s, wasReady: wasReady) { return }
+                if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
                 let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
                 self.endLive(notify: false, startupError: startup ? l.error : nil)
                 // Account streams and Doubao clips report refusals under Voice.
                 if self.usesDoubaoLive || self.hostedSkydive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
-                    self.notify(CompanionNotice(short: short, full: reason), state: .error, pane: .voice)
+                    let full = self.hostedSkydive ? Self.localizeLiveError(reason) : reason
+                    self.notify(CompanionNotice(short: short, full: full), state: .error, pane: .voice)
                 }
             }
         }
@@ -3062,20 +3064,40 @@ final class AppState: ObservableObject {
         return .started
     }
 
-    /// Recover only transport failures of an already authorized Seed call.
-    /// A new live.start uses the existing desktop session and a fresh view.
-    private func retrySeedStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
-        guard usesSeedRealtime, state.provider == selectedLiveProvider,
-              let reason = state.error, wasReady || voiceRetryCount > 0 else { return false }
-        switch reason {
-        case "live session closed", "ProviderError: Seed-Realtime connection timed out",
-             "ProviderError: Could not connect to Seed-Realtime":
-            break
-        default:
-            guard [500, 502, 503, 504].contains(where: {
-                reason == "ProviderError: Seed-Realtime connection refused (HTTP \($0))"
-            }) else { return false }
+    /// Classify whether a live stream disconnect is a transient transport/gateway
+    /// fault safe for exponential-backoff retry. Auth, billing, quota, key, and
+    /// permission refusals must never auto-retry.
+    static func isTransientLiveError(_ reason: String) -> Bool {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed == "锐识实时服务暂不可用，请稍后重试。"
+            || trimmed == "锐识实时连接失败，请检查网络和登录状态。" {
+            return true
         }
+        let lower = trimmed.lowercased()
+        let nonRetryable = [
+            "登录", "积分", "未开通", "已开通", "连接过多", "拒绝了请求", "缺少锐识语音会话",
+            "api_key", "api key", "unauthorized", "forbidden", "not signed in", "insufficient",
+            "4401", "4402", "4403", "4429", "4510",
+        ]
+        if nonRetryable.contains(where: { lower.contains($0) }) { return false }
+        if let code = CompanionNotice.extractHTTPStatus(from: trimmed) {
+            return ["500", "502", "503", "504"].contains(code)
+        }
+        let transient = [
+            "live session closed", "timed out", "timeout", "could not connect",
+            "connection closed", "connection reset", "temporarily unavailable",
+        ]
+        return transient.contains(where: { lower.contains($0) })
+    }
+
+    /// Recover only transient transport failures of an already authorized
+    /// realtime stream (Qwen Live or Seed-Realtime). A retry reuses the desktop
+    /// session and never replays audio captured while disconnected.
+    private func retryLiveStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
+        guard usesSeedRealtime || usesSkydive, state.provider == selectedLiveProvider,
+              let reason = state.error, wasReady || voiceRetryCount > 0,
+              Self.isTransientLiveError(reason) else { return false }
         if let connectedSince, audioClock() - connectedSince >= 30 { voiceRetryCount = 0 }
         connectedSince = nil
         voiceRetry?.cancel()
@@ -3088,13 +3110,14 @@ final class AppState: ObservableObject {
             guard let self, let client, self.session === client, self.live,
                   !self.liveReady, self.streamGeneration == ticket else { return }
             self.voiceRetry = nil
-            guard self.status == .connected, self.usesSeedRealtime, self.disclosureAccepted,
-                  self.doubaoLiveRefusal == nil, !self.needsTarget,
-                  self.readPermissions().microphone == .allowed else {
+            guard self.status == .connected, self.usesSeedRealtime || self.usesSkydive,
+                  self.disclosureAccepted, self.doubaoLiveRefusal == nil, !self.needsTarget,
+                  !self.needsRaixisSignIn, self.readPermissions().microphone == .allowed else {
                 self.endLive(notify: false)
                 return
             }
-            client.startLive(provider: self.selectedLiveProvider)
+            self.mic.discardPendingAudio()
+            self.startStream(client)
         }
         voiceRetry = work
         scheduleReconnect(delay, work)
@@ -3131,6 +3154,9 @@ final class AppState: ObservableObject {
         if lower == "live session closed" {
             return "实时语音会话已断开。"
         }
+        if lower.contains("no qwen api key") || lower.contains("dashscope_api_key") || lower.contains("qwen_api_key") {
+            return "请先在「设置 → 模型与语音 → API 密钥」配置千问 API 密钥（DASHSCOPE_API_KEY），再重新开启实时语音。"
+        }
         if let range = reason.range(of: #"\b([A-Z][A-Z0-9_]*_API_KEY)\b"#, options: .regularExpression),
            lower.contains("add ") || lower.contains("missing") {
             let keyName = String(reason[range])
@@ -3144,6 +3170,16 @@ final class AppState: ObservableObject {
                 return "豆包实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
             }
             return "无法连接豆包实时语音，请检查网络或密钥后重试。"
+        }
+        if (lower.contains("qwen") || lower.contains("dashscope")) && (lower.contains("timed out") || lower.contains("timeout")) {
+            return "千问实时语音连接超时，请稍后重试。"
+        }
+        if (lower.contains("qwen") || lower.contains("dashscope"))
+            && (lower.contains("could not connect") || lower.contains("refused") || lower.contains("connection")) {
+            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
+                return "千问实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
+            }
+            return "无法连接千问实时语音，请检查网络或密钥后重试。"
         }
         return CompanionNotice.error(code: "live", message: reason).full
     }
