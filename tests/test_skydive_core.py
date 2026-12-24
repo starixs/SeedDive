@@ -104,6 +104,24 @@ def test_vision_32x32_dual_tier_scaling_and_coordinates():
     assert abs((cw / ch) - (3024 / 1964)) < 0.08
     assert abs((iw / ih) - (3024 / 1964)) < 0.05
 
+    # Aspect-ratio optimization eliminates greedy single-side squashing
+    for sw, sh, budget, max_distort in [
+        (1280, 800, CRUISE_TOKEN_BUDGET, 0.015),
+        (2048, 1280, INSPECT_TOKEN_BUDGET, 0.001),
+        (1280, 720, CRUISE_TOKEN_BUDGET, 0.016),
+        (1000, 1000, CRUISE_TOKEN_BUDGET, 0.001),
+    ]:
+        dw, dh, tiles = compute_tile_dimensions(sw, sh, budget)
+        assert dw % 32 == 0 and dh % 32 == 0 and tiles <= budget
+        assert abs((dw / dh) / (sw / sh) - 1.0) <= max_distort
+
+    # cursor_norm does not paint a circle over model screenshot pixels
+    solid = _solid_jpeg((240, 240, 240), (640, 400))
+    scaled_with_cursor = scale_frame(solid, frame_ts=1.0, seq=1, cursor_norm=(500, 500))
+    with Image.open(io.BytesIO(scaled_with_cursor.jpeg)) as im:
+        r, g, b = im.getpixel((im.width // 2, im.height // 2))
+        assert min(r, g, b) > 220
+
     # Unified 0-1000 <-> logical points with negative left-monitor origin
     lx, ly = norm_to_logical(500, 500, 1512, 982, origin_x=-1512, origin_y=0)
     assert pytest.approx(lx) == -756.0

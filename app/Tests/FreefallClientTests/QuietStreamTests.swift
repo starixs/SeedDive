@@ -166,4 +166,36 @@ import Testing
         drain(f)
         #expect(fbox.asked == 1 && fbox.frames.isEmpty && !f.snapshotPending)
     }
+
+    @Test func inspectSnapshotCapturesHigherMaxEdgeWithoutChangingCruiseStream() throws {
+        let box = Box()
+        var opts = CaptureOptions()
+        opts.maxEdge = 1280
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.frames.append($0) }
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1440, heightPt: 900, scale: 2)
+        c.display = retina
+        c.fullDisplay = retina
+        c.secureFields = { _ in .mask([]) }
+        var seenSizes: [(Int, Int)] = []
+        c.snapshot = { cfg, done in
+            box.asked += 1
+            seenSizes.append((cfg.width, cfg.height))
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, cfg.width, cfg.height, kCVPixelFormatType_32BGRA, nil, &pb
+            )
+            #expect(status == kCVReturnSuccess)
+            done(pb)
+        }
+        c.requestInspectSnapshot(maxEdge: 2048)
+        drain(c)
+        drain(c)
+        #expect(box.asked == 1)
+        #expect(seenSizes.count == 1 && seenSizes[0] == (2048, 1280))
+        let frame = try #require(box.frames.first)
+        #expect(frame.width == 2048 && frame.height == 1280)
+        // Cruise configuration remains at 1280.
+        let cruiseCfg = c.configuration(for: retina)
+        #expect(cruiseCfg.width == 1280 && cruiseCfg.height == 800)
+    }
 }

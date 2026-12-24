@@ -73,6 +73,9 @@ if TYPE_CHECKING:
     from ..server.windows_click import WindowsField
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
+# Request up to 2048px on the long edge when escalating from cruise (768t) to inspect (2048t).
+INSPECT_CAPTURE_MAX_EDGE = 2048
+INSPECT_FRAME_WAIT_S = 0.8
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
@@ -408,6 +411,7 @@ class QwenDirectLiveAgent:
         self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
+        self._inspect_next_turn = False
         self._speech_ready = asyncio.Event()
         self._speech_ready.set()
         self._barge_recording = False
@@ -1400,7 +1404,8 @@ class QwenDirectLiveAgent:
             if not interrupted:
                 self._unknown_lines.clear()
         await self.s.label("Working")
-        next_tier = "cruise"
+        next_tier = "inspect" if self._inspect_next_turn else "cruise"
+        self._inspect_next_turn = False
         recalled_frame: ScaledFrame | None = None
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
@@ -1484,6 +1489,12 @@ class QwenDirectLiveAgent:
                     review = (
                         review + "\n最后一步。对照原目标说明已核实与未完成的部分，不能确认时请说明原因。"
                     ).lstrip()
+                if next_tier == "inspect":
+                    hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
+                    if self._cancel_event.is_set() or self._closed:
+                        break
+                    if hi_res is not None:
+                        raw_frame = hi_res
                 frame_ts = time.monotonic()
                 budget = INSPECT_TOKEN_BUDGET if next_tier == "inspect" else self.cruise_budget
                 marker = None
@@ -1505,7 +1516,7 @@ class QwenDirectLiveAgent:
                 cursor_norm = marker if marker is not None else self._normalized_pointer(raw_frame)
                 hint = ""
                 if marker is not None:
-                    hint = "青色小圈表示语音结束时用户的鼠标位置，只用于解析指代。"
+                    hint = "cursor=(x,y) 表示语音结束时用户的鼠标位置，只用于解析指代。"
                     if self.s.mode in ("drive", "background") and not readonly_intent:
                         hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                     hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
@@ -1696,7 +1707,8 @@ class QwenDirectLiveAgent:
                         elif control == "inspect":
                             next_tier = "inspect"
                         elif control == "failed":
-                            self._unconfirmed = f"{ev.command.verb}->{rcpt}"
+                            if not self._unconfirmed.startswith(f"{ev.command.verb}->{rcpt}("):
+                                self._unconfirmed = f"{ev.command.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
                             await self._emit_reply("操作未确认，已停止。", text_input=text_input)
 
@@ -1959,6 +1971,58 @@ class QwenDirectLiveAgent:
         front = self.s.state.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
 
+    async def _request_inspect_frame(
+        self,
+        prev_frame: Frame,
+        *,
+        authority: _TurnAuthority | None = None,
+    ) -> Frame | None:
+        """Ask a `frame.inspect`-capable client for one high-resolution frame."""
+        if "frame.inspect" not in self.s.capabilities:
+            return None
+        if self._cancel_event.is_set() or self._closed:
+            return None
+        if authority is not None and self._turn_block_reason(authority):
+            return None
+        await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
+        prev_edge = max(prev_frame.width, prev_frame.height)
+        wait_task = asyncio.create_task(
+            self.s.ring.wait_for(
+                lambda f: (
+                    f.seq > prev_frame.seq
+                    and f.meta.get("meta_received")
+                    and (prev_edge < 1280 or max(f.width, f.height) > prev_edge)
+                ),
+                INSPECT_FRAME_WAIT_S,
+            )
+        )
+        cancel_task = asyncio.create_task(self._cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {wait_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if cancel_task in done or self._cancel_event.is_set() or self._closed:
+                return None
+            frame = wait_task.result()
+            if frame is not None:
+                return frame
+            latest = self.s.ring.newest()
+            if latest is not None and latest.seq > prev_frame.seq and latest.meta.get("meta_received"):
+                return latest
+            return None
+        finally:
+            if not wait_task.done():
+                wait_task.cancel()
+            if not cancel_task.done():
+                cancel_task.cancel()
+
     async def _dispatch_dsl(
         self,
         cmd: ActionCommand,
@@ -2158,6 +2222,7 @@ class QwenDirectLiveAgent:
                     if loop.time() >= deadline:
                         break
             else:
+                obs_deadline = acknowledged_at + self.heartbeat_s
 
                 async def next_change(seq: int, deadline: float) -> Frame | None:
                     return await self.s.ring.wait_for(
@@ -2170,42 +2235,37 @@ class QwenDirectLiveAgent:
                         max(0, deadline - self.s.clock.now()),
                     )
 
-                changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
-                # A large screen update with little feedback at the click can
-                # be a loading state. Only select a later observation, never
-                # confirm or retry an action on the strength of pixel changes.
-                if (
-                    changed
-                    and parsed.verb in ("click", "double")
-                    and self.diff_detector.click_in_transition(
+                def _click_change_meaningful(candidate: Frame) -> bool:
+                    if parsed.verb not in ("click", "double"):
+                        return True
+                    # Fast <2ms check: accept immediately if click ROI changed
+                    # or a meaningful fraction of screen tiles changed; ignore
+                    # tiny unrelated noise (e.g. menu-bar clock tick).
+                    roi_changed, _ = check_roi_mutation(
                         raw_frame.jpeg,
-                        changed.jpeg,
+                        candidate.jpeg,
                         cmd.args["x"],
                         cmd.args["y"],
-                        self.roi_threshold,
+                        mean_diff_threshold=4.0,
                     )
-                ):
-                    # Reserve two captures. If the first update already missed
-                    # a capture interval, allow the same lag once, capped at
-                    # the detector's settling time. Both timestamps are local.
-                    interval = 1 / self.backend.max_fps
-                    lag = max(0.0, changed.t - acknowledged_at - interval)
-                    slack = min(lag, self.diff_detector.settle_ms / 1000)
-                    sample_by = changed.t + 2 * interval + slack + META_GRACE_S
-                    deadline = min(
-                        acknowledged_at + self.heartbeat_s,
-                        max(acknowledged_at + 3 * interval, sample_by),
-                    )
-                    later = await next_change(changed.seq, deadline)
-                    if later is not None:
-                        changed = later
-                # A pressed state or unrelated flash can be gone before the
-                # receipt arrives. Wait for new evidence within the same budget.
+                    if roi_changed:
+                        return True
+                    ratio = self.diff_detector.frame_change_ratio(raw_frame.jpeg, candidate.jpeg)
+                    return ratio >= self.diff_detector.changed_tile_ratio
+
+                changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
+                # Fast-brain path: zero post-click transition settle delay.
+                # Only skip tiny unrelated noise or a reverted flash within the
+                # existing observation budget.
                 while changed is not None:
                     latest = self.s.ring.newest()
-                    if latest is None or latest.jpeg != raw_frame.jpeg:
-                        break
-                    changed = await next_change(latest.seq, acknowledged_at + self.heartbeat_s)
+                    if latest is not None and latest.jpeg == raw_frame.jpeg:
+                        changed = await next_change(latest.seq, obs_deadline)
+                        continue
+                    if not _click_change_meaningful(changed):
+                        changed = await next_change(changed.seq, obs_deadline)
+                        continue
+                    break
             # The Mac reports frontmost identity independently of the JPEG.
             if changed and parsed.verb == "open" and not self._target_valid():
                 first_seq = changed.seq
@@ -2222,6 +2282,11 @@ class QwenDirectLiveAgent:
                 or self.s.frame_hold(raw_frame) is not None
                 or self.s.frame_hold(changed) is not None
             ):
+                if changed is None and parsed.verb in ("click", "double"):
+                    self._inspect_next_turn = True
+                    self._unconfirmed = (
+                        f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
+                    )
                 return "effect_unknown", "failed"
             self._clicked_field = step.text_target
             # Unrelated pixels can change after launch or typing. Neither

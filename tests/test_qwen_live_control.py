@@ -426,21 +426,7 @@ def test_reverted_flash_does_not_establish_a_click_result(delayed_result, tmp_pa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("before", "first_at", "result_at", "expected"),
-    [
-        ((56, 36, 36), 0.07, 0.61, 3),  # A prompt loading frame followed by a slower render.
-        ((56, 36, 36), 0.48, 0.78, 3),  # A late transition still gets another capture.
-        ((56, 36, 36), 0.37, 0.88, 3),  # One unchanged sample before the result and its metadata.
-        ((56, 36, 36), 0.365, 0.998, 3),  # Rendering and delivery both lagged the capture cadence.
-        ((56, 36, 36), 0.48, 1.20, 2),  # A slow first frame must not consume the full heartbeat.
-        ((56, 36, 36), 0.07, 0.91, 2),  # Do not extend ordinary transitions.
-        ((56, 36, 36), 1.33, 1.62, 2),  # Never extend the overall observation budget.
-        ((20, 20, 20), 0.48, 0.51, 2),  # Minor change, no scene transition.
-        ((235, 235, 235), 0.48, 0.51, 2),  # Strong response at the click.
-    ],
-)
-def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, before, first_at, result_at, expected):
+def test_fast_click_forwards_first_meaningful_frame_with_zero_settle_delay(tmp_path, monkeypatch):
     seen = []
 
     class Adapter(_StubAdapter):
@@ -458,36 +444,85 @@ def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, b
             flywheel_dir=tmp_path,
         )
         first_change = s.ring.wait_change_after
-        wait_for = s.ring.wait_for
+
+        async def fail_if_waits_for_second_frame(*args, **kwargs):
+            raise AssertionError("fast-brain click should not wait for a transition settle frame")
 
         async def render(ack, *args):
-            # Advance the session clock at each frame, without sleeping in real time.
-            monkeypatch.setattr(s.clock, "now", lambda: ack + first_at)
+            monkeypatch.setattr(s.clock, "now", lambda: ack + 0.05)
             client.frame(2)
             first = await first_change(ack, *args)
             assert first is not None and first.seq == 2
-
-            async def followup(predicate, timeout):
-                monkeypatch.setattr(s.ring, "wait_for", wait_for)
-                if first_at + timeout >= result_at:
-                    monkeypatch.setattr(s.clock, "now", lambda: ack + result_at)
-                    client.frame(3)
-                return await wait_for(predicate, 0)
-
-            monkeypatch.setattr(s.ring, "wait_for", followup)
+            monkeypatch.setattr(s.ring, "wait_for", fail_if_waits_for_second_frame)
             return first
 
         monkeypatch.setattr(s.ring, "wait_change_after", render)
         await agent.start()
-        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, before))
+        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, (56, 36, 36)))
         try:
             await agent._run_utterance(bytes(640))
             assert client.commands == ["click 320 200"]
-            assert seen == [1, expected]
+            assert seen == [1, 2]
         finally:
             await agent.close()
         evidence = agent.flywheel.trajectory_path.parent / "frames/evidence_000001.jpg"
-        assert evidence.read_bytes() == _jpeg(640, 400, (expected * 20, 20, 20))
+        assert evidence.read_bytes() == _jpeg(640, 400, (40, 20, 20))
+
+    asyncio.run(run())
+
+
+def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_inspect(tmp_path):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    def _frame_with_corner_tick(tick: bool) -> bytes:
+        im = Image.new("RGB", (640, 400), (240, 240, 240))
+        if tick:
+            # Tiny 10x10 clock tick in top-right corner (< 1.5% of screen tiles, far from click 500,500)
+            ImageDraw.Draw(im).rectangle((620, 2, 630, 12), fill=(20, 20, 20))
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+
+    tiers = []
+
+    class Adapter(_StubAdapter):
+        async def stream_turn(self, **kwargs):
+            tiers.append((kwargs["frame"].tier, kwargs["user_text"]))
+            async for delta in super().stream_turn(**kwargs):
+                yield delta
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=Adapter(["click 500 500\n", "done ok\n"]),
+            heartbeat_s=0.06,
+            flywheel_dir=tmp_path,
+        )
+        await agent.start()
+        s.media(HEADER.pack(1, 1.0, 1) + _frame_with_corner_tick(False))
+
+        async def push_noise():
+            await asyncio.sleep(0.01)
+            s.media(HEADER.pack(1, 2.0, 2) + _frame_with_corner_tick(True))
+
+        noise_task = asyncio.create_task(push_noise())
+        try:
+            await agent._run_utterance(bytes(640))
+            await noise_task
+            assert agent.stats["last_error"] == "effect_unknown"
+            assert "no_visual_change@500,500" in agent._unconfirmed
+            assert "click 320 200" in agent._unknown_lines
+            assert agent._inspect_next_turn is True
+            # Next turn automatically escalates to inspect (2048t) and carries the detailed prev_receipt.
+            await agent._run_utterance(bytes(640))
+            assert tiers[0][0] == "cruise"
+            assert tiers[1][0] == "inspect"
+            assert "no_visual_change@500,500" in tiers[1][1]
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 
@@ -1639,7 +1674,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                 while agent.turn is None:
                     await asyncio.sleep(0)
                 await agent.turn
-            assert marked[0] == (case == "moved")
+            assert not marked[0]
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]

@@ -266,6 +266,49 @@ import FreefallCore
         #expect(poster.log.isEmpty)
     }
 
+    @Test func pixelHitClimbsPassiveLeafToEnclosingButtonOnly() {
+        let pid: pid_t = 4242
+        let pt = CGPoint(x: 30, y: 45)
+        let btnRect = CGRect(x: 20, y: 40, width: 60, height: 24)
+        var presses = 0
+        func cand(_ role: String, pid p: pid_t = pid, rect: CGRect? = btnRect, enabled: Bool = true, canPress: Bool = false) -> Executor.AXClickCandidate {
+            Executor.AXClickCandidate(
+                pid: p, role: role, frame: { rect }, enabled: { enabled },
+                canPress: { canPress }, summary: { [:] },
+                press: { presses += 1; return .success }
+            )
+        }
+        // Clicking text or icon inside a pressable button resolves to the button.
+        for leaf in ["AXStaticText", "AXImage"] {
+            let hit = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+                cand(leaf),
+                cand("AXButton", canPress: true),
+            ])
+            #expect(hit != nil && hit?.enabled == true)
+            #expect(hit?.press?() == .success)
+        }
+        #expect(presses == 2)
+        // Plain text inside a container never climbs past the container to an ancestor button.
+        let containerBlocked = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXGroup"),
+            cand("AXButton", canPress: true),
+        ])
+        #expect(containerBlocked == nil)
+        // Parent button whose bounds do not contain the click point is ignored.
+        let outsideParent = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXButton", rect: CGRect(x: 200, y: 200, width: 40, height: 20), canPress: true),
+        ])
+        #expect(outsideParent == nil)
+        // Disabled parent button is surfaced (not silently downgraded to coordinate click).
+        let disabledParent = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXButton", enabled: false, canPress: true),
+        ])
+        #expect(disabledParent != nil && disabledParent?.enabled == false)
+    }
+
     @Test func gesturesKeepTheirWindowEventsEvenOverAButton() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
