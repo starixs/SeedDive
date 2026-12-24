@@ -252,3 +252,14 @@ Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 0..1000 normalized screen grid directly to display coordinates in one step.
 Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
 coordinates (`coord_space` omitted or `"pixels"`).
+
+Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
+summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
+ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)
+to single-stream `media.frame.meta` events. The client computes these values
+strictly from privacy-masked pixels (after secure-field redaction and
+Private-mode window masking) so no out-of-scope or password content leaves the
+device. The brain validates the payload at the wire boundary and consumes it
+without decoding the JPEG; clients without `vision.tile_grid` keep the existing
+server-side fallback. Multi-display `screen.segments.v1` headers omit these
+fields to stay within their 2048-byte metadata limit.

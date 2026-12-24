@@ -546,8 +546,16 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// showing it, even when the frame arrives before the acknowledgement.
     public var captured: Double?
     public var mapping_floor: UInt32? = nil
+    /// Base64-encoded 32x32 RGB tile grid (3072 raw bytes) computed from the
+    /// privacy-masked frame on the client (Swift Metal).
+    public var tile_grid: String? = nil
+    /// Fraction of 32x32 luma tiles differing by >= 12 from the previous emitted frame.
+    public var tile_diff_ratio: Double? = nil
+    /// Fraction of 32x32 RGB tiles whose max channel delta is >= 12 from the previous emitted frame.
+    public var tile_rgb_diff_ratio: Double? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
-                windows: Int? = nil, captured: Double? = nil) {
+                windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
+                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -557,6 +565,9 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.region = region
         self.windows = windows
         self.captured = captured
+        self.tile_grid = tileGrid
+        self.tile_diff_ratio = tileDiffRatio
+        self.tile_rgb_diff_ratio = tileRGBDiffRatio
     }
 }
 
