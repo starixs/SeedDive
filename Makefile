@@ -382,4 +382,5 @@ bench-report: venv
 # A release check reads artifacts only. No recorded command is executed.
 .PHONY: bench-check
 bench-check: venv
-	@$(PY) scripts/bench_regressions.py $(if $(SPEECH_CONTROLS),--speech-controls "$(SPEECH_CONTROLS)")
+	@$(PY) scripts/bench_regressions.py $(if $(SPEECH_CONTROLS),--speech-controls "$(SPEECH_CONTROLS)") \
+		$(if $(SEMANTIC_INDEX),--semantic-index "$$SEMANTIC_INDEX")
