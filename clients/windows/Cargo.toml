@@ -23,9 +23,7 @@ path = "src/bin/overlay.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-tungstenite.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -40,8 +38,6 @@ features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
     "Win32_Storage_Packaging_Appx",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Direct2D",
@@ -57,7 +53,6 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
-    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

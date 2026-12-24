@@ -4,7 +4,6 @@
 pub mod ax;
 pub mod capture;
 pub(crate) mod catalog;
-pub mod cdp;
 mod explorer;
 pub mod input;
 pub mod jpeg;

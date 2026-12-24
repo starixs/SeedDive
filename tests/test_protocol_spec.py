@@ -152,7 +152,6 @@ def test_media_header_and_modes_match_the_brain():
     assert media["header_bytes"] == HEADER.size
     assert set(SPEC["x-modes"]) == MODES
     assert SPEC["x-default-mode"] == "dry-run"
-    assert "cdp" in SPEC["x-observed-via"]
 
 
 # ------------------------------------------------------------------ Python brain (static)
