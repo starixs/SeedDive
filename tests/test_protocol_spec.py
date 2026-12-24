@@ -145,8 +145,50 @@ def test_guarded_private_click_is_only_a_plain_background_click():
         {"single_window": True},
         {"after_click": "previous"},
         {"ax_only": True},
+        {"frame_ts": 12.5},
+        {"epoch": 1},
+        {"elapsed_credit_ms": 50.0},
+        {"readonly_mode": True},
     ]:
         assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
+
+
+def test_fastbrain_command_and_ink_control_fields_validate():
+    cmd = dict(
+        cmd_id="c_fb",
+        line="wait 500",
+        seq=12,
+        frame_seq=12,
+        mode="drive",
+        frame_ts=12.5,
+        epoch=3,
+        elapsed_credit_ms=120.5,
+        readonly_mode=False,
+    )
+    assert not errors(envelope("computer.commands", {"cmds": [cmd], "frame_seq": 12, "frame_ts": 12.5, "epoch": 3}))
+    for bad in (
+        {"frame_ts": -0.1},
+        {"epoch": -1},
+        {"epoch": 1.5},
+        {"elapsed_credit_ms": -1},
+        {"readonly_mode": "yes"},
+    ):
+        assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
+    guarded = dict(cmd_id="c_sw", line="press left", frame_seq=12, mode="background", single_window=True)
+    for forbidden in ({"frame_ts": 1.0}, {"epoch": 1}, {"elapsed_credit_ms": 10}, {"readonly_mode": True}):
+        assert errors(envelope("computer.commands", {"cmds": [guarded | forbidden]})), forbidden
+    ink = dict(
+        shape="rect",
+        params={"x": 100, "y": 200, "w": 300, "h": 150},
+        frame_seq=12,
+        coord_space="norm_1000",
+        frame_ts=12.5,
+        epoch=3,
+        color="#16a34a",
+        ttl_ms=8000,
+    )
+    assert not errors(envelope("ink.draw", ink))
+    assert errors(envelope("ink.draw", ink | {"coord_space": "points"}))
 
 
 def test_bad_frames_are_rejected():

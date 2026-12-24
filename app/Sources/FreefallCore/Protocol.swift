@@ -164,7 +164,8 @@ public enum LiveProviders {
     public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
 
     public static func isSkydive(_ spec: String?) -> Bool {
-        spec == qwenDirect || spec == raixisSkydive
+        guard let spec else { return false }
+        return spec == qwenDirect || spec == raixisSkydive || spec.hasPrefix("qwen-direct:")
     }
 
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
@@ -642,6 +643,14 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var image: Picture?
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
+    /// Source frame timestamp on the session/client clock for local temporal fencing.
+    public var frame_ts: Double?
+    /// Monotonic turn/arbitration epoch for dropping commands from superseded turns.
+    public var epoch: Int?
+    /// Elapsed milliseconds since frame capture already credited toward a wait line.
+    public var elapsed_credit_ms: Double?
+    /// True when the turn is read-only and must refuse mutating desktop input.
+    public var readonly_mode: Bool?
     public var element: ElementRef?
     /// The line took the brain's fast safety path: act through AX only, and
     /// refuse with `ax_focus_failed` rather than click or type at the
@@ -656,10 +665,15 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// Windows-only proof. A Mac must refuse the command if this is present.
     public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil) {
+                axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
+                readonlyMode: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
+        self.frame_ts = frameTs
+        self.epoch = epoch
+        self.elapsed_credit_ms = elapsedCreditMs
+        self.readonly_mode = readonlyMode
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
@@ -673,6 +687,10 @@ public struct WireCommand: Codable, Equatable, Sendable {
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         image = try c.decodeIfPresent(Picture.self, forKey: .image)
         frame_seq = try c.decodeIfPresent(UInt32.self, forKey: .frame_seq)
+        frame_ts = try c.decodeIfPresent(Double.self, forKey: .frame_ts)
+        epoch = try c.decodeIfPresent(Int.self, forKey: .epoch)
+        elapsed_credit_ms = try c.decodeIfPresent(Double.self, forKey: .elapsed_credit_ms)
+        readonly_mode = try c.decodeIfPresent(Bool.self, forKey: .readonly_mode)
         element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
@@ -691,10 +709,17 @@ public struct CommandsEvent: Codable, Equatable, Sendable {
     public var cmds: [WireCommand]
     public var turn: String?
     public var frame_seq: UInt32?
-    public init(cmds: [WireCommand], turn: String? = nil, frameSeq: UInt32? = nil) {
+    public var frame_ts: Double?
+    public var epoch: Int?
+    public var readonly_mode: Bool?
+    public init(cmds: [WireCommand], turn: String? = nil, frameSeq: UInt32? = nil,
+                frameTs: Double? = nil, epoch: Int? = nil, readonlyMode: Bool? = nil) {
         self.cmds = cmds
         self.turn = turn
         self.frame_seq = frameSeq
+        self.frame_ts = frameTs
+        self.epoch = epoch
+        self.readonly_mode = readonlyMode
     }
 }
 
@@ -730,12 +755,19 @@ public struct InkDraw: Codable, Equatable, Sendable {
     public var shape: String  // circle | rect | arrow | line | text | clear
     public var params: JSONValue
     public var frame_seq: UInt32?
+    public var coord_space: String?  // pixels | norm_1000
+    public var frame_ts: Double?
+    public var epoch: Int?
     public var color: String?
     public var ttl_ms: Int?
-    public init(shape: String, params: JSONValue, frameSeq: UInt32? = nil, color: String? = nil, ttlMs: Int? = nil) {
+    public init(shape: String, params: JSONValue, frameSeq: UInt32? = nil, coordSpace: String? = nil,
+                frameTs: Double? = nil, epoch: Int? = nil, color: String? = nil, ttlMs: Int? = nil) {
         self.shape = shape
         self.params = params
         frame_seq = frameSeq
+        coord_space = coordSpace
+        frame_ts = frameTs
+        self.epoch = epoch
         self.color = color
         self.ttl_ms = ttlMs
     }

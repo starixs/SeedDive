@@ -452,6 +452,14 @@ pub struct WireCommand {
     pub seq: Option<u32>,
     #[serde(default)]
     pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_credit_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_mode: Option<bool>,
     #[serde(default)]
     pub mode: Option<Mode>,
     #[serde(default)]
@@ -465,6 +473,12 @@ pub struct Commands {
     pub cmds: Vec<WireCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_mode: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -581,8 +595,19 @@ impl BrainEvent {
                             // Keep after_click present so explicit null or extra keys are refused.
                             cmd.after_click = Some(String::new());
                         }
-                    } else if let Some(seq) = batch.frame_seq {
-                        cmd.frame_seq.get_or_insert(seq);
+                    } else if cmd.single_window.is_none() {
+                        if let Some(seq) = batch.frame_seq {
+                            cmd.frame_seq.get_or_insert(seq);
+                        }
+                        if let Some(ts) = batch.frame_ts {
+                            cmd.frame_ts.get_or_insert(ts);
+                        }
+                        if let Some(epoch) = batch.epoch {
+                            cmd.epoch.get_or_insert(epoch);
+                        }
+                        if let Some(ro) = batch.readonly_mode {
+                            cmd.readonly_mode.get_or_insert(ro);
+                        }
                     }
                 }
                 BrainEvent::Commands(batch)

@@ -235,3 +235,20 @@ ambiguous directory result may offer one to three opaque `directory_options`
 in local display order. A user choice resends the original scoped query with
 one `directory_choice`. The Mac revalidates the window, visible row and
 filesystem identity. Tokens never grant permission or carry paths.
+
+### Fast-brain timing, arbitration, and normalized overlays
+
+`computer.commands` (`Commands` and `WireCommand`) carries optional fields for
+fast-brain temporal fencing and arbitration: `frame_ts` (source frame timestamp
+on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
+`elapsed_credit_ms` (already elapsed time credited toward a `wait` command),
+and `readonly_mode` (when true, the client refuses mutating desktop input).
+Older clients ignore these optional fields. Strict guarded commands
+(`private_click_seq`, `single_window`, and Windows `after_click`) must omit
+them so their minimal wire proofs stay intact.
+
+Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
+`coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
+0..1000 normalized screen grid directly to display coordinates in one step.
+Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
+coordinates (`coord_space` omitted or `"pixels"`).

@@ -24,10 +24,10 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
-  "x-client-errors": ["stale_target", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
@@ -475,9 +475,15 @@
       "properties": {
         "cmds": {"type": "array", "items": {"$ref": "#/$defs/WireCommand"}},
         "turn": {"type": "string"},
-        "frame_seq": {"type": "integer", "minimum": 0}
+        "frame_seq": {"type": "integer", "minimum": 0},
+        "frame_ts": {"type": "number", "minimum": 0, "description": "Source frame timestamp on the session or client clock for local stale-context fencing."},
+        "epoch": {"type": "integer", "minimum": 0, "description": "Monotonically increasing turn/arbitration epoch for rejecting commands from superseded turns."},
+        "readonly_mode": {"type": "boolean", "description": "True when this batch is read-only and must refuse mutating desktop input."}
       },
-      "examples": [{"cmds": [{"cmd_id": "0001", "line": "click 640 360", "seq": 17, "frame_seq": 17, "mode": "dry-run", "target": {"x": 640, "y": 360, "display": 1}}]}]
+      "examples": [
+        {"cmds": [{"cmd_id": "0001", "line": "click 640 360", "seq": 17, "frame_seq": 17, "mode": "dry-run", "target": {"x": 640, "y": 360, "display": 1}}]},
+        {"cmds": [{"cmd_id": "0002", "line": "wait 300", "seq": 18, "frame_seq": 18, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "elapsed_credit_ms": 120.0}], "frame_seq": 18, "frame_ts": 12.5, "epoch": 3}
+      ]
     },
     "WireCommand": {
       "x-swift": "WireCommand", "x-direction": "brain-to-client",
@@ -485,11 +491,13 @@
       "allOf": [{"if": {"required": ["private_click_seq"]},
                  "then": {"required": ["seq", "frame_seq", "mode"],
                           "properties": {"mode": {"const": "background"}, "line": {"pattern": "^click [0-9]+ [0-9]+$"},
-                                         "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false, "single_window": false}}}],
+                                         "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false, "single_window": false,
+                                         "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false}}}],
       "if": {"required": ["single_window"]},
       "then": {"required": ["mode", "frame_seq"],
                "properties": {"mode": {"const": "background"}, "line": {"enum": ["press left", "press right", "press up", "press down"]},
-                              "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false}},
+                              "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false,
+                              "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false}},
       "properties": {
         "cmd_id": {"type": "string"},
         "line": {"type": "string"},
@@ -497,6 +505,10 @@
         "single_window": {"type": "boolean", "const": true, "description": "Requires input.single_window in this private background session. Only a plain arrow press into the same uniquely visible standard window with non-editable, non-dialog focus. Refuse on uncertainty. Never downgrade to ordinary input."},
         "seq": {"type": "integer", "minimum": 0},
         "frame_seq": {"type": "integer", "minimum": 0},
+        "frame_ts": {"type": "number", "minimum": 0, "description": "Source frame timestamp on the session or client clock used for local temporal fencing (frame_ts < last_interrupt_ts -> stale_context)."},
+        "epoch": {"type": "integer", "minimum": 0, "description": "Monotonically increasing turn/arbitration epoch for dropping commands from superseded turns."},
+        "elapsed_credit_ms": {"type": "number", "minimum": 0, "description": "Elapsed milliseconds already credited since frame capture toward a wait command."},
+        "readonly_mode": {"type": "boolean", "description": "True when the command originates from a read-only turn; clients must refuse mutating desktop input."},
         "mode": {"enum": ["dry-run", "background", "drive", "guide"]},
         "target": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
                    "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "display": {"$ref": "#/$defs/DisplayId"}}},
@@ -518,7 +530,9 @@
                    {"cmd_id": "c_6", "line": "double 170 118", "frame_seq": 20, "mode": "background", "open_folder": {"table": "t2", "n": 4}},
                    {"cmd_id": "c_7", "line": "double 170 118", "frame_seq": 20, "mode": "drive", "open_folder": {"table": "t2", "n": 4}},
                    {"cmd_id": "c_8", "line": "type \"test\"", "seq": 25, "frame_seq": 25, "mode": "background", "after_click": "c_4"},
-                   {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"}]
+                   {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"},
+                   {"cmd_id": "c_9", "line": "wait 500", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "elapsed_credit_ms": 140.5},
+                   {"cmd_id": "c_10", "line": "click 120 80", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "readonly_mode": true}]
     },
     "SafetyEvent": {
       "x-events": ["computer.safety.started", "computer.safety.finished"], "x-direction": "brain-to-client", "x-swift": "SafetyEvent",
@@ -559,12 +573,16 @@
         "shape": {"enum": ["circle", "rect", "arrow", "line", "text", "clear"]},
         "params": {"type": "object"},
         "frame_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Source screenshot. Omit stale marks after a change of shared area. Clear needs no frame."},
+        "coord_space": {"enum": ["pixels", "norm_1000"], "description": "Coordinate space of params. Absent or pixels: screenshot pixels. norm_1000: normalized 0..1000 screen grid mapped directly by clients advertising ink.norm1000."},
+        "frame_ts": {"type": "number", "minimum": 0, "description": "Source frame timestamp on the session or client clock."},
+        "epoch": {"type": "integer", "minimum": 0, "description": "Monotonically increasing turn/arbitration epoch."},
         "color": {"type": "string"},
         "ttl_ms": {"type": "integer", "minimum": 0}
       },
       "examples": [
         {"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 1200},
-        {"shape": "arrow", "params": {"x1": 60, "y1": 80, "x2": 210, "y2": 160}, "frame_seq": 12}
+        {"shape": "arrow", "params": {"x1": 60, "y1": 80, "x2": 210, "y2": 160}, "frame_seq": 12},
+        {"shape": "rect", "params": {"x": 100, "y": 200, "w": 300, "h": 150, "label": "Save"}, "frame_seq": 13, "coord_space": "norm_1000", "frame_ts": 12.5, "epoch": 3, "color": "#16a34a", "ttl_ms": 8000}
       ]
     },
     "Say": {
