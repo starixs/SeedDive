@@ -190,6 +190,28 @@ def test_fastbrain_command_and_ink_control_fields_validate():
     assert not errors(envelope("ink.draw", ink))
     assert errors(envelope("ink.draw", ink | {"coord_space": "points"}))
 
+    meta = dict(
+        seq=18,
+        width=1280,
+        height=800,
+        display=1,
+        scale=2.0,
+        changed_rect=[],
+        tile_grid="AAAA",
+        tile_diff_ratio=0.03125,
+        tile_rgb_diff_ratio=0.046875,
+    )
+    assert not errors(envelope("media.frame.meta", meta))
+    for bad in (
+        {"tile_grid": ""},
+        {"tile_grid": "A" * 4097},
+        {"tile_diff_ratio": -0.01},
+        {"tile_diff_ratio": 1.01},
+        {"tile_rgb_diff_ratio": -0.5},
+        {"tile_rgb_diff_ratio": 1.5},
+    ):
+        assert errors(envelope("media.frame.meta", meta | bad)), bad
+
 
 def test_bad_frames_are_rejected():
     assert errors(envelope("session.create", {"mode": "turbo", "modes": []}))

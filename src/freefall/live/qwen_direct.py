@@ -73,6 +73,7 @@ from ..skydive.vision import (
     ScaledFrame,
     TileDiffDetector,
     check_roi_mutation,
+    frame_tile_grid_luma,
     logical_to_norm,
     scale_frame,
 )
@@ -582,6 +583,8 @@ class QwenDirectLiveAgent:
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
         self._click_anchors: OrderedDict[str, bytes] = OrderedDict()
+        self._click_anchor_lumas: OrderedDict[str, bytes] = OrderedDict()
+        self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._stalled_click_zones: list[ClickZoneState] = []
         self._last_reported_goal: tuple[int, str] | None = None
         self._last_barge_was_stop = False
@@ -693,12 +696,18 @@ class QwenDirectLiveAgent:
             self._maybe_upgrade_to_managed_disk()
         self.context.system_prompt = self._build_system_prompt(mark_synced=False)
 
-    def _remember_click_anchor(self, frame_jpeg: bytes) -> str:
+    def _remember_click_anchor(self, frame_jpeg: bytes, frame_luma: bytes | None = None) -> str:
         digest = hashlib.sha256(frame_jpeg).hexdigest()[:16]
         self._click_anchors[digest] = frame_jpeg
         self._click_anchors.move_to_end(digest)
+        if frame_luma is not None:
+            self._click_anchor_lumas[digest] = frame_luma
+            self._click_anchor_lumas.move_to_end(digest)
         while len(self._click_anchors) > 8:
-            self._click_anchors.popitem(last=False)
+            oldest, _ = self._click_anchors.popitem(last=False)
+            self._click_anchor_lumas.pop(oldest, None)
+        while len(self._click_anchor_lumas) > 8:
+            self._click_anchor_lumas.popitem(last=False)
         return digest
 
     def _cancel_idle_timer(self) -> None:
@@ -931,18 +940,13 @@ class QwenDirectLiveAgent:
             return logical_to_norm(x, y, dw, dh, ox, oy)
         return None
 
-    def record_frame(self, frame: Frame) -> None:
+    def _feed_tile_diff(self, frame: Frame, *, initial: bool) -> None:
         now = time.monotonic()
-        if self.s.frame_hold(frame) is not None or self._sharing_disabled():
-            return
-        initial = self._latest_frame is None or self.s.frame_hold(self._latest_frame) is not None
-        self._latest_frame = frame
-        self._frame_arrived.set()
         # A private replay pins the actual request and verification images, not unrelated desktop changes.
         recorder = self.flywheel if self.replay is None else None
         if not self.auto_screen_wake and recorder is None and not self.diff_detector.waiting_for_change:
             return
-        changed, ratio, settled = self.diff_detector.feed(frame.jpeg, now)
+        changed, ratio, settled = self.diff_detector.feed(frame, now)
         if recorder is not None and changed:
             recorder.record_frame(frame.seq, now, frame.jpeg, width=frame.width, height=frame.height)
         if not self.auto_screen_wake:
@@ -971,6 +975,30 @@ class QwenDirectLiveAgent:
             return
         self.stats["screen_wakes"] += 1
         self._queue.put_nowait(("screen_wake", (reason, ratio)))
+
+    def record_frame(self, frame: Frame) -> None:
+        if self.s.frame_hold(frame) is not None or self._sharing_disabled():
+            return
+        initial = self._latest_frame is None or self.s.frame_hold(self._latest_frame) is not None
+        self._latest_frame = frame
+        self._frame_arrived.set()
+        if "vision.tile_grid" in getattr(self.s, "capabilities", ()) and not frame.meta.get("meta_received"):
+            self._pending_tile_meta[frame.seq] = initial
+            self._pending_tile_meta.move_to_end(frame.seq)
+            while len(self._pending_tile_meta) > 8:
+                self._pending_tile_meta.popitem(last=False)
+            return
+        self._feed_tile_diff(frame, initial=initial)
+
+    def record_frame_meta(self, frame: Frame) -> None:
+        initial = self._pending_tile_meta.pop(frame.seq, None)
+        if initial is None:
+            return
+        if self.s.frame_hold(frame) is not None or self._sharing_disabled():
+            return
+        if self._latest_frame is not None and self._latest_frame.seq > frame.seq:
+            return
+        self._feed_tile_diff(frame, initial=initial)
 
     def _trace(self, kind: str, **fields: Any) -> None:
         if self.flywheel is not None:
@@ -1171,6 +1199,8 @@ class QwenDirectLiveAgent:
         self._unconfirmed = ""
         self._unknown_lines.clear()
         self._click_anchors.clear()
+        self._click_anchor_lumas.clear()
+        self._pending_tile_meta.clear()
         self._stalled_click_zones.clear()
         self._last_reported_goal = None
         self._opened = None
@@ -1826,6 +1856,7 @@ class QwenDirectLiveAgent:
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
             ):
                 self._click_anchors.clear()
+                self._click_anchor_lumas.clear()
                 self._stalled_click_zones.clear()
             if isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
@@ -1840,6 +1871,8 @@ class QwenDirectLiveAgent:
                 frame_h=initial_frame.height,
                 frame_jpeg=initial_frame.jpeg,
                 anchor_jpegs=self._click_anchors,
+                frame_luma=frame_tile_grid_luma(initial_frame),
+                anchor_lumas=self._click_anchor_lumas,
             )
 
         try:
@@ -1858,7 +1891,7 @@ class QwenDirectLiveAgent:
                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
-                review = progress.next_hint(raw_frame.jpeg)
+                review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
                 # Spend the larger image budget once per run of observations or anti-loop trigger.
                 if (review and (progress.waits == 3 or progress.scrolls == 3)) or progress.consume_inspect_flag():
                     next_tier = "inspect"
@@ -2081,7 +2114,9 @@ class QwenDirectLiveAgent:
                             self.context.remember_action(ev.command.raw, rcpt)
                             if ev.command.verb in ("click", "double_click", "right_click"):
                                 newest = self.s.ring.newest() or self._latest_frame
-                                after_jpeg = newest.jpeg if (newest is not None and newest.seq > raw_frame.seq) else None
+                                newer_frame = newest if (newest is not None and newest.seq > raw_frame.seq) else None
+                                after_jpeg = newer_frame.jpeg if newer_frame is not None else None
+                                raw_luma = frame_tile_grid_luma(raw_frame)
                                 zone = progress.observe_click(
                                     ev.command,
                                     frame_jpeg=raw_frame.jpeg,
@@ -2090,9 +2125,14 @@ class QwenDirectLiveAgent:
                                     receipt=rcpt,
                                     failed=False,
                                     after_jpeg=after_jpeg,
+                                    frame_luma=raw_luma,
+                                    after_luma=frame_tile_grid_luma(newer_frame) if newer_frame is not None else None,
                                 )
                                 if zone is not None and zone.hits >= 2:
-                                    anchor_hash = self._remember_click_anchor(zone.anchor_jpeg or raw_frame.jpeg)
+                                    anchor_hash = self._remember_click_anchor(
+                                        zone.anchor_jpeg or raw_frame.jpeg,
+                                        zone.anchor_luma if zone.anchor_jpeg else raw_luma,
+                                    )
                                     self.context.queue_failure(
                                         ev.command.verb,
                                         ev.command.raw,
@@ -2122,6 +2162,7 @@ class QwenDirectLiveAgent:
                                 "loop_blocked_same_zone",
                             )
                         ):
+                            raw_luma = frame_tile_grid_luma(raw_frame)
                             zone = progress.observe_click(
                                 ev.command,
                                 frame_jpeg=raw_frame.jpeg,
@@ -2129,6 +2170,7 @@ class QwenDirectLiveAgent:
                                 frame_h=raw_frame.height,
                                 receipt=rcpt,
                                 failed=True,
+                                frame_luma=raw_luma,
                             )
                             x_norm = y_norm = x_px = y_px = None
                             frame_hash = ""
@@ -2137,7 +2179,10 @@ class QwenDirectLiveAgent:
                                 x_norm, y_norm = zone.x_norm, zone.y_norm
                                 x_px, y_px = zone.x_px, zone.y_px
                                 hit_count = zone.hits
-                                frame_hash = self._remember_click_anchor(zone.anchor_jpeg or raw_frame.jpeg)
+                                frame_hash = self._remember_click_anchor(
+                                    zone.anchor_jpeg or raw_frame.jpeg,
+                                    zone.anchor_luma if zone.anchor_jpeg else raw_luma,
+                                )
                             self.context.queue_failure(
                                 ev.command.verb,
                                 ev.command.raw,
@@ -2310,7 +2355,7 @@ class QwenDirectLiveAgent:
                     break
                 # Only the last action asks for the next view. A note or move
                 # earlier in that response must not reset consecutive observations.
-                progress.observe(last_action, raw_frame.jpeg)
+                progress.observe(last_action, raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
                 if blocked_by == "readonly" and control == "inspect":
                     # The next image can answer the question. Keep the
                     # read-only restriction but accept a fresh explanation.
@@ -2640,9 +2685,9 @@ class QwenDirectLiveAgent:
                 latest = self._latest_frame
                 newer = None
                 if latest is not None and latest.seq > raw_frame.seq and self.s.frame_hold(latest) is None:
-                    newer = latest.jpeg
+                    newer = latest
                 started = time.monotonic()
-                reason = await self.diff_detector.wait_for_change(raw_frame.jpeg, rem, newer)
+                reason = await self.diff_detector.wait_for_change(raw_frame, rem, newer)
                 if reason:
                     return f"waited({(time.monotonic() - started) * 1000:.0f}ms,{reason})", "observe"
             return f"waited({rem:.0f}ms)", "observe"
@@ -2676,6 +2721,7 @@ class QwenDirectLiveAgent:
                     frame_jpeg=raw_frame.jpeg,
                     frame_w=raw_frame.width,
                     frame_h=raw_frame.height,
+                    frame_luma=frame_tile_grid_luma(raw_frame),
                 )
                 is not None
             ):
@@ -2850,7 +2896,7 @@ class QwenDirectLiveAgent:
                     )
                     if roi_changed:
                         return True
-                    ratio = self.diff_detector.frame_change_ratio(raw_frame.jpeg, candidate.jpeg)
+                    ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
                     return ratio >= self.diff_detector.changed_tile_ratio
 
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)

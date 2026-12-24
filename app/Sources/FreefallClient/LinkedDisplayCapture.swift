@@ -80,6 +80,7 @@ final class LinkedDisplayCapture {
         for id in stream.selection.sources {
             var config = options
             config.displayID = id
+            config.emitTileGrid = false
             if id != stream.selection.foreground {
                 config.maxFPS = 1
                 config.makePreview = true

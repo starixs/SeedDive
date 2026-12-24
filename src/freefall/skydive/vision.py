@@ -7,18 +7,78 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import math
 import time
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Sequence
+from typing import Any, Sequence
 
 from PIL import Image, ImageChops, ImageDraw
 
 TILE_SIZE = 32
+TILE_GRID_COLS = 32
+TILE_GRID_ROWS = 32
+TILE_GRID_TILES = TILE_GRID_COLS * TILE_GRID_ROWS
+TILE_GRID_RGB_BYTES = TILE_GRID_TILES * 3
+TILE_GRID_LUMA_BYTES = TILE_GRID_TILES
 CRUISE_TOKEN_BUDGET = 768
 INSPECT_TOKEN_BUDGET = 2048
 MIN_LIFT_RATIO = 0.41
+
+
+def decode_tile_grid_rgb(encoded: Any) -> bytes | None:
+    """Decode and validate a base64 32x32 RGB tile grid (exact 3072 raw bytes)."""
+    if not isinstance(encoded, str) or not 1 <= len(encoded) <= 4096:
+        return None
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    if len(raw) != TILE_GRID_RGB_BYTES:
+        return None
+    return raw
+
+
+def rgb_grid_to_luma(rgb: bytes) -> bytes:
+    """Convert tightly packed RGB tile bytes into BT.601 luma matching Pillow `convert('L')` and Swift Metal."""
+    if len(rgb) % 3 != 0:
+        raise ValueError("rgb tile grid length must be a multiple of 3")
+    mv = memoryview(rgb)
+    return bytes((mv[i] * 299 + mv[i + 1] * 587 + mv[i + 2] * 114 + 500) // 1000 for i in range(0, len(mv), 3))
+
+
+def frame_tile_grid_rgb(source: Any) -> bytes | None:
+    """Return precomputed 32x32 RGB tile bytes attached to a Frame, if valid."""
+    meta = getattr(source, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    rgb = meta.get("tile_grid_rgb")
+    if isinstance(rgb, (bytes, bytearray)) and len(rgb) == TILE_GRID_RGB_BYTES:
+        return bytes(rgb)
+    encoded = meta.get("tile_grid")
+    if isinstance(encoded, str):
+        decoded = decode_tile_grid_rgb(encoded)
+        if decoded is not None:
+            meta["tile_grid_rgb"] = decoded
+            return decoded
+    return None
+
+
+def frame_tile_grid_luma(source: Any) -> bytes | None:
+    """Return precomputed 32x32 luma tile bytes attached to a Frame (cached from RGB if needed)."""
+    meta = getattr(source, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    luma = meta.get("tile_grid_luma")
+    if isinstance(luma, (bytes, bytearray)) and len(luma) == TILE_GRID_LUMA_BYTES:
+        return bytes(luma)
+    rgb = frame_tile_grid_rgb(source)
+    if rgb is None:
+        return None
+    computed = rgb_grid_to_luma(rgb)
+    meta["tile_grid_luma"] = computed
+    return computed
 
 
 @dataclass(frozen=True)
@@ -274,7 +334,7 @@ class TileDiffDetector:
     def waiting_for_change(self) -> bool:
         return self._wait_event is not None
 
-    async def wait_for_change(self, source: bytes, remaining_ms: float, latest: bytes | None = None) -> str | None:
+    async def wait_for_change(self, source: Any, remaining_ms: float, latest: Any | None = None) -> str | None:
         """Wait for a different, stable view within the original time budget."""
         if remaining_ms <= self.settle_ms:
             await asyncio.sleep(remaining_ms / 1000.0)
@@ -285,7 +345,7 @@ class TileDiffDetector:
                 self._last_grid = self._wait_grid = self._luma_grid(source)
                 self.mark_action_dispatched(time.monotonic())
                 self._wait_event = signal
-                if latest is not None and latest != source:
+                if latest is not None and not self._same_source(source, latest):
                     self.feed(latest, time.monotonic())
                 while not signal.is_set():
                     await signal.wait()
@@ -295,25 +355,71 @@ class TileDiffDetector:
         finally:
             self._wait_event = self._wait_grid = None
 
-    def _luma_grid(self, image: bytes | Image.Image) -> bytes:
-        if isinstance(image, (bytes, bytearray)):
-            with Image.open(BytesIO(image)) as im:
+    @staticmethod
+    def _same_source(a: Any, b: Any) -> bool:
+        if a is b:
+            return True
+        if isinstance(a, (bytes, bytearray)) and isinstance(b, (bytes, bytearray)):
+            return a == b
+        aj = getattr(a, "jpeg", None)
+        bj = getattr(b, "jpeg", None)
+        if aj is not None and bj is not None:
+            return getattr(a, "seq", None) == getattr(b, "seq", None) and aj == bj
+        return False
+
+    def _luma_grid(self, image: Any) -> bytes:
+        if self.grid_cols == TILE_GRID_COLS and self.grid_rows == TILE_GRID_ROWS:
+            precomputed = frame_tile_grid_luma(image)
+            if precomputed is not None:
+                return precomputed
+        raw = getattr(image, "jpeg", image)
+        if isinstance(raw, (bytes, bytearray)):
+            with Image.open(BytesIO(raw)) as im:
                 small = im.convert("L").resize((self.grid_cols, self.grid_rows), Image.Resampling.BILINEAR)
         else:
-            small = image.convert("L").resize((self.grid_cols, self.grid_rows), Image.Resampling.BILINEAR)
+            small = raw.convert("L").resize((self.grid_cols, self.grid_rows), Image.Resampling.BILINEAR)
         return small.tobytes()
+
+    def _rgb_grid(self, image: Any) -> bytes:
+        if self.grid_cols == TILE_GRID_COLS and self.grid_rows == TILE_GRID_ROWS:
+            precomputed = frame_tile_grid_rgb(image)
+            if precomputed is not None:
+                return precomputed
+        size = (self.grid_cols, self.grid_rows)
+        raw = getattr(image, "jpeg", image)
+        if isinstance(raw, (bytes, bytearray)):
+            with Image.open(BytesIO(raw)) as im:
+                return im.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
+        return raw.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
 
     def _change_ratio(self, before: bytes, after: bytes) -> float:
         changed = sum(abs(a - b) >= self.pixel_threshold for a, b in zip(before, after))
         return changed / max(1, len(after))
 
-    def frame_change_ratio(self, before: bytes, after: bytes) -> float:
-        """Compute global 32x32 RGB tile change ratio without mutating live state."""
-        size = (self.grid_cols, self.grid_rows)
-        with Image.open(BytesIO(before)) as a, Image.open(BytesIO(after)) as b:
-            ga = a.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
-            gb = b.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
+    def frame_change_ratio(self, before: Any, after: Any) -> float:
+        """Compute global 32x32 RGB tile change ratio without mutating live state.
+
+        Consumes client-computed Metal tile diff ratios (consecutive frames) or
+        32x32 RGB tile grids (arbitrary frame pairs) with zero JPEG decoding,
+        falling back to Pillow only when client grids are absent.
+        """
         thresh = max(8, self.pixel_threshold)
+        if (
+            self.grid_cols == TILE_GRID_COLS
+            and self.grid_rows == TILE_GRID_ROWS
+            and thresh == 12
+            and hasattr(before, "seq")
+            and hasattr(after, "seq")
+            and isinstance(getattr(after, "meta", None), dict)
+            and after.seq == before.seq + 1
+        ):
+            pre_ratio = after.meta.get("tile_rgb_diff_ratio")
+            if isinstance(pre_ratio, (int, float)) and not isinstance(pre_ratio, bool) and math.isfinite(pre_ratio):
+                if 0.0 <= float(pre_ratio) <= 1.0:
+                    return float(pre_ratio)
+
+        ga = self._rgb_grid(before)
+        gb = self._rgb_grid(after)
         total = self.grid_cols * self.grid_rows
         changed = sum(
             max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh
@@ -321,9 +427,33 @@ class TileDiffDetector:
         )
         return changed / max(1, total)
 
-    def click_in_transition(self, before: bytes, after: bytes, x: int, y: int, threshold: float) -> bool:
+    def click_in_transition(self, before: Any, after: Any, x: int, y: int, threshold: float) -> bool:
         """Compare these two frames without advancing the live detector."""
-        with Image.open(BytesIO(before)) as a, Image.open(BytesIO(after)) as b:
+        luma_before = (
+            frame_tile_grid_luma(before)
+            if self.grid_cols == TILE_GRID_COLS and self.grid_rows == TILE_GRID_ROWS
+            else None
+        )
+        luma_after = (
+            frame_tile_grid_luma(after)
+            if self.grid_cols == TILE_GRID_COLS and self.grid_rows == TILE_GRID_ROWS
+            else None
+        )
+        if luma_before is not None and luma_after is not None:
+            if self._change_ratio(luma_before, luma_after) < self.changed_tile_ratio:
+                return False
+            visible, _ = check_roi_mutation(
+                getattr(before, "jpeg", before),
+                getattr(after, "jpeg", after),
+                x,
+                y,
+                mean_diff_threshold=threshold,
+            )
+            return not visible
+
+        raw_before = getattr(before, "jpeg", before)
+        raw_after = getattr(after, "jpeg", after)
+        with Image.open(BytesIO(raw_before)) as a, Image.open(BytesIO(raw_after)) as b:
             if self._change_ratio(self._luma_grid(a), self._luma_grid(b)) < self.changed_tile_ratio:
                 return False
             visible, _ = check_roi_mutation(a, b, x, y, mean_diff_threshold=threshold)
@@ -333,7 +463,7 @@ class TileDiffDetector:
         self._saw_motion_since_action = False
         self._last_change_ts = ts
 
-    def feed(self, image: bytes | Image.Image, ts: float) -> tuple[bool, float, bool]:
+    def feed(self, image: Any, ts: float) -> tuple[bool, float, bool]:
         """Feed a frame.
 
         Returns `(changed, changed_ratio, settled)` where:
