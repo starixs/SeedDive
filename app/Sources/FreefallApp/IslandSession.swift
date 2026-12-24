@@ -446,7 +446,7 @@ final class IslandSession: ObservableObject {
     }
 
     func toggleLive() {
-        if state.live {
+        if state.live || state.awaitingLiveStart {
             state.pauseListening()
         } else if state.needsRaixisSignIn {
             invitation = false

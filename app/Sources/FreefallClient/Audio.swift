@@ -179,6 +179,7 @@ public extension MicrophoneStreaming {
 /// lifecycle offline without opening a microphone.
 protocol AudioInputBackend: AnyObject {
     var permission: AVAuthorizationStatus { get }
+    var onConfigurationChange: (() -> Void)? { get set }
     func requestAccess()
     func hasInputDevice(_ deviceID: UInt32?) -> Bool
     func selectDevice(_ deviceID: UInt32?)
@@ -187,6 +188,13 @@ protocol AudioInputBackend: AnyObject {
     func start() throws
     func stop()
     func removeTap()
+}
+
+extension AudioInputBackend {
+    var onConfigurationChange: (() -> Void)? {
+        get { nil }
+        set {}
+    }
 }
 
 /// The real microphone input backed by `AVAudioEngine`.
@@ -199,6 +207,8 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
     private let applyDevice: (UInt32) -> Void
     private let stopEngine: () -> Void
     private let resetEngine: () -> Void
+    private var configObserver: NSObjectProtocol?
+    var onConfigurationChange: (() -> Void)?
     var permission: AVAuthorizationStatus { MicStreamer.permission }
     func requestAccess() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
 
@@ -226,6 +236,17 @@ final class AVAudioEngineInputBackend: AudioInputBackend {
         }
         self.resetEngine = resetEngine ?? {
             _ = try? tryObjC { engine.reset() }
+        }
+        self.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            self?.onConfigurationChange?()
+        }
+    }
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
         }
     }
 
@@ -368,6 +389,14 @@ private final class MicRecording {
         output.sync {}
     }
 
+    func cancel() {
+        lock.withLock {
+            converter = nil
+            chunker = PCMChunker()
+            starting = nil
+        }
+    }
+
     func finish() {
         let tail = lock.withLock {
             converter = nil
@@ -384,6 +413,7 @@ private final class MicRecording {
 /// Start and stop are serialized by the owner of this stream.
 public final class MicStreamer: MicrophoneStreaming {
     private let backend: any AudioInputBackend
+    private let lifecycle = NSLock()
     private let state = NSLock()
     private var recording: MicRecording?
     public var running: Bool { state.withLock { recording != nil } }
@@ -393,7 +423,16 @@ public final class MicStreamer: MicrophoneStreaming {
     public var hasInputDevice: Bool { backend.hasInputDevice(deviceID) }
 
     public convenience init() { self.init(backend: AVAudioEngineInputBackend()) }
-    init(backend: any AudioInputBackend) { self.backend = backend }
+    init(backend: any AudioInputBackend) {
+        self.backend = backend
+        self.backend.onConfigurationChange = { [weak self] in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        backend.onConfigurationChange = nil
+    }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
@@ -423,6 +462,8 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func start() throws {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         guard !running else { return }
         try Self.requireAccess(backend.permission, request: backend.requestAccess)
         guard backend.hasInputDevice(deviceID) else { throw StartError.noInputDevice }
@@ -443,6 +484,35 @@ public final class MicStreamer: MicrophoneStreaming {
         current.started()
     }
 
+    /// Rebuilds the input tap and converter seamlessly when CoreAudio changes
+    /// hardware route or sample rate (e.g. AirPods HFP switch or USB mic hot-plug).
+    public func handleConfigurationChange() {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        let previous = state.withLock { () -> MicRecording? in
+            defer { recording = nil }
+            return recording
+        }
+        guard let previous else { return }
+        previous.cancel()
+        backend.stop()
+        backend.removeTap()
+        guard backend.permission == .authorized, backend.hasInputDevice(deviceID) else { return }
+        backend.selectDevice(deviceID)
+        let format = backend.tapFormat()
+        guard format.sampleRate > 0, format.channelCount > 0 else { return }
+        let fresh = MicRecording(format: format, onLevel: onLevel, onChunk: onChunk)
+        do {
+            try backend.installTap(format: format) { [weak fresh] in fresh?.receive($0) }
+            try backend.start()
+        } catch {
+            backend.removeTap()
+            return
+        }
+        state.withLock { recording = fresh }
+        fresh.started()
+    }
+
     /// The format the microphone tap is installed with: the input hardware's
     /// own (public #1207). After a switch to the saved device, the node's
     /// output format can still carry the output device's rate (44.1 kHz with
@@ -458,14 +528,17 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func stop() {
-        let current = state.withLock {
-            defer { recording = nil }
-            return recording
+        let current: MicRecording? = lifecycle.withLock {
+            let rec = state.withLock {
+                defer { recording = nil }
+                return recording
+            }
+            guard let rec else { return nil }
+            backend.stop()
+            backend.removeTap()
+            return rec
         }
-        guard let current else { return }
-        backend.stop()
-        backend.removeTap()
-        current.finish()
+        current?.finish()
     }
 
     // Synthetic buffers are independent of any installed tap.

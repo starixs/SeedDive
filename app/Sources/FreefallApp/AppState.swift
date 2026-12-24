@@ -759,9 +759,21 @@ final class AppState: ObservableObject {
 
     func pauseListening() {
         testRun?.wantsFirstStream = false
-        guard live else { return }
+        guard live || awaitingLiveStart || wantsLive else { return }
+        cancelLiveStart()
+        wantsLive = false
         listeningPaused = true
-        setLive(false)
+        if live { setLive(false) }
+    }
+
+    /// Mac is entering sleep (lid closed / idle sleep): pause any active or
+    /// pending listening session immediately so no mic or realtime connection
+    /// stays open across sleep, and require explicit user resume after wake.
+    func handleSystemSleep() {
+        if listening { discardListening() }
+        if live || awaitingLiveStart || wantsLive {
+            pauseListening()
+        }
     }
 
     // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
