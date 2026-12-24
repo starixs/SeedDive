@@ -42,6 +42,7 @@ public struct CaptureOptions: Sendable {
     public var maxFPS: Double = 4
     public var maxEdge: Int = 1280
     public var jpegQuality: Double = 0.7
+    public var inspectJPEGQuality: Double = 0.9
     /// Send at least one frame this often even when nothing changed (s).
     public var heartbeat: Double = 1.0
     /// Let the model see StarDive's own windows (overlay, popover).
@@ -1084,7 +1085,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let changed = gate.diff(grid, width: w, height: h)
         if maxEdge != nil {
             cancelPending()
-            emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid)
+            let quality = max(options.jpegQuality, options.inspectJPEGQuality)
+            emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured,
+                          grid: grid, quality: quality)
             return
         }
         let currentTime = now()
@@ -1129,11 +1132,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func emitCommitted(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int],
-                               area: DisplayGeometry, captured: Double?, grid: [UInt8]) {
+                               area: DisplayGeometry, captured: Double?, grid: [UInt8],
+                               quality: Double? = nil) {
         let before = seq
         lastEmitAttempt = now()
         let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: width, height: height, samples: grid)
-        emit(pb, width: width, height: height, changed: changed, area: area, captured: captured, lumaGrid: lumaGrid)
+        emit(pb, width: width, height: height, changed: changed, area: area, captured: captured,
+             lumaGrid: lumaGrid, quality: quality)
         // Advance the diff baseline only when a real change was actually sent so
         // heartbeats preserve gradual drift and held frames retry on the next sample.
         if seq != before && !changed.isEmpty { gate.commit(grid) }
@@ -1183,8 +1188,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
-              lumaGrid: FrameLumaGrid? = nil) {
+              lumaGrid: FrameLumaGrid? = nil, quality: Double? = nil) {
         guard !stopped else { return }
+        let jpegQuality = quality ?? options.jpegQuality
         let jpeg: Data?
         var windows: Int?
         if options.guardsFrames {
@@ -1195,7 +1201,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
-                                            width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
+                                            width: width, height: height, area: area, quality: jpegQuality, context: ci)
             else { return }
             windows = out.windows
             jpeg = out.jpeg
@@ -1205,7 +1211,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
+            jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
             if options.makePreview, let jpeg, !stopped {
                 let ratio = min(1, 480 / Double(max(width, height)))
                 let small = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))

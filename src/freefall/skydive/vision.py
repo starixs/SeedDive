@@ -160,11 +160,12 @@ def scale_frame(
     seq: int,
     tier: str = "cruise",
     budget_tokens: int | None = None,
-    quality: int = 80,
+    quality: int | None = None,
     cursor_norm: tuple[int, int] | None = None,
 ) -> ScaledFrame:
     """Scale a full-screen frame to 32x32-aligned cruise (768) or inspect (2048) budget."""
     budget = budget_tokens or (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
+    jpeg_quality = quality if quality is not None else (90 if tier == "inspect" else 80)
     if isinstance(image, (bytes, bytearray)):
         with Image.open(BytesIO(image)) as im:
             src_w, src_h = im.size
@@ -200,7 +201,7 @@ def scale_frame(
     out = BytesIO()
     # Keep pixels clean: pointer position is conveyed via text `cursor=(x,y)`
     # without painting a circle over small buttons or text.
-    resized.save(out, format="JPEG", quality=quality, subsampling=0 if tier == "inspect" else 2)
+    resized.save(out, format="JPEG", quality=jpeg_quality, subsampling=0 if tier == "inspect" else 2)
     return ScaledFrame(
         jpeg=out.getvalue(),
         width=dst_w,
