@@ -6,15 +6,16 @@ const assets=path.resolve(__dirname,"../ui");
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
-  const page=await browser.newPage({viewport:{width:900,height:650}});
+  const context=await browser.newContext({viewport:{width:900,height:650}});
+  const page=await context.newPage();
   const errors=[];
   page.on("pageerror",e=>errors.push(e.message));
-  await page.route("**/*",route=>{
+  await context.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="settings.invalid"||!["/index.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="settings.invalid"||!["/index.html","/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.join(assets,u.pathname)});
   });
-  await page.addInitScript(()=>{
+  await context.addInitScript(()=>{
     window.calls=[];
     navigator.mediaDevices.enumerateDevices=async()=>[
       {kind:"audioinput",deviceId:"test-a",label:"样例麦克风"},
@@ -33,6 +34,7 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
+      if(req.op==="task"){window.lastTask=req;return {text:"样例"};}
       if(/^(ark|deepseek)_(status|save|verify|remove)$/.test(req.op)){
         const [provider,op]=req.op.split("_");
         const store=window.keysSaved??={};
@@ -91,6 +93,50 @@ const assets=path.resolve(__dirname,"../ui");
       throw new Error("unexpected command: "+req.op);
     }}};
   });
+  // Two WebViews share storage but keep separate in-memory preferences.
+  async function checkQuickModes(key){
+    await page.click('[data-mode="background"]');
+    const island=await context.newPage();
+    island.on("pageerror",e=>errors.push(e.message));
+    await island.setViewportSize({width:540,height:82});
+    await island.emulateMedia({reducedMotion:"reduce"});
+    await island.goto("https://settings.invalid/island.html");
+    const openModes=async()=>{await island.locator(".pill").hover();await island.click("#more");};
+    const preview=island.getByRole("button",{name:"预演",exact:true});
+    await openModes();
+    await preview.click();
+    await page.waitForSelector('#modes [data-mode="dry-run"].active');
+    assert.match(await page.innerText("#hint"),/预演/);
+    await page.uncheck("#pointer");
+    await island.locator(".pill").hover();
+    await island.click("#keyboard");
+    await island.fill("#prompt","样例");
+    await island.press("#prompt","Enter");
+    await island.waitForFunction(()=>!!window.lastTask);
+    assert.deepEqual(await island.evaluate(()=>[lastTask.mode,lastTask.pointer]),["dry-run",false]);
+
+    // An already open menu must follow settings and preserve intervening edits.
+    await openModes();
+    await page.click('[data-mode="guide"]');
+    await island.getByRole("button",{name:"指导",pressed:true}).waitFor();
+    await page.check("#pointer");
+    await preview.click();
+    const saved=()=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
+    const p=await saved();
+    assert.deepEqual([p.mode,p.pointer],["dry-run",true]);
+
+    // Turning off foreground control still resets a mode selected from the island.
+    await page.click('[data-mode="drive"]');
+    await page.check("#drive");
+    await openModes();
+    await island.getByRole("button",{name:"前台",exact:true}).click();
+    assert.equal((await saved()).mode,"drive");
+    await page.uncheck("#drive");
+    assert.equal((await saved()).mode,"dry-run");
+    await page.click('[data-page="0"]');
+    await island.close();
+    console.log("PASS island and settings mode sync, task options and foreground opt-out",key);
+  }
   const snap=name=>page.screenshot({path:path.join(evidence,name+".png")});
   await page.goto("https://settings.invalid/index.html");
   await page.waitForSelector("#modes button");
@@ -98,6 +144,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
   assert.match(await page.innerText("#modelSummary"),/星图锐识/);
   await snap("general");
+  await checkQuickModes("prefs");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#providerKey").count(),0);
@@ -306,6 +353,7 @@ const assets=path.resolve(__dirname,"../ui");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");
   await page.evaluate(()=>localStorage.edition="opensource");
   await page.reload();
+  await checkQuickModes("prefs-oss");
   await page.click('[data-jump="2"]');
   assert.equal(await page.isVisible("#raixisPanel"),false);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);

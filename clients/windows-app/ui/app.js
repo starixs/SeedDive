@@ -36,7 +36,19 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   delete p.gatewaySpeak;
   return p;
 }
-function save(p) { localStorage.setItem(prefKey(),JSON.stringify(p)); }
+// The island can change mode before the settings window receives its storage event.
+// Only an explicit mode selection should replace that choice.
+function save(p,mode=prefs().mode) {
+  p.mode=mode==="drive"&&!p.drive?"dry-run":mode;
+  localStorage.setItem(prefKey(),JSON.stringify(p));
+}
+function markMode(box,mode){
+  for(const button of box.children){
+    const active=button.dataset.mode===mode;
+    button.classList.toggle("active",active);
+    button.setAttribute("aria-pressed",String(active));
+  }
+}
 const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];
 let spoken=null;
 function stopSpeech(){
@@ -347,9 +359,7 @@ function settings(){
       "local-live":"录音留在本机，自动断句。"+(auto?"SenseVoice 预览，千问完成最终转写。":"")+"执行任务需要登录锐识。",
       "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，消耗锐识积分。回复由本机朗读。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
-    [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
-    $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
-      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",background:"在共享范围内操作，鼠标留给你。"}[p.mode];
+    renderMode();
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -357,10 +367,15 @@ function settings(){
     $("countdownPlus").disabled=p.confirmTimeout>=10;
     $("dailyUpdates").checked=!!p.dailyUpdates;
   }
+  function renderMode(){
+    markMode($("modes"),p.mode);
+    $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
+      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",background:"在共享范围内操作，鼠标留给你。"}[p.mode];
+  }
   for (const [mode,label] of Object.entries(names)){
     const b=document.createElement("button");
     b.textContent=label; b.dataset.mode=mode;
-    b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
+    b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}save(p,mode);render();};
     $("modes").append(b);
   }
   let enrollment=null, speakerVersion=0, hasSpeaker=false;
@@ -479,7 +494,6 @@ function settings(){
       if(id==="micDevice")listInputs();
       if(id==="read")stopPreview();
       if(p.speaker==="saved"&&id==="speaker")speakerAction("read");
-      if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
   }
@@ -992,7 +1006,10 @@ function settings(){
   listen("open-update",()=>{page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
   listen("cancel",()=>{$("service").textContent="已停止";});
-  addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
+  addEventListener("storage",e=>{
+    if(e.key==="state")$("service").textContent=e.newValue;
+    if(e.key===prefKey()){p.mode=prefs().mode;renderMode();}
+  });
   render();page(0);
   if(p.speaker==="saved")speakerAction("read");
   if(p.provider==="raixis")accountAction("whoami");
@@ -1343,6 +1360,7 @@ function island(){
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
+    if(quickOpen)markMode($("quickModes"),after.mode);
     if(!after.read)stopSpeech();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}
@@ -1358,18 +1376,18 @@ function island(){
     if(quickOpen){
       edit(false);
       caption.hidden=true;
-      const cur=prefs();
       modesBox.replaceChildren();
       for(const [m,label] of Object.entries(names)){
         const btn=document.createElement("button");
-        btn.type="button";btn.textContent=label;
-        if(cur.mode===m)btn.className="active";
+        btn.type="button";btn.textContent=label;btn.dataset.mode=m;
         btn.onclick=()=>{
+          const cur=prefs();
           if(m==="drive"&&!cur.drive){setQuickMenu(false);panel("settings");return;}
-          cur.mode=m;save(cur);setQuickMenu(false);ready();
+          save(cur,m);setQuickMenu(false);ready();
         };
         modesBox.append(btn);
       }
+      markMode(modesBox,prefs().mode);
     }else{
       if(!editing)caption.hidden=false;
     }
