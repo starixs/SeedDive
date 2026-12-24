@@ -9,10 +9,11 @@ use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
+    WindowFromPoint,
 };
 
-use super::{input, monitor, probe};
+use super::{input, monitor, overlay, probe};
 use crate::winlist::{self, BoundInk, PrivateFrameHistory, PrivateWindowSnapshot};
 
 /// Mouse buttons, Esc, and modifier keys whose physical press blocks delivery.
@@ -93,6 +94,18 @@ pub(super) fn desktop_ink() -> Option<BoundInk> {
     })
 }
 
+// A change of display can recreate the native popup. Its tag must still
+// match the process-bound indicator handed to us at live start.
+fn native_ink(ink: BoundInk, w: &winlist::RawWindow, start: Option<u64>, tag: isize, style: isize) -> bool {
+    w.pid == ink.owner.pid
+        && start == Some(ink.owner.start_time)
+        && tag != 0
+        && tag == ink.hwnd
+        && w.tool
+        && w.class == overlay::OVERLAY_CLASS
+        && overlay::overlay_ex_style_has_zero_focus(style)
+}
+
 pub(super) fn read_live_snapshot(target: TargetBinding, ink: Option<BoundInk>) -> Option<PrivateWindowSnapshot> {
     let epoch = monitor::motion_epoch()?;
     if any_takeover_key_down() {
@@ -106,16 +119,21 @@ pub(super) fn read_live_snapshot(target: TargetBinding, ink: Option<BoundInk>) -
         return None;
     }
     let monitor = input::selected_monitor(root, None)?;
-    // Only the geometry proof omits the pinned indicator. Keep live hit testing
+    // Only the geometry proof omits our two indicator surfaces. Keep live hit testing
     // and all capture, privacy and target selection rules unchanged.
     if let Some(ink) = ink.filter(|ink| ink.hwnd != hwnd) {
         raws.retain(|w| {
-            if w.hwnd != ink.hwnd {
+            if w.pid != ink.owner.pid || w.hwnd == hwnd {
                 return true;
             }
-            // SAFETY: read the extended style of an enumerated top-level window.
-            let style = unsafe { GetWindowLongPtrW(probe::hwnd(w.hwnd), GWL_EXSTYLE) } as u32;
-            !ink.matches(w, start(w.pid), style)
+            let handle = probe::hwnd(w.hwnd);
+            // SAFETY: read-only queries on an enumerated top-level window.
+            let style = unsafe { GetWindowLongPtrW(handle, GWL_EXSTYLE) };
+            if w.hwnd == ink.hwnd {
+                return !ink.matches(w, start(w.pid), style as u32);
+            }
+            let tag = unsafe { GetWindowLongPtrW(handle, GWLP_USERDATA) };
+            !native_ink(ink, w, start(w.pid), tag, style)
         });
     }
     let occluders = winlist::occluder_rects(&raws, hwnd, bounds)?;
@@ -243,5 +261,43 @@ impl Tracker {
             point,
             receiver,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_bound_indicators_tagged_click_through_popup_is_ink() {
+        let ink = BoundInk {
+            hwnd: 301,
+            owner: TargetBinding { pid: 7, start_time: 23 },
+        };
+        let mut popup = winlist::RawWindow {
+            hwnd: 302,
+            pid: 7,
+            tool: true,
+            class: overlay::OVERLAY_CLASS.into(),
+            ..Default::default()
+        };
+        let flags = overlay::OVERLAY_EX_STYLE_BITS as isize;
+        let check = |w: &winlist::RawWindow, start, tag, style| native_ink(ink, w, start, tag, style);
+        assert!(check(&popup, Some(23), 301, flags));
+        assert!(!check(&popup, Some(23), 0, flags));
+        assert!(!check(&popup, Some(23), 303, flags));
+        assert!(!check(&popup, Some(24), 301, flags));
+        assert!(!check(&popup, None, 301, flags));
+        for bit in [0x20, 0x80000, 0x08000000, 0x80, 0x8, 0x200000] {
+            assert!(!check(&popup, Some(23), 301, flags & !bit));
+        }
+        popup.pid = 8;
+        assert!(!check(&popup, Some(23), 301, flags));
+        popup.pid = 7;
+        popup.tool = false;
+        assert!(!check(&popup, Some(23), 301, flags));
+        popup.tool = true;
+        popup.class = "Other".into();
+        assert!(!check(&popup, Some(23), 301, flags));
     }
 }

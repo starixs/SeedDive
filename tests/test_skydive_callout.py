@@ -296,6 +296,11 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
             win_texts = [c for c in calls if c["shape"] == "text"]
             win_rects = [c for c in calls if c["shape"] == "rect"]
             assert [(c["args"]["color"], c["args"]["text"]) for c in win_texts] == expected_texts
+            # Each partial word replaces the previous one. Distinct lines at
+            # the same coordinates must still have independent lifetimes.
+            names = [c["args"].get("id") for c in win_texts]
+            assert names[0] and names[:6] == [names[0]] * 6
+            assert names[-1] and names[-2] == names[-1] != names[0]
             assert win_texts[0]["region"] == [-1280, 0, 1280, 720] and win_texts[0]["seq"] == f.seq
             assert win_rects[0]["args"] == {"x": 64, "y": 72, "w": 192, "h": 36, "label": "目标", "color": "#16a34a"}
             ws_types = [json.loads(c.args[0])["type"] for c in s_win.ws.send.await_args_list]
@@ -303,6 +308,28 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
         finally:
             await a_mac.close()
             await a_win.close()
+
+    asyncio.run(run())
+
+
+def test_failed_windows_ink_segment_never_replays_the_line(monkeypatch):
+    async def run():
+        s, ask = _windows_session(monkeypatch)
+        chunks = ["draw_ink 100 100 200 200 300 300 ", "400 400 ", "500 500\ndone ok\n"]
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE, stream_dsl_deltas=True)
+        agent.adapter = _ChunkedAdapter(chunks)
+        ask.side_effect = lambda *a, **kw: kw["shape"] != "line" or kw["args"]["x1"] != 128
+        await agent.start()
+        try:
+            s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
+            await agent._run_utterance(bytes(640))
+            sent = [c.kwargs for c in ask.await_args_list]
+            assert [msg["shape"] for msg in sent] == ["line", "line", "clear"]
+            assert [msg["args"]["x1"] for msg in sent[:2]] == [64, 128]
+            assert agent.stats["last_error"] == "draw_failed"
+            assert not agent._streaming_ink_active
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 

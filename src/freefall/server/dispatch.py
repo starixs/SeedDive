@@ -1009,8 +1009,14 @@ class WireSink(Executor):
             # since: after a click, key or typed text (even one that failed)
             # the old scroll is no longer what the user is looking at.
             s.last_scroll = None
-        # A Guide reply may have become stale while the model was writing it.
-        if s.mode == "guide" and not linked and s.frame_hold(frame) is not None:
+        # Desktop drawings go straight to the local UI, before the input checks below.
+        desktop = getattr(s, "desktop", None)
+        desktop_draw = desktop and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"})
+        if (
+            ((s.mode == "guide" and not linked) or desktop_draw)
+            and not (desktop_draw and cmd.verb == "clear")
+            and s.frame_hold(frame) is not None
+        ):
             return ExecResult(cmd, error=s.held_message())
         if cmd.verb == "say" and not linked:
             await s.emit("say", text=cmd.args["text"])
@@ -1033,12 +1039,7 @@ class WireSink(Executor):
         approved = approval is not None and approval[0] == s.cmd_id
         if approved:
             s.desktop_approval = None
-        desktop = getattr(s, "desktop", None)
-        if (
-            desktop
-            and not self.stopping()
-            and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"})
-        ):
+        if desktop_draw and not self.stopping():
             if stale(cmd, frame, s.ring.newest(), s.clock.now()):
                 if approved:
                     return _expired_approval(s, cmd, "point")

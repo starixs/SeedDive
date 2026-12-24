@@ -559,9 +559,7 @@ class Session:
     async def emit(self, kind, **data):
         if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
             # Streaming cancellation can clear ink outside the drawing loop.
-            if self.desktop:
-                await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest())
-            return
+            return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
                 self.desktop.send("live", kind=kind.split(".")[1], **data)

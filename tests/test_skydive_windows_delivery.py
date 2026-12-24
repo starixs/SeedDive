@@ -9,10 +9,11 @@ import pytest
 
 from brain_host import as_brain_host
 
+from freefall.commands import Command
 from freefall.config import RAIXIS_SKYDIVE
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_click, windows_ui
-from freefall.server.dispatch import LiveStep
+from freefall.server.dispatch import LiveStep, WireSink
 from freefall.server.session import NoModel
 from freefall.skydive.dsl import ActionCommand
 from freefall.types import Frame
@@ -29,6 +30,31 @@ def desktop():
     s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE)
     s.ws.send = AsyncMock()
     return s
+
+
+def test_windows_desktop_hold_blocks_new_ink_but_allows_clear(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = desktop()
+        sink = WireSink(s)
+        ask = AsyncMock(return_value=True)
+        monkeypatch.setattr(windows_ui, "ask_ui", ask)
+        frame = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now()))
+        point = Command("point_at", {"x": 0, "y": 0}, "point_at 0 0")
+        s.note_frames_held("paused")
+        assert (await sink.execute(point, frame)).error == s.held_message()
+        ask.assert_not_awaited()
+        assert (await sink.execute(Command("clear", {}, "clear"), frame)).error is None
+        assert ask.await_args.kwargs["shape"] == "clear"
+        s.note_frames_held(None)
+        assert (await sink.execute(point, frame)).error == s.held_message()
+        frame = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now(), meta={"hold_generation": s._frame_generation}))
+        assert (await sink.execute(point, frame)).error is None
+        assert ask.await_count == 2
+        s.ws.send.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("case", ["blink", "evicted", "both", "focus", "covered"])
@@ -61,6 +87,22 @@ def test_windows_live_click(monkeypatch, case):
             item = s.request.await_args.kwargs["cmds"][0]
             assert item["frame_seq"] == item["seq"] == (1 if count == 2 else 20)
             assert item["line"] == "click 150 95"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("verb", ["draw_box", "clear"])
+def test_windows_failed_overlay_has_no_success_receipt(monkeypatch, verb):
+    async def run():
+        s = desktop()
+        ask = AsyncMock(return_value=False)
+        monkeypatch.setattr(windows_ui, "ask_ui", ask)
+        f = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
+        cmd = ActionCommand(verb, {} if verb == "clear" else dict(x=500, y=250, w=100, h=100))
+        assert await s.live._dispatch_dsl(cmd, f, s.clock.now()) == ("draw_failed", "failed")
+        ask.assert_awaited_once()
+        assert s.live.stats["draws_emitted"] == 0
+        s.ws.send.assert_not_awaited()
 
     asyncio.run(run())
 

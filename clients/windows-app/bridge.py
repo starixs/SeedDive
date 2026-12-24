@@ -984,6 +984,9 @@ class Task:
                 if data.get("stop"):
                     reason = "manual"
                     break
+                if data.get("action") == "clear":
+                    self.reply(None, True, action="clear")
+                    continue
                 if "ink" in data:
                     if self.timeline is not None:
                         self.timeline.ink(data)

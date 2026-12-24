@@ -383,8 +383,9 @@ class QwenDirectLiveAgent:
         self._busy = False
         self._live_streaming_active = False
         self._streaming_ink_active = False
-        self._ink_payload = ""
+        self._ink_payload: str | None = ""  # None seals a line after a failed preview.
         self._ink_preview: ActionCommand | None = None
+        self._ink_line = 0
         self.job: asyncio.Task[None] | None = None
         self.turn: asyncio.Task[None] | None = None
         self.stats: dict[str, Any] = {
@@ -1055,33 +1056,32 @@ class QwenDirectLiveAgent:
         """Ink uses screenshot pixels. Only the client maps these into desktop points."""
         if cmd.verb == "clear":
             self._streaming_ink_active = False
-            await self.s.emit("ink.draw", shape="clear", params={})
-            return True
+            cleared = await self.s.emit("ink.draw", shape="clear", params={})
+            return self.s.platform != "windows" or cleared is True
         if self.s.frame_hold(frame) is not None:
             return False
         args = cmd.args
         explicit_color = resolve_overlay_color(cmd)
-        emitted = False
 
         def xy(x: int, y: int) -> tuple[int, int]:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
-        async def emit(shape: str, **params: Any) -> None:
-            nonlocal emitted
+        async def emit(shape: str, **params: Any) -> bool:
             if getattr(self.s, "platform", None) == "windows":
-                win_params = {**params, "color": explicit_color} if explicit_color else params
-                if self.s.desktop and await self.s.desktop.show(self.s, Command(shape, win_params, ""), frame):
-                    emitted = True
-                    if preview:
-                        self._streaming_ink_active = True
-                    self.stats["draws_emitted"] += 1
-                return
-            color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
-            emitted = True
-            if preview:
+                if explicit_color:
+                    params["color"] = explicit_color
+                if shape == "text" and (preview or self._ink_preview is not None):
+                    # A named drawing replaces just this line's previous preview.
+                    params["id"] = f"live-{self._ink_line}"
+                if not self.s.desktop or not await self.s.desktop.show(self.s, Command(shape, params, ""), frame):
+                    return False
+            else:
+                color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
+                await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
+            if preview or cmd.verb == "draw_ink":
                 self._streaming_ink_active = True
-            await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
             self.stats["draws_emitted"] += 1
+            return True
 
         if cmd.verb == "draw_ink":
             points = args["points"]
@@ -1089,34 +1089,36 @@ class QwenDirectLiveAgent:
             for i in range(start, len(points)):
                 x1, y1 = xy(*points[i - 1])
                 x2, y2 = xy(*points[i])
-                await emit("line", x1=x1, y1=y1, x2=x2, y2=y2)
+                if not await emit("line", x1=x1, y1=y1, x2=x2, y2=y2):
+                    return False
         elif cmd.verb in ("draw_arrow", "draw_line"):
             x1, y1 = xy(args["x1"], args["y1"])
             x2, y2 = xy(args["x2"], args["y2"])
             label = {"label": args["label"]} if args.get("label") else {}
-            await emit("arrow" if cmd.verb == "draw_arrow" else "line", x1=x1, y1=y1, x2=x2, y2=y2, **label)
+            return await emit("arrow" if cmd.verb == "draw_arrow" else "line", x1=x1, y1=y1, x2=x2, y2=y2, **label)
         else:
             x, y = xy(args["x"], args["y"])
             if cmd.verb == "draw_box":
                 w, h = xy(args["w"], args["h"])
-                await emit("rect", x=x, y=y, w=max(4, w), h=max(4, h), label=args.get("label", ""))
+                return await emit("rect", x=x, y=y, w=max(4, w), h=max(4, h), label=args.get("label", ""))
             elif cmd.verb == "draw_circle":
                 radius = round(args["r"] * min(frame.width, frame.height) / 1000)
-                await emit("circle", x=x, y=y, r=max(4, radius), label=args.get("label", ""))
+                return await emit("circle", x=x, y=y, r=max(4, radius), label=args.get("label", ""))
             elif self._ink_preview is None or args != self._ink_preview.args:
-                await emit("text", x=x, y=y, text=format_callout_text(cmd))
-        return emitted
+                return await emit("text", x=x, y=y, text=format_callout_text(cmd))
+        return True  # All segments or the full label were already previewed.
 
     async def _handle_stream_event(self, ev: StreamActionEvent, raw_frame: Frame) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
             return
         if ev.kind == "begin":
+            self._ink_line += 1
             self._ink_payload = ""
             self._ink_preview = None
         elif ev.kind == "delta":
             self.stats["stream_deltas_emitted"] += 1
-            if ev.verb not in ("draw_ink", "draw_label", "callout"):
+            if self._ink_payload is None or ev.verb not in ("draw_ink", "draw_label", "callout"):
                 return
             self._ink_payload += ev.delta
             prefix = self._ink_payload
@@ -1134,6 +1136,10 @@ class QwenDirectLiveAgent:
                 return
             if await self._draw_overlay(preview, raw_frame, preview=True):
                 self._ink_preview = preview
+            else:
+                # A stroke may already have committed earlier segments. Never
+                # restart it from the previous preview on the next delta.
+                self._ink_payload = None
         elif ev.kind == "cancelled":
             self.stats["stream_cancels_emitted"] += 1
             self._ink_payload = ""
@@ -1763,18 +1769,16 @@ class QwenDirectLiveAgent:
             return f"waited({rem:.0f}ms)", "observe"
 
         if cmd.verb in OVERLAY_VERBS:
-            if cmd.verb != "clear" and self.s.frame_hold(raw_frame) is not None:
-                if self._streaming_ink_active:
-                    self._streaming_ink_active = False
-                    await self.s.emit("ink.draw", shape="clear", params={})
-                self._ink_payload = ""
-                self._ink_preview = None
-                return "frame_held", "failed"
-            await self._draw_overlay(cmd, raw_frame)
+            held = cmd.verb != "clear" and self.s.frame_hold(raw_frame) is not None
+            drawn = not held and self._ink_payload is not None and await self._draw_overlay(cmd, raw_frame)
+            if not drawn and self._streaming_ink_active:
+                await self.s.emit("ink.draw", shape="clear", params={})
             self._ink_payload = ""
             self._ink_preview = None
             self._streaming_ink_active = False
-            return "ok", "continue"
+            if held:
+                return "frame_held", "failed"
+            return ("ok", "continue") if drawn else ("draw_failed", "failed")
 
         # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
         if (

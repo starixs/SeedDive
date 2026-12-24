@@ -127,7 +127,7 @@ addEventListener("keydown", e=>{
   stopSpeech();
   const now=performance.now();
   if(now-escapeAt<600) panel("stop");
-  else panel("clear");
+  else panel("dismiss-ink");
   escapeAt=now;
 });
 

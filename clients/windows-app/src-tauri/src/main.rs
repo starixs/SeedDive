@@ -154,11 +154,14 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             let _ = app.get_webview_window("main").unwrap().hide();
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
-        "clear" | "fade" => {
+        "clear" | "dismiss-ink" | "fade" => {
             MOTION.fetch_add(1, Ordering::AcqRel);
-            app.state::<native_overlay::NativeOverlayService>().clear();
-            if action == "clear" {
+            if action != "fade" {
+                app.state::<native_overlay::NativeOverlayService>().clear();
                 let _ = app.emit_to("ink", "reset-ink", ());
+            }
+            if action == "dismiss-ink" {
+                notify(&app, json!({"action":"clear"}));
             }
             let _ = app.get_webview_window("ink").unwrap().hide();
         }
@@ -414,7 +417,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 MOTION.fetch_add(1, Ordering::AcqRel);
                 active = None;
                 let ev = &msg["drawing"];
-                let ok = draw::RawDrawEvent::from_value(ev)
+                let ok = draw::RawDrawEvent::from_desktop(ev)
                     .map(|raw| app.state::<native_overlay::NativeOverlayService>().draw(raw))
                     .unwrap_or(false);
                 notify(&app, json!({"draw":ev["id"],"ok":ok}));
@@ -709,7 +712,6 @@ fn main() {
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
         .manage(Context::default())
-        .manage(native_overlay::NativeOverlayService::spawn(true))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -741,6 +743,10 @@ fn main() {
             let handle = app.handle().clone();
             let ink = app.get_webview_window("ink").unwrap();
             ink.set_ignore_cursor_events(true)?;
+            app.manage(native_overlay::NativeOverlayService::spawn(
+                true,
+                ink.hwnd()?.0 as isize,
+            ));
             let island = app.get_webview_window("island").unwrap();
             if let Some(m) = island.primary_monitor()? {
                 island.set_position(PhysicalPosition::new(

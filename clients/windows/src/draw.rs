@@ -505,12 +505,113 @@ pub struct RawDrawEvent {
     pub height: Option<f64>,
 }
 
+fn canonical_shape(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rect" | "rectangle" => "box".to_string(),
+        "oval" => "ellipse".to_string(),
+        "polyline" => "stroke".to_string(),
+        "highlighter" => "marker".to_string(),
+        "badge" => "step".to_string(),
+        "eraser" => "erase".to_string(),
+        "callout" => "card".to_string(),
+        "point_at" => "point".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn absolute_points(args: &Value) -> Option<&Vec<Value>> {
+    args.get("pts").or_else(|| args.get("points")).and_then(Value::as_array)
+}
+
+fn point(x: &Value, y: &Value) -> Option<Pt> {
+    let p = Pt::new(x.as_f64()? as f32, y.as_f64()? as f32);
+    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+}
+
+fn has_xy(args: &Value) -> bool {
+    point(&args["x"], &args["y"]).is_some()
+}
+
+fn has_segment(args: &Value) -> bool {
+    let (pairs, mut origin) = if let Some(points) = absolute_points(args) {
+        (points, None)
+    } else if let Some(moves) = args["moves"].as_array().filter(|_| has_xy(args)) {
+        // Relative moves need at least one nonzero delta.
+        (moves, Some(Pt::new(0.0, 0.0)))
+    } else {
+        return false;
+    };
+    let mut moved = false;
+    for pair in pairs {
+        let Some(p) = point(&pair[0], &pair[1]) else {
+            return false;
+        };
+        moved |= *origin.get_or_insert(p) != p;
+    }
+    moved
+}
+
+fn has_rect(args: &Value) -> bool {
+    has_xy(args) && point(&args["w"], &args["h"]).is_some_and(|size| size.x > 0.0 && size.y > 0.0)
+}
+
 impl RawDrawEvent {
+    /// The desktop pipe always supplies a capture surface. Only the standalone
+    /// renderer may use a default canvas. A clear has no projection to validate.
+    pub fn from_desktop(v: &Value) -> Result<Self, String> {
+        let event = Self::from_value(v)?;
+        if event.shape != "clear" {
+            let dimension = |n: f64| (1.0..=32768.0).contains(&n);
+            let valid = event.region.is_some_and(|[x, y, w, h]| {
+                dimension(w)
+                    && dimension(h)
+                    && x >= i32::MIN as f64
+                    && x + w <= i32::MAX as f64
+                    && y >= i32::MIN as f64
+                    && y + h <= i32::MAX as f64
+            });
+            if !valid || !event.width.is_some_and(dimension) || !event.height.is_some_and(dimension) {
+                return Err("invalid drawing surface".into());
+            }
+        }
+        Ok(event)
+    }
+
     pub fn from_value(v: &Value) -> Result<Self, String> {
         let obj = v
             .as_object()
             .ok_or_else(|| "draw event must be a JSON object".to_string())?;
-        let shape = obj.get("shape").and_then(Value::as_str).unwrap_or("").to_string();
+        let shape = canonical_shape(arg_str(v, "shape").ok_or("missing draw shape")?);
+        let args = &v["args"];
+        let element = args.get("element").filter(|el| el.is_object());
+        let anchored = || element.map_or_else(|| has_xy(args), has_rect);
+        let body = || {
+            arg_str(args, "text")
+                .or_else(|| arg_str(args, "label"))
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        let valid = match shape.as_str() {
+            "clear" => true,
+            "erase" => arg_str(args, "id").or_else(|| arg_str(args, "name")).is_some() || has_rect(args),
+            "box" | "highlight" | "ellipse" => has_rect(element.unwrap_or(args)),
+            "circle" | "ring" | "point" | "step" => anchored(),
+            "label" | "text" | "card" => body() && anchored(),
+            "answer" => {
+                body() && (element.is_none() && args.get("x").is_none() && args.get("y").is_none() || anchored())
+            }
+            "arrow" if element.is_some() => anchored(),
+            "line" | "arrow" => {
+                element.is_none()
+                    && point(&args["x1"], &args["y1"])
+                        .zip(point(&args["x2"], &args["y2"]))
+                        .is_some_and(|(a, b)| a != b)
+            }
+            "pen" | "stroke" | "marker" => element.is_none() && has_segment(args),
+            _ => return Err("unsupported draw shape".into()),
+        };
+        if !valid {
+            return Err(format!("invalid draw arguments for {shape}"));
+        }
         let region = obj.get("region").and_then(Value::as_array).and_then(|a| {
             if a.len() >= 4 {
                 Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?])
@@ -522,7 +623,7 @@ impl RawDrawEvent {
             event: obj.get("event").and_then(Value::as_str).map(str::to_string),
             id: obj.get("id").and_then(Value::as_str).map(str::to_string),
             shape,
-            args: obj.get("args").cloned().unwrap_or(Value::Null),
+            args: args.clone(),
             region,
             width: obj.get("width").and_then(Value::as_f64),
             height: obj.get("height").and_then(Value::as_f64),
@@ -532,6 +633,8 @@ impl RawDrawEvent {
 
 #[derive(Debug, Clone)]
 pub struct DrawItem {
+    /// Board-local identity, independent of caller IDs and erase targets.
+    pub seq: u64,
     pub id: String,
     pub name: Option<String>,
     pub shape: String,
@@ -633,26 +736,22 @@ impl DrawBoard {
         self.apply_at(ev, 0.0);
     }
 
-    pub fn apply_at(&mut self, ev: &RawDrawEvent, now_s: f64) {
+    pub fn apply_at(&mut self, ev: &RawDrawEvent, now_s: f64) -> Option<u64> {
         if let Some(reg) = ev.region {
             if reg[2] > 0.0 && reg[3] > 0.0 {
-                self.region = [reg[0] as f32, reg[1] as f32, reg[2] as f32, reg[3] as f32];
+                let next = reg.map(|n| n as f32);
+                if self.region != next {
+                    // Old ink belongs to its original private surface.
+                    self.items.clear();
+                    self.region = next;
+                }
             }
         }
-        let shape = match ev.shape.trim().to_ascii_lowercase().as_str() {
-            "rect" | "rectangle" => "box".to_string(),
-            "oval" => "ellipse".to_string(),
-            "polyline" => "stroke".to_string(),
-            "highlighter" => "marker".to_string(),
-            "badge" => "step".to_string(),
-            "eraser" => "erase".to_string(),
-            "callout" => "card".to_string(),
-            other => other.to_string(),
-        };
+        let shape = canonical_shape(&ev.shape);
 
         if shape == "clear" {
             self.items.clear();
-            return;
+            return None;
         }
         if shape == "erase" {
             if let Some(name) = arg_str(&ev.args, "id").or_else(|| arg_str(&ev.args, "name")) {
@@ -670,10 +769,8 @@ impl DrawBoard {
                 );
                 self.items
                     .retain(|it| !(it.rect.inset_by(-2.0, -2.0).intersects(er) || er.contains(it.anchor)));
-            } else {
-                self.items.clear();
             }
-            return;
+            return None;
         }
 
         let bounds = self.bounds();
@@ -684,11 +781,9 @@ impl DrawBoard {
             .or_else(|| arg_str(&ev.args, "name"))
             .or_else(|| arg_str(&ev.args, "tag"))
             .map(|s| s.trim_start_matches('@').to_string());
-        let id = ev.id.clone().unwrap_or_else(|| {
-            let n = self.next_seq;
-            self.next_seq += 1;
-            format!("item-{n}")
-        });
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let id = ev.id.clone().unwrap_or_else(|| format!("item-{seq}"));
 
         let default_width = match shape.as_str() {
             "marker" => 16.0,
@@ -755,12 +850,7 @@ impl DrawBoard {
             let y2 = arg_f32(&ev.args, "y2") * sy;
 
             // Accept both `pts` (windows_ui.py) and `points` (generic JSON).
-            if let Some(arr) = ev
-                .args
-                .get("pts")
-                .or_else(|| ev.args.get("points"))
-                .and_then(|v| v.as_array())
-            {
+            if let Some(arr) = absolute_points(&ev.args) {
                 for p in arr {
                     if let Some(pair) = p.as_array() {
                         if pair.len() >= 2 {
@@ -832,6 +922,7 @@ impl DrawBoard {
         }
 
         self.items.push(DrawItem {
+            seq,
             id,
             name,
             shape,
@@ -854,6 +945,7 @@ impl DrawBoard {
         });
 
         self.enforce_limits();
+        Some(seq)
     }
 
     pub fn expire(&mut self, t: f64) -> bool {
@@ -943,6 +1035,79 @@ fn arg_f32(v: &Value, key: &str) -> f32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_ink_requires_its_own_surface_and_does_not_move_old_annotations() {
+        let mut wire = json!({"shape":"point_at","args":{"x":0,"y":0},"width":640,"height":360});
+        assert!(RawDrawEvent::from_desktop(&wire).is_err());
+        for bad in [
+            json!([0, 0, 0, 100]),
+            json!([0, 0, 32769, 200]),
+            json!([2147483647, 0, 2, 2]),
+        ] {
+            wire["region"] = bad;
+            assert!(RawDrawEvent::from_desktop(&wire).is_err());
+        }
+        let mut board = DrawBoard::default();
+        wire["region"] = json!([-1280, 0, 1280, 720]);
+        let first = RawDrawEvent::from_desktop(&wire).unwrap();
+        board.apply(&first);
+        board.apply(&first);
+        assert_eq!(board.items.len(), 2);
+        wire["region"] = json!([0, 0, 1280, 720]);
+        board.apply(&RawDrawEvent::from_desktop(&wire).unwrap());
+        assert_eq!(board.items.len(), 1);
+        wire["width"] = json!(0);
+        assert!(RawDrawEvent::from_desktop(&wire).is_err());
+        board.apply(&RawDrawEvent::from_desktop(&json!({"shape":"clear"})).unwrap());
+        assert!(board.items.is_empty());
+    }
+
+    #[test]
+    fn decode_point_at_uses_point_geometry_at_zero() {
+        let mut board = DrawBoard::default();
+        for shape in ["point", "point_at"] {
+            board.apply(&RawDrawEvent::from_value(&json!({"shape":shape,"args":{"x":0,"y":0}})).unwrap());
+        }
+        assert_eq!(board.items[1].shape, "point");
+        assert_eq!(board.items[1].rect, board.items[0].rect);
+    }
+
+    #[test]
+    fn decode_rejects_undrawable_events() {
+        for event in [
+            json!({"shape":"text","args":{"x":0,"y":0}}),
+            json!({"shape":"answer","args":{"text":" "}}),
+            json!({"shape":"erase","args":{}}),
+            json!({"shape":"eraser","args":{"id":false}}),
+            json!({"shape":"erase","args":{"x":0,"y":0,"w":1}}),
+            json!({"shape":"unknown","args":{"x":0,"y":0}}),
+            json!({"shape":"rect","args":{"x":0,"y":0,"w":10}}),
+            json!({"shape":"line","args":{"x1":0,"y1":0,"x2":1}}),
+            json!({"shape":"stroke","args":{"pts":[[0,0],[1,null]]}}),
+            json!({"shape":"stroke","args":{"pts":[[0,0]]}}),
+            json!({"shape":"line","args":{"x1":0,"y1":0,"x2":0,"y2":0}}),
+            json!({"shape":"pen","args":{"x":0,"y":0,"moves":[[0,0]]}}),
+        ] {
+            assert!(RawDrawEvent::from_value(&event).is_err(), "{event}");
+        }
+    }
+
+    #[test]
+    fn decode_accepts_renderable_alternatives() {
+        for event in [
+            json!({"shape":"rect","args":{"x":0,"y":0,"w":10,"h":8}}),
+            json!({"shape":"arrow","args":{"element":{"x":0,"y":0,"w":10,"h":8}}}),
+            json!({"shape":"answer","args":{"label":"ok"}}),
+            json!({"shape":"line","args":{"x1":0,"y1":0,"x2":1,"y2":0}}),
+            json!({"shape":"polyline","args":{"points":[[0,0],[1,0]]}}),
+            json!({"shape":"highlighter","args":{"x":0,"y":0,"moves":[[0,1]]}}),
+            json!({"shape":"eraser","args":{"name":"note"}}),
+            json!({"shape":"clear"}),
+        ] {
+            RawDrawEvent::from_value(&event).unwrap();
+        }
+    }
 
     #[test]
     fn maps_model_space_to_monitor_pixels_and_expands_pen_moves() {

@@ -181,7 +181,7 @@ function checkCard(ops,W,H,anchor,msg){
     assert.ok(lOps.some(o=>o.op==="fillText"&&o.text==="普通标签"&&o.x===100&&o.y===120));
     assert.equal(h.timers.at(-1).ms,4000);
     h.timers.at(-1).fn();
-    assert.deepEqual(plain(h.calls.at(-1)),["panel",{action:"clear"}]);
+    assert.deepEqual(plain(h.calls.at(-1)),["panel",{action:"fade"}]);
 
     const {ops:htmlOps}=await h.draw({id:"html",width:640,height:360,shape:"text",args:{x:100,y:100,text:"<img src=x onerror=1>"}});
     assert.ok(htmlOps.filter(o=>o.op==="fillText").map(o=>o.text).join("").includes("<img src=x onerror=1>"));

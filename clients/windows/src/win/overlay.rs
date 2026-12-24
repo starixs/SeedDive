@@ -3,7 +3,7 @@
 //! to macOS `OverlayPanel` + `DrawLayer.swift`.
 //!
 //! - Zero WebView2 / browser / HTML / Canvas.
-//! - Window layer: `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT |
+//! - Window layer: `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
 //!   WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, shown strictly via
 //!   `SetWindowPos(HWND_TOPMOST, ..., SWP_NOACTIVATE | SWP_SHOWWINDOW)`.
 //! - Capture exclusion: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
@@ -58,13 +58,14 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetForegroundWindow,
-    GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow,
+    GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, w};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::draw::{
     DrawBoard, DrawItem, Pt, RectF, Rgba, arrow_control, catmull_rom_segments, edge_point, label_anchor_rect,
@@ -81,17 +82,16 @@ macro_rules! d2d_pt {
     }};
 }
 
-/// Mandatory extended window style bits for the zero-focus DirectComposition overlay.
-pub const OVERLAY_EX_STYLE_BITS: u32 =
-    WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
+/// HTTRANSPARENT alone only passes hits to windows on the same thread.
+pub const OVERLAY_EX_STYLE_BITS: u32 = WS_EX_NOREDIRECTIONBITMAP.0
+    | WS_EX_LAYERED.0
+    | WS_EX_TRANSPARENT.0
+    | WS_EX_NOACTIVATE.0
+    | WS_EX_TOPMOST.0
+    | WS_EX_TOOLWINDOW.0;
 
 pub fn overlay_ex_style_has_zero_focus(style: isize) -> bool {
-    let bits = style as u32;
-    (bits & WS_EX_NOREDIRECTIONBITMAP.0) != 0
-        && (bits & WS_EX_TRANSPARENT.0) != 0
-        && (bits & WS_EX_NOACTIVATE.0) != 0
-        && (bits & WS_EX_TOPMOST.0) != 0
-        && (bits & WS_EX_TOOLWINDOW.0) != 0
+    style as u32 & OVERLAY_EX_STYLE_BITS == OVERLAY_EX_STYLE_BITS
 }
 
 unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -102,8 +102,13 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
     }
 }
 
+pub const OVERLAY_CLASS: &str = "StarDiveNativeDCompOverlay";
+
+// Own the HWND from creation, including failures during GPU initialization.
+struct OverlayWindow(HWND);
+
 pub struct NativeOverlay {
-    hwnd: HWND,
+    window: OverlayWindow,
     origin_x: i32,
     origin_y: i32,
     width: u32,
@@ -127,11 +132,20 @@ pub struct NativeOverlay {
 
 impl NativeOverlay {
     pub fn create(x: i32, y: i32, width: u32, height: u32, exclude_capture: bool) -> Result<Self, String> {
+        Self::create_for_indicator((x, y, width, height), exclude_capture, None)
+    }
+
+    fn create_for_indicator(
+        (x, y, width, height): (i32, i32, u32, u32),
+        exclude_capture: bool,
+        indicator: Option<isize>,
+    ) -> Result<Self, String> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
             let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-            let class_name = w!("StarDiveNativeDCompOverlay");
+            let name = HSTRING::from(OVERLAY_CLASS);
+            let class_name = PCWSTR(name.as_ptr());
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(overlay_wnd_proc),
                 hInstance: hinstance.into(),
@@ -140,11 +154,8 @@ impl NativeOverlay {
             };
             let _ = RegisterClassW(&wc);
 
-            let ex_style =
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-
             let hwnd = CreateWindowExW(
-                ex_style,
+                WINDOW_EX_STYLE(OVERLAY_EX_STYLE_BITS),
                 class_name,
                 w!("StarDive Native Overlay"),
                 WS_POPUP,
@@ -158,6 +169,15 @@ impl NativeOverlay {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW: {e}"))?;
+            let window = OverlayWindow(hwnd);
+            // Keep the renderer's message queue independent of the WebView UI
+            // thread. Only our dedicated popup class uses this private slot.
+            if let Some(tag) = indicator {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, tag);
+                if tag == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != tag {
+                    return Err("overlay identity unavailable".into());
+                }
+            }
 
             let affinity = if exclude_capture {
                 WDA_EXCLUDEFROMCAPTURE
@@ -165,6 +185,9 @@ impl NativeOverlay {
                 WDA_NONE
             };
             let capture_excluded = SetWindowDisplayAffinity(hwnd, affinity).is_ok() && exclude_capture;
+            if exclude_capture && !capture_excluded {
+                return Err("overlay capture exclusion unavailable".into());
+            }
 
             let mut d3d_opt: Option<ID3D11Device> = None;
             let hw = D3D11CreateDevice(
@@ -310,19 +333,8 @@ impl NativeOverlay {
             let _ = step_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = step_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-            .map_err(|e| format!("SetWindowPos: {e}"))?;
-
-            Ok(Self {
-                hwnd,
+            let overlay = Self {
+                window,
                 origin_x: x,
                 origin_y: y,
                 width,
@@ -342,12 +354,14 @@ impl NativeOverlay {
                 card_body_fmt,
                 step_fmt,
                 capture_excluded,
-            })
+            };
+            overlay.show_no_activate()?;
+            Ok(overlay)
         }
     }
 
     pub fn hwnd(&self) -> HWND {
-        self.hwnd
+        self.window.0
     }
 
     pub fn region(&self) -> (i32, i32, u32, u32) {
@@ -356,26 +370,34 @@ impl NativeOverlay {
 
     pub fn hide(&self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd(), SW_HIDE);
         }
     }
 
-    pub fn show_no_activate(&self) {
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd()).as_bool() }
+    }
+
+    fn show_no_activate(&self) -> Result<(), String> {
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
+            SetWindowPos(
+                self.hwnd(),
                 Some(HWND_TOPMOST),
                 self.origin_x,
                 self.origin_y,
                 self.width as i32,
                 self.height as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+            .map_err(|e| format!("SetWindowPos: {e}"))?;
         }
+        self.is_visible()
+            .then_some(())
+            .ok_or_else(|| "overlay is hidden".to_string())
     }
 
     pub fn ex_style(&self) -> isize {
-        unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) }
+        unsafe { GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE) }
     }
 
     pub fn capture_excluded(&self) -> bool {
@@ -385,7 +407,7 @@ impl NativeOverlay {
     pub fn set_capture_excluded(&mut self, exclude: bool) -> bool {
         unsafe {
             let aff = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-            if SetWindowDisplayAffinity(self.hwnd, aff).is_ok() {
+            if SetWindowDisplayAffinity(self.hwnd(), aff).is_ok() {
                 self.capture_excluded = exclude;
                 true
             } else {
@@ -537,7 +559,7 @@ impl NativeOverlay {
         } else {
             (item.opacity(now_s), item.progress(now_s, reduce_motion))
         };
-        if alpha <= 0.001 {
+        if alpha <= MIN_FRAME_ALPHA {
             return Ok(());
         }
         let w = item.stroke_width;
@@ -920,7 +942,7 @@ impl NativeOverlay {
             return Ok(());
         };
         let alpha = if now_s.is_infinite() { 1.0 } else { item.opacity(now_s) };
-        if alpha <= 0.001 {
+        if alpha <= MIN_FRAME_ALPHA {
             return Ok(());
         }
         let _k = if now_s.is_infinite() {
@@ -1053,10 +1075,10 @@ impl NativeOverlay {
     }
 }
 
-impl Drop for NativeOverlay {
+impl Drop for OverlayWindow {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(self.0);
         }
     }
 }
@@ -1067,7 +1089,7 @@ pub fn foreground_hwnd_raw() -> isize {
 
 /// Command sent to the persistent background DirectComposition overlay thread.
 enum OverlayMsg {
-    Draw(crate::draw::RawDrawEvent, mpsc::Sender<bool>),
+    Draw(crate::draw::RawDrawEvent, mpsc::SyncSender<bool>),
     Clear,
     #[allow(dead_code)]
     Shutdown,
@@ -1081,18 +1103,19 @@ pub struct NativeOverlayService {
 }
 
 impl NativeOverlayService {
-    pub fn spawn(exclude_capture: bool) -> Self {
+    pub fn spawn(exclude_capture: bool, indicator: isize) -> Self {
         let (tx, rx) = mpsc::channel::<OverlayMsg>();
         thread::Builder::new()
             .name("stardive-dcomp-overlay".into())
-            .spawn(move || run_overlay_service(rx, exclude_capture))
+            .spawn(move || run_overlay_service(rx, exclude_capture, indicator))
             .expect("spawn stardive-dcomp-overlay thread");
         Self { tx }
     }
 
     /// Submit a StarDive `draw` event and wait for the first GPU commit ACK.
     pub fn draw(&self, ev: crate::draw::RawDrawEvent) -> bool {
-        let (ack_tx, ack_rx) = mpsc::channel();
+        // Rendezvous: sending an ACK only succeeds if the caller receives it.
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
         if self.tx.send(OverlayMsg::Draw(ev, ack_tx)).is_err() {
             return false;
         }
@@ -1105,17 +1128,60 @@ impl NativeOverlayService {
     }
 }
 
-fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
+const MIN_FRAME_ALPHA: f32 = 0.001;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Default)]
+struct PendingFrame {
+    acks: Vec<(Option<u64>, mpsc::SyncSender<bool>)>,
+}
+
+impl PendingFrame {
+    fn draw(
+        &mut self,
+        board: &mut DrawBoard,
+        ev: crate::draw::RawDrawEvent,
+        ack: mpsc::SyncSender<bool>,
+        elapsed: Duration,
+    ) {
+        // Sample the first animation tick immediately instead of committing transparent ink.
+        let start_s = elapsed.as_secs_f64() - FRAME_INTERVAL.as_secs_f64();
+        self.acks.push((board.apply_at(&ev, start_s), ack));
+    }
+
+    /// True if an abandoned drawing must be taken off the visible surface.
+    fn finish(&mut self, board: &mut DrawBoard, now_s: f64, committed: bool) -> bool {
+        let mut repaint = false;
+        for (seq, ack) in self.acks.drain(..) {
+            let Some(seq) = seq else {
+                let _ = ack.send(committed);
+                continue;
+            };
+            let Some(i) = board.items.iter().position(|item| item.seq == seq) else {
+                let _ = ack.send(false);
+                continue;
+            };
+            let visible = committed && board.items[i].opacity(now_s) > MIN_FRAME_ALPHA;
+            if ack.send(visible).is_err() || !visible {
+                board.items.remove(i);
+                repaint |= visible;
+            }
+        }
+        repaint
+    }
+}
+
+fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool, indicator: isize) {
     let t0 = Instant::now();
     let mut board = DrawBoard::new([0.0, 0.0, 1920.0, 1080.0]);
     let mut overlay: Option<NativeOverlay> = None;
-    let mut visible = false;
+    let mut pending = PendingFrame::default();
 
     loop {
         let now_s = t0.elapsed().as_secs_f64();
         let active = board.any_animating(now_s, false);
         let timeout = if active {
-            Duration::from_millis(16)
+            FRAME_INTERVAL
         } else if board.has_expiring() {
             Duration::from_millis(100)
         } else {
@@ -1129,7 +1195,6 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
         };
 
         let mut dirty = false;
-        let mut pending_acks = Vec::new();
         let mut msgs = Vec::new();
         if let Some(m) = first {
             msgs.push(m);
@@ -1142,10 +1207,8 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
         for msg in msgs {
             match msg {
                 OverlayMsg::Draw(ev, ack) => {
-                    let t_now = t0.elapsed().as_secs_f64();
-                    board.apply_at(&ev, t_now);
+                    pending.draw(&mut board, ev, ack, t0.elapsed());
                     dirty = true;
-                    pending_acks.push(ack);
                 }
                 OverlayMsg::Clear => {
                     board.items.clear();
@@ -1167,16 +1230,16 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
 
         if board.items.is_empty() {
             if let Some(ref ov) = overlay {
-                if visible {
+                if ov.is_visible() {
                     let _ = ov.render_at(&board, t_now, false);
                     ov.hide();
-                    visible = false;
                 }
                 ov.pump_messages();
+                if ov.is_visible() {
+                    overlay = None;
+                }
             }
-            for ack in pending_acks {
-                let _ = ack.send(true);
-            }
+            pending.finish(&mut board, t_now, true);
             continue;
         }
 
@@ -1189,26 +1252,25 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
         let recreate = overlay.as_ref().is_none_or(|ov| ov.region() != desired);
         if recreate {
             overlay = None;
-            visible = false;
-            match NativeOverlay::create(desired.0, desired.1, desired.2, desired.3, exclude_capture) {
+            match NativeOverlay::create_for_indicator(desired, exclude_capture, Some(indicator)) {
                 Ok(ov) => {
                     overlay = Some(ov);
-                    visible = true;
                     dirty = true;
                 }
                 Err(_) => {
-                    for ack in pending_acks {
-                        let _ = ack.send(false);
-                    }
+                    pending.finish(&mut board, t_now, false);
                     continue;
                 }
             }
         }
 
-        let ok = if let Some(ref ov) = overlay {
-            if !visible {
-                ov.show_no_activate();
-                visible = true;
+        let mut ok = if let Some(ref ov) = overlay {
+            if !ov.is_visible() {
+                if ov.show_no_activate().is_err() {
+                    pending.finish(&mut board, t_now, false);
+                    overlay = None;
+                    continue;
+                }
                 dirty = true;
             }
             ov.pump_messages();
@@ -1221,8 +1283,15 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
             false
         };
 
-        for ack in pending_acks {
-            let _ = ack.send(ok);
+        // Restore any other ink that shared a frame with a timed-out drawing.
+        if pending.finish(&mut board, t_now, ok)
+            && let Some(ov) = &overlay
+        {
+            ok = !board.items.is_empty() && ov.render_at(&board, t_now, false).is_ok();
+        }
+        if !ok {
+            // A failed draw can leave the D2D context between BeginDraw and EndDraw.
+            overlay = None;
         }
     }
 }
@@ -1231,9 +1300,72 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool) {
 mod tests {
     use super::*;
 
+    fn submit(frame: &mut PendingFrame, board: &mut DrawBoard, shape: &str) -> mpsc::Receiver<bool> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({
+            "shape": shape, "id": "same", "args": {"x": 20, "y": 20, "w": 40, "h": 40}
+        }))
+        .unwrap();
+        frame.draw(board, ev, tx, Duration::from_secs(1));
+        rx
+    }
+
+    #[test]
+    fn only_surviving_ink_gets_a_visible_commit_ack() {
+        let mut frame = PendingFrame::default();
+        let mut board = DrawBoard::default();
+        for control in ["clear", "erase", "eraser"] {
+            let before = submit(&mut frame, &mut board, "box");
+            let clear = submit(&mut frame, &mut board, control);
+            let after = submit(&mut frame, &mut board, "box");
+            assert!(board.items[0].opacity(1.0) > MIN_FRAME_ALPHA);
+            assert!(board.items[0].progress(1.0, false) > 0.001);
+            assert!(board.items[0].opacity(1.14) > 0.99);
+            frame.finish(&mut board, 1.0, true);
+            assert!(!before.try_recv().unwrap());
+            assert!(clear.try_recv().unwrap());
+            assert!(after.try_recv().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_abandoned_draw_is_removed_without_erasing_an_acknowledged_item() {
+        let mut frame = PendingFrame::default();
+        let mut board = DrawBoard::default();
+        let kept = submit(&mut frame, &mut board, "box");
+        frame.finish(&mut board, 1.0, true);
+        assert!(kept.try_recv().unwrap());
+        let id = board.items[0].seq;
+        drop(submit(&mut frame, &mut board, "box"));
+        assert!(frame.finish(&mut board, 1.0, true));
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].seq, id);
+    }
+
+    #[test]
+    fn cancelled_transparent_and_failed_draws_do_not_reappear() {
+        let mut frame = PendingFrame::default();
+        let mut board = DrawBoard::default();
+        let cancelled = submit(&mut frame, &mut board, "box");
+        board.items.clear();
+        frame.finish(&mut board, 1.0, true);
+        assert!(!cancelled.try_recv().unwrap());
+
+        for committed in [true, false] {
+            let ack = submit(&mut frame, &mut board, "box");
+            let now = if committed { board.items[0].start_s } else { 1.0 };
+            frame.finish(&mut board, now, committed);
+            assert!(!ack.try_recv().unwrap());
+            assert!(board.items.is_empty());
+        }
+    }
+
     #[test]
     fn overlay_ex_style_enforces_zero_focus_dcomp_bits() {
         assert!(overlay_ex_style_has_zero_focus(OVERLAY_EX_STYLE_BITS as isize));
+        assert!(!overlay_ex_style_has_zero_focus(
+            (OVERLAY_EX_STYLE_BITS & !WS_EX_LAYERED.0) as isize
+        ));
         assert!(!overlay_ex_style_has_zero_focus(
             (OVERLAY_EX_STYLE_BITS & !WS_EX_NOACTIVATE.0) as isize
         ));

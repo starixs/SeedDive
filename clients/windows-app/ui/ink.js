@@ -328,7 +328,11 @@ listen("draw",async ({payload:e})=>{
     }
     if(e.shape!=="text")c.stroke();
     if(a.label&&e.shape!=="label"&&e.shape!=="text"){c.font="bold 20px Segoe UI";c.fillText(a.label,x||a.x2,y||a.y2);}
-    if(!a.keep) timer=setTimeout(()=>invoke("panel",{action:"clear"}),e.id?4000:850);
+    if(!a.keep) timer=setTimeout(()=>{
+      if(current!==revision)return;
+      reset();
+      invoke("panel",{action:"fade"});
+    },e.id?4000:850);
   } catch {ok=false;}
   if(e.id)await invoke("painted",{id:e.id,ok});
 });
