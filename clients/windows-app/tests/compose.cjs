@@ -3,10 +3,11 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,defaultAsk=false,reply,official=true){
+function island(prefs,defaultAsk=false,reply,official=true,media={}){
   const events={}, ids={}, tasks=[], focusCalls=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
-    value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};}
+    value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
+    dataset:{},setAttribute(){},classList:{add(){},remove(){}}
   });
   const tauri={
     core:{invoke(name,payload){
@@ -23,7 +24,7 @@ function island(prefs,defaultAsk=false,reply,official=true){
   };
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
-    window:{__TAURI__:tauri},document:{getElementById},addEventListener(){},
+    window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
   return {events,ids,tasks,focusCalls};
@@ -114,6 +115,61 @@ for(const mode of ["drive","background","guide","dry-run"]){
 }
 console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider and target, other modes, retained draft and IME");
 (async()=>{
+  // Resolve microphone acquisition explicitly. A cancelled request may still
+  // return a live track after the next recording has started.
+  const pending=[], started=[];
+  const media={
+    navigator:{mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}},
+    MediaRecorder:class{
+      start(){this.state="recording";started.push(this);}
+      stop(){this.state="inactive";this.stopped=Promise.resolve().then(()=>this.onstop());}
+    },
+    Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
+  };
+  function microphone(){
+    const track={readyState:"live",enabled:true,addEventListener(){},removeEventListener(){},
+      stop(){this.readyState="ended";}};
+    return {track,getTracks:()=>[track],getAudioTracks:()=>[track]};
+  }
+  const sample=island({...p,speech:"local"},true,async()=>({text:"样例"}),true,media);
+  const click=()=>sample.ids.mic.onclick({isTrusted:true});
+  const first=click();
+  await click();
+  const late=microphone();
+  pending.shift().resolve(late);
+  await first;
+  assert.equal(late.track.readyState,"ended");
+  assert.equal(started.length,0);
+  const hidden=click(), orphan=microphone();
+  sample.events.pagehide();
+  pending.shift().resolve(orphan);
+  await hidden;
+  assert.equal(orphan.track.readyState,"ended");
+  assert.equal(started.length,0);
+  const second=click();
+  sample.events.cancel();
+  sample.events.input();
+  assert.equal(sample.ids.prompt.hidden,false,"Stop releases the editor before permission resolves");
+  const third=click(), active=microphone();
+  pending.pop().resolve(active);
+  await third;
+  pending.shift().reject(new Error("old request"));
+  await second;
+  assert.equal(sample.ids.voiceSignal.dataset.phase,"listening");
+  assert.equal(sample.ids.caption.firstElementChild.textContent,"正在听");
+  sample.events.cancel();
+  assert.equal(active.track.readyState,"ended");
+  assert.equal(sample.tasks.length,0);
+  const last=click();
+  pending.shift().resolve(microphone());
+  await last;
+  await started[0].stopped;
+  assert.equal(sample.ids.voiceSignal.dataset.phase,"listening");
+  await click();
+  await started[1].stopped;
+  assert.deepEqual(sample.tasks.map(t=>t.op),["voice"]);
+  assert.equal(sample.ids.prompt.value,"样例");
+  console.log("PASS pending microphone cancellation, stale permission result and normal dictation");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]

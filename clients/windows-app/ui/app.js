@@ -1039,7 +1039,7 @@ function island(){
   // WebView2 populates the installed voices asynchronously on first access.
   localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
-  let busy=false, recording=false, generation=0, recorder, timer;
+  let busy=false, recording=null, generation=0;
   const caption=$("caption"), input=$("prompt");
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
@@ -1268,7 +1268,10 @@ function island(){
     }
     finally{close();live=null;state(false);localStorage.setItem("raixisBalanceRefresh",String(Date.now()));}
   }
-  addEventListener("pagehide",()=>{if(live){generation++;live.close();panel("stop");}});
+  addEventListener("pagehide",()=>{
+    if(recording){generation++;recording.cancel();}
+    if(live){generation++;live.close();panel("stop");}
+  });
   let editing=null;
   function edit(open){
     editing=open?prefs():null;
@@ -1333,7 +1336,7 @@ function island(){
   listen("cancel",()=>{
     generation++;stopSpeech();
     live?.close();
-    if(recording){voiceSignal("idle");if(recorder?.state==="recording")recorder.stop();}
+    recording?.cancel();
     panel("clear");edit(false);
     say("已停止","已执行的操作不会自动撤销");
   });
@@ -1381,21 +1384,39 @@ function island(){
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
   $("mic").onclick=async event=>{
     if(!event.isTrusted)return;
-    if(recording){if(recorder?.state==="recording")recorder.stop();return;}
+    if(recording){
+      if(!recording.recorder){generation++;recording.cancel();ready();}
+      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      return;
+    }
     if(busy)return;
     stopSpeech();
     if(continuous(prefs()))return liveCall(prefs());
-    edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal;
+    edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
+    // getUserMedia cannot be aborted. Release the controls now and discard
+    // late permission results without touching a newer recording.
+    const take={cancel(){
+      if(take.recorder?.state==="recording")take.recorder.stop();
+      release();
+    }};
+    recording=take;
+    function release(){
+      if(recording!==take)return;
+      recording=null;clearTimeout(timer);
+      if(signal)signal.close();else voiceSignal("idle");
+      stream?.getTracks().forEach(t=>t.stop());
+      $("mic").classList.remove("recording");
+    }
     try{
-      recording=true;voiceSignal("loading");say("正在加载语音","正在连接麦克风");
+      voiceSignal("loading");say("正在加载语音","正在连接麦克风");
       stream=await navigator.mediaDevices.getUserMedia(micOptions(recordingPrefs));
-      if(gen!==generation){stream.getTracks().forEach(t=>t.stop());recording=false;voiceSignal("idle");return;}
-      const parts=[];recorder=new MediaRecorder(stream);
+      if(recording!==take){stream.getTracks().forEach(t=>t.stop());return;}
+      const parts=[], recorder=new MediaRecorder(stream);
+      take.recorder=recorder;
       recorder.ondataavailable=e=>parts.push(e.data);
       recorder.onstop=async()=>{
-        stamp("recording_stop");
-        signal?.close();clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=false;
-        $("mic").classList.remove("recording");
+        if(recording!==take)return;
+        stamp("recording_stop");release();
         if(gen!==generation)return;
         const {speech,speechLanguage,asrModel}=recordingPrefs;
         if(speech!==prefs().speech||asrModel!==prefs().asrModel){say("语音设置已变化","请重新录音");return;}
@@ -1416,7 +1437,8 @@ function island(){
       timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
       $("mic").classList.add("recording");say("正在听","再次点麦克风结束录音");
     }catch(e){
-      signal?.close();voiceSignal("idle");stream?.getTracks().forEach(t=>t.stop());recording=false;
+      if(recording!==take)return;
+      release();
       say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
     }
   };

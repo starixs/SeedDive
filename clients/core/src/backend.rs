@@ -167,8 +167,7 @@ pub trait Input {
 
     fn reset_private_frames(&mut self) {}
 
-    /// Keep a live field binding on its native window, even when an app also
-    /// offers a browser input channel. An unsupported backend must not retry.
+    /// Keep the bound field on its native window. No fallback to screen input.
     fn post_native_background(
         &mut self,
         _events: &[PlannedEvent],

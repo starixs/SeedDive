@@ -6,6 +6,19 @@ import UniformTypeIdentifiers
 @testable import FreefallClient
 @testable import FreefallCore
 
+/// Launch a separate background instance. Only its owner terminates it.
+enum TestFixtureApp {
+    static let url = URL(fileURLWithPath: BrainProcessTests.root + "/app/build/FixtureApp.app")
+
+    @MainActor static func launch(scenario: String? = nil) async throws -> NSRunningApplication {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = true
+        if let scenario { config.environment = ["FIXTURE_SCENARIO": scenario] }
+        return try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+    }
+}
+
 /// Guide end to end, dry: FixtureApp asks "where do I search". The real brain
 /// (fake provider, no model, no key) gets a frame and FixtureApp's real
 /// element table from the real client in Guide mode; the scripted answer says
@@ -24,9 +37,8 @@ import UniformTypeIdentifiers
 @Suite(.serialized) struct GuideEndToEndTests {
     static let env = ProcessInfo.processInfo.environment
     static let root = BrainProcessTests.root
-    static let fixture = root + "/app/build/FixtureApp.app"
     static var enabled: Bool {
-        env["FREEFALL_E2E_GUIDE"] == "1" && BrainProcessTests.hasVenv && FileManager.default.fileExists(atPath: fixture)
+        env["FREEFALL_E2E_GUIDE"] == "1" && BrainProcessTests.hasVenv && FileManager.default.fileExists(atPath: TestFixtureApp.url.path)
             && AXIsProcessTrusted()
     }
 
@@ -36,27 +48,15 @@ import UniformTypeIdentifiers
         return dir.appendingPathComponent(name)
     }
 
-    func run(_ path: String, _ args: [String]) throws {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        try p.run()
-        p.waitUntilExit()
-    }
-
-    /// FixtureApp's process and its window in global points.
-    func launchFixture() async throws -> (NSRunningApplication, CGRect) {
-        try run("/usr/bin/pkill", ["-x", "FixtureApp"])
-        try run("/usr/bin/open", ["-g", "-n", Self.fixture])
+    /// Quartz can list hidden menu strips before the fixture, even at layer zero.
+    func fixtureWindow(of app: NSRunningApplication) async throws -> CGRect {
         for _ in 0..<50 {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.StarDive.fixture").first else { continue }
-            let info = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
-            let rows = info.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier
-                && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 }
-            if let b = rows.first?[kCGWindowBounds as String] as? [String: CGFloat], (b["Width"] ?? 0) > 100 {
-                return (app, CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0))
+            guard !app.isTerminated else { break }
+            let windows = AXNode.application(pid: app.processIdentifier).allWindows
+            if let frame = windows.first(where: { $0.title == "FixtureApp" })?.frame, !frame.isEmpty {
+                return frame
             }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         throw CocoaError(.featureUnsupported)
     }
@@ -98,8 +98,9 @@ import UniformTypeIdentifiers
     }
 
     @MainActor @Test(.enabled(if: GuideEndToEndTests.enabled)) func whereDoISearchPointsAtTheSearchField() async throws {
-        let (app, window) = try await launchFixture()
+        let app = try await TestFixtureApp.launch()
         defer { app.terminate() }
+        let window = try await fixtureWindow(of: app)
         // A frame the size a 2x crop of FixtureApp's window would have.
         let region = DisplayGeometry(id: CGMainDisplayID(), x: window.minX, y: window.minY, widthPt: window.width,
                                      heightPt: window.height, scale: 2)
@@ -132,7 +133,10 @@ import UniformTypeIdentifiers
         var cfg = SessionConfig()
         cfg.brainURL = URL(string: "ws://127.0.0.1:\(port)/v1/session")!
         cfg.mode = .guide
-        cfg.targetApp = "FixtureApp"
+        // Guide resolves its target by name. Never send a table for a different instance.
+        let target = "FixtureApp"
+        try #require(Apps.find(target)?.processIdentifier == app.processIdentifier, "Another FixtureApp owns the guide target")
+        cfg.targetApp = target
         cfg.captureEnabled = false  // the synthetic frame below stands in for capture
         let overlay = OverlayController()  // never shown: no window, the model still updates
         let s = ClientSession(config: cfg, overlay: overlay)

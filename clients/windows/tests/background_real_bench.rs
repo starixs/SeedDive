@@ -6,10 +6,9 @@
 //!   cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows \
 //!     --test background_real_bench -- --ignored --nocapture
 //!
-//! Designed to execute the exact same real applications and operation sequences
-//! across Stage 1 (Win32/UIA + background modifier chords) and Stage 2 (+ CDP
-//! sub-channel) so pass rates, per-op latencies, foreground preservation, and
-//! physical pointer immobility are directly comparable.
+//! Designed to execute real applications and operation sequences in
+//! `Mode::Background` so pass rates, per-op latencies, foreground preservation,
+//! and physical pointer immobility can be measured consistently.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -582,7 +581,7 @@ fn real_app_background_benchmark_suite() {
     let mut logs: Vec<OpLog> = Vec::new();
 
     let (http_port, states) = start_probe_server();
-    let tmp_root = PathBuf::from(r"I:\StarDive\tmp\task-win-bg-chord-cdp");
+    let tmp_root = std::env::temp_dir().join("stardive-bg-real-bench");
     let _ = std::fs::create_dir_all(&tmp_root);
 
     // Spawn foreground anchor first so Feishu & subsequent targets stay strictly in background.
@@ -1206,8 +1205,7 @@ app.whenReady().then(() => {{
     }
     println!("===========================================================\n");
     // Only assert pointer immobility globally here; foreground preservation
-    // is reported transparently per-op (e.g. Win32 PostMessage(WM_LBUTTONDOWN)
-    // on Chromium can asynchronously focus Chrome, which Stage 2 CDP eliminates).
+    // is reported transparently per-op.
     assert!(all_cur_ok, "physical mouse cursor must NEVER move in background mode!");
     println!("Global summary: all_fg_ok={all_fg_ok}, all_cur_ok={all_cur_ok}");
 }

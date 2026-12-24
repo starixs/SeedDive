@@ -46,8 +46,6 @@ pub struct WinInput {
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
-    /// Verified loopback CDP sub-channel cache for Chromium/Electron targets.
-    cdp: super::cdp::CdpClient,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
     /// The button mapping for any presses still held in drive mode.
@@ -293,16 +291,14 @@ fn background(
     events: &[PlannedEvent],
     target: TargetBinding,
     clicked: Option<isize>,
-    cdp_client: Option<&mut super::cdp::CdpClient>,
 ) -> Result<(&'static str, Option<Instant>), String> {
-    background_with_guard(events, target, clicked, cdp_client, None)
+    background_with_guard(events, target, clicked, None)
 }
 
 fn background_with_guard(
     events: &[PlannedEvent],
     target: TargetBinding,
     clicked: Option<isize>,
-    cdp_client: Option<&mut super::cdp::CdpClient>,
     before_dispatch: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(&'static str, Option<Instant>), String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
@@ -311,16 +307,6 @@ fn background_with_guard(
         let id = format!("{}:{}", target.pid, target.start_time);
         if !allowed.to_string_lossy().split(',').any(|item| item == id) {
             return Err("off_target_window".into());
-        }
-    }
-    // Chromium / Electron CDP sub-channel (Background mode only, read-only
-    // discovery of an already-open 127.0.0.1 debug port owned by `target`).
-    // Never kills/restarts any process; falls back smoothly when unavailable.
-    if let Some(client) = cdp_client {
-        match client.try_dispatch(events, target) {
-            super::cdp::CdpOutcome::Dispatched => return Ok(("cdp", Some(Instant::now()))),
-            super::cdp::CdpOutcome::Refused(err) => return Err(err),
-            super::cdp::CdpOutcome::Fallback => {}
         }
     }
     if let [
@@ -939,7 +925,7 @@ impl Input for WinInput {
         self.posted_at = None;
         self.private_frames.reset();
         // Like guarded_click, hit-test the real receiver and keep its dispatch time.
-        let (via, posted_at) = background(events, target, None, None)?;
+        let (via, posted_at) = background(events, target, None)?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -954,8 +940,7 @@ impl Input for WinInput {
         self.posted_at = None;
         let verified = self.private_frames.verify(events, target, source, latest)?;
         let recheck = || verified.recheck();
-        let (via, posted_at) =
-            background_with_guard(events, target, Some(verified.receiver_id()), None, Some(&recheck))?;
+        let (via, posted_at) = background_with_guard(events, target, Some(verified.receiver_id()), Some(&recheck))?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -991,7 +976,7 @@ impl Input for WinInput {
             return Err("stale_target".into());
         }
         let id = proof.verify(target).ok_or("focus_unverified")?;
-        let (via, posted_at) = background(events, target, Some(id), Some(&mut self.cdp))?;
+        let (via, posted_at) = background(events, target, Some(id))?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -1010,15 +995,13 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if let (Mode::Background, Some(target)) = (mode, target) {
+            return self.post_native_background(events, target);
+        }
         self.posted_at = None;
         // A background message can change the target without moving the physical pointer.
         self.private_frames.reset();
         match mode {
-            Mode::Background if target.is_some() => {
-                let (via, posted_at) = background(events, target.unwrap(), None, Some(&mut self.cdp))?;
-                self.posted_at = posted_at;
-                Ok(via)
-            }
             Mode::Background => {
                 if std::env::var_os("STARDIVE_DISPLAY").is_none() {
                     return Err("no_target_app".into());
@@ -1066,7 +1049,7 @@ impl Input for WinInput {
                         (b, id, false)
                     }
                 };
-                let (result, posted_at) = background(events, binding, Some(id), Some(&mut self.cdp))?;
+                let (result, posted_at) = background(events, binding, Some(id))?;
                 self.posted_at = posted_at;
                 if !is_wheel {
                     self.clicked = Some((binding, id));

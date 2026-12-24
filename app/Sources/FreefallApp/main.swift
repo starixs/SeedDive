@@ -79,6 +79,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.island.send(.dismiss)
             u?.menuAction()
         }
+        state.checkForUpdates = { [weak u] in
+            u?.menuAction()
+        }
+        state.rollbackUpdate = { [weak u] in
+            u?.rollbackAction()
+        }
         updates = u
         state.installingUpdate = { [weak u] in u?.phase == .installing }
         installMenu()

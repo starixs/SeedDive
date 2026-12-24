@@ -3349,9 +3349,9 @@ mod tests {
         c.stop_seed_live().unwrap();
         drain(&mut peer);
         s.borrow_mut().order.clear();
-        s.borrow_mut().post_via_override = Some("cdp");
+        s.borrow_mut().post_via_override = Some("hid-events");
         let other = send_cmd(&mut c, &mut peer, json!([plain_click("ordinary", 1)]));
-        assert_eq!(other[0]["observed"]["via"], "cdp");
+        assert_eq!(other[0]["observed"]["via"], "hid-events");
         assert!(s.borrow().order.is_empty());
         assert_eq!(s.borrow().bind_calls.len(), 1);
     }

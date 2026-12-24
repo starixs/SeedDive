@@ -1551,7 +1551,6 @@ class WireSink(Executor):
                 {
                     "hid-events": "sendinput",
                     "pid-events": "postmessage",
-                    "cdp": "cdp",
                     "ax-press": "uia",
                     "ax-focus": "uia",
                     "ax-value": "uia",
