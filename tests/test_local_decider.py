@@ -117,6 +117,13 @@ def test_choice_prefers_the_option_sharing_most_words():
     assert sum(a.probabilities.values()) == pytest.approx(1.0)
 
 
+def test_choice_with_no_overlap_prefers_the_abstention_option():
+    q = Question("target", "choice", "Which?", options=["1. AXButton 'Save'", "none of these"])
+    (a,) = decide(q, text="Publish")
+    assert a.choice == "none of these"
+    assert a.probabilities["none of these"] > a.probabilities["1. AXButton 'Save'"]
+
+
 def test_choice_with_no_overlap_picks_the_first_option():
     q = Question("target", "choice", "Which?", options=["alpha", "beta"])
     (a,) = decide(q, text="nothing in common")

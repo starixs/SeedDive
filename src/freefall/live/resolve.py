@@ -820,7 +820,7 @@ class Resolver:
         )
         try:
             async with asyncio.timeout(6):
-                answers = await self.chooser.decide([q])
+                answers = await self.chooser.decide([q], text=target)
         except Exception:
             return None
         a = answers[0] if answers else None

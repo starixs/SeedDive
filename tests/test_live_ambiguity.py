@@ -118,6 +118,24 @@ def test_a_saved_ref_cannot_bypass_a_new_tie(line):
     asyncio.run(run())
 
 
+def test_local_chooser_scores_numbered_controls_against_the_target():
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        controls = [button("Save"), button("Cancel", y=80)]
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+        found = await resolver.lookup("blue cancel file", wait_s=0)
+        assert found is not None and found.label == "AXButton 'Cancel'" and found.via == "ax+choice"
+        assert await resolver.lookup("blue publish file", wait_s=0) is None
+        single = Resolver(AsyncMock(return_value=[controls[0]]), None, lambda: None, chooser=LocalDecider())
+        assert await single.lookup("Publish", wait_s=0) is None
+        picked = await single.lookup("blue save file", wait_s=0)
+        assert picked is not None and picked.label == "AXButton 'Save'"
+
+    asyncio.run(run())
+
+
 def test_an_ordinary_miss_can_still_retry_then_use_choice_or_vision(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 

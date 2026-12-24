@@ -261,11 +261,14 @@ _CHOICE_TOKEN = re.compile(rf"[{_CJK}]+|[^\W_]+")
 _CJK_CHARS = re.compile(rf"[{_CJK}]")
 # An option that declines to guess between candidates. Matched against the
 # whole label so a real control that merely starts with "Ask" ("Ask Copilot")
-# is not promoted as the tie-breaker.
+# is not promoted as the tie-breaker. "None of these" is the grounding
+# resolver's own abstention option, so an unrelated target ties there and is
+# not handed to whichever control happened to be listed first.
 _CLARIFY = re.compile(
     r"^(?:ask(?:\s+(?:for\s+clarification|the\s+user|a\s+question|which(?:\s+one)?))?"
     r"|clarif(?:y|ication|ying)|specify(?:\s+which(?:\s+one)?)?|which(?:\s+one)?"
     r"|not\s+sure|unsure|unclear"
+    r"|none\s+of\s+(?:these|those|the\s+above)"
     r"|请问|询问|澄清|请说明|哪一个|不确定|哪个)[\s?.!。？！]*$",
     re.I,
 )
@@ -336,8 +339,10 @@ class LocalDecider:
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of
-                # taking whichever option happened to be listed first.
-                if top > 0.01 and scores.count(top) > 1:
+                # taking whichever option happened to be listed first. A
+                # zero-overlap tie counts too: the text matches nothing, so
+                # the abstention option is the honest choice.
+                if top > 0 and scores.count(top) > 1:
                     ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(_choice_name(o))), None)
                     if ask is not None:
                         scores[ask] = top * 2
