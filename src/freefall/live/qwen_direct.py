@@ -1871,10 +1871,8 @@ class QwenDirectLiveAgent:
                 if changed is not None:
                     field = step.text_target
                     prefer_after = None
-                    if isinstance(field, WindowsField):
-                        clicked = field.click_frame(self.s)
-                        if clicked is not None and changed.jpeg == clicked.jpeg:
-                            prefer_after = field.ready_at
+                    if isinstance(field, WindowsField) and await field.focus_unchanged(self.s, changed):
+                        prefer_after = field.ready_at
                     elif (
                         step.readback_at is not None
                         and isinstance(step.after_click, WindowsField)

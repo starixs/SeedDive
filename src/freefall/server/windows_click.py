@@ -414,7 +414,7 @@ class WindowsField:
             return None
         return cls(item["cmd_id"], frame.seq, float(ready_at), (x, y, w, h))
 
-    def click_frame(self, session: Session) -> Frame | None:
+    def _click_frame(self, session: Session) -> Frame | None:
         return next((f for f in session.ring.latest(PRIVATE_CLICK_MAX_FRAMES) if f.seq == self.seq), None)
 
     def valid(self, session: Session, source: Frame) -> bool:
@@ -423,11 +423,26 @@ class WindowsField:
         captured = source.meta.get("captured")
         if not (source.seq > self.seq and isinstance(captured, float) and captured > self.ready_at):
             return False
-        click = self.click_frame(session)
+        click = self._click_frame(session)
         if click is None or not _no_held_input(session):
             return False
         view = _private_click_source_view(session, click, session.clock.now())
         return view is not None and view.same_surface(source)
+
+    async def focus_unchanged(self, session: Session, frame: Frame) -> bool:
+        """A title repaint need not mean the field has painted. This only affects frame selection."""
+        clicked = self._click_frame(session)
+        if clicked is None:
+            return False
+        if clicked.jpeg == frame.jpeg:
+            return True
+        x, y, w, h = self.caret
+        try:
+            return await asyncio.to_thread(
+                _private_click_pixels_unchanged, clicked, [clicked, frame], x + w // 2, y + h // 2, set()
+            )
+        except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError):
+            return False
 
     async def only_caret_changes(self, chain: list[Frame]) -> bool:
         try:

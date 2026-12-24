@@ -470,7 +470,7 @@ def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captu
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("state", ["late", "painted", "static", "held"])
+@pytest.mark.parametrize("state", ["late", "title", "painted", "static", "held"])
 def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, state):
     from freefall.skydive.dsl import parse_dsl_line
 
@@ -480,13 +480,15 @@ def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, 
         # The client verifies a newer frame than the model image.
         badge = (13, 61, 105)
         verified = await _push_frame(s, 26, _frame_jpeg(badge=badge), t=100.02, unchanged=True)
+        # A window title can repaint before the focused control itself.
+        prepaint = _frame_jpeg(badge=(111, 43, 51)) if state == "title" else verified.jpeg
         focused = _frame_jpeg(badge=badge, patch=((90, 75, 230, 79), (8, 23, 43)))
         act, wait = s.live_act, s.ring.wait_for
         evidence, waits = [], []
 
         async def clicked(*args, **kwargs):
             await act(*args, **kwargs)
-            first = focused if state == "painted" else verified.jpeg
+            first = focused if state == "painted" else prepaint
             # The OS has acknowledged focus but the compositor can still
             # deliver a copy of the unfocused field 2.5 ms later.
             await _push_frame(s, 27, first, t=100.1, meta={"captured": 100.0525}, unchanged=True)
@@ -496,8 +498,8 @@ def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, 
             if len(waits) == 2:
                 if state == "held":
                     s.frames_held = "paused"
-                elif state == "late":
-                    await _push_frame(s, 28, verified.jpeg, t=100.2, unchanged=True)
+                elif state in ("late", "title"):
+                    await _push_frame(s, 28, prepaint, t=100.2, unchanged=True)
                     await _push_frame(s, 29, focused, t=100.4, unchanged=True)
             return await wait(predicate, 0)
 
@@ -510,12 +512,12 @@ def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, 
             assert result == ("effect_unknown", "failed") and s.live._clicked_field is None
             return
         assert result == ("dispatched_check_new_frame", "observe")
-        assert evidence[-1] == (29 if state == "late" else 27)
+        assert evidence[-1] == (29 if state in ("late", "title") else 27)
         assert len(waits) == (1 if state == "painted" else 2)
         if len(waits) > 1:
             assert 0 < waits[-1] <= windows_click.PRIVATE_CLICK_WAIT_S
         # The original stale view still cannot authorize a write.
-        if state == "late":
+        if state in ("late", "title"):
             stale = s.ring.latest(3)[0]
             edit = LiveStep(stale, "background", after_click=s.live._clicked_field)
             await act(['type "draft"'], step=edit)
