@@ -114,7 +114,8 @@ public struct FramePacer: Sendable {
         func satisfied(by time: Double?) -> Bool {
             guard let after else { return true }
             guard let time else { return false }
-            return time >= after
+            // The receiver also requires captured > posted on this clock.
+            return time > after
         }
     }
 
@@ -122,6 +123,11 @@ public struct FramePacer: Sendable {
     private var changeBoundary: Boundary?
     private var actionBoundary: Boundary?
     public private(set) var hasPending = false
+    public var hasActionBoundary: Bool { actionBoundary != nil }
+
+    public func actionBoundarySatisfied(by time: Double?) -> Bool {
+        actionBoundary?.satisfied(by: time) == true
+    }
 
     public init(minInterval: Double) {
         self.minInterval = max(0, minInterval)
@@ -132,14 +138,16 @@ public struct FramePacer: Sendable {
     public mutating func noteBoundary(after: Double? = nil, allowUnchanged: Bool = false,
                                       pendingCaptured: Double? = nil) -> Bool {
         let incoming = Boundary(after: after)
-        if hasPending, incoming.satisfied(by: pendingCaptured) {
-            if changeBoundary?.satisfied(by: pendingCaptured) == true { changeBoundary = nil }
-            if actionBoundary?.satisfied(by: pendingCaptured) == true { actionBoundary = nil }
-            return true
-        }
+        // A pending recapture is not a delivered frame. Its change may
+        // disappear before the snapshot, but we still owe the action a frame.
         if allowUnchanged {
             actionBoundary = Boundary(after: Self.later(actionBoundary?.after, after))
-        } else {
+        }
+        if hasPending, incoming.satisfied(by: pendingCaptured) {
+            if changeBoundary?.satisfied(by: pendingCaptured) == true { changeBoundary = nil }
+            return true
+        }
+        if !allowUnchanged {
             changeBoundary = Boundary(after: Self.later(changeBoundary?.after, after))
         }
         return false

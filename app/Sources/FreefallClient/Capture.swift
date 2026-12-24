@@ -128,6 +128,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var lastSent: Double = -1 {
         didSet { if lastSent < lastEmitAttempt { lastEmitAttempt = lastSent } }
     }
+    // Capture and callback order can differ between the stream and a snapshot.
+    // Only an actual capture time can satisfy a delayed action receipt.
+    private var newestProvenCapture = -1.0
+    private var deliveryFloor = -1.0
     private var lastEmitAttempt: Double = -1
     let ci = CIContext(options: [.cacheIntermediates: false])
     var display: DisplayGeometry
@@ -322,8 +326,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private var trailing: TrailingIntent?
     private var trailingTimer: DispatchSourceTimer?
+    private var actionFallbackTimer: DispatchSourceTimer?
+    private var actionSnapshotQueued = false
+    var actionQuietDelay: Double = 0.15
     private var completeGeneration: UInt64 = 0
     var hasPending: Bool { trailing != nil }
+    var hasActionFallback: Bool { actionFallbackTimer != nil || actionSnapshotQueued }
 
     func setSkydiveSampling(_ enabled: Bool) {
         let changed: Bool = stopLock.withLock {
@@ -349,10 +357,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let token = pendingToken
         queue.async { [weak self] in
             guard let self, !self.stopped, self.pendingToken == token, self.skydiveSampling else { return }
-            if self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
-                                       pendingCaptured: self.trailing?.observedAt) {
-                self.flushPending(token: token, bypassPace: true)
-            }
+            if allowUnchanged, let after, self.newestProvenCapture > after { return }
+            let flush = self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
+                                                pendingCaptured: self.trailing?.observedAt)
+            if allowUnchanged { self.scheduleActionFallback(token: token) }
+            if flush { self.flushPending(token: token, bypassPace: true) }
         }
     }
 
@@ -391,7 +400,47 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         trailingTimer?.cancel()
         trailingTimer = nil
         trailing = nil
-        if resetPacer { pacer.reset() } else { pacer.clearPending() }
+        if resetPacer {
+            newestProvenCapture = -1
+            deliveryFloor = -1
+            pacer.reset()
+            cancelActionFallback()
+        } else {
+            pacer.clearPending()
+            if !pacer.hasActionBoundary { cancelActionFallback() }
+        }
+    }
+
+    private func cancelActionFallback() {
+        actionFallbackTimer?.cancel()
+        actionFallbackTimer = nil
+        actionSnapshotQueued = false
+    }
+
+    private func scheduleActionFallback(token: UInt64) {
+        actionFallbackTimer?.cancel()
+        actionSnapshotQueued = false
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + max(0.001, actionQuietDelay))
+        t.setEventHandler { [weak self] in self?.flushActionBoundary(token: token) }
+        actionFallbackTimer = t
+        t.resume()
+    }
+
+    func flushActionBoundary(token: UInt64? = nil) {
+        if let token, pendingToken != token {
+            cancelActionFallback()
+            return
+        }
+        guard !stopped, skydiveSampling, pacer.hasActionBoundary, lastHold == nil else {
+            cancelActionFallback()
+            return
+        }
+        actionFallbackTimer?.cancel()
+        actionFallbackTimer = nil
+        refreshRegionIfDue()
+        guard !stopped, skydiveSampling, pacer.hasActionBoundary, !regionPending, movingTo == nil else { return }
+        requestSnapshot(.actionBoundary)
     }
 
     private func schedulePendingFlush(after delay: Double) {
@@ -786,6 +835,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             return fields
         case .hold(let why):
             cancelPending()
+            cancelActionFallback()
             let now = self.now()
             let since = holdSince ?? now
             holdSince = since
@@ -854,6 +904,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private enum SnapshotKind {
         case quiet(afterHold: Bool)
         case trailing(bypassPace: Bool)
+        case actionBoundary
     }
 
     /// A quiet stream can go silent or keep delivering empty samples. Only a
@@ -865,11 +916,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func requestSnapshot(_ kind: SnapshotKind) {
         guard !stopped, !snapshotPending, !regionPending, movingTo == nil else {
-            if case .trailing(let bypassPace) = kind, snapshotPending, !stopped, skydiveSampling,
-               !regionPending, movingTo == nil, var intent = trailing {
-                intent.snapshotQueued = true
-                intent.bypassPace = intent.bypassPace || bypassPace
-                trailing = intent
+            if snapshotPending, !stopped, skydiveSampling, !regionPending, movingTo == nil {
+                switch kind {
+                case .trailing(let bypassPace):
+                    if var intent = trailing {
+                        intent.snapshotQueued = true
+                        intent.bypassPace = intent.bypassPace || bypassPace
+                        trailing = intent
+                    }
+                case .actionBoundary:
+                    actionSnapshotQueued = pacer.hasActionBoundary
+                case .quiet:
+                    break
+                }
             }
             return
         }
@@ -886,10 +945,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         case .trailing:
             guard skydiveSampling, trailing != nil else { return }
+        case .actionBoundary:
+            guard skydiveSampling, pacer.actionBoundarySatisfied(by: asked) else { return }
         }
         snapshotPending = true
         let generation = filterGeneration
         let sampleGen = completeGeneration
+        let sentSeq = seq
         let token = pendingToken
         snapshot(configuration(for: display)) { [weak self] pb in
             guard let self else { return }
@@ -900,10 +962,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 if retryTrailing {
                     self.trailing?.snapshotQueued = false
                 }
+                let retryAction = self.actionSnapshotQueued
+                self.actionSnapshotQueued = false
                 defer {
-                    if retryTrailing, !self.stopped, self.skydiveSampling, self.trailing != nil,
+                    if !self.stopped, self.skydiveSampling,
                        !self.snapshotPending, !self.regionPending, self.movingTo == nil {
-                        self.requestSnapshot(.trailing(bypassPace: retryBypass))
+                        if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
+                            self.requestSnapshot(.actionBoundary)
+                        } else if retryTrailing, self.trailing != nil {
+                            self.requestSnapshot(.trailing(bypassPace: retryBypass))
+                        }
                     }
                 }
                 guard let pb else {
@@ -912,10 +980,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                     return
                 }
-                // A newer stream frame or a changed filter supersedes the snapshot.
-                guard !self.stopped, self.lastSent < asked,
-                      self.filterGeneration == generation,
-                      self.completeGeneration == sampleGen else { return }
+                guard !self.stopped, self.filterGeneration == generation else { return }
+                // An older stream callback may arrive while a snapshot is in flight.
+                // Unknown timing can veto a late snapshot but cannot prove freshness.
+                if case .actionBoundary = kind {
+                    guard self.skydiveSampling, self.pendingToken == token, self.lastHold == nil,
+                          self.seq == sentSeq || self.deliveryFloor < asked,
+                          self.pacer.actionBoundarySatisfied(by: asked) else { return }
+                } else {
+                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
+                }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
                 switch kind {
                 case .quiet(let afterHold):
@@ -925,6 +999,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.cancelPending()
                     self.process(pb, status: nil, displayTime: nil, captured: asked,
                                  afterHold: false, fromSnapshot: true, bypassPace: bypassPace)
+                case .actionBoundary:
+                    self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
                 }
             }
         }
@@ -960,6 +1036,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime) else { return }
+        if skydiveSampling, let captured, captured < deliveryFloor { return }
         // A rejected or in-flight rate decrease can leave a 30 Hz stream
         // feeding ordinary capture. Cap work locally until the change lands.
         if !skydiveSampling, !afterHold, rateUpdatePending || appliedSamplingFPS != samplingFPS(for: false),
@@ -986,8 +1063,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         pacer.minInterval = skydiveMinSendInterval
         let flushNow = bypassPace || (trailing?.bypassPace == true)
         if flushNow, let changed {
-            cancelPending()
             pacer.noteSent(captured: captured)
+            cancelPending()
             emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
             return
         }
@@ -1055,6 +1132,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if let grid = sampleGrid(pb, width: w, height: h) {
                 if let changed = gate.diff(grid, width: w, height: h) {
                     pacer.noteSent(captured: captured)
+                    if !pacer.hasActionBoundary { cancelActionFallback() }
                     emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
                     return
                 }
@@ -1176,6 +1254,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         seq &+= 1
         let ts = now()
         lastSent = ts
+        if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
+        deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,

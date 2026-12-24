@@ -63,6 +63,19 @@ import Testing
         }
     }
 
+    static func emptyCallback(_ c: ScreenCapturer) throws {
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: true, makeDataReadyCallback: nil,
+            refcon: nil, formatDescription: nil, sampleCount: 0, sampleTimingEntryCount: 0,
+            sampleTimingArray: nil, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+        try #require(status == noErr)
+        let sb = try #require(sample)
+        try #require(sb.isValid && sb.imageBuffer == nil)
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        c.stream(stream, didOutputSampleBuffer: sb, of: .screen)
+    }
+
     static func makeCapturer(maxFPS: Double = 4, heartbeat: Double = 1.0, skydive: Bool,
                              clockNow: @escaping () -> Double,
                              box: TraceBox,
@@ -1081,5 +1094,398 @@ import Testing
             c.queue.sync {}
             #expect(pendingUpdates.count == 3)
         }
+    }
+
+    // MARK: - Post-action quiet / empty-callback / early-heartbeat fallback
+
+    @MainActor
+    @Test func realActionFollowedByPreActionFrameAndEmptyCallbacksTakesOneFreshSnapshot() async throws {
+        // Real ClientSession.finish and capture timer: frame 1 at 1.60486, click at 1.62739,
+        // second frame captured before click (1.620), then empty SC callbacks with trailing == nil.
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let box = TraceBox()
+        var now = 1.60486
+        var snapshotCalls = 0
+        let staticPB = try Self.buffer(fill: Self.grayBGRA(120))
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: false, clockNow: { now }, box: box)
+        c.actionQuietDelay = 0.01
+        c.snapshot = { cfg, done in
+            snapshotCalls += 1
+            #expect(cfg.width == 160 && cfg.height == 120)
+            done(staticPB)
+        }
+        session.capturer = c
+        session.startLive(provider: LiveProviders.qwenDirect)
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect),
+        ]))
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 1.60486)
+        }
+        #expect(box.frames.count == 1)
+
+        now = 1.80
+        let cmd = WireCommand(cmdID: "c1", line: "click 10 10", frameSeq: 1, mode: "background")
+        session.inFlight = cmd
+        session.finish(cmd, ExecOutcome(ok: true, via: "ax", postedAt: 1.62739))
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 1.620)
+        }
+        try Self.emptyCallback(c)
+        #expect(!c.queue.sync { c.hasPending })
+
+        await box.waitForCount(2)
+        let post = try #require(box.frames.last)
+        #expect(snapshotCalls == 1)
+        #expect(try #require(post.captured) > 1.62739)
+        #expect(post.changedRect == [])
+        #expect(post.lumaGrid != nil)
+
+        try Self.emptyCallback(c)
+        c.queue.sync {}
+        #expect(snapshotCalls == 1 && box.frames.count == 2 && !c.queue.sync { c.hasActionFallback })
+    }
+
+    @Test(arguments: [1.60486, 1.62739, 1.65])
+    func quietSnapshotMustBeCapturedStrictlyAfterTheAction(asked: Double) throws {
+        let base = try Self.buffer(fill: Self.grayBGRA(90))
+        let box = TraceBox()
+        var now = 0.50
+        var snaps: [(CVPixelBuffer?) -> Void] = []
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.actionQuietDelay = 10
+        c.snapshot = { _, done in snaps.append(done) }
+        c.queue.sync {
+            c.process(base, status: .complete, displayTime: nil, captured: now)
+            now = asked
+            c.quietTick()
+        }
+        try #require(snaps.count == 1 && c.queue.sync { c.snapshotPending && !c.hasPending })
+        let posted = 1.62739
+        c.noteSkydiveBoundary(after: posted, allowUnchanged: true)
+        try Self.emptyCallback(c)
+        c.queue.sync {
+            now = 1.80
+            c.flushActionBoundary()
+            #expect(snaps.count == 1 && c.hasActionFallback && !c.hasPending)
+        }
+        snaps[0](base)
+        c.queue.sync {}
+        try #require(box.frames.count == 2)
+        #expect(box.frames[1].captured == asked)
+        if asked <= posted {
+            // Reuse the same clock tick as the delivery of the old heartbeat.
+            try #require(snaps.count == 2)
+            snaps[1](base)
+            c.queue.sync {}
+            #expect(box.frames.count == 3)
+            #expect(box.frames.last?.captured == 1.80 && box.frames.last?.changedRect == [])
+        } else {
+            #expect(snaps.count == 1)
+        }
+        #expect(!c.queue.sync { c.hasActionFallback })
+    }
+
+    @Test func lateDeliveryOfAnEarlyHeartbeatKeepsFallbackArmed() throws {
+        let base = try Self.buffer(fill: Self.grayBGRA(90))
+        let post = try Self.buffer(fill: Self.grayBGRA(190))
+        let box = TraceBox()
+        var snaps: [(CVPixelBuffer?) -> Void] = []
+        var now = 0.50
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.actionQuietDelay = 10
+        c.snapshot = { _, done in snaps.append(done) }
+        c.queue.sync {
+            c.process(base, status: .complete, displayTime: nil, captured: now)
+            now = 1.60486
+            c.quietTick()
+        }
+        try #require(snaps.count == 1)
+        c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+        c.queue.sync { now = 1.64 }
+        snaps[0](base)
+        c.queue.sync {
+            #expect(box.frames.count == 2 && box.frames.last?.captured == 1.60486 && c.hasActionFallback)
+            now = 1.80
+            c.flushActionBoundary()
+        }
+        try #require(snaps.count == 2)
+        snaps[1](post)
+        c.queue.sync {}
+        #expect(box.frames.count == 3 && box.frames.last?.captured == 1.80)
+        #expect(box.frames.last?.changedRect?.isEmpty == false && !c.queue.sync { c.hasActionFallback })
+    }
+
+    @Test func postActionSatisfiedByCompleteOrIdleTakesZeroSnapshots() throws {
+        let basePB = try Self.buffer(fill: Self.grayBGRA(100))
+        for status in [SCFrameStatus.complete, .idle] {
+            let box = TraceBox()
+            var now = 1.60
+            var snapshots = 0
+            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            c.actionQuietDelay = 10
+            c.snapshot = { _, done in snapshots += 1; done(basePB) }
+            defer { c.stop() }
+
+            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
+            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.queue.sync {
+                #expect(c.hasActionFallback)
+                now = 1.65
+                c.process(basePB, status: status, displayTime: nil, captured: 1.65)
+                #expect(!c.hasActionFallback)
+                now = 1.80
+                c.flushActionBoundary()
+            }
+            #expect(snapshots == 0 && box.frames.count == 2 && c.framesEncoded == 2)
+            #expect(box.frames[1].captured == 1.65)
+        }
+    }
+
+    @Test func postActionFallbackRespectsOrderingStopDisableDisplayMoveAndPrivacyBoundaries() throws {
+        let basePB = try Self.buffer(fill: Self.grayBGRA(60))
+        let postPB = try Self.buffer(fill: Self.grayBGRA(200))
+
+        // 1) Ordering: never relaxes after-timestamp; newer complete frame supersedes in-flight action snapshot.
+        do {
+            let box = TraceBox()
+            var snaps: [(CVPixelBuffer?) -> Void] = []
+            var now = 1.60
+            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            c.actionQuietDelay = 10
+            c.snapshot = { _, done in snaps.append(done) }
+            defer { c.stop() }
+
+            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
+            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.queue.sync {
+                now = 1.620
+                c.flushActionBoundary()
+                #expect(snaps.isEmpty)
+
+                now = 1.80
+                c.flushActionBoundary()
+                #expect(snaps.count == 1)
+                now = 1.82
+                c.process(postPB, status: .complete, displayTime: nil, captured: 1.82)
+            }
+            #expect(box.frames.count == 2 && box.frames[1].captured == 1.82)
+            // The next action was posted before 1.82, but finished its readback later.
+            c.noteSkydiveBoundary(after: 1.79, allowUnchanged: true)
+            c.queue.sync { #expect(!c.hasActionFallback) }
+            snaps[0](basePB)
+            c.queue.sync {}
+            #expect(box.frames.count == 2 && box.frames[1].captured == 1.82 && !c.snapshotPending)
+        }
+
+        // 2) Stop / disable / streamStopped cancel armed fallback and drop in-flight action snapshot.
+        for teardown in ["stop", "disable", "streamStopped"] {
+            let box = TraceBox()
+            var snaps: [(CVPixelBuffer?) -> Void] = []
+            var now = 1.60
+            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            c.actionQuietDelay = 10
+            c.snapshot = { _, done in snaps.append(done) }
+            defer { c.stop() }
+
+            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
+            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.queue.sync {
+                now = 1.80
+                c.flushActionBoundary()
+                #expect(snaps.count == 1)
+            }
+            switch teardown {
+            case "stop": c.stop()
+            case "disable": c.setSkydiveSampling(false)
+            default: c.streamStopped(NSError(domain: "SCStreamErrorDomain", code: -3815))
+            }
+            c.queue.sync {}
+            #expect(!c.queue.sync { c.hasActionFallback })
+            snaps[0](postPB)
+            c.queue.sync {}
+            #expect(box.frames.count == 1)
+        }
+
+        // 3) Display move cancels armed fallback and drops in-flight old-display action snapshot.
+        do {
+            let box = TraceBox()
+            var snaps: [(CVPixelBuffer?) -> Void] = []
+            var now = 0.0
+            var opts = CaptureOptions()
+            opts.mode = .app
+            opts.targetApp = String(getpid())
+            opts.cropToTarget = false
+            opts.maxFPS = 4
+            let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+            defer { c.stop() }
+            c.now = { now }
+            c.bound = ProcessIdentity.of(getpid())
+            c.display = DisplayMoveTests.first
+            c.fullDisplay = DisplayMoveTests.first
+            c.secureFields = { _ in .mask([]) }
+            var windows = [DisplayMoveTests.onFirst]
+            c.appWindows = { _ in windows }
+            c.displays = { [DisplayMoveTests.first, DisplayMoveTests.second] }
+            c.retarget = { _, _, _ in }
+            c.actionQuietDelay = 10
+            c.snapshot = { _, done in snaps.append(done) }
+            c.setSkydiveSampling(true)
+            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 0.0) }
+            c.noteSkydiveBoundary(after: 0.10, allowUnchanged: true)
+            c.queue.sync {
+                now = 0.20
+                c.flushActionBoundary()
+                #expect(snaps.count == 1)
+                windows = [DisplayMoveTests.onSecond]
+                now = 1.20
+                c.refreshRegionIfDue()
+                #expect(!c.hasActionFallback)
+            }
+            snaps[0](postPB)
+            c.queue.sync {}
+            #expect(box.frames.count == 1)
+        }
+
+        // 4) Privacy: password mask redacts fresh post-action snapshot; hold blocks emission and cancels fallback.
+        do {
+            let box = TraceBox()
+            var now = 1.60
+            var verdict: SecureFieldMask.Verdict = .mask([])
+            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            c.actionQuietDelay = 10
+            c.secureFields = { _ in verdict }
+            c.snapshot = { _, done in done(postPB) }
+            defer { c.stop() }
+
+            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
+            verdict = .mask([SecureFieldMaskTests.field])
+            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.queue.sync {
+                now = 1.80
+                c.flushActionBoundary()
+            }
+            c.queue.sync {}
+            #expect(box.frames.count == 2)
+            #expect(MaskTests.luma(try #require(box.frames.last?.jpeg)).px[20 * 160 + 60] < 10)
+
+            verdict = .hold(.noBounds)
+            c.noteSkydiveBoundary(after: 1.90, allowUnchanged: true)
+            c.queue.sync {
+                now = 2.05
+                c.flushActionBoundary()
+            }
+            c.queue.sync {}
+            #expect(box.frames.count == 2 && !c.queue.sync { c.hasActionFallback })
+
+            var askedWhileHeld = 0
+            c.snapshot = { _, done in askedWhileHeld += 1; done(postPB) }
+            c.noteSkydiveBoundary(after: 2.10, allowUnchanged: true)
+            c.queue.sync {
+                now = 2.15
+                c.process(postPB, status: .complete, displayTime: nil, captured: 2.15)
+                #expect(!c.hasActionFallback)
+                now = 2.30
+                c.flushActionBoundary()
+            }
+            #expect(askedWhileHeld == 0 && box.frames.count == 2)
+        }
+    }
+
+    @Test func untimedFrameDoesNotProveFreshnessOrLetAnOldSnapshotOverwriteIt() throws {
+        let base = try Self.buffer(fill: Self.grayBGRA(55))
+        let updated = try Self.buffer(fill: Self.grayBGRA(215))
+        let box = TraceBox()
+        var now = 1.60
+        var finish: ((CVPixelBuffer?) -> Void)?
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.actionQuietDelay = 10
+        c.snapshot = { _, done in finish = done }
+        c.queue.sync { c.process(base, status: .complete, displayTime: nil, captured: now) }
+        c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+        c.queue.sync {
+            now = 1.80
+            c.flushActionBoundary()
+            now = 1.86
+            c.process(updated, status: .complete, displayTime: nil, captured: nil)
+        }
+        try #require(box.frames.count == 2 && box.frames.last?.captured == nil)
+        // A late stream callback cannot erase the untimed frame's veto either.
+        c.queue.sync {
+            now = 2.15
+            c.process(base, status: .complete, displayTime: nil, captured: 1.62)
+            #expect(box.frames.count == 2)
+        }
+        let complete = try #require(finish)
+        complete(base)
+        c.queue.sync {
+            #expect(box.frames.count == 2)
+            #expect(c.pacer.hasActionBoundary)
+            now = 2.18
+            c.process(updated, status: .idle, displayTime: nil, captured: now)
+        }
+        #expect(box.frames.last?.captured == 2.18)
+    }
+
+    @Test func preActionCallbackCannotSupersedeTheNewerFallback() throws {
+        let base = try Self.buffer(fill: Self.grayBGRA(75))
+        let box = TraceBox()
+        var now = 1.60
+        var respond: ((CVPixelBuffer?) -> Void)?
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.actionQuietDelay = 10
+        c.snapshot = { _, done in respond = done }
+        c.queue.sync { c.process(base, status: .complete, displayTime: nil, captured: now) }
+        c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+        c.queue.sync {
+            now = 1.80
+            c.flushActionBoundary()
+            // Delayed stream callback was captured before this action.
+            c.process(base, status: .complete, displayTime: nil, captured: 1.62)
+        }
+        let finish = try #require(respond)
+        finish(base)
+        c.queue.sync {}
+        #expect(box.frames.count == 2)
+        #expect(box.frames.last?.captured == 1.80)
+        // A delayed stream frame must not roll back the newer delivered snapshot either.
+        let prior = try Self.buffer(fill: Self.grayBGRA(210))
+        c.queue.sync {
+            now = 2.10
+            c.process(prior, status: .complete, displayTime: nil, captured: 1.74)
+        }
+        #expect(box.frames.count == 2)
+    }
+
+    @Test func pendingFlashIsNotProofOfAPostActionFrame() throws {
+        let base = try Self.buffer(fill: Self.grayBGRA(55))
+        let flash = try Self.buffer(fill: Self.grayBGRA(155))
+        let box = TraceBox()
+        var now = 1.60
+        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        defer { c.stop() }
+        c.actionQuietDelay = 10
+        c.snapshot = { _, done in done(base) }
+        c.queue.sync {
+            c.process(base, status: .complete, displayTime: nil, captured: now)
+            now = 1.68
+            c.process(flash, status: .complete, displayTime: nil, captured: now)
+            #expect(c.hasPending)
+            c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+        }
+        c.queue.sync {}
+        c.queue.sync {}
+        #expect(box.frames.count == 2)
+        #expect(box.frames.last?.captured == 1.68)
+        #expect(box.frames.last?.changedRect == [])
+        #expect(!c.queue.sync { c.hasActionFallback })
     }
 }
