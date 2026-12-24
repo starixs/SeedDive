@@ -159,17 +159,45 @@ struct RoseTests {
         let pauseStart = clock.frame(signal: .idle, at: 1.0, level: nil, motion: motion)
         #expect(pauseStart.ink == 1 && pauseStart.seedOpacity == 0)
 
+        // Early pause must stay a clean ring exploding into particles instead of collapsing
+        // prematurely into twisted multi-contour petals that resemble .thinking.
+        let earlyPause = clock.frame(signal: .idle, at: 1.0 + motion.morph * 0.25, level: nil, motion: motion)
+        let earlyDrift = zip(active.points, earlyPause.points)
+            .map { hypot($0.x - $1.x, $0.y - $1.y) }
+            .reduce(0, +) / Double(active.points.count)
+        #expect(earlyDrift < 1.5)
+        #expect(earlyPause.seedOpacity == 0 && earlyPause.scatter > 3)
+
+        // Mid pause mirrors Resume's full 5pt particle burst.
         let midPause = clock.frame(signal: .idle, at: 1.0 + motion.morph * 0.5, level: nil, motion: motion)
-        #expect(midPause.ink > 0 && midPause.ink < 1)
-        #expect(midPause.seedOpacity > 0 && midPause.seedOpacity < 1)
+        #expect(midPause.scatter > 4.5)
+
+        // Late pause cross-fades the dissolving ring/particles cleanly into the SeedMark.
+        let latePause = clock.frame(signal: .idle, at: 1.0 + motion.morph * 0.78, level: nil, motion: motion)
+        #expect(latePause.ink > 0 && latePause.ink < 1)
+        #expect(latePause.seedOpacity > 0 && latePause.seedOpacity < 1)
+        #expect(latePause.trail < active.trail)
 
         let settledPause = clock.frame(signal: .idle, at: 1.0 + motion.morph + 0.1, level: nil, motion: motion)
-        #expect(settledPause.ink == 0 && settledPause.seedOpacity == 1 && settledPause.points == RosePath.seed)
+        #expect(settledPause.ink == 0 && settledPause.seedOpacity == 1 && settledPause.scatter == 0 && settledPause.points == RosePath.seed)
 
         let resumeStart = clock.frame(signal: .listening, at: 3.0, level: 2, motion: motion)
         #expect(resumeStart.seedOpacity == 1 && resumeStart.points == RosePath.seed)
         let resumed = clock.frame(signal: .listening, at: 3.8, level: 2, motion: motion)
         #expect(resumed.seedOpacity == 0 && resumed.ink == 1)
+    }
+
+    @Test func pausingAfterSpinningWorkingUnwindsThroughShortestAngle() {
+        let clock = RoseClock()
+        var t = 0.0
+        while t < 12.0 {
+            _ = clock.frame(signal: .working, at: t, level: nil, motion: motion)
+            t += 1.0 / 60.0
+        }
+        let pauseStart = clock.frame(signal: .idle, at: t, level: nil, motion: motion)
+        #expect(abs(pauseStart.angle) <= .pi + 0.0001)
+        let settled = clock.frame(signal: .idle, at: t + motion.morph + 0.1, level: nil, motion: motion)
+        #expect(settled.angle == 0)
     }
 }
 
