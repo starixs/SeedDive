@@ -134,7 +134,20 @@ import Testing
 
     @Test func instructionAndPostDropCopyAreConciseAndSpecific() {
         #expect(PermissionGuideCopy.instruction(appName: "StarDive", chinese: true) == "将「StarDive」拖到上面的列表中以完成授权")
-        #expect(PermissionGuideCopy.postDropInstruction(for: .screenRecording, chinese: true).contains("退出并重新打开"))
+        let screenPostDrop = PermissionGuideCopy.postDropInstruction(for: .screenRecording, chinese: true)
+        #expect(screenPostDrop.contains("退出并重新打开"))
+        #expect(screenPostDrop.contains("移除"))
         #expect(PermissionGuideCopy.postDropInstruction(for: .accessibility, chinese: true).contains("移除"))
+    }
+
+    @Test func flowResumeDetectsStalePermissionStillMissingAfterRelaunch() {
+        let resume = PermissionFlowResume(surface: .onboarding, pendingKind: .screenRecording, savedAt: 1000)
+
+        let stillOff = InputReadiness.Permissions(screenRecording: false, accessibility: true, microphone: .allowed)
+        #expect(resume.stillMissingAfterRelaunch(in: stillOff))
+
+        let stalePreflightRefused = InputReadiness.Permissions(screenRecording: true, accessibility: true, microphone: .allowed)
+        #expect(resume.stillMissingAfterRelaunch(in: stalePreflightRefused, screenCaptureRefused: true))
+        #expect(!resume.stillMissingAfterRelaunch(in: stalePreflightRefused, screenCaptureRefused: false))
     }
 }

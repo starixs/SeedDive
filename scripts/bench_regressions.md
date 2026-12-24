@@ -13,6 +13,8 @@ The default checks the set of published raw files against the sections in
 the report, the planned count within each recorded scenario, run IDs,
 timing values, success flags, endpoint outcomes and a fresh rendering of
 BENCHMARKS.md. It does not execute the printed reproduction commands.
+Those commands preserve custom client execution, rendering and accessibility
+delays (milliseconds) and the per-run timeout (seconds).
 
 A failed task is useful data. It increments recorded_failures without
 failing the integrity check. Removing that row, duplicating a run, losing
@@ -24,6 +26,32 @@ declared scope. These checks assume the recorded plan itself is trustworthy.
 A null clock and a zero observation are different. Existing timing
 conventions are preserved. No local wall clock or live model determines
 whether a regression passes.
+
+## Semantic release checks
+
+For a candidate evaluated against a local human-calibrated v3 recording, give
+the checker the original HTML index. Keep the recording outside the checkout.
+
+```sh
+make bench-check SEMANTIC_INDEX="/path to local benchmark/index.html"
+python scripts/bench_regressions.py --semantic-index "/path to local benchmark/index.html"
+```
+
+The checker reads the inline JSON without running page scripts, following
+links or opening any answer file. It reconciles speech segments with tasks,
+excludes noise, and recounts understanding, grounding, completion, misoperation
+and efficiency by segment, task and task type. It checks the denominators for
+known and applicable outcomes and counts primary and secondary causes separately
+across all six layers. A single task can have several primary causes. It also
+checks the development split and the declared size of the sealed split. The
+output contains aggregate counts.
+
+A passing check establishes the integrity of the baseline counts. Score each
+candidate separately on the same tasks. Count only a calibrated pass as complete.
+Keep partial results, unknowns and major misoperations visible. A command receipt
+or a model's completion message alone cannot establish success. Report short
+tasks and long-horizon tasks separately, and reserve the blind split for the
+frozen candidate. Do not publish recordings, transcripts or screen contents.
 
 ## Speech release checks
 

@@ -11,9 +11,10 @@ import numpy as np
 import sherpa_onnx as sherpa
 
 from ..raixis_auth import _windows_session_bytes
+from . import _bundled_audio_dir
 from .vad import EnergyVAD
 
-MODELS = Path(__file__).parent / "speaker_models"
+MODELS = _bundled_audio_dir() / "speaker_models"
 CAM = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 DIGESTS = {
     CAM: "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",

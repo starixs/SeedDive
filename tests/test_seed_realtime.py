@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
-from freefall.live import seed_realtime as seed
+from freefall.capture.ring import FrameRing
+from freefall.live import seed_agent, seed_realtime as seed
 from freefall.providers.base import ProviderError
 from freefall.types import Frame, ToolSpec
 
@@ -158,6 +159,88 @@ def test_media_and_pacing(peer, monkeypatch):
         monkeypatch.setattr(seed, "_jpeg", revoke)
         assert not await b.send_frame(frame)
         assert len(peer.sent) == 14
+
+    asyncio.run(run())
+
+
+def test_seed_frame_pacing_counts_a_blocking_send_from_its_start(monkeypatch):
+    async def run():
+        clock = {"now": 0.0}
+        ring = FrameRing()
+        writes: list[float] = []
+        first = Frame(b"one", 64, 40, 0.0)
+        second = Frame(b"two", 64, 40, 0.5)
+        ring.push(first, seq=1)
+
+        class FakeAsyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, delay):
+                clock["now"] += max(0.0, delay)
+                await asyncio.sleep(0)
+
+        class View:
+            def __init__(self, seq):
+                self.seq = seq
+                self.image = f"image-{seq}"
+                self.frame_id = f"frame_{seq}"
+
+            def matches(self, frame):
+                return True
+
+        class Encoder:
+            def encode(self, frame, displays, **kwargs):
+                return View(frame.seq)
+
+        backend = SimpleNamespace(max_fps=2.0)
+        agent = seed_agent.SeedRealtimeAgent.__new__(seed_agent.SeedRealtimeAgent)
+        agent.backend = backend
+        agent.s = SimpleNamespace(
+            ring=ring,
+            displays={},
+            capture_mode="screen",
+            clock=SimpleNamespace(now=lambda: clock["now"]),
+        )
+        agent._mic_ready = asyncio.Event()
+        agent._mic_ready.set()
+        agent._initial_seq = 0
+        agent.closed = False
+        agent.metrics = SimpleNamespace(frames_sent=0, frames_skipped=0)
+        agent.timing = SimpleNamespace(sample=lambda *args: None)
+        agent._encoder = Encoder()
+        agent._native = False
+        agent._views = []
+        agent._ready = lambda frame: True
+        agent._scope = lambda: None
+        agent._shared_batch = lambda active, previous: [active]
+        agent._record_evidence = lambda: None
+        agent.current = lambda sent: True
+        agent._age = lambda frame: 0.0
+        agent._record = lambda *args, **kwargs: None
+        agent._remember_view = lambda sent: None
+
+        async def await_pending_meta():
+            return None
+
+        agent._await_pending_meta = await_pending_meta
+
+        async def send_image(image, frame_id):
+            writes.append(clock["now"])
+            if len(writes) == 1:
+                ring.push(second, seq=2)
+                clock["now"] += 0.3  # a blocking write after the image reached the socket
+            else:
+                agent.closed = True
+
+        backend.send_image = send_image
+        monkeypatch.setattr(seed_agent, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+        monkeypatch.setattr(seed_agent, "asyncio", FakeAsyncio())
+        monkeypatch.setattr(seed_agent, "_focus", lambda session: None)
+        monkeypatch.setattr(seed_agent, "shared_cursor", lambda session, frame: None)
+        monkeypatch.setattr(seed_agent, "timeline_mark", lambda *args: None)
+        await asyncio.wait_for(agent._frames(), timeout=1.0)
+        assert writes == pytest.approx([0.0, 0.5])
 
     asyncio.run(run())
 
@@ -635,6 +718,7 @@ def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
         args, kw = seed._Connect.await_args
         assert args == ("wss://gateway.example/api/seeddive/v1/realtime",)
         assert kw["additional_headers"] == {
+            **raixis_auth.client_headers(),
             "Authorization": "Bearer local-bearer",
             "X-SeedDive-Session-Id": "s_localvoice",
         }

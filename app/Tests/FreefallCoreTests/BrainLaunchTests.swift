@@ -11,8 +11,11 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "SEED_REALTIME_API_KEY", "TYPESAFE_API_KEY"])
+                                            "ARK_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_COMPATIBLE_API_KEY",
+                                            "SEED_REALTIME_API_KEY", "TYPESAFE_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
+        #expect(BrainLaunch.spec(provider: OpenAICompatible.name, model: "gpt-4o-mini") == "openai-compatible:gpt-4o-mini")
+        #expect(BrainLaunch.provider(named: OpenAICompatible.name).keyOptional)
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
@@ -45,6 +48,30 @@ import Testing
             == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
         #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
+        #expect(BrainLaunch.brainKeyAccounts(provider: OpenAICompatible.name, liveProvider: "off") == [OpenAICompatible.key])
+        #expect(!BrainLaunch.brainKeyAccounts(provider: OpenAICompatible.name, liveProvider: "off").contains("OPENAI_API_KEY"))
+    }
+
+    @Test func childEnvironmentPassesExplicitBaseURLsOnlyInOpenSourceEdition() {
+        let base = ["PATH": "/usr/bin", BrainLaunch.appBaseURLsEnv: "ark"]
+        let extra = [
+            "FREEFALL_ARK_BASE_URL": "https://ark-gw.example/v3",
+            BrainLaunch.appBaseURLsEnv: "ark",
+        ]
+        let oss = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "k"],
+                                               providerSpec: "ark:coze-2-2-turbo-261215",
+                                               extraEnv: extra, edition: .openSource)
+        #expect(oss["FREEFALL_ARK_BASE_URL"] == "https://ark-gw.example/v3")
+        #expect(oss[BrainLaunch.appBaseURLsEnv] == "ark")
+
+        let inheritedOnly = BrainLaunch.childEnvironment(base: base, keys: [:], providerSpec: "ark:coze-2-2-turbo-261215", edition: .openSource)
+        #expect(inheritedOnly[BrainLaunch.appBaseURLsEnv] == nil)
+
+        let official = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "k"],
+                                                    providerSpec: "raixis:doubao-seed-2-2-turbo",
+                                                    extraEnv: extra, edition: .official)
+        #expect(official["FREEFALL_ARK_BASE_URL"] == nil)
+        #expect(official[BrainLaunch.appBaseURLsEnv] == nil)
     }
 
     @Test func childEnvironmentCarriesKeychainKeysAndStripsInheritedOnes() {

@@ -14,6 +14,14 @@ public enum Bailian {
     public static let live = "qwen:qwen3.8-omni-flash-realtime"
 }
 
+public enum OpenAICompatible {
+    public static let name = "OpenAI Compatible"
+    public static let vendor = "openai-compatible"
+    public static let key = "OPENAI_COMPATIBLE_API_KEY"
+    public static let defaultModel = ""
+    public static let defaultBaseURL = "http://127.0.0.1:8000/v1"
+}
+
 /// Pure logic for starting the local brain from the app: which provider spec,
 /// which keys, which command, and what to tell the user when it fails.
 /// The process itself lives in FreefallClient/BrainProcess.swift.
@@ -25,8 +33,19 @@ public enum BrainLaunch {
         public let keyAccount: String?  // Keychain account = env var name
         public let defaultModel: String
         public let keyHint: String  // where to get a key, plain words
+        public let keyOptional: Bool
         /// Replays a fixed script without looking at the screen: dry run only.
         public var scripted: Bool { vendor == "fake" }
+
+        public init(name: String, vendor: String, keyAccount: String?, defaultModel: String,
+                    keyHint: String, keyOptional: Bool = false) {
+            self.name = name
+            self.vendor = vendor
+            self.keyAccount = keyAccount
+            self.defaultModel = defaultModel
+            self.keyHint = keyHint
+            self.keyOptional = keyOptional
+        }
     }
 
     /// What a change of provider, model or key does to a running setup.
@@ -68,6 +87,9 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl-plus", keyHint: "千问 AI 平台 · maas.qianwenaiapi.com"),
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
                  defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys"),
+        Provider(name: OpenAICompatible.name, vendor: OpenAICompatible.vendor, keyAccount: OpenAICompatible.key,
+                 defaultModel: OpenAICompatible.defaultModel,
+                 keyHint: "Any OpenAI-compatible /v1 endpoint (API key optional)", keyOptional: true),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
@@ -105,11 +127,19 @@ public enum BrainLaunch {
         if selected.vendor == "ark", LiveProviders.isDoubao(liveProvider) { return [Doubao.key] }
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKeyMap: [String: String] = edition.supportsOpenAI
-            ? ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
+            ? ["qwen-direct": Bailian.key,
+               "gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
                "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY", "openai": "OPENAI_API_KEY"]
             : ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY"]
         let liveKey = liveKeyMap[liveVendor]
         if selected.vendor == "ollama" { return liveKey.map { [$0] } ?? [] }
+        if selected.vendor == OpenAICompatible.vendor {
+            var out: [String] = []
+            for a in [selected.keyAccount, liveKey].compactMap({ $0 }) where !out.contains(a) {
+                out.append(a)
+            }
+            return out
+        }
         let extraOpenAI: String? = (edition.supportsOpenAI && selected.vendor != "ark") ? "OPENAI_API_KEY" : nil
         var out: [String] = []
         for a in [selected.keyAccount, liveKey, extraOpenAI].compactMap({ $0 }) where !out.contains(a) {
@@ -140,11 +170,18 @@ public enum BrainLaunch {
     /// brain quits when the app closes its stdin, so a crashed app never
     /// leaves a brain with stale keys behind. A brain started by hand keeps
     /// its own environment; this is only the app's launch.
+    public static let appBaseURLsEnv = "FREEFALL_APP_BASE_URLS"
+
+    public static func baseURLEnvName(forVendor vendor: String) -> String {
+        "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
+    }
+
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil, providerSpec: String = "",
                                         extraEnv: [String: String] = [:], edition: AppEdition = .current) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
+        env.removeValue(forKey: appBaseURLsEnv)  // only set explicitly by the open-source app UI
         if providerSpec.hasPrefix("bailian:") || providerSpec.hasPrefix("ark:") || providerSpec.hasPrefix("raixis:") {
             let allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
             env = env.filter { allowed.contains($0.key) }
@@ -153,6 +190,9 @@ public enum BrainLaunch {
         let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
+            if edition == .official && (k == appBaseURLsEnv || k.uppercased().hasSuffix("_BASE_URL")) {
+                continue
+            }
             env[k] = v
         }
         // Derive policy from the bundle even when the child uses a development

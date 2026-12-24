@@ -169,7 +169,7 @@ def test_speech_during_planning(monkeypatch, op):
             initial = s.tasks.add("查看本地项目", activate=True)
             s.current = initial.id
             old = s.job = asyncio.create_task(asyncio.Event().wait())
-            request(peer, "只看昨天修改的文件", op=op)
+            request(peer, ("停止当前任务，改为" if op == "replace" else "") + "只看昨天修改的文件", op=op)
             reply = await result(peer)
             if op == "start":
                 assert not reply["ok"] and not old.done()
@@ -420,13 +420,17 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
 
 
 @pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
-@pytest.mark.parametrize("status", ["ready", "local", "ambiguous", "stale", "pending", "missing_proof", "shortcut"])
+@pytest.mark.parametrize(
+    "status", ["ready", "local", "direction", "ambiguous", "stale", "pending", "missing_proof", "shortcut"]
+)
 @pytest.mark.parametrize("scope", ["app", "screen"])
-def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
+@pytest.mark.parametrize("raixis_grid", [False, True])
+def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_grid):
     from io import BytesIO
     from PIL import Image
     from brain_host import as_brain_host
     from freefall.providers.fake import FakeProvider
+    from freefall.providers.raixis import RaixisProvider
     from freefall.types import Frame
 
     as_brain_host(monkeypatch, "macos")
@@ -437,6 +441,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             s.capture_mode = scope
             s.target_app = "Fixture" if scope == "app" else None
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
+            if status == "direction":
+                s.capabilities.add("ax.directory.window")
             s.consent = True
             s.voice_context.restore("test-account", False)
             from freefall.server.dispatch import WireGate
@@ -448,6 +454,8 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                 s.capabilities.add("ax.directory.local")
             token = "dir_local-00000000-0000-0000-0000-000000000001" if status == "local" else "dir_fixture"
             model = FakeProvider(script=["double 300 210\n"] * 2)
+            if raixis_grid:
+                model.coordinate_space = RaixisProvider.coordinate_space
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
             monkeypatch.setattr(s, "_require_key_async", AsyncMock())
             from freefall.server.dispatch import SessionBrain
@@ -484,13 +492,15 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                             frame=[1280, 831],
                         )
                     assert "归档" in data["directory_names"]
+                    if status == "direction":
+                        assert data["directory_side"] == "right" and data["directory_app"] == "访达"
                     if status == "shortcut":
                         assert data["directory_gesture"] == "shortcut"
                     elif mode == "background":
                         assert data["directory_gesture"] == ("open" if status == "local" else "double")
                     return dict(
                         directory_status="ready"
-                        if status in ("pending", "missing_proof", "shortcut", "local")
+                        if status in ("pending", "missing_proof", "shortcut", "local", "direction")
                         else status,
                         directory_token=token,
                         frame=[1280, 831],
@@ -505,12 +515,14 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
                 return dict(ok=True, observed={"via": "hid-events"}, at=2.0)
 
             s.request = desktop
-            request(peer, "选中归档文件夹，然后按 Command+O" if status == "shortcut" else "打开归档文件夹。")
+            words = "选中归档文件夹，然后按 Command+O" if status == "shortcut" else "打开归档文件夹。"
+            request(peer, "打开右边那个访达窗口里的归档文件夹。" if status == "direction" else words)
             assert (await result(peer))["ok"]
             await asyncio.wait_for(s.job, 5)
             assert queries and not model.calls
             if mode in ("drive", "background") and status in ("local", "ready"):
                 assert risk.await_count == (0 if status == "local" else 1)
+            assert not s._conversation_tasks
             updates = [d for k, d in events if k == "task.updated"]
             if status == "missing_proof" and mode in ("drive", "background"):
                 visual.assert_awaited_once()
@@ -524,10 +536,11 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope):
             elif status == "pending" and mode in ("drive", "background"):
                 assert len(actions) == 1 and len(queries) == 2
                 assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)
-            elif status in ("pending", "missing_proof", "ready", "local"):
+            elif status in ("pending", "missing_proof", "ready", "local", "direction"):
                 assert len(actions) == 1
                 assert actions[0]["open_folder"] == {"table": token, "n": 1}
-                assert actions[0]["line"].startswith("point " if mode == "guide" else "double ")
+                # AX coordinates belong to this 1280 x 831 frame, even on a grid-based model.
+                assert actions[0]["line"].split()[:3] == ["point" if mode == "guide" else "double", "170", "118"]
                 assert updates[-1]["state"] == "done"
                 assert len(queries) == (1 if mode in ("guide", "dry-run") else 2)
             else:
@@ -555,12 +568,50 @@ def test_windows_idle_scoped_request_uses_complete_transcript(monkeypatch, op, w
 
 
 @pytest.mark.parametrize(
-    "text", ["在列表里打开它", "在窗口上不要点击确认", "在列表里点击哪个？", "从菜单打开", "继续上一次"]
+    "text",
+    [
+        "在列表里打开它",
+        "在窗口上不要点击确认",
+        "在列表里点击哪个？",
+        "从菜单打开",
+        "继续上一次",
+        "在对话框输入它",
+        "在对话框不要输入你好",
+        "在对话框输入",
+        "在对话框输入什么？",
+    ],
 )
 def test_scoped_fragment_is_not_a_new_task(text):
     from freefall.live.hosted_tasks import standalone_request
 
     assert not standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize("op", ["supplement", "replace"])
+@pytest.mark.parametrize(
+    "words",
+    [
+        "在对话框输入你好",
+        "帮我在搜索框里输入天气",
+        "输入你好",
+        "在微信对话框发送收到",
+        "在浏览器里打开知乎",
+        "按下回车",
+    ],
+)
+def test_macos_idle_scoped_and_input_requests_submit_cleanly(monkeypatch, op, words):
+    async def run():
+        async with hosted(monkeypatch) as (s, peer, events):
+            s.platform = "macos"
+            monkeypatch.setattr(s, "start", AsyncMock(return_value={"task_id": 7}))
+            request(peer, words, op=op)
+            assert (await result(peer))["ok"]
+            s.start.assert_awaited_once()
+            assert s.start.await_args.args == (words,)
+            assert s.start.await_args.kwargs["key"] is None
+            assert not any(k == "say" for k, _ in events)
+
+    asyncio.run(run())
 
 
 def test_stalled_response_releases_input_and_returns_to_local_listening(monkeypatch):

@@ -105,7 +105,8 @@ private struct RoseCanvas: View {
     var body: some View {
         let quiet = still || reduced || Theme.Motion.reduce
         let palette = RoseInk(background: background, ink: ink, environment: environment)
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: quiet || (settled && signal.terminal))) { tick in
+        let settles = signal.terminal || signal == .idle
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: quiet || (settled && settles))) { tick in
             let time = tick.date.timeIntervalSinceReferenceDate
             Canvas { context, bounds in
                 let sample = clock.frame(signal: signal, at: time, level: level, motion: motion, still: quiet)
@@ -115,7 +116,14 @@ private struct RoseCanvas: View {
         .frame(width: size, height: size)
         .task(id: signal) {
             settled = false
-            guard signal.terminal, !quiet else { return }
+            guard !quiet else { return }
+            if signal == .idle {
+                let hold = max(0.05, motion.morph + 0.08)
+                try? await Task.sleep(for: .seconds(hold))
+                if !Task.isCancelled { settled = true }
+                return
+            }
+            guard signal.terminal else { return }
             let hold = max(motion.fadeOut, 0.14 + motion.write + (signal == .error ? 0.62 : 0.06))
             try? await Task.sleep(for: .seconds(hold))
             if !Task.isCancelled { settled = true }
@@ -139,7 +147,7 @@ struct IslandMark: View {
     #endif
 
     var body: some View {
-        if signal == .idle {
+        if still && signal == .idle {
             SeedMark(size: size - 2)
         } else {
             RoseCanvas(signal: signal, level: level, size: size, background: background, ink: ink,

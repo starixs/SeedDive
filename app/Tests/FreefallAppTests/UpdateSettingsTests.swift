@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 @testable import FreefallClient
 @testable import FreefallCore
+import SwiftUI
 import Testing
 @testable import FreefallApp
 
@@ -313,6 +314,8 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
         // Immediately transitions to .installing and detaches session without waiting on the main thread.
         #expect(u.phase == .installing)
         #expect(!u.menuEnabled)
+        #expect(!state.updateMenuEnabled)
+        #expect(state.updateActionTitle == tr("正在安装…", "Installing…"))
         #expect(state.session == nil)
     }
 
@@ -320,4 +323,81 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     #expect(signer.sawBackgroundThread)
     #expect(signer.calls == 2)
     #expect(UpdateInstaller.bundleInfo(running).version == "0.3.0")
+}
+
+@MainActor
+@Test func settingsUpdateStateSyncsWithUpdateControllerAndTriggersCheck() throws {
+    let suite = "com.starixs.StarDive.update-settings-state-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let state = AppState(store: store)
+    #expect(state.updateActionTitle == tr("检查更新…", "Check for Updates…"))
+    #expect(state.updateMenuEnabled)
+    #expect(state.updateRollbackVersion == nil)
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ff-update-settings-\(UUID().uuidString.prefix(8))")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let profile = root.appendingPathComponent("profile")
+    let prev = profile.appendingPathComponent("StarDive-previous.app")
+    try FileManager.default.createDirectory(at: prev.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    let plist: [String: Any] = ["CFBundleIdentifier": "com.starixs.StarDive",
+                                "CFBundleShortVersionString": "0.0.18",
+                                "CFBundleExecutable": "StarDive",
+                                "CFBundlePackageType": "APPL"]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        .write(to: prev.appendingPathComponent("Contents/Info.plist"))
+    var updateState = UpdateInstall.State(fromVersion: "0.0.18", toVersion: "0.0.19",
+                                          appPath: root.appendingPathComponent("StarDive.app").path,
+                                          previousPath: prev.path)
+    updateState.brainFailures = UpdateInstall.failuresBeforeRollback
+    try JSONEncoder().encode(updateState).write(to: profile.appendingPathComponent("update-state.json"))
+
+    let installer = UpdateInstaller(profile: profile)
+    let u = UpdateController(state: state, appURL: root.appendingPathComponent("StarDive.app"),
+                             current: "0.0.19", installer: installer)
+    #expect(state.updateActionTitle == tr("检查更新…", "Check for Updates…"))
+    #expect(state.updateMenuEnabled)
+    #expect(state.updateRollbackVersion == "0.0.18")
+
+    var presented = false
+    u.alertRunner = { _, _, _, _ in
+        presented = true
+        return .alertFirstButtonReturn
+    }
+    state.checkForUpdates = { [weak u] in u?.menuAction() }
+    state.settingsPane = .general
+    state.checkForUpdates()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented)
+    #expect(state.settingsPane == .general)
+}
+
+@MainActor
+@Test func settingsStartupAndAboutRenderExplicitCheckForUpdatesControls() throws {
+    _ = NSApplication.shared
+    let suite = "com.starixs.StarDive.update-settings-render-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let state = AppState(store: store)
+    state.updateNote = tr("发现新版本 0.0.22", "StarDive 0.0.22 is available")
+    state.updateRollbackVersion = "0.0.18"
+    let settings = SettingsView(state: state)
+
+    let startupRenderer = ImageRenderer(content: settings.startupSection.frame(width: 560).environment(\.onboardingStatic, true))
+    #expect(startupRenderer.cgImage != nil)
+
+    let aboutRenderer = ImageRenderer(content: settings.about.frame(width: 560).environment(\.onboardingStatic, true))
+    #expect(aboutRenderer.cgImage != nil)
+
+    // Verify busy state renders cleanly when checking/downloading.
+    state.updateMenuTitle = tr("正在检查更新…", "Checking for Updates…")
+    state.updateMenuEnabled = false
+    let busyStartup = ImageRenderer(content: settings.startupSection.frame(width: 560).environment(\.onboardingStatic, true))
+    #expect(busyStartup.cgImage != nil)
+    let busyAbout = ImageRenderer(content: settings.about.frame(width: 560).environment(\.onboardingStatic, true))
+    #expect(busyAbout.cgImage != nil)
 }

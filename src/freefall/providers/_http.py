@@ -18,6 +18,10 @@ from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# Bounded first-byte/chunk read timeout for Windows hosted planner turns so a
+# stalled gateway socket fails over into the planner's single retry instead of
+# blocking voice interaction for a full minute.
+WINDOWS_PLANNER_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
 # over a minute before its first token on a modest GPU or the CPU, most of it
 # reading a large screenshot (public #1225). Nothing is billed and nothing
@@ -443,11 +447,14 @@ async def sse_json(
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
     journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
+    timeout: httpx.Timeout | float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
-    extra = {}
+    extra: dict[str, Any] = {}
+    if timeout is not None:
+        extra["timeout"] = timeout
     if journal_request:
         from ..windows_timing import mark
 

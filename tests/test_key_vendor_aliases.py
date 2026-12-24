@@ -32,6 +32,17 @@ def test_every_spec_name_reads_a_known_key(vendor):
     assert key is None or key in DEFAULT_KEY_ENVS or vendor in CONFIGURED_ONLY, (vendor, key)
 
 
+def test_qwen_direct_checks_the_same_dashscope_key_as_the_live_agent(monkeypatch):
+    spec = "qwen-direct:qwen3.8-omni-flash-realtime"
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("QWEN_API_KEY", raising=False)
+    cfg = Config()
+    assert not _vendor_has_key(cfg, spec)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-only")
+    assert _vendor_has_key(cfg, spec)
+    assert _key_vendor(spec) == "dashscope"
+
+
 @pytest.mark.parametrize("signed_in", [False, True])
 def test_raixis_realtime_uses_account_login_even_when_a_direct_seed_key_exists(monkeypatch, signed_in):
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: signed_in)

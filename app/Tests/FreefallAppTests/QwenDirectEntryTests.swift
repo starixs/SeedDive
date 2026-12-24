@@ -1,0 +1,108 @@
+import Foundation
+import Testing
+@testable import FreefallApp
+import FreefallCore
+
+@MainActor
+struct QwenDirectEntryTests {
+    @Test(arguments: ["Local", Bailian.name])
+    func savedSelection(provider: String) {
+        let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set(provider, forKey: "provider")
+        let initial = AppState(store: store, edition: .openSource)
+        let fallback = provider == Bailian.name ? Bailian.live : LiveProviders.appDefault
+        #expect(initial.selectedLiveProvider == fallback)
+        initial.liveProvider = LiveProviders.qwenDirect
+        initial.realtimeOnWake = initial.liveProvider
+
+        let state = AppState(store: store, edition: .openSource)
+        #expect(state.selectedLiveProvider == LiveProviders.qwenDirect)
+        #expect(state.automaticIslandVoice)
+        let saved = [Bailian.key: "synthetic", "GEMINI_API_KEY": "unused"]
+        let keys = saved.filter { state.brainAccounts.contains($0.key) }
+        let env = BrainLaunch.childEnvironment(base: [Bailian.key: "inherited"], keys: keys,
+                                                providerSpec: state.providerSpec, extraEnv: state.brainEnvironment)
+        #expect(env["DASHSCOPE_API_KEY"] == "synthetic")
+        #expect(env["FREEFALL_BAILIAN_PLATFORM"] == "qianwen")
+        #expect(env["GEMINI_API_KEY"] == nil)
+        let recipients = Disclosure.recipients(provider: provider, liveProvider: state.selectedLiveProvider,
+                                                 openAIKey: false)
+        #expect(recipients == ["Alibaba Cloud"])
+        #expect(Disclosure.company(vendor: "qwen-direct") == "Alibaba Cloud")
+
+        let official = AppState(store: store, edition: .official)
+        #expect(official.selectedLiveProvider.hasPrefix("raixis:"))
+        #expect(official.brainAccounts.isEmpty)
+    }
+
+    @Test(arguments: ["Local", Bailian.name])
+    func switchingEnginesPreservesWakeChoice(provider: String) {
+        let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set(provider, forKey: "provider")
+        let state = AppState(store: store, edition: .openSource)
+        let settings = SettingsView(state: state)
+        state.realtimeOnWake = nil
+        settings.liveEnginePicker.selection = LiveProviders.qwenDirect
+        #expect(state.realtimeOnWake == nil)
+        let qwen = AppState.recipientLabel("Alibaba Cloud")
+        #expect(settings.liveStreamNote.contains(qwen))
+        #expect(!settings.liveStreamNote.contains(LiveProviders.qwenDirect))
+        state.realtimeOnWake = state.selectedLiveProvider
+        settings.liveEnginePicker.selection = LiveProviders.appDefault
+        let restored = AppState(store: store, edition: .openSource)
+        #expect(restored.selectedLiveProvider == (provider == Bailian.name ? Bailian.live : LiveProviders.appDefault))
+        #expect(restored.automaticIslandVoice)
+        #expect(settings.liveStreamNote.contains(provider == Bailian.name ? qwen : "Google"))
+        #expect(state.brainEnvironment["FREEFALL_BAILIAN_PLATFORM"] == nil)
+        #expect(settings.liveEnginePicker.options.first?.title == tr("标准", "Standard"))
+        #expect(settings.liveEnginePicker.options.last?.title == tr("多步任务", "Multi-step tasks"))
+        settings.liveEnginePicker.selection = LiveProviders.qwenDirect
+        #expect(state.automaticIslandVoice)
+    }
+
+    @Test func typedCommandRoutesToQwenLiveOnlyWhenEligible() throws {
+        let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let official = AppState(store: store, edition: .official)
+        official.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "t@example.com", displayName: "Test", credits: 100,
+            realtimeAvailable: true, skydiveAvailable: true
+        ))
+        #expect(official.textLiveProvider == LiveProviders.raixisSkydive)
+
+        let open = AppState(store: store, edition: .openSource)
+        open.provider = "Local"
+        open.liveProvider = LiveProviders.qwenDirect
+        open.realtimeOnWake = nil
+        #expect(open.textLiveProvider == LiveProviders.qwenDirect)
+        #expect(!open.automaticIslandVoice)
+        // Typing in Qwen Multi-step mode with wake-on-invoke off still surfaces Alibaba Cloud in disclosure.
+        open.needsDisclosure = true
+        #expect(open.shownRecipients.contains("Alibaba Cloud"))
+        open.needsDisclosure = false
+
+        open.provider = Bailian.name
+        open.liveProvider = LiveProviders.qwenDirect
+        #expect(open.textLiveProvider == LiveProviders.qwenDirect)
+
+        open.liveProvider = LiveProviders.appDefault
+        #expect(open.textLiveProvider == nil)
+
+        open.liveProvider = LiveProviders.qwenDirect
+        open.forcedMode = .dryRun
+        #expect(open.textLiveProvider == nil)
+
+        var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisSkydive)
+        let data = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(InputTextAppend.self, from: data)
+        #expect(decoded.live_provider == LiveProviders.raixisSkydive)
+        payload = InputTextAppend(text: "重放", replay: true, liveProvider: LiveProviders.raixisSkydive)
+        #expect(payload.live_provider == nil)
+    }
+}

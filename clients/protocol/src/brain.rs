@@ -118,6 +118,9 @@ pub struct InputTextAppend {
     /// not transcribe: handled as speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<bool>,
+    /// Optional realtime engine spec for typed commands routed through Qwen Live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -247,6 +250,8 @@ pub struct LiveStart {
     /// Spoken replies are opt-in: anything but true keeps the voice silent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speak: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_replay: Option<bool>,
 }
 
 /// One row of the accessibility table. Role and names are untrusted app text.
@@ -304,6 +309,10 @@ pub struct AxElements {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AxResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_options: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,11 +598,27 @@ pub enum InkShape {
     Clear,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InkCoordSpace {
+    #[serde(rename = "pixels")]
+    Pixels,
+    #[serde(rename = "norm_1000")]
+    Norm1000,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct InkDraw {
     pub shape: InkShape,
     pub params: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_space: Option<InkCoordSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,6 +635,8 @@ pub struct LiveState {
     pub fps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

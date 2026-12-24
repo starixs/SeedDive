@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .app_notes import FILE_NAME as NOTES_FILE
 from .app_notes import AppNotesError, read_app_table
+from .instructions import FILE_NAME as INSTRUCTIONS_FILE
 
 TASKS_FILE = "tasks.sqlite"
 CATALOG_DIR = "catalog"
@@ -145,6 +146,16 @@ def _catalog_problem(folder: Path) -> str:
     return ""
 
 
+def _instructions_problem(path: Path) -> str:
+    try:
+        path.read_bytes()
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"cannot be read ({exc.strerror or type(exc).__name__})"
+    return ""
+
+
 def stores(data_dir: str | Path) -> list[Store]:
     """Every store in the folder, in the order the README lists them."""
     folder = Path(data_dir).expanduser()
@@ -153,6 +164,16 @@ def stores(data_dir: str | Path) -> list[Store]:
     notes = folder / NOTES_FILE
     if notes.exists():
         out.append(Store(NOTES_FILE, "per-app notes", _tree_size(notes), _notes_problem(notes)))
+    instructions = folder / INSTRUCTIONS_FILE
+    if instructions.exists():
+        out.append(
+            Store(
+                INSTRUCTIONS_FILE,
+                "user instructions",
+                _tree_size(instructions),
+                _instructions_problem(instructions),
+            )
+        )
     tasks = folder / TASKS_FILE
     if tasks.exists():
         out.append(Store(TASKS_FILE, "tasks, notes and history", _tree_size(tasks), _tasks_problem(tasks)))

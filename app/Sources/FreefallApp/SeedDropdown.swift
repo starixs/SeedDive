@@ -760,8 +760,9 @@ struct SeedSelect<Value: Hashable>: View {
             .padding(.trailing, 10)
             .frame(maxWidth: .infinity)
             .frame(height: SeedSelectMetrics.triggerHeight)
-            .background(P.surface, in: shape)
+            .background(P.elevated, in: shape)
             .overlay(shape.stroke(borderColor, lineWidth: borderWidth).allowsHitTesting(false))
+            .shadow(color: P.shadowPaper, radius: 1, y: 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

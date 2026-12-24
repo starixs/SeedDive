@@ -350,4 +350,21 @@ import Testing
         #expect(Disclosure.baseURL(vendor: "ollama", env: [:], configText: "base_urls.ollama = \"http://a/v1\"\n")
             == "http://a/v1")
     }
+
+    @Test func customCompatibleAndGatewayBaseURLsAreDisclosedHonestly() {
+        #expect(Disclosure.recipients(provider: OpenAICompatible.name, model: "local-vl", liveProvider: nil, openAIKey: false,
+                                      baseURL: { $0 == OpenAICompatible.vendor ? "http://127.0.0.1:8000/v1" : nil }).isEmpty)
+        #expect(Disclosure.recipients(provider: OpenAICompatible.name, model: "vision-x", liveProvider: nil, openAIKey: false,
+                                      baseURL: { $0 == OpenAICompatible.vendor ? "https://proxy.example.net/v1" : nil })
+            == ["the OpenAI-compatible server at proxy.example.net"])
+        #expect(Disclosure.recipients(provider: "OpenAI", model: "gpt-6-luna", liveProvider: nil, openAIKey: false,
+                                      baseURL: { $0 == "openai" ? "https://gw.example.net/v1" : nil })
+            == ["OpenAI (gw.example.net)"])
+        #expect(Disclosure.recipients(provider: "OpenAI", model: "gpt-6-luna", liveProvider: nil, openAIKey: false,
+                                      baseURL: { $0 == "openai" ? "https://api.openai.com/v1" : nil })
+            == ["OpenAI"])
+        #expect(Disclosure.recipients(provider: Doubao.name, model: Doubao.model, liveProvider: nil, openAIKey: false,
+                                      baseURL: { $0 == "ark" ? "https://ark-proxy.example.net/v3" : nil })
+            == ["Volcengine Ark (Doubao) (ark-proxy.example.net)"])
+    }
 }

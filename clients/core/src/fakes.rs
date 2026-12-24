@@ -21,6 +21,7 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    pub pending: Rc<RefCell<bool>>,
 }
 
 impl FakeCapture {
@@ -36,6 +37,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            pending: Rc::new(RefCell::new(false)),
         }
     }
 }
@@ -63,6 +65,7 @@ impl Capture for FakeCapture {
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        *self.pending.borrow_mut() = false;
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
@@ -72,6 +75,9 @@ impl Capture for FakeCapture {
             height: FIXTURE_SIZE[1],
             owner,
         })
+    }
+    fn has_pending_frame(&mut self) -> bool {
+        *self.pending.borrow()
     }
 }
 
@@ -166,17 +172,22 @@ impl FakeInput {
 #[derive(Default, Clone)]
 pub struct FakeProbe {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub frontmost: Rc<RefCell<Option<Option<TargetBinding>>>>,
 }
 
 impl ProcessProbe for FakeProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
         self.alive.borrow().get(&pid).copied()
     }
+    fn frontmost(&self) -> Option<Option<TargetBinding>> {
+        *self.frontmost.borrow()
+    }
 }
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
+    pub pending: Rc<RefCell<bool>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -185,6 +196,7 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub frontmost: Rc<RefCell<Option<Option<TargetBinding>>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -205,6 +217,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        pending: capture.pending.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
@@ -213,6 +226,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        frontmost: probe.frontmost.clone(),
     };
     (
         Backends {

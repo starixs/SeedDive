@@ -85,14 +85,21 @@ def test_element_geometry_without_accessible_text(monkeypatch):
     async def ask(session, kind, timeout, **data):
         assert kind == "draw"
         assert data["region"] == [-100, 0, 800, 400]
-        assert data["args"] == {"x": 60, "y": 35, "r": 20}
+        assert data["shape"] == shape
+        assert data["args"] == {
+            "x": 60,
+            "y": 35,
+            "r": 20,
+            "element": {"x": 40, "y": 20, "w": 40, "h": 30},
+        }
         return True
 
     monkeypatch.setattr(ui, "ask_ui", ask)
-    el = dict(x=40, y=20, w=40, h=30, value="never pass through")
+    el = dict(x=40, y=20, w=40, h=30, value="never pass through", label="private label")
     frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
-    cmd = SimpleNamespace(verb="el_point", args=dict(element=el))
-    assert asyncio.run(ui.show(None, cmd, frame))
+    for shape in ("point", "arrow"):
+        cmd = SimpleNamespace(verb=f"el_{shape}", args=dict(element=el))
+        assert asyncio.run(ui.show(None, cmd, frame))
 
 
 def test_screen_to_frame_for_two_anchors(monkeypatch):

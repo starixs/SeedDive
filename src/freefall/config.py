@@ -32,6 +32,7 @@ RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raix
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
+RAIXIS_SKYDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
@@ -158,6 +159,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
+        # User-level instructions go into the planner prompt too.
+        "instructions",
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
@@ -216,9 +219,13 @@ def check_base_url(vendor: str, url: str) -> None:
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
+# Complex tasks with verified local progress may extend up to the mode's hard
+# limit; the repeat detector, progress guards, and Esc twice still stop a run
+# that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
+BACKGROUND_MAX_TURNS_HARD = 10
+DRIVE_MAX_TURNS_HARD = 16
 
 
 @dataclass
@@ -334,6 +341,10 @@ class Config:
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
     app_notes: bool = True
+    # User-level instructions (data_dir/instructions.md): standing preferences
+    # sent with the planner's system prompt on every task. False: never sent.
+    # A client can turn them off per session (session.create `instructions: false`).
+    instructions: bool = True
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
@@ -391,16 +402,6 @@ class Config:
         """The configured URL before check_base_url. Only for callers with a
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
-        if vendor == "bailian":
-            return f"https://{self.qwen_host()}/compatible-mode/v1"
-        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            return DEFAULT_BASE_URLS["ark"]
-        if (
-            vendor == "deepseek"
-            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        ):
-            return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
@@ -421,6 +422,25 @@ class Config:
                     raise ValueError(f"{api_env_name} must not contain a query string or fragment")
                 return f"{api_env}/api/seeddive/v1"
             return (self.base_urls.get("raixis") or "").rstrip("/")
+        app_base_urls = {
+            v.strip().lower() for v in (os.environ.get("FREEFALL_APP_BASE_URLS") or "").split(",") if v.strip()
+        }
+        if not is_official_build() and vendor in app_base_urls:
+            env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
+            if env:
+                if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in env:
+                    return env
+                return env.rstrip("/")
+        if vendor == "bailian":
+            return f"https://{self.qwen_host()}/compatible-mode/v1"
+        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
         # The compatible planner trims the path itself. A final slash can be part of a query value.
@@ -444,13 +464,22 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
-    def turns_for(self, mode: str) -> int:
-        """The turn limit for a run in `mode` (dry-run, background, drive,
-        guide). The user's own max_turns wins; otherwise Drive gets more
-        turns than the other modes."""
+    def turn_limits_for(self, mode: str) -> tuple[int, int]:
+        """The (soft, hard) turn limits for a run in `mode` (dry-run,
+        background, drive, guide). The user's own max_turns caps both limits;
+        otherwise Drive and Background may extend on verified local progress
+        up to their hard limits while Guide and Dry-run stay fixed."""
         if self.max_turns > 0:
-            return self.max_turns
-        return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+            return (self.max_turns, self.max_turns)
+        if mode == "drive":
+            return (DRIVE_MAX_TURNS, DRIVE_MAX_TURNS_HARD)
+        if mode == "background":
+            return (DEFAULT_MAX_TURNS, BACKGROUND_MAX_TURNS_HARD)
+        return (DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS)
+
+    def turns_for(self, mode: str) -> int:
+        """The default/soft turn limit for a run in `mode`."""
+        return self.turn_limits_for(mode)[0]
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

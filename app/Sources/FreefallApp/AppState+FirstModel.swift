@@ -131,20 +131,18 @@ struct ModelPicksNote: View {
             }
             .buttonStyle(SeedActionLink())
             .popover(isPresented: $showBenchmarks, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 12) {
                     Label(tr("模型评测", "Model benchmarks"), systemImage: "chart.bar")
-                        .font(T.headline)
+                        .font(T.section)
                         .foregroundStyle(P.ink)
+                    SeedInsetDivider()
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(T.callout)
-                            .foregroundStyle(P.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
+                        PreferenceHint(line)
                     }
                 }
-                .padding(14)
+                .padding(16)
                 .frame(width: 360, alignment: .leading)
-                .background(P.surface)
+                .background(P.elevated)
             }
         }
     }

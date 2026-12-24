@@ -4,6 +4,19 @@ import FreefallCore
 
 /// Shared desktop tokens. Solid controls and text stay legible above any desktop.
 public enum Theme {
+    /// Visual palette variant:
+    /// - `brand`: preserves StarDive's warm paper & teal brand palette.
+    /// - `paper`: pure-white canvas, cool paper surfaces, and Swiss-blue accent ("极简秩序 × 实物纸感").
+    public enum Variant: String, CaseIterable, Sendable {
+        case brand
+        case paper
+    }
+
+    nonisolated(unsafe) public static var variant: Variant = {
+        let raw = ProcessInfo.processInfo.environment["STARDIVE_DESIGN_VARIANT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.flatMap(Variant.init(rawValue:)) ?? .paper
+    }()
+
     /// Light/dark colour from two hex values (alpha optional).
     static func dynamic(_ light: UInt32, _ dark: UInt32, la: CGFloat = 1, da: CGFloat = 1) -> Color {
         Color(nsColor: NSColor(name: nil) { app in
@@ -12,32 +25,54 @@ public enum Theme {
         })
     }
 
+    static func pair(brand: (UInt32, UInt32), paper: (UInt32, UInt32), la: CGFloat = 1, da: CGFloat = 1) -> Color {
+        let chosen = variant == .paper ? paper : brand
+        return dynamic(chosen.0, chosen.1, la: la, da: da)
+    }
+
     public enum Palette {
-        public static let brand = dynamic(0x005D78, 0x007994)
-        public static let accent = dynamic(0x006781, 0x65D8FF)
-        public static let cyan = dynamic(0x007D9D, 0x42D4FF)
-        public static let indigo = dynamic(0x534B83, 0xB9B5E2)
-        public static let sky = dynamic(0x006886, 0x76DBF8)
-        public static let tint = dynamic(0xE1F6FB, 0x123D49)
-        public static let hold = dynamic(0x945700, 0xFFC56D)
-        public static let holdDeep = dynamic(0x7D4400, 0xF6BC58)
-        public static let danger = dynamic(0xB62D40, 0xFF8D9C)
-        public static let success = dynamic(0x146A50, 0x88D4B5)
-        public static let ink = dynamic(0x171C1F, 0xF6F7F5)
-        public static let ink2 = dynamic(0x50595D, 0xC6CCCE)
-        public static let ink3 = dynamic(0x62696C, 0xA5AFB2)
-        public static let hairline = dynamic(0xE4E3DF, 0x3D3D3C)
-        public static let hairlineStrong = dynamic(0xC6C6C3, 0x5C5C5A)
-        public static let surface = dynamic(0xFCFBF8, 0x1D2225)
-        public static let surfaceSunken = dynamic(0xF2F1ED, 0x15191C)
-        public static let materialTint = surface
+        // 10% Single-brightest accent family
+        // Successive ink fragments compare their color before joining a stroke.
+        private static let teal = dynamic(0x005D78, 0x007590)
+        private static let blue = dynamic(0x0066FF, 0x0D62E6)
+        public static var brand: Color { variant == .paper ? blue : teal }
+        public static var accent: Color { pair(brand: (0x005E78, 0x6AD6F7), paper: (0x0055D4, 0x6BA6FF)) }
+        public static var cyan: Color { pair(brand: (0x007D9D, 0x42D4FF), paper: (0x0066FF, 0x4D94FF)) }
+        public static var indigo: Color { pair(brand: (0x534B83, 0xB9B5E2), paper: (0x4F46E5, 0xA5B4FC)) }
+        public static var sky: Color { pair(brand: (0x006886, 0x76DBF8), paper: (0x0055D4, 0x6BA6FF)) }
+        public static var tint: Color { pair(brand: (0xE3F4F8, 0x133843), paper: (0xEBF3FF, 0x152B4D)) }
+
+        // Semantic statuses
+        public static var hold: Color { pair(brand: (0x8C5000, 0xFFC56D), paper: (0x8F4F00, 0xFFBF66)) }
+        public static var holdDeep: Color { pair(brand: (0x7D4400, 0xF6BC58), paper: (0x7A4200, 0xF5B454)) }
+        public static var danger: Color { pair(brand: (0xB62D40, 0xFF8D9C), paper: (0xC22538, 0xFF8594)) }
+        public static var success: Color { pair(brand: (0x13694F, 0x7ED4B4), paper: (0x0E6B48, 0x6FD4A8)) }
+
+        // 3-tier Ink hierarchy
+        public static var ink: Color { pair(brand: (0x161B1E, 0xF5F7F8), paper: (0x111318, 0xF5F6FA)) }
+        public static var ink2: Color { pair(brand: (0x4E575C, 0xBAC2C6), paper: (0x525866, 0xB4BAC6)) }
+        public static var ink3: Color { pair(brand: (0x646D72, 0x95A0A5), paper: (0x6B7280, 0x8C93A3)) }
+        public static var inkInverse: Color { pair(brand: (0xFFFFFF, 0x161B1E), paper: (0xFFFFFF, 0x111318)) }
+
+        // Borders (Tier 1 subtle hairline, Tier 2 interactive control stroke)
+        public static var hairline: Color { pair(brand: (0xE5E3DD, 0x2F353A), paper: (0xE7E9EE, 0x2A2E38)) }
+        public static var hairlineStrong: Color { pair(brand: (0xCCCAC3, 0x475056), paper: (0xD2D6DF, 0x3D4352)) }
+
+        // 60% Canvas / 30% Tactile Paper Surface / Elevated Control / Recessed Tray
+        public static var surface: Color { pair(brand: (0xFCFBF8, 0x1B2023), paper: (0xFFFFFF, 0x16181D)) }
+        public static var surfaceSunken: Color { pair(brand: (0xF3F2EE, 0x14181B), paper: (0xF5F6F8, 0x1E2128)) }
+        public static var elevated: Color { pair(brand: (0xFFFFFF, 0x262D31), paper: (0xFFFFFF, 0x2B303B)) }
+        public static var tray: Color { pair(brand: (0xE6E4DD, 0x101316), paper: (0xE8EBF1, 0x12141A)) }
+        public static var materialTint: Color { surface }
         public static let midnight = Color(nsColor: NSColor(hex: 0x11171B))
-        public static let shadow = dynamic(0x18191B, 0x000000, la: 0.10, da: 0.28)
-        public static let quiet = dynamic(0xEFEFEB, 0x303133)
-        public static let positive = dynamic(0xE6F3EC, 0x1E3830)
-        public static let warning = dynamic(0xFFF5E2, 0x362D23)
-        public static let negative = dynamic(0xFFF1F3, 0x422331)
-        public static let primaryFill = LinearGradient(colors: [brand], startPoint: .leading, endPoint: .trailing)
+        public static var shadow: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.08, da: 0.28) }
+        public static var shadowPaper: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.06, da: 0.24) }
+        public static var shadowFloat: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.12, da: 0.36) }
+        public static var quiet: Color { pair(brand: (0xEAE9E4, 0x262C30), paper: (0xECEEF2, 0x252932)) }
+        public static var positive: Color { pair(brand: (0xE6F4ED, 0x19342B), paper: (0xE8F6EF, 0x153127)) }
+        public static var warning: Color { pair(brand: (0xFDF3E1, 0x352B1E), paper: (0xFEF4E3, 0x342A1B)) }
+        public static var negative: Color { pair(brand: (0xFDECEF, 0x3D1F28), paper: (0xFDECEE, 0x3B1E26)) }
+        public static var primaryFill: LinearGradient { LinearGradient(colors: [brand], startPoint: .leading, endPoint: .trailing) }
     }
 
     public enum Gradient {
@@ -52,31 +87,44 @@ public enum Theme {
         public static func body(for s: BuddyState) -> LinearGradient {
             LinearGradient(colors: colors(for: s), startPoint: .topLeading, endPoint: .bottomTrailing)
         }
-        public static let backdrop = LinearGradient(colors: [Palette.surfaceSunken], startPoint: .topLeading, endPoint: .bottomTrailing)
+        public static var backdrop: LinearGradient { LinearGradient(colors: [Palette.surfaceSunken], startPoint: .topLeading, endPoint: .bottomTrailing) }
     }
 
+    /// 5-tier desktop typography ramp calibrated for CJK + Latin readability.
     public enum Typography {
-        public static let display = Font.system(size: 26, weight: .semibold)
-        public static let title = Font.system(size: 15, weight: .semibold)
-        public static let headline = Font.system(size: 13, weight: .semibold)
-        public static let body = Font.system(size: 13)
+        public static let display = Font.system(size: 24, weight: .semibold)
+        public static let pageTitle = Font.system(size: 20, weight: .semibold)
+        public static let title = Font.system(size: 16, weight: .semibold)
+        public static let section = Font.system(size: 13.5, weight: .semibold)
+        public static let headline = Font.system(size: 13.5, weight: .semibold)
+        public static let body = Font.system(size: 13.5, weight: .regular)
         public static let bubble = Font.system(size: 13.5, weight: .medium)
         public static let label = Font.system(size: 12, weight: .semibold)
-        public static let callout = Font.system(size: 12)
-        public static let caption = Font.system(size: 11, weight: .medium)
-        public static let mono = Font.system(size: 11, design: .monospaced)
-        public static let monoStrong = Font.system(size: 11, weight: .semibold, design: .monospaced)
+        public static let callout = Font.system(size: 12.5, weight: .regular)
+        public static let caption = Font.system(size: 11.5, weight: .medium)
+        public static let mono = Font.system(size: 11.5, design: .monospaced)
+        public static let monoStrong = Font.system(size: 11.5, weight: .semibold, design: .monospaced)
+    }
+
+    /// Explicit CJK-friendly line spacing tokens (prevents dense line stacking).
+    public enum Leading {
+        public static let body: CGFloat = 6
+        public static let callout: CGFloat = 4.5
+        public static let compact: CGFloat = 3
     }
 
     public enum Radius {
-        public static let bubble: CGFloat = 13, popover: CGFloat = 14, window: CGFloat = 14, card: CGFloat = 10
-        public static let field: CGFloat = 8, button: CGFloat = 8, segment: CGFloat = 6, keycap: CGFloat = 4
+        public static let bubble: CGFloat = 14, popover: CGFloat = 16, window: CGFloat = 16, card: CGFloat = 12
+        public static let tray: CGFloat = 10, control: CGFloat = 8
+        public static let field: CGFloat = 8, button: CGFloat = 8, segment: CGFloat = 7.5, keycap: CGFloat = 6
     }
 
+    /// Strict 4pt spatial scale.
     public enum Space {
         public static let s4: CGFloat = 4, s6: CGFloat = 6, s8: CGFloat = 8, s12: CGFloat = 12
         public static let s16: CGFloat = 16, s20: CGFloat = 20, s24: CGFloat = 24, s32: CGFloat = 32
-        public static let popoverPadding: CGFloat = 18
+        public static let s40: CGFloat = 40, s48: CGFloat = 48
+        public static let popoverPadding: CGFloat = 16
     }
 
     public enum Motion {

@@ -111,6 +111,49 @@ fn fixture() -> Fixture {
     launch_fixture(&[])
 }
 
+/// Win32 can give an inactive thread a local focus while UI Automation still
+/// reports no keyboard focus. Only these tests need an active fixture window.
+fn foreground_fixture(fx: &Fixture, focused_control: Option<i32>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetDlgCtrlID, GetForegroundWindow, GetGUIThreadInfo, SetForegroundWindow,
+    };
+
+    let window = win::probe::raw_windows()
+        .into_iter()
+        .find(|w| w.pid == fx.pid && w.visible && w.class == "FreefallFixture")
+        .expect("the test window was not created");
+    let root = win::probe::hwnd(window.hwnd);
+    // SAFETY: only the fixture launched for this test can be brought forward.
+    // Do not try to force activation if Windows denies the request.
+    unsafe {
+        assert_eq!(win::probe::pid_of(root), fx.pid);
+        let activated = GetForegroundWindow() == root || SetForegroundWindow(root).as_bool();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetForegroundWindow() == root
+                && focused_control.is_none_or(|id| {
+                    GetGUIThreadInfo(0, &mut info).is_ok()
+                        && info.hwndActive == root
+                        && win::probe::pid_of(info.hwndFocus) == fx.pid
+                        && GetDlgCtrlID(info.hwndFocus) == id
+                })
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not receive foreground focus (requested={activated}, foreground={}, control={focused_control:?})",
+                GetForegroundWindow() == root
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+}
+
 fn launch_fixture(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_stardive-fixture"))
         .args(args)
@@ -490,7 +533,7 @@ fn guarded_arrow_requires_non_editable_focus() {
             },
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        foreground_fixture(&fx, Some(if flag == "--arrow-button" { 3 } else { 1 }));
         b.input.observe_receiver(target, region);
         let reply = b.input.guarded_arrow(&keys, target);
         eprintln!("receiver={flag} result={reply:?}");
@@ -529,9 +572,9 @@ fn inspect_visible_native_controls() {
             pid: fx.pid,
             start_time: win::probe::start_time(fx.pid).unwrap(),
         };
-        std::thread::sleep(Duration::from_millis(250));
         for scope in [Some(target), None] {
             if scope.is_none() {
+                foreground_fixture(&fx, None);
                 let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
                 assert_eq!(win::probe::pid_of(foreground), fx.pid, "fixture not foreground");
             }
@@ -801,4 +844,169 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
             .contains("off_target_window")
     );
     assert!(b.input.held().is_empty(), "nothing went down");
+}
+
+#[test]
+#[ignore = "real Windows desktop latency and frame benchmark"]
+fn benchmark_frame_edge_placement_and_change_detection() {
+    use freefall_windows::{frame, win::jpeg::Jpeg, winlist};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_MINIMIZE, ShowWindowAsync};
+
+    let _com = win::init().unwrap();
+
+    // 1. Compare 1920 vs 1280 downscale + WIC JPEG encode on a real 1920x1080 BGRA frame.
+    let mut b_screen = win::backends(None, false).unwrap();
+    let bounds = b_screen.capture.display_bounds(1).unwrap();
+    let plan = CapturePlan {
+        region: bounds,
+        keep: None,
+        windows: None,
+    };
+    let t_grab = Instant::now();
+    let f1280 = b_screen.capture.grab(1, &plan).unwrap();
+    let grab_ms = t_grab.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(frame::MAX_EDGE, 1280);
+    assert!(f1280.width.max(f1280.height) <= 1280);
+
+    // Build a realistic patterned 1920x1080 image to measure exact fit+JPEG encode 1920 vs 1280.
+    let mut src = frame::Bgra::black(1920, 1080);
+    for y in 0..1080usize {
+        for x in 0..1920usize {
+            let i = (y * 1920 + x) * 4;
+            src.data[i] = ((x * 7 + y * 3) & 255) as u8;
+            src.data[i + 1] = ((x * 3 + y * 11) & 255) as u8;
+            src.data[i + 2] = (((x ^ y) * 5) & 255) as u8;
+        }
+    }
+    let enc = Jpeg::new().unwrap();
+    let mut t1920_ms = 0.0;
+    let mut t1280_ms = 0.0;
+    let mut bytes_1920 = 0usize;
+    let mut bytes_1280 = 0usize;
+    for _ in 0..5 {
+        let s = Instant::now();
+        let fitted = frame::fit(src.clone(), 1920);
+        let j = enc.encode(&fitted).unwrap();
+        t1920_ms += s.elapsed().as_secs_f64() * 1000.0;
+        bytes_1920 = j.len();
+
+        let s = Instant::now();
+        let fitted = frame::fit(src.clone(), 1280);
+        let j = enc.encode(&fitted).unwrap();
+        t1280_ms += s.elapsed().as_secs_f64() * 1000.0;
+        bytes_1280 = j.len();
+    }
+    eprintln!(
+        "BENCH_FRAME live_frame={}x{} live_jpeg_kb={:.1} live_grab_ms={:.2} | 1920_encode_ms={:.2} ({:.1} KB) -> 1280_encode_ms={:.2} ({:.1} KB)",
+        f1280.width,
+        f1280.height,
+        f1280.jpeg.len() as f64 / 1024.0,
+        grab_ms,
+        t1920_ms / 5.0,
+        bytes_1920 as f64 / 1024.0,
+        t1280_ms / 5.0,
+        bytes_1280 as f64 / 1024.0,
+    );
+
+    // 2. Local window placement check (< 1 ms) + minimize/restore + WGC change detection on real fixture.
+    let fx = launch_fixture(&[]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let target = loop {
+        match win::find_target("stardive-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut front_us = 0.0;
+    for _ in 0..10 {
+        let s = Instant::now();
+        let _ = win::probe::frontmost();
+        front_us += s.elapsed().as_secs_f64() * 1_000_000.0;
+    }
+    let s = Instant::now();
+    let raws = win::probe::raw_windows();
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    let memo = win::probe::memo_start_time();
+    let placement_before = winlist::classify_placement(&raws, target, fg, &memo);
+    let placement_ms = s.elapsed().as_secs_f64() * 1000.0;
+
+    // Minimize the fixture, verify Minimized state, then restore via prepare_target (Drive mode).
+    let fx_hwnd = raws
+        .iter()
+        .find(|w| w.pid == fx.pid && w.on_screen())
+        .map(|w| w.hwnd)
+        .unwrap();
+    unsafe {
+        let _ = ShowWindowAsync(win::probe::hwnd(fx_hwnd), SW_MINIMIZE);
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let raws_min = win::probe::raw_windows();
+    let fg_min = unsafe { GetForegroundWindow() }.0 as isize;
+    let placement_min = winlist::classify_placement(&raws_min, target, fg_min, &win::probe::memo_start_time());
+    assert_eq!(placement_min, winlist::WindowPlacement::Minimized);
+
+    let t_restore = Instant::now();
+    let restored = win::prepare_target("stardive-fixture", Some(target), false).unwrap();
+    let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(restored, target);
+    let raws_after = win::probe::raw_windows();
+    let fg_after = unsafe { GetForegroundWindow() }.0 as isize;
+    let placement_after = winlist::classify_placement(&raws_after, target, fg_after, &win::probe::memo_start_time());
+
+    eprintln!(
+        "BENCH_PLACEMENT frontmost_avg_us={:.1} classify_ms={:.2} | before={:?} -> minimized={:?} -> after_drive_prepare={:?} (restore_ms={:.1})",
+        front_us / 10.0,
+        placement_ms,
+        placement_before,
+        placement_min,
+        placement_after,
+        restore_ms,
+    );
+
+    // 3. Real WGC change-gated frame detection latency after a UIA SetValue paint.
+    let mut b_priv = win::backends(Some(target), true).unwrap();
+    let d_bounds = b_priv.capture.display_bounds(1).unwrap();
+    let p_plan = privacy::plan_capture(
+        &CaptureScope::Private {
+            display: 1,
+            binding: target,
+            name: "stardive-fixture".into(),
+        },
+        d_bounds,
+        &b_priv.capture.windows(),
+    )
+    .unwrap();
+    let first = b_priv.capture.grab(1, &p_plan).unwrap();
+    let tree = b_priv
+        .ax
+        .tree(target, p_plan.region, [first.width, first.height])
+        .unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [first.width, first.height]);
+    let field = table.iter().find(|e| e.role == "field").unwrap();
+    // Drain any initial compositor settle frames, then mutate the UI via UIA and time has_pending_frame().
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = b_priv.capture.grab(1, &p_plan).unwrap();
+    let idle_pending = b_priv.capture.has_pending_frame();
+
+    let t_mutate = Instant::now();
+    b_priv
+        .ax
+        .act(target, field, &AxAction::Insert("fast-frame-check".into()))
+        .unwrap();
+    let mut detected_ms = None;
+    let wait_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < wait_until {
+        if b_priv.capture.has_pending_frame() {
+            detected_ms = Some(t_mutate.elapsed().as_secs_f64() * 1000.0);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!(
+        "BENCH_CHANGE_GATE idle_pending={} detected_ms={:?} (vs old 1000ms heartbeat)",
+        idle_pending, detected_ms
+    );
+    assert!(!idle_pending, "idle window should not report pending frame");
+    assert!(detected_ms.is_some(), "WGC should detect UI paint within 1s");
 }

@@ -81,7 +81,7 @@ extension AppState {
             keySaved(account: keyAccount)
             let preselected = applyDiscoveredModels(
                 inspection.models,
-                recommended: inspection.recommendedModel,
+                recommended: model == current ? inspection.recommendedModel : nil,
                 for: providerName,
                 verdict: inspection.verdict
             )
@@ -126,7 +126,7 @@ extension AppState {
         if inspection.verdict.saves {
             let preselected = applyDiscoveredModels(
                 inspection.models,
-                recommended: inspection.recommendedModel,
+                recommended: model == current ? inspection.recommendedModel : nil,
                 for: providerName,
                 verdict: inspection.verdict
             )
@@ -158,7 +158,7 @@ extension AppState {
 
         if result.reachable {
             var applied: String?
-            if provider == providerName, let picked = result.recommendedModel, !picked.isEmpty {
+            if provider == providerName, model == current, let picked = result.recommendedModel, !picked.isEmpty {
                 applied = picked
                 if model != picked {
                     model = picked
@@ -166,11 +166,48 @@ extension AppState {
                 }
             }
             modelDiscovery[providerName] = ModelDiscoveryState(
-                phase: .localReady(preselected: applied ?? result.recommendedModel),
+                phase: .localReady(preselected: applied),
                 models: result.models
             )
         } else {
             modelDiscovery[providerName] = ModelDiscoveryState(phase: .localUnreachable, models: [])
+        }
+    }
+
+    /// Probes the configured custom OpenAI-compatible server with or without a saved key.
+    @MainActor
+    func discoverCompatibleModels() async {
+        let providerName = OpenAICompatible.name
+        guard let base = brainBaseURL(vendor: OpenAICompatible.vendor), !base.isEmpty else {
+            modelDiscovery[providerName] = ModelDiscoveryState(phase: .idle, models: [])
+            return
+        }
+        let token = UUID()
+        modelDiscoveryGeneration[providerName] = token
+        var existing = discoveryState(for: providerName)
+        existing.phase = .checking
+        modelDiscovery[providerName] = existing
+
+        let savedKey = readSavedKey(OpenAICompatible.key)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = provider == providerName ? model : ""
+        let result = await KeyCheck.inspectCompatible(
+            baseURL: base,
+            key: (savedKey?.isEmpty == false) ? savedKey : nil,
+            allowCleartext: allowsCleartextBaseURL,
+            currentModel: current,
+            send: performHTTPCheck
+        )
+        guard modelDiscoveryGeneration[providerName] == token else { return }
+
+        if result.reachable {
+            _ = applyDiscoveredModels(
+                result.models,
+                recommended: model == current ? result.recommendedModel : nil,
+                for: providerName,
+                verdict: result.verdict
+            )
+        } else {
+            modelDiscovery[providerName] = ModelDiscoveryState(phase: .failed(result.verdict), models: [])
         }
     }
 
@@ -181,7 +218,7 @@ extension AppState {
         for providerName: String,
         verdict: KeyCheck.Verdict
     ) -> String? {
-        var applied: String? = recommended
+        var applied: String?
         if provider == providerName, let picked = recommended, !picked.isEmpty {
             applied = picked
             if model != picked {
@@ -214,12 +251,19 @@ struct ModelSelectorControl: View {
     private var discovery: ModelDiscoveryState { state.discoveryState(for: provider) }
 
     private var baseOptions: [ModelPickerOption] {
-        ModelCatalog.options(
-            for: provider,
+        Self.plannerOptions(
+            provider: provider,
             discovered: discovery.models,
-            currentModel: state.model,
+            current: state.model,
             edition: state.edition
         )
+    }
+
+    func selectModel(_ id: String) {
+        guard state.provider == provider, state.model != id,
+              baseOptions.contains(where: { $0.id == id }) else { return }
+        state.model = id
+        onApply()
     }
 
     private var selectOptions: [SeedSelectOption<String>] {
@@ -228,7 +272,7 @@ struct ModelSelectorControl: View {
         }
         let customOption = SeedSelectOption(
             ModelCatalog.customSentinel,
-            title: tr("自定义模型 ID…", "Custom model ID…"),
+            title: tr("高级 · 自定义模型 ID…", "Advanced · Custom model ID…"),
             detail: tr("填写推理接入点（如 ep-*）或其他模型名", "Enter a custom endpoint or model ID")
         )
         return items + [customOption]
@@ -243,42 +287,64 @@ struct ModelSelectorControl: View {
 
     private var canProbe: Bool {
         if provider == "Local" { return true }
+        if provider == OpenAICompatible.name {
+            return state.configuredCustomBaseURL(forVendor: OpenAICompatible.vendor) != nil
+        }
         guard let account = BrainLaunch.provider(named: provider, edition: state.edition).keyAccount else { return false }
         return state.keyIsSaved(account)
+    }
+
+    private var directCustomOnly: Bool {
+        provider == OpenAICompatible.name && baseOptions.isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                SeedSelect(
-                    accessibilityLabel,
-                    selection: Binding(
-                        get: { currentValue },
-                        set: { chosen in
-                            if chosen == ModelCatalog.customSentinel {
-                                customDraft = state.model
-                                editingCustom = true
-                            } else {
-                                editingCustom = false
-                                if state.model != chosen {
-                                    state.model = chosen
-                                    onApply()
+                if directCustomOnly {
+                    Group {
+                        if isStatic {
+                            SetupField(text: state.model.isEmpty ? tr("输入模型 ID（如 gpt-4o-mini / qwen3-vl）", "Enter model ID") : state.model,
+                                       placeholder: state.model.isEmpty, mono: true)
+                        } else {
+                            TextField(tr("输入模型 ID（如 gpt-4o-mini / qwen3-vl）", "Enter model ID"), text: $state.model)
+                                .font(T.mono)
+                                .modifier(SeedField())
+                                .onSubmit { onApply() }
+                        }
+                    }
+                    .modifier(OptionalFrameWidth(width: width))
+                    .obControl(accessibilityLabel, hint: accessibilityHint, value: state.model)
+                } else {
+                    SeedSelect(
+                        accessibilityLabel,
+                        selection: Binding(
+                            get: { currentValue },
+                            set: { chosen in
+                                if chosen == ModelCatalog.customSentinel {
+                                    customDraft = state.model
+                                    editingCustom = true
+                                } else {
+                                    editingCustom = false
+                                    selectModel(chosen)
                                 }
                             }
-                        }
-                    ),
-                    options: selectOptions,
-                    placeholder: tr("选择模型", "Choose a model"),
-                    fallbackTitle: state.model.isEmpty ? nil : state.model
-                )
-                .modifier(OptionalFrameWidth(width: width))
-                .obControl(accessibilityLabel, hint: accessibilityHint, value: currentValue)
+                        ),
+                        options: selectOptions,
+                        placeholder: tr("选择模型", "Choose a model"),
+                        fallbackTitle: state.model.isEmpty ? nil : state.model
+                    )
+                    .modifier(OptionalFrameWidth(width: width))
+                    .obControl(accessibilityLabel, hint: accessibilityHint, value: currentValue)
+                }
 
                 if !isStatic && canProbe {
                     Button {
                         Task { @MainActor in
                             if provider == "Local" {
                                 await state.discoverLocalModels()
+                            } else if provider == OpenAICompatible.name {
+                                await state.discoverCompatibleModels()
                             } else {
                                 _ = await state.discoverModelsForSavedKey(provider: provider)
                             }
@@ -294,6 +360,8 @@ struct ModelSelectorControl: View {
                     .disabled(discovery.isChecking)
                     .help(provider == "Local"
                           ? tr("检测本机已加载的模型并自动预选", "Detect local models and preselect one")
+                          : provider == OpenAICompatible.name
+                          ? tr("向自定义兼容地址查询可用模型列表", "Query /models on the custom endpoint")
                           : tr("检验当前密钥并刷新可用模型列表", "Check your key and refresh available models"))
                     .obControl(tr("刷新可用模型", "Refresh available models"),
                                hint: tr("向服务商查询当前密钥可用的模型并自动预选。", "Query available models and preselect the best match."))
@@ -319,10 +387,31 @@ struct ModelSelectorControl: View {
             }
 
             if let note = statusSummary {
-                Label(note.text, systemImage: note.symbol)
-                    .font(T.callout)
-                    .foregroundStyle(note.color)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let bannerFill = note.bannerFill {
+                    SeedCard(padding: 10, fill: bannerFill, border: note.color.opacity(0.32)) {
+                        HStack(spacing: 10) {
+                            Label(note.text, systemImage: note.symbol)
+                                .font(T.callout.weight(.medium))
+                                .foregroundStyle(note.color)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if provider == "Local" {
+                                Button(tr("重新检测", "Retry")) {
+                                    guard !isStatic else { return }
+                                    Task { @MainActor in await state.discoverLocalModels() }
+                                }
+                                .buttonStyle(SeedSecondaryButton())
+                                .disabled(discovery.isChecking)
+                            }
+                        }
+                    }
+                    .modifier(OptionalFrameWidth(width: width))
+                } else {
+                    Label(note.text, systemImage: note.symbol)
+                        .font(T.callout)
+                        .foregroundStyle(note.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .onChange(of: provider) { _, _ in
@@ -331,16 +420,22 @@ struct ModelSelectorControl: View {
     }
 
     private func commitCustom() {
-        let trimmed = customDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        editingCustom = false
-        if state.model != trimmed {
-            state.model = trimmed
-            onApply()
-        }
+        if applyCustom(customDraft) { editingCustom = false }
     }
 
-    private var statusSummary: (text: String, symbol: String, color: Color)? {
+    @discardableResult
+    func applyCustom(_ draft: String) -> Bool {
+        let id = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state.provider == provider, !id.isEmpty, !id.contains(where: \.isNewline),
+              id != ModelCatalog.customSentinel else { return false }
+        if state.model != id {
+            state.model = id
+            onApply()
+        }
+        return true
+    }
+
+    private var statusSummary: (text: String, symbol: String, color: Color, bannerFill: Color?)? {
         switch discovery.phase {
         case .idle:
             return nil
@@ -348,17 +443,18 @@ struct ModelSelectorControl: View {
             return (provider == "Local"
                     ? tr("正在检测本机模型列表…", "Checking local models…")
                     : tr("正在检测当前密钥可用模型…", "Checking available models…"),
-                    "arrow.triangle.2.circlepath", P.ink2)
+                    "arrow.triangle.2.circlepath", P.ink2, nil)
         case .verified(let verdict, let preselected):
             let count = discovery.models.count
             if count > 0 {
-                let picked = preselected ?? state.model
-                let text = verdict == .limited
-                    ? tr("密钥可用（额度受限）· 检测到 \(count) 个模型，已预选 \(picked)",
-                         "Key accepted (rate/quota limited) · \(count) models found, preselected \(picked)")
-                    : tr("已检测到 \(count) 个可用模型，已预选 \(picked)",
-                         "\(count) available models found, preselected \(picked)")
-                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success)
+                var text = verdict == .limited
+                    ? tr("密钥可用（额度受限）· 检测到 \(count) 个模型",
+                         "Key accepted (rate/quota limited) · \(count) models found")
+                    : tr("已检测到 \(count) 个可用模型", "\(count) available models found")
+                if let picked = preselected, picked == state.model {
+                    text += tr("，已预选 \(picked)", ", preselected \(picked)")
+                }
+                return (text, "checkmark.circle.fill", verdict == .limited ? P.hold : P.success, nil)
             }
             return nil
         case .failed:
@@ -366,17 +462,17 @@ struct ModelSelectorControl: View {
         case .localReady(let preselected):
             let count = discovery.models.count
             if count > 0 {
-                let picked = preselected ?? state.model
-                return (tr("本机服务已连接 · 检测到 \(count) 个模型，已预选 \(picked)",
-                           "Local server ready · \(count) models found, preselected \(picked)"),
-                        "checkmark.circle.fill", P.success)
+                var text = tr("本机服务已连接 · 检测到 \(count) 个模型", "Local server ready · \(count) models found")
+                if let picked = preselected, picked == state.model {
+                    text += tr("，已预选 \(picked)", ", preselected \(picked)")
+                }
+                return (text, "checkmark.circle.fill", P.success, nil)
             }
-            return (tr("已连接本机服务，但尚未拉取模型。", "Connected to local server, but no models are pulled yet."),
-                    "info.circle", P.hold)
+            return (tr("尚未拉取本地模型", "No local models pulled"),
+                    "info.circle", P.hold, P.warning)
         case .localUnreachable:
-            return (tr("未检测到运行中的本机服务，请先启动 Ollama / LM Studio 或切换上方服务地址。",
-                       "Could not reach the local server. Start Ollama / LM Studio or pick another address."),
-                    "exclamationmark.triangle.fill", P.hold)
+            return (tr("未连接到本机服务", "Local server unreachable"),
+                    "exclamationmark.triangle.fill", P.hold, P.warning)
         }
     }
 }
@@ -484,5 +580,101 @@ private struct OptionalFrameWidth: ViewModifier {
         } else {
             content.frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// Optional (for built-in cloud vendors) or required (for OpenAI Compatible) Base URL input.
+struct CustomBaseURLControl: View {
+    @ObservedObject var state: AppState
+    let provider: String
+    var width: CGFloat? = nil
+    var onApply: () -> Void
+
+    @Environment(\.onboardingStatic) private var isStatic
+    @ViewState private var draft = ""
+    @ViewState private var appliedValue = ""
+
+    private var isRequired: Bool { provider == OpenAICompatible.name }
+    private var stored: String { state.customBaseURL(for: provider) }
+    private var placeholder: String {
+        if isRequired { return "https://api.example.com/v1" }
+        return KeyCheck.defaultBaseURL(provider: provider) ?? "https://api.example.com/v1"
+    }
+    private var issue: String? { state.customBaseURLIssue(for: provider) }
+    private var hasUnsavedChange: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) != appliedValue
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Group {
+                    if isStatic {
+                        SetupField(text: stored.isEmpty ? placeholder : stored, placeholder: stored.isEmpty, mono: true)
+                    } else {
+                        TextField(placeholder, text: $draft)
+                            .font(T.mono)
+                            .modifier(SeedField())
+                            .onSubmit { commit() }
+                    }
+                }
+                .modifier(OptionalFrameWidth(width: width))
+                .obControl(
+                    isRequired ? tr("自定义兼容接口地址", "Custom OpenAI-compatible base URL")
+                               : tr("自定义接口地址（可选）", "Custom base URL (optional)"),
+                    hint: isRequired
+                        ? tr("填写 OpenAI 兼容服务的 Base URL（如 https://host/v1 或本机 http://127.0.0.1:8000/v1）。",
+                             "Enter an OpenAI-compatible base URL (https://host/v1 or local http://127.0.0.1:8000/v1).")
+                        : tr("留空使用官方默认地址，或填写兼容中转网关的 Base URL。",
+                             "Leave blank for the official API, or enter a custom gateway base URL."),
+                    value: stored.isEmpty ? placeholder : stored
+                )
+
+                if !isStatic {
+                    Button(tr("应用", "Apply")) { commit() }
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(!hasUnsavedChange)
+                    if !isRequired && !stored.isEmpty {
+                        Button(tr("恢复默认", "Reset")) {
+                            draft = ""
+                            commit()
+                        }
+                        .buttonStyle(SetupTextButton(accent: false))
+                    }
+                }
+            }
+            if let issue {
+                Label(issue, systemImage: "exclamationmark.triangle.fill")
+                    .font(T.callout)
+                    .foregroundStyle(P.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { sync() }
+        .onChange(of: provider) { _, _ in sync() }
+        .onChange(of: draft) { _, next in
+            guard !isStatic else { return }
+            state.setCustomBaseURL(next, for: provider)
+        }
+        .onChange(of: stored) { _, next in
+            if draft.trimmingCharacters(in: .whitespacesAndNewlines) != next {
+                draft = next
+                appliedValue = next
+            }
+        }
+    }
+
+    private func sync() {
+        let current = stored
+        draft = current
+        appliedValue = current
+    }
+
+    private func commit() {
+        let next = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = next
+        appliedValue = next
+        state.setCustomBaseURL(next, for: provider)
+        onApply()
     }
 }

@@ -13,7 +13,7 @@ from typing import AsyncIterator
 CHUNK_MS = 30
 
 
-def read_wav(path: str | Path) -> tuple[bytes, int]:
+def read_wav(path: str | Path, *, require_mono: bool = False) -> tuple[bytes, int]:
     """Return (mono PCM16LE bytes, sample_rate). Reject incomplete frames before transcription."""
     with wave.open(str(path), "rb") as w:
         if w.getsampwidth() != 2:
@@ -22,6 +22,8 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
         if rate <= 0:
             raise ValueError("WAV sample rate must be positive")
         ch = w.getnchannels()
+        if require_mono and ch != 1:
+            raise ValueError("need 16-bit mono WAV")
         frames = w.getnframes()
         data = w.readframes(frames)
         if len(data) != frames * ch * 2:

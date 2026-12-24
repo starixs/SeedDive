@@ -59,6 +59,12 @@ _OPEN_UI_OBJECT = re.compile(
     r"menu|sidebar|dialog|modal|dropdown|button|video|report)$",
     re.I,
 )
+# "open the app" or "open the folder" names no target once the kind word is
+# stripped; the planner decides what is meant. A name in front of the kind
+# ("open the Messages app") still matches. "applications" stays out: it is the
+# real macOS folder alias (OpenTarget.folders) that "open the Applications
+# folder" should keep opening instantly.
+_OPEN_BARE_KIND = {"app", "apps", "application", "folder", "folders"}
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(
     r"^(?:please\s+|(?:hey\s+)?(?:star ?dive|seed ?dive|freefall)[,，\s]+|can you\s+|could you\s+)+", re.I
@@ -499,6 +505,7 @@ def match(
             or _ARTICLE.match(name)
             or _TASKY.search(name)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+            or name.lower() in _OPEN_BARE_KIND
         ):
             return None
         if (

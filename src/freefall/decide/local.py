@@ -6,6 +6,7 @@ gate when a remote decider times out.
 
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 import time
@@ -44,9 +45,16 @@ BACKS_OUT = re.compile(
     re.I,
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
+# A request to the assistant, not a sentence that merely mentions one of these
+# words: "Open the report" is addressed to it, "We were discussing Search
+# yesterday" is not. Allow an optional call name or polite lead-in in front of
+# the verb ("StarDive, ...", "please ...", "can you ..."). A polite lead-in is
+# itself a request whatever verb follows ("Please explain this chart").
 IMPERATIVE = re.compile(
-    r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
-    r"can you|could you|please|help me|let'?s|star ?dive|seed ?dive|freefall)\b",
+    r"^(?:(?:hey|ok(?:ay)?)[\s,]+)?"
+    r"(?:(?:star\s*dive|seed\s*dive|freefall)\b"
+    r"|(?:please|can you|could you|would you|will you|let'?s)\b"
+    r"|(?:open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|help me)\b)",
     re.I,
 )
 
@@ -102,7 +110,13 @@ _IMPERATIVE_WORDS = (
     "abra|pesquise|busque|digite|escreva|mostre|vá para|feche|encontre|"  # pt
     "открой|найди|нажми|напиши|введи|покажи|перейди|закрой|пожалуйста"  # ru
 )
-IMPERATIVE_I18N = re.compile(rf"\b({_IMPERATIVE_WORDS})\b", re.I)
+# The same rule for the languages whose words are whitespace separated: the
+# verb (or a polite lead-in) opens the request. Chinese, Japanese, Korean,
+# Arabic and Hindi below stay plain substrings: they may put the verb later in
+# the sentence or write without spaces.
+IMPERATIVE_I18N = re.compile(
+    rf"^(?:(?:por favor|s'il te pla[iî]t|s'il vous pla[iî]t|bitte|пожалуйста)[\s,]+)*(?:{_IMPERATIVE_WORDS})\b", re.I
+)
 IMPERATIVE_I18N_PLAIN = re.compile(
     "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|من فضلك|"  # ar
     "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|कृपया|"  # hi
@@ -226,7 +240,8 @@ def risky(text: str) -> bool:
 
 
 def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+    s = text.strip()
+    return bool(IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s) or IMPERATIVE_I18N_PLAIN.search(text))
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -237,6 +252,58 @@ def risk_level(text: str, levels: int = 5) -> float:
     if MILD.search(text):
         return float(max(1, top // 2))
     return 0.0
+
+
+# Choice options: words for space-separated scripts and character bigrams for
+# CJK runs, so "保存" also matches inside "保存这个文件".
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+_CHOICE_TOKEN = re.compile(rf"[{_CJK}]+|[^\W_]+")
+_CJK_CHARS = re.compile(rf"[{_CJK}]")
+# An option that declines to guess between candidates. Matched against the
+# whole label so a real control that merely starts with "Ask" ("Ask Copilot")
+# is not promoted as the tie-breaker.
+_CLARIFY = re.compile(
+    r"^(?:ask(?:\s+(?:for\s+clarification|the\s+user|a\s+question|which(?:\s+one)?))?"
+    r"|clarif(?:y|ication|ying)|specify(?:\s+which(?:\s+one)?)?|which(?:\s+one)?"
+    r"|not\s+sure|unsure|unclear"
+    r"|请问|询问|澄清|请说明|哪一个|不确定|哪个)[\s?.!。？！]*$",
+    re.I,
+)
+
+
+def _choice_tokens(text: str) -> set[str]:
+    out: set[str] = set()
+    for run in _CHOICE_TOKEN.findall(normalize(text)):
+        if len(run) > 1 and _CJK_CHARS.match(run[0]):
+            out.update(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            out.add(run)
+    return out
+
+
+def _whole_label(text: str, label: str) -> bool:
+    """`label` appears in `text` as a whole word after `normalize`: a CJK
+    bigram can also match inside a longer phrase, an exact label cannot."""
+    label = normalize(label).strip()
+    if not label:
+        return False
+    return re.search(rf"(?<!\w){re.escape(label)}(?!\w)", normalize(text)) is not None
+
+
+# AXElement.label() names an option as "<role> <repr(name)>", e.g.
+# "Group '项目2'". Score the visible name but keep the full option as the key.
+_AX_LABEL = re.compile(r"^(?:element|[A-Z][A-Za-z0-9]*) (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+
+
+def _choice_name(option: str) -> str:
+    match = _AX_LABEL.match(option.strip())
+    if not match:
+        return option
+    try:
+        name = ast.literal_eval(option.strip().split(" ", 1)[1])
+    except (ValueError, SyntaxError):
+        return option
+    return name if isinstance(name, str) and name else option
 
 
 class LocalDecider:
@@ -258,8 +325,22 @@ class LocalDecider:
                     a.probability = 0.5
             elif q.kind == "choice":
                 opts = q.options or []
-                words = set(re.findall(r"\w+", text.lower()))
-                scores = [len(words & set(re.findall(r"\w+", o.lower()))) + 0.01 for o in opts]
+                words = _choice_tokens(text)
+                scores = []
+                for o in opts:
+                    overlap = len(words & _choice_tokens(o))
+                    # A whole-label match outweighs any partial bigram overlap:
+                    # with ["项目记录2", "项目2"] the text "项目2" must not tie.
+                    name = _choice_name(o)
+                    bonus = len(words) if overlap and _whole_label(text, name) else 0
+                    scores.append(overlap + bonus + 0.01)
+                top = max(scores, default=0.0)
+                # Equally strong candidates are ambiguous: ask instead of
+                # taking whichever option happened to be listed first.
+                if top > 0.01 and scores.count(top) > 1:
+                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(_choice_name(o))), None)
+                    if ask is not None:
+                        scores[ask] = top * 2
                 total = sum(scores) or 1.0
                 a.probabilities = {o: s / total for o, s in zip(opts, scores)}
                 a.choice = max(a.probabilities, key=a.probabilities.get) if opts else None

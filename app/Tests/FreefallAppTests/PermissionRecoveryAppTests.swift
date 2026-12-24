@@ -227,4 +227,98 @@ import Testing
         let desc = state.problemDescription ?? ""
         #expect(desc.contains(ControlPermission.displayName()))
     }
+
+    @Test func repairScreenRecordingWorksWhenPreflightIsStaleRefusedAndClearsLatch() {
+        let state = onboardingState()
+        state.onboarded = true
+        state.defaults.set(true, forKey: PermissionRepair.refusedKey)
+        var screenPreflight = true
+        state.readPermissions = {
+            .init(screenRecording: screenPreflight, accessibility: true, microphone: .allowed)
+        }
+        var resetCalled = 0
+        var reopened: [PermissionKind] = []
+        state.repairPermission(
+            .screenRecording,
+            reset: { kind, callback in
+                #expect(kind == .screenRecording)
+                resetCalled += 1
+                // Simulate tccutil wiping the stale entry so preflight drops to false.
+                screenPreflight = false
+                callback(.succeeded(usedAdminPrompt: true))
+            },
+            reopen: { kind, _ in reopened.append(kind) }
+        )
+
+        #expect(resetCalled == 1)
+        #expect(reopened == [.screenRecording])
+        #expect(!state.screenCaptureRefused)
+        #expect(state.permissionRepairs[.screenRecording] == .awaitingGrant)
+
+        // Relaunching after macOS "Quit & Reopen" resumes on Settings > Privacy.
+        let relaunched = AppState(store: state.defaults)
+        let resumed = relaunched.consumePermissionFlowResume()
+        #expect(resumed?.surface == .settings)
+        #expect(resumed?.pendingKind == .screenRecording)
+    }
+
+    @Test func clearingStalePreflightViaSystemSettingsClearsScreenCaptureRefusedLatch() {
+        let state = onboardingState()
+        state.defaults.set(true, forKey: PermissionRepair.refusedKey)
+        var preflight = true
+        state.readPermissions = {
+            .init(screenRecording: preflight, accessibility: true, microphone: .allowed)
+        }
+
+        let permissions = PermissionsModel()
+        permissions.poll(state)
+        defer { permissions.stopPolling() }
+        // While stale preflight stays true, the refusal latch remains in place.
+        #expect(state.screenCaptureRefused)
+
+        // Once the user removes the old entry with − so preflight drops to false, the latch clears.
+        preflight = false
+        permissions.refresh()
+        #expect(!state.screenCaptureRefused)
+
+        // A subsequent fresh grant is immediately recognized.
+        preflight = true
+        permissions.refresh()
+        #expect(!state.screenCaptureRefused)
+        #expect(permissions.grants?.screenRecording == true)
+    }
+
+    @Test func onboardingAfterFailedRelaunchSurfacesStaleBannerAndDirectResetWithVoiceOver() {
+        _ = NSApplication.shared
+        let state = onboardingState()
+        state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
+        state.resumedPermissionFlow = PermissionFlowResume(surface: .onboarding, pendingKind: .screenRecording, savedAt: 1000)
+
+        OBAccessibilityLog.entries = []
+        OBAccessibilityLog.recording = true
+        defer { OBAccessibilityLog.recording = false }
+
+        // Even with empty openedPanes (as happens right after macOS "Quit & Reopen"),
+        // Onboarding surfaces both the stale-relaunch banner with one-click reset and troubleshooting.
+        let view = OnboardingView(
+            state: state,
+            flow: .walked(to: .share),
+            previewGrants: [true, false, true],
+            openedPanes: []
+        ).environment(\.onboardingStatic, true)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 0.25
+        #expect(renderer.cgImage != nil)
+
+        let entries = OBAccessibilityLog.entries
+        let screenName = PermissionKind.screenRecording.displayName()
+        let directReset = tr("一键重置\(screenName)旧权限", "Reset stale \(screenName) permission")
+        let repairTrigger = tr("排查与修复系统权限", "Troubleshoot and repair permissions")
+        #expect(entries.contains { $0.control && $0.label == directReset && !($0.hint ?? "").isEmpty })
+        #expect(entries.contains { $0.control && $0.label == repairTrigger && !($0.hint ?? "").isEmpty })
+        for e in entries where e.control {
+            #expect(!(e.hint ?? "").isEmpty, "Control \"\(e.label)\" missing VoiceOver hint")
+        }
+    }
 }

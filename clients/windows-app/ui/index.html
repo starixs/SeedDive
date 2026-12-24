@@ -3,12 +3,13 @@
 <link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
 <body id="settings">
 <aside><h2><img src="mark.png" alt="">设置</h2>
-<nav><button data-page="0">通用与快捷键</button><button data-page="1">模型与语音</button><button data-page="2">隐私与安全</button><button data-page="3">高级与关于</button></nav>
-<footer>桌面服务<p id="service">待命</p><button id="open">打开指令框</button></footer></aside>
-<main><header><h1></h1><button id="stop"><kbd>Esc</kbd> <kbd>Esc</kbd> 停止</button></header>
+<nav><button data-page="0">通用与快捷键</button><button data-page="1">模型与语音</button><button data-page="2">隐私与安全</button><button data-page="3">高级与关于</button><button data-page="4">任务记录</button></nav>
+<footer>桌面服务<p id="service">待命</p><button id="open">打开指令框</button><button id="sideQuit" class="regular sideQuit">退出 StarDive</button></footer></aside>
+<main><header><h1></h1><button id="stop">双击ESC停止</button></header>
 <div id="tabs"></div>
 <article>
 <section>
+<div id="accountBanner" class="bannerCard" hidden><span id="accountBannerText"></span><button id="accountBannerAction" type="button"></button></div>
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
 <button class="row" data-jump="4">共享范围<span id="summary"></span></button>
@@ -18,38 +19,69 @@
 <h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
+<h3>界面语言</h3>
+<div class="segments" id="uiLanguage" aria-label="界面语言"><button data-lang="system">跟随系统</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div>
+<p id="uiLanguageNote" hidden>下次打开 StarDive 时生效。</p>
 <h3>桌面指示器</h3><label>操作时显示落点光标<input id="pointer" type="checkbox"></label>
+<div class="sectionHead"><h3>屏幕标注</h3><span class="badge muted">Windows目前未实现</span></div>
+<div class="unimplCard">
+<label>允许屏幕标注<input id="drawEnabled" type="checkbox" disabled></label>
+<label>让模型看到自己的标注<input id="drawVisible" type="checkbox" disabled></label>
+<p>Windows目前未实现。当前版本暂不支持在屏幕上自由绘制标注或将标注回传模型。</p>
+</div>
+<h3>启动与更新</h3>
+<label>登录时打开 StarDive<input id="launchAtLogin" type="checkbox"></label>
+<p id="launchNote" role="status"></p>
+<label>每天检查一次更新<input id="dailyUpdates" type="checkbox"></label>
+<p>仅检查新版本，下载前会先询问。</p>
 </section>
 <section hidden>
-<h3>指令与中断</h3><label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
-<label>发送指令<kbd>Enter</kbd></label><label>停止当前任务<kbd>Esc　Esc</kbd></label>
+<h3>唤起与输入</h3>
+<label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
+<label>按住说话<span class="badge muted">Windows目前未实现（请点小岛麦克风）</span></label>
+<h3>中断与取消</h3>
+<label>立即停止所有任务<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
+<label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
 <p>管理员窗口可能拦截 Esc。也可以从小岛或任务栏菜单停止。</p>
 </section>
 <section hidden>
 <h3>模型与服务</h3>
 <template id="sourceModels">
-<div class="segments" id="providers" aria-label="选择模型服务">
-<button data-provider="ollama">本机 Ollama</button><button data-provider="ark">火山方舟</button>
-<button data-provider="deepseek">DeepSeek</button><button data-provider="raixis">星图锐识</button></div>
+<div class="segments" id="connectionMode" aria-label="选择接入方式">
+<button data-connection="custom">自有密钥 / 本地模型 / 自定义</button><button data-connection="raixis" data-provider="raixis">星图锐识（可选）</button></div>
+<div id="customProviderArea">
+<div class="segments providerGrid" id="providers" aria-label="选择模型服务">
+<button data-provider="ollama">本机 Ollama</button><button data-provider="openai-compatible">自定义（OpenAI 兼容）</button>
+<button data-provider="ark">火山方舟</button><button data-provider="deepseek">DeepSeek</button>
+<button data-provider="bailian">千问</button><button data-provider="openai">OpenAI</button>
+<button data-provider="anthropic">Anthropic</button><button data-provider="gemini">Gemini</button>
+<button data-provider="openrouter">OpenRouter</button></div>
 <p id="chooseProvider" role="status" hidden>已保存的模型服务不可用，请重新选择。</p>
 <div id="ollamaPanel" hidden>
-<label for="ollamaModel">本机视觉模型<span>localhost:11434</span></label>
+<label for="ollamaModel">本机视觉模型<span>Ollama / 本地兼容服务</span></label>
 <input id="ollamaModel" type="text" maxlength="128" spellcheck="false" autocomplete="off" placeholder="qwen3-vl:4b-instruct">
-<p>启动 Ollama，填写已安装的视觉模型名称。指令、画面和控件信息交给本机 Ollama 服务处理，无需密钥或锐识账号。</p>
+<label for="ollamaBaseUrl">服务地址（可选）<span>留空默认 localhost:11434</span></label>
+<input id="ollamaBaseUrl" type="text" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434/v1">
+<p>启动 Ollama、LM Studio、llama-server 或 vLLM，填写已安装的视觉模型名称。留空地址默认使用本机 Ollama，无需密钥或锐识账号。</p>
 </div>
 <div id="directPanel" hidden>
+<label id="modelTitle" for="providerModel">桌面模型 ID<span id="modelHint"></span></label>
+<input id="providerModel" type="text" maxlength="128" spellcheck="false" autocomplete="off">
+<label id="baseUrlTitle" for="providerBaseUrl">自定义接口地址（可选）<span id="baseUrlHint"></span></label>
+<input id="providerBaseUrl" type="text" maxlength="2048" spellcheck="false" autocomplete="off">
 <label id="keyTitle" for="providerKey"></label>
 <input id="providerKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
-<div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证密钥</button><button id="keyRemove" disabled>移除密钥</button></div>
+<div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证连接</button><button id="keyRemove" disabled>移除密钥</button></div>
 <p id="keyNote" role="status"></p>
 <p id="directInfo"></p>
 <p>密钥在当前 Windows 用户下加密保存。验证时经你确认后只查询模型列表，不发送画面和指令。</p>
 </div>
-<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识并登录。</p>
+<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识（可选）并登录。</p>
+</div>
 </template>
 <div id="raixisPanel" class="accountCard">
 <div class="accountHeader"><img src="mark.png" alt=""><strong>星图锐识账号</strong><span id="accountBadge">正在同步</span></div>
-<p>在浏览器中注册或登录，使用锐识积分进行语音对话、看屏和桌面操作。无需填写 API 密钥。</p>
+<p>在浏览器中注册或登录，使用锐识积分进行语音对话、看屏和桌面操作。无需填写密钥。</p>
 <div class="accountDetails"><strong id="profile" aria-live="polite"></strong><div id="accountEmail" hidden></div></div>
 <div class="actions">
 <button id="login" hidden>登录 / 注册锐识账号</button><button id="cancelLogin" hidden>取消登录</button><button id="whoami">刷新</button><button id="recharge" hidden>充值积分</button><button id="logout" hidden>退出登录</button></div>
@@ -110,8 +142,15 @@
 </section>
 <section hidden>
 <h3>共享范围</h3><div class="segments" id="scopes"><button>整个屏幕</button><button>单个应用</button></div>
-<label><span id="which"></span><select id="target"></select></label><button class="regular" id="refresh">刷新列表</button>
-<p id="scopeNote"></p><h3>会话隐私</h3>
+<label><span id="which"></span><select id="target"></select></label><div class="inlineActions"><button class="regular" id="refresh" type="button">刷新列表</button><button class="linkBtn" id="sharingDetailsBtn" type="button">数据说明…</button></div>
+<p id="scopeNote"></p>
+<div id="sharingDetails" class="infoBox" hidden>
+<strong>数据与共享说明</strong>
+<p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
+</div>
+<label>多屏联动<span class="badge muted">Windows目前未实现</span></label>
+<label>让模型看到 StarDive 浮层<span class="badge muted">Windows目前未实现</span></label>
+<h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
 <div id="memoryPanel">
 <h3>本机记忆</h3>
@@ -133,17 +172,68 @@
 <p id="noteStatus" role="status"></p>
 </section>
 <section hidden>
-<h3>操作安全</h3><label>启用前台控制<input id="drive" type="checkbox"></label>
-<p>回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
+<h3>操作确认</h3>
 <label>执行敏感操作前询问<input id="confirmRisky" type="checkbox"></label>
 <p>关闭后，发送消息、删除、购买、付款和输入密码等操作可能直接执行。退出应用、关闭窗口或标签页的快捷键仍会询问。</p>
+<label>等待确认倒计时<span class="stepper"><span id="countdownValue">5 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
+<p>超时自动拒绝（1–10 秒）。</p>
+<h3>接管与停止</h3>
+<label>启用前台控制<input id="drive" type="checkbox"></label>
+<p>回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
 <label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
-<h3>紧急停止</h3><p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
+<label>紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
+<p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
 </section>
 <section hidden>
-<h3>关于 StarDive</h3><label>当前版本<span id="appVersion">—</span></label><label>图形界面<span>Tauri 2 · WebView2</span></label>
-<label>桌面服务<span>Python · 仅本机回环</span></label><p>提交指令后，任务、画面和控件信息会发送给所选服务。</p>
-<div class="actions"><button id="checkUpdate">检查更新</button><button id="applyUpdate" hidden>立即热更新</button></div>
+<div class="brandCard"><img src="mark.png" alt=""><div><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div></div>
+<h3>运行信息与更新</h3>
+<label>图形界面<span>Tauri 2 · WebView2</span></label>
+<label>桌面服务<span>Python · 仅本机回环</span></label>
+<p>提交指令后，任务、画面和控件信息会发送给所选服务。</p>
+<div class="actions">
+<button id="checkUpdate">检查更新</button>
+<button id="applyUpdate" hidden>立即热更新</button>
+<button id="downloadUpdate" hidden>下载安装包</button>
+<button id="installUpdate" hidden>退出并安装</button>
+</div>
+<div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>
+<h3>许可与致谢</h3>
+<label>许可协议<span class="mono">PolyForm Noncommercial</span></label>
+<div class="inlineActions"><button class="linkBtn" id="linkProject" type="button">项目主页</button><button class="linkBtn" id="linkLicense" type="button">许可与来源</button></div>
+<h3>故障诊断</h3>
+<div class="inlineActions"><button class="regular" id="copyDiagnostic" type="button">复制诊断报告</button><button class="linkBtn" id="diagDetailsBtn" type="button">包含哪些内容？</button></div>
+<div id="diagDetails" class="infoBox" hidden>
+<p><strong>包含：</strong>应用与系统版本、模式、服务名称、更新与热补丁状态。</p>
+<p><strong>不含：</strong>密钥内容、任务正文、屏幕画面和个人备注。</p>
+</div>
+<p id="diagNote" role="status"></p>
+<h3>首次设置</h3>
+<label>设置向导<button class="regular" id="openOnboarding" type="button">重新打开</button></label>
+<p>保留原有设置和授权。</p>
 <button class="regular" id="quit">退出 StarDive</button>
-</section></article></main></body></html>
+</section>
+<section hidden>
+<div class="historyBar">
+<input id="historySearch" type="text" placeholder="搜索任务标题、结果或共享目标" aria-label="搜索任务">
+<button class="regular" id="historyRefresh" type="button">刷新</button>
+<button class="regular" id="historyClear" type="button">清空</button>
+<button class="regular" id="historyCancel" type="button" hidden>取消</button>
+</div>
+<p id="historyStats" class="mutedNote"></p>
+<div class="historyGrid">
+<div id="historyList" class="historyList"></div>
+<div id="historyDetail" class="historyDetail">
+<p class="mutedNote">还没有任务记录。按 Ctrl + Shift + Space 唤起小岛开始任务。</p>
+</div>
+</div>
+</section>
+</article></main>
+<div id="onboardingModal" class="modalBackdrop" hidden>
+<div class="modalCard" role="dialog" aria-modal="true" aria-labelledby="obHeading">
+<div class="modalTop"><strong id="obHeading">欢迎使用 StarDive</strong><span id="obStepTag" class="badge">第 1 步 / 共 2 步</span></div>
+<div id="obBody" class="modalBody"></div>
+<div class="modalFoot"><button class="regular" id="obBack" type="button" hidden>上一步</button><button class="regular" id="obClose" type="button">稍后</button><button id="obNext" type="button">继续</button></div>
+</div>
+</div>
+</body></html>

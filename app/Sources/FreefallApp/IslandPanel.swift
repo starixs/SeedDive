@@ -36,7 +36,7 @@ struct StopControl: View {
             .padding(.horizontal, 10).frame(height: 28).foregroundStyle(P.danger)
             .background(P.negative, in: RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain).help(tr("停止当前任务。连按两次 Esc 可同时关麦", "Stop this task. Press Esc twice to also stop listening."))
+        .buttonStyle(.plain).help(tr("停止当前任务。连按两次 Esc 可同时暂停聆听", "Stop this task. Press Esc twice to also pause listening."))
         .accessibilityLabel(tr("停止任务", "Stop task"))
     }
 }

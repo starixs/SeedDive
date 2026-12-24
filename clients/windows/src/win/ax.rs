@@ -13,7 +13,10 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
+use std::time::Instant;
+
+use freefall_client_core::backend::{Accessibility, AxAction, BoundText, Inspection};
+use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -76,6 +79,7 @@ pub struct WinAx {
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
     explorer: bool,
+    posted_at: Option<Instant>,
 }
 
 impl WinAx {
@@ -116,6 +120,7 @@ impl WinAx {
                 store: Vec::new(),
                 last: Vec::new(),
                 explorer: false,
+                posted_at: None,
             })
         }
     }
@@ -233,16 +238,17 @@ impl WinAx {
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
-        // Only the target's own top-level windows: no other process is read.
-        // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
-        let windows = probe::windows();
-        let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
+        // Only the target's own top-level business roots: no other process is
+        // read, provable IME tool overlays are skipped, and File Explorer's
+        // desktop and taskbars are left out (winlist::ax_windows).
+        let raws = probe::raw_windows();
+        let start = probe::memo_start_time();
+        let classes: Vec<(isize, &str)> = winlist::uia_candidate_windows(&raws, target, &start)
             .into_iter()
             .rev()
-            .filter(|(hwnd, _)| only.is_none_or(|h| h == *hwnd))
-            .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
+            .filter(|w| only.is_none_or(|h| h == w.hwnd))
+            .map(|w| (w.hwnd, w.class.as_str()))
             .collect();
-        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -267,6 +273,22 @@ impl WinAx {
     }
 }
 impl Accessibility for WinAx {
+    fn supports_bound_type(&self) -> bool {
+        self.background
+    }
+
+    fn bind_text(
+        &mut self,
+        target: TargetBinding,
+        mapping: Mapping,
+        point: [f64; 2],
+    ) -> Result<Option<Box<dyn BoundText>>, String> {
+        if !self.background {
+            return Err("stale_target".into());
+        }
+        super::bound_text::bind(&self.uia, target, mapping, point)
+    }
+
     fn inspect(
         &mut self,
         binding: Option<TargetBinding>,
@@ -275,29 +297,27 @@ impl Accessibility for WinAx {
     ) -> Result<Inspection, String> {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let only = binding.is_none().then(front);
-        let candidates = probe::windows();
+        let candidates = probe::raw_windows();
         let Some(target) = binding.or_else(|| {
-            candidates
-                .iter()
-                .find(|(h, w)| Some(*h) == only && w.on_screen)
-                .map(|(_, w)| w.owner)
+            let start = probe::memo_start_time();
+            winlist::inspect_foreground_target(&candidates, only?, &start)
         }) else {
             return Ok(Inspection::default());
         };
         if target.pid == std::process::id() {
             return Ok(Inspection::default());
         }
-        let rects = |windows: &[(isize, freefall_client_core::privacy::WindowInfo)]| {
-            winlist::paint_order(windows, target)
+        let rects = |raws: &[winlist::RawWindow]| {
+            let start = probe::memo_start_time();
+            winlist::uia_candidate_windows(raws, target, &start)
                 .into_iter()
-                .filter(|(h, _)| only.is_none_or(|id| id == *h))
-                .filter_map(|(h, r)| {
-                    let [x, y, w, hgt] = uia::frame_rect(r, region, frame);
+                .filter(|w| only.is_none_or(|id| id == w.hwnd) && !winlist::is_shell_window(&w.class))
+                .filter_map(|w| {
+                    let [x, y, wgt, hgt] = uia::frame_rect(w.rect(), region, frame);
                     let (l, t) = (x.max(0), y.max(0));
-                    let width = (x + w).min(i64::from(frame[0])) - l;
+                    let width = (x + wgt).min(i64::from(frame[0])) - l;
                     let height = (y + hgt).min(i64::from(frame[1])) - t;
-                    (width > 0 && height > 0 && !winlist::is_shell_window(&probe::class_name(probe::hwnd(h))))
-                        .then_some((h, [l, t, width, height]))
+                    (width > 0 && height > 0).then_some((w.hwnd, [l, t, width, height]))
                 })
                 .collect::<Vec<_>>()
         };
@@ -306,7 +326,7 @@ impl Accessibility for WinAx {
             return Ok(Inspection::default());
         }
         let nodes = self.read_windows(target, region, frame, only, false)?;
-        if only.is_some_and(|id| front() != id) || before != rects(&probe::windows()) {
+        if only.is_some_and(|id| front() != id) || before != rects(&probe::raw_windows()) {
             return Ok(Inspection::default());
         }
         let mut elements = freefall_client_core::privacy::element_table(&nodes, target, frame).0;
@@ -364,6 +384,7 @@ impl Accessibility for WinAx {
     }
 
     fn open_folder(&mut self, target: TargetBinding, element: &AxElement) -> Result<&'static str, String> {
+        self.posted_at = None;
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target).ok_or("stale_target")?;
         if !self.explorer
@@ -386,12 +407,15 @@ impl Accessibility for WinAx {
             {
                 return Err("stale_target".into());
             }
+            let posted_at = Instant::now();
             invoke.Invoke().map_err(|_| "folder_unverified")?;
+            self.posted_at = Some(posted_at);
         }
         Ok("ax-press")
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        self.posted_at = None;
         let start = probe::memo_start_time();
         let found = uia::locate_in_window(&self.last, element, &start, target)
             .ok_or("stale_target")?
@@ -420,30 +444,64 @@ impl Accessibility for WinAx {
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
         // SAFETY: pattern calls on a live element of the bound target.
-        unsafe {
+        let posted_at = unsafe {
             match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
-                UiaAct::Toggle => live
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.Toggle()),
-                UiaAct::Select => live
-                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    .and_then(|p| p.Select()),
-                UiaAct::Expand => live
-                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                    .and_then(|p| p.Expand()),
-                UiaAct::DefaultAction => live
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|p| p.DoDefaultAction()),
-                UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                UiaAct::Invoke => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Invoke().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Toggle => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Toggle().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Select => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Select().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Expand => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Expand().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::DefaultAction => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.DoDefaultAction().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Focus => {
+                    let at = Instant::now();
+                    live.SetFocus().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::SetValue(v) => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .map_err(err("act"))?;
+                    let value = BSTR::from(v.as_str());
+                    let at = Instant::now();
+                    p.SetValue(&value).map_err(err("act"))?;
+                    at
+                }
             }
-        }
-        .map_err(err("act"))?;
+        };
         // A posted UIA call is not proof of focus or a completed edit. Re-read
         // this element only, never the desktop, and never post a second time.
         if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
@@ -475,7 +533,12 @@ impl Accessibility for WinAx {
                 }
             })?;
         }
+        self.posted_at = Some(posted_at);
         Ok(act.via())
+    }
+
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        self.posted_at.take()
     }
 }
 
@@ -484,13 +547,16 @@ pub(super) fn background_press(
     point: windows::Win32::Foundation::POINT,
     target: TargetBinding,
     still_hit: impl Fn() -> bool,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<(&'static str, Instant)>, String> {
     let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
     // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
     unsafe {
-        let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+        let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) else {
             return Ok(None);
         };
+        if let Ok(options) = client.cast::<IUIAutomation2>() {
+            let _ = options.SetAutoSetFocus(false);
+        }
         let Ok(mut el) = client.ElementFromPoint(point) else {
             return Ok(None);
         };
@@ -534,13 +600,14 @@ pub(super) fn background_press(
                 }
                 Ok(())
             };
-            let call = match role {
+            let (posted_at, call) = match role {
                 "checkbox" => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
                         return Ok(None);
                     };
                     verify()?;
-                    p.Toggle()
+                    let at = Instant::now();
+                    (at, p.Toggle())
                 }
                 "radio" | "tab" => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -548,17 +615,21 @@ pub(super) fn background_press(
                         return Ok(None);
                     };
                     verify()?;
-                    p.Select()
+                    let at = Instant::now();
+                    (at, p.Select())
                 }
                 _ => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
                         return Ok(None);
                     };
                     verify()?;
-                    p.Invoke()
+                    let at = Instant::now();
+                    (at, p.Invoke())
                 }
             };
-            return call.map(|_| Some("ax-press")).map_err(|_| "press_unverified".into());
+            return call
+                .map(|_| Some(("ax-press", posted_at)))
+                .map_err(|_| "press_unverified".into());
         }
     }
     Ok(None)
@@ -579,7 +650,7 @@ fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{IUIAutomation2, Interface, WinAx, wait_for_field};
+    use super::{Accessibility, IUIAutomation2, Interface, WinAx, wait_for_field};
 
     #[test]
     fn read_until_ready_without_reposting() {
@@ -598,10 +669,28 @@ mod tests {
     fn background_disables_automatic_focus_before_pattern_actions() {
         let _apartment = crate::win::initialize_com().unwrap();
         let ax = WinAx::new(true).unwrap();
+        assert!(ax.supports_bound_type());
         let client = ax.uia.cast::<IUIAutomation2>().unwrap();
         // SAFETY: the COM apartment outlives both interfaces. No elements are queried.
         let automatic = unsafe { client.AutoSetFocus() }.unwrap();
         assert!(!automatic.as_bool());
+
+        let mut drive = WinAx::new(false).unwrap();
+        assert!(!drive.supports_bound_type());
+        assert_eq!(
+            drive
+                .bind_text(
+                    freefall_client_core::privacy::TargetBinding { pid: 1, start_time: 1 },
+                    freefall_client_core::plan::Mapping {
+                        region: [0.0, 0.0, 100.0, 100.0],
+                        frame: [100, 100],
+                    },
+                    [10.0, 10.0],
+                )
+                .err()
+                .as_deref(),
+            Some("stale_target")
+        );
     }
 }
 

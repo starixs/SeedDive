@@ -151,3 +151,41 @@ extension CompanionRecoveryTests {
         #expect(!state.answerIsProblem && state.answer == nil)
     }
 }
+
+extension CompanionRecoveryTests {
+    @Test func directoryChoicesReachOnlyTheLocalIslandOnce() {
+        let (state, _, _) = app()
+        state.onboarded = true
+        state.status = .connected
+        let s = session(state)
+        let island = IslandSession(state: state)
+        let hint = "可以说「打开北区里的归档文件夹」或「打开南区里的归档文件夹」。"
+        let generic = "找到多个匹配项，请指出要操作的窗口或文件夹。"
+        var ordinary = [String]()
+        s.events.say = { ordinary.append($0) }
+        state.brainSession = "fixture"
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "打开归档文件夹", origin: "user"))
+        s.directoryHint = hint
+        s.say(generic)
+        state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "打开归档文件夹", origin: "user", needsInput: true))
+        island.refresh()
+        #expect(state.answer == hint)
+        #expect(island.phase == .reply)
+        #expect(ordinary.isEmpty)
+        s.say(generic)
+        #expect(ordinary == [generic])
+        s.directoryHint = hint
+        s.say("其他回答")
+        s.say(generic)
+        #expect(ordinary == [generic, "其他回答", generic])
+        let near = "有读音相近的文件夹「归档」，请确认名称。"
+        s.directoryHint = near
+        s.say("没有找到匹配的可见文件夹，请确认名称并显示目录列表。")
+        #expect(state.answer == near)
+        #expect(!ordinary.contains(near))
+        _ = session(state)
+        s.directoryHint = hint
+        s.say(generic)
+        #expect(state.answer == near)
+    }
+}

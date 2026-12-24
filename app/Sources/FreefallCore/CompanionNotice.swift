@@ -71,6 +71,24 @@ public struct CompanionNotice: Equatable, Sendable {
         return matched.split(whereSeparator: { !$0.isNumber }).last.map(String.init)
     }
 
+    /// Parses actual turn counts (and any automatic extension turns) from a
+    /// brain `max_turns` message like `"Stopped after 16 turns (extended 6) without finishing"`.
+    public static func maxTurnsCounts(from message: String) -> (turns: Int, extended: Int?)? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let ns = message as NSString
+        guard let match = regex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)),
+              match.range(at: 1).location != NSNotFound,
+              let turns = Int(ns.substring(with: match.range(at: 1))) else {
+            return nil
+        }
+        let extRange = match.range(at: 2)
+        let extended = extRange.location != NSNotFound ? Int(ns.substring(with: extRange)) : nil
+        return (turns, extended)
+    }
+
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
@@ -78,6 +96,22 @@ public struct CompanionNotice: Equatable, Sendable {
             return CompanionNotice(short: text, full: text)
         }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code == "max_turns", let counts = maxTurnsCounts(from: msg) {
+            if let ext = counts.extended, ext > 0 {
+                return CompanionNotice(
+                    short: tr("已执行 \(counts.turns) 步（延长 \(ext) 步）未完成",
+                              "Stopped after \(counts.turns) steps (+\(ext) ext)"),
+                    full: tr("已执行 \(counts.turns) 步（已自动延长 \(ext) 步），任务仍未完成。请先核对当前画面，再决定是否继续。",
+                             "Stopped after \(counts.turns) steps (extended \(ext)) before finishing. Check the current screen before continuing.")
+                )
+            }
+            return CompanionNotice(
+                short: tr("已执行 \(counts.turns) 步，达到步数上限",
+                          "Stopped after \(counts.turns) steps (limit)"),
+                full: tr("已执行 \(counts.turns) 步，已达当前步数上限。请先核对当前画面，再决定是否继续。",
+                         "Stopped after \(counts.turns) steps without finishing. Check the current screen before continuing.")
+            )
+        }
         let lower = msg.lowercased()
         let model = modelProblem(lower)
         let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
@@ -260,5 +294,92 @@ public struct ReconnectPolicy: Equatable, Sendable {
     /// Seconds before try `attempt` (1-based), or nil when every try is used.
     public func delay(before attempt: Int) -> Double? {
         attempt >= 1 && attempt <= delays.count ? delays[attempt - 1] : nil
+    }
+}
+
+/// Shared copy for pausing and resuming continuous listening so the island,
+/// tooltips, settings, and menu bar consistently explain pausing while silent
+/// to save credits and tokens.
+public enum ListeningGuidance {
+    public static var pauseAccessibility: String {
+        tr("暂停聆听", "Pause listening")
+    }
+
+    public static var resumeAccessibility: String {
+        tr("继续聆听", "Resume listening")
+    }
+
+    public static var pauseHelp: String {
+        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（连按两次 Esc 也可暂停，点麦克风即可恢复）",
+           "Pause listening and mute while silent to avoid ongoing credit and token usage (press Esc twice to pause, click the mic to resume)")
+    }
+
+    public static var resumeHelp: String {
+        tr("继续聆听，开启麦克风",
+           "Resume listening and unmute microphone")
+    }
+
+    public static var listeningCaption: String {
+        tr("不说话时点暂停，避免持续耗 Token",
+           "Click pause when silent to save tokens")
+    }
+
+    public static var pausedHeadline: String {
+        tr("暂停聆听",
+           "Listening paused")
+    }
+
+    public static var pausedCaption: String {
+        tr("不消耗 Token · 点麦克风恢复",
+           "Muted · Click mic to resume")
+    }
+
+    public static var settingsHint: String {
+        tr("点击小岛右侧暂停按钮或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起。不说话时建议暂停，避免持续消耗积分与 Token；按唤起快捷键或点麦克风可随时恢复。",
+           "Click Pause on the island or press Esc twice to pause listening and mute; the island hides automatically after a moment. Pause when silent to avoid ongoing credit and token usage; press the summon shortcut or click the mic to resume.")
+    }
+
+    public static var menuBarLiveHint: String {
+        tr("实时聆听已开启。不说话时点小岛暂停避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
+           "Live listening is on. Click Pause on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
+    }
+
+    public static var menuBarPausedHint: String {
+        tr("已暂停聆听。按唤起快捷键或点小岛麦克风可随时恢复。",
+           "Listening is paused. Press the summon shortcut or click the island mic to resume.")
+    }
+}
+
+/// Pure normalized bar-height calculator for the 5-bar island voiceprint.
+/// Active listening ripples gently even in silence and scales with mic level;
+/// paused listening stays completely still and uniform.
+public enum VoiceprintWaveMath {
+    public static let barCount = 5
+    /// Static frozen voiceprint silhouette shown dimmed when listening is paused.
+    public static let pausedHeights: [Double] = [0.30, 0.56, 0.72, 0.50, 0.28]
+    private static let envelope: [Double] = [0.58, 0.86, 1.0, 0.86, 0.58]
+    private static let phaseOffsets: [Double] = [0.0, 1.15, 2.35, 3.55, 4.75]
+    private static let stillActiveHeights: [Double] = [0.42, 0.78, 0.96, 0.72, 0.40]
+
+    public static func freeze(lastHeights: [Double]) -> [Double] {
+        guard lastHeights.count == barCount else { return pausedHeights }
+        return lastHeights.map { min(1.0, max(0.18, $0)) }
+    }
+
+    public static func barHeights(active: Bool, level: Int?, time: Double, still: Bool = false) -> [Double] {
+        guard active else {
+            return pausedHeights
+        }
+        if still { return stillActiveHeights }
+        let clamped = Double(min(5, max(0, level ?? 0))) / 5.0
+        let floor = 0.28 + clamped * 0.20
+        let swing = 0.24 + clamped * 0.48
+        return (0..<barCount).map { i in
+            let primary = 0.5 + 0.5 * sin(time * 4.6 + phaseOffsets[i])
+            let harmonic = 0.5 + 0.5 * sin(time * 7.3 - phaseOffsets[i] * 0.7)
+            let wave = primary * 0.72 + harmonic * 0.28
+            let raw = floor + swing * wave * envelope[i]
+            return min(1.0, max(0.18, raw))
+        }
     }
 }

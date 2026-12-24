@@ -16,28 +16,8 @@ import Testing
 ///   FREEFALL_E2E_TRANSIENT=1 app/scripts/test.sh --filter TransientTargetsEndToEndTests
 @Suite(.serialized) struct TransientTargetsEndToEndTests {
     static let env = ProcessInfo.processInfo.environment
-    static let fixture = BrainProcessTests.root + "/app/build/FixtureApp.app"
     static var enabled: Bool {
-        env["FREEFALL_E2E_TRANSIENT"] == "1" && FileManager.default.fileExists(atPath: fixture) && AXIsProcessTrusted()
-    }
-
-    func run(_ path: String, _ args: [String]) throws {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        try p.run()
-        p.waitUntilExit()
-    }
-
-    func launch(_ scenario: String) async throws -> NSRunningApplication {
-        try run("/usr/bin/pkill", ["-x", "FixtureApp"])
-        try await Task.sleep(nanoseconds: 300_000_000)
-        try run("/usr/bin/open", ["-g", "-n", "--env", "FIXTURE_SCENARIO=\(scenario)", Self.fixture])
-        for _ in 0..<50 {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.starixs.StarDive.fixture").first { return app }
-        }
-        throw CocoaError(.featureUnsupported)
+        env["FREEFALL_E2E_TRANSIENT"] == "1" && FileManager.default.fileExists(atPath: TestFixtureApp.url.path) && AXIsProcessTrusted()
     }
 
     /// The whole main display: the popover and the menu may reach past the window.
@@ -79,14 +59,14 @@ import Testing
     }
 
     @MainActor @Test(.enabled(if: TransientTargetsEndToEndTests.enabled)) func anOpenPopoverIsTargetedFirst() async throws {
-        let app = try await launch("popover")
+        let app = try await TestFixtureApp.launch(scenario: "popover")
         defer { app.terminate() }
         let entries = try await table(app) { es in es.contains { $0.info.id == "popover-archive" } }
         try check(entries, app: app, layer: "popover", first: ["popover-keep", "popover-archive"])
     }
 
     @MainActor @Test(.enabled(if: TransientTargetsEndToEndTests.enabled)) func anOpenMenuIsTargetedFirst() async throws {
-        let app = try await launch("menu")
+        let app = try await TestFixtureApp.launch(scenario: "menu")
         defer { app.terminate() }
         let entries = try await table(app) { es in es.contains { $0.info.id == "menu-archive" } }
         try check(entries, app: app, layer: "menu", first: ["menu-rename", "menu-archive"])

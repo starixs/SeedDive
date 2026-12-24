@@ -203,6 +203,10 @@ final class IslandSession: ObservableObject {
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
     var isTimeoutSuppressed: Bool { timeoutSuppressed }
+    private var armedTimeout: TimeInterval?
+    /// Quiet delay before a paused listening island automatically tucks away.
+    var pausedDismissDelay: TimeInterval = 6
+    var isMenuOpen: () -> Bool = { MainActor.assumeIsolated { SeedDropdownCoordinator.shared.isOpen } }
     private var panelSize: CGSize = .zero
     private var adapter: IslandInputSource?
     private var generation = UUID()
@@ -217,6 +221,9 @@ final class IslandSession: ObservableObject {
             let mode = (state.effectiveMode.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
             let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
+        } else if (phase == .listening || (phase == .typing && pointCount == 0))
+            && (state.live || state.usesUnifiedIsland) {
+            result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         let text: String
         switch content {
@@ -291,6 +298,17 @@ final class IslandSession: ObservableObject {
             self.editing = true
             self.refresh()
         }
+        state.onEscapePause = { [weak self] in
+            guard let self else { return }
+            self.clearPoints()
+            if self.editing {
+                self.editing = false
+                self.finishEditing()
+            }
+            self.invitation = false
+            self.cancelWait()
+            self.schedule()
+        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
@@ -312,7 +330,7 @@ final class IslandSession: ObservableObject {
 
     func invite() {
         guard state.onboarded, phase == .hidden else { return }
-        invitation = true
+        if !state.usesUnifiedIsland { invitation = true }
         presented = true
         refresh()
     }
@@ -357,13 +375,18 @@ final class IslandSession: ObservableObject {
                 completion = ""
                 latestAnswer = state.answer
             }
-            if !editing, !dragging, !awaitingSpeech, state.canInvokeLive {
-                if !state.hasAvailableMicrophone() {
-                    editing = state.answer == nil
-                } else {
-                    prepareRequest()
-                    if !state.invokeLive(fallbackWhenNoMicrophone: true) {
-                        editing = true
+            if !editing, !dragging, !awaitingSpeech {
+                if state.listeningPaused && state.canResumeFromInvoke {
+                    state.clearListeningPause()
+                }
+                if state.canInvokeLive {
+                    if !state.hasAvailableMicrophone() {
+                        editing = state.answer == nil
+                    } else {
+                        prepareRequest()
+                        if !state.invokeLive(fallbackWhenNoMicrophone: true) {
+                            editing = true
+                        }
                     }
                 }
             }
@@ -372,7 +395,7 @@ final class IslandSession: ObservableObject {
             presented = true
             invitation = false
             editing = true
-        case .tapSpeech where state.automaticIslandVoice:
+        case .tapSpeech where state.usesUnifiedIsland:
             toggleLive()
             return
         case .beginSpeech, .tapSpeech:
@@ -381,7 +404,7 @@ final class IslandSession: ObservableObject {
                 if input == .beginSpeech { state.session?.stopSpeaking() }
                 return
             }
-            guard !state.listening else { return }
+            guard state.usesPushToTalkShortcut, !state.listening else { return }
             clearPoints()
             heldToTalk = input == .beginSpeech
             let start = pointer()
@@ -411,11 +434,12 @@ final class IslandSession: ObservableObject {
             editing = false
             finishEditing()
             invitation = false
-            presented = state.live
+            let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
+            presented = keepVisible
             wasBusy = false
             latestTask = nil
             completion = ""
-            set(state.live ? .listening : .hidden)
+            set(keepVisible ? .listening : .hidden)
             return
         case .dismiss:
             state.cancelLiveStart()
@@ -432,8 +456,18 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    func toggleEditing() {
+        if editing {
+            editing = false
+            finishEditing()
+            refresh()
+        } else {
+            send(.edit)
+        }
+    }
+
     func toggleLive() {
-        if state.live {
+        if state.live || state.awaitingLiveStart {
             state.pauseListening()
         } else if state.needsRaixisSignIn {
             invitation = false
@@ -514,11 +548,31 @@ final class IslandSession: ObservableObject {
         state.canStop || (phase == .reply && state.turnProgress == .question)
     }
 
+    private var isPausedListeningPhase: Bool {
+        phase == .listening && state.usesUnifiedIsland
+            && !state.live && !state.listening && !state.awaitingLiveStart
+    }
+
+    private var currentTimeout: TimeInterval? {
+        if isPausedListeningPhase { return pausedDismissDelay }
+        return phase.timeout
+    }
+
     private func armTimeout() {
         timer?.cancel()
+        timer = nil
         timeoutSuppressed = shouldSuppressTimeout
-        guard !hovering, !dragging, let delay = phase.timeout, !timeoutSuppressed else { return }
-        let timeout = DispatchWorkItem { [weak self] in self?.send(.dismiss) }
+        let delay = currentTimeout
+        armedTimeout = delay
+        guard !hovering, !dragging, let delay, !timeoutSuppressed else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.isMenuOpen() {
+                self.armTimeout()
+                return
+            }
+            self.send(.dismiss)
+        }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
@@ -537,7 +591,7 @@ final class IslandSession: ObservableObject {
         let replaced = content != payload
         guard changed || replaced else {
             if next == .ready && panelSize != size { panelSize = size; didChange(next) }
-            if timeoutSuppressed != shouldSuppressTimeout { armTimeout() }
+            if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }
         let oldSize = size
@@ -657,6 +711,8 @@ final class IslandSession: ObservableObject {
             set(.listening)
         } else if awaitingSpeech {
             set(.processing)
+        } else if state.usesUnifiedIsland {
+            set(.listening)
         } else if !completion.isEmpty {
             set(.finished, .text(completion))
         } else {

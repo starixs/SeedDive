@@ -24,7 +24,15 @@ final class UpdateController: NSObject {
     let installer: UpdateInstaller
     let appURL: URL
     let current: String
-    private(set) var phase: Phase = .idle { didSet { DispatchQueue.main.async { self.changed() } } }
+    private(set) var phase: Phase = .idle {
+        didSet {
+            let update = {
+                self.syncState()
+                self.changed()
+            }
+            if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+        }
+    }
     /// The menu item to keep current (title and action), set by the app delegate.
     var changed: () -> Void = {}
     /// Currently visible update alert window, if any; clicking the menu item brings it back to front.
@@ -54,12 +62,25 @@ final class UpdateController: NSObject {
         self.current = current
         self.installer = installer ?? UpdateInstaller(profile: Self.profile)
         super.init()
+        syncState()
+    }
+
+    /// Mirror current update action label, enabled state and rollback target into AppState
+    /// so Settings buttons stay in lockstep with the menu bar item.
+    func syncState() {
+        let apply = {
+            self.state.updateMenuTitle = self.menuTitle
+            self.state.updateMenuEnabled = self.menuEnabled
+            self.state.updateRollbackVersion = self.installer.rollbackVersion
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
     /// On launch: count the launch of a just-installed build, watch its brain,
     /// and start the daily timer (which does nothing while the setting is off).
     func start() {
         installer.recordLaunch(version: current)
+        syncState()
         state.brainHealth = { [weak self] ok in self?.brainResult(ok: ok) }
         timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.dailyTick() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.dailyTick() }
@@ -84,7 +105,7 @@ final class UpdateController: NSObject {
     var taskRunning: Bool {
         let activeTask = state.status == .connected && state.brainSession != nil
             && TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil
-        return activeTask || state.menuBarActivity.isActive || state.overlay.model.confirm != nil
+        return state.recordingOrSaving || activeTask || state.menuBarActivity.isActive || state.overlay.model.confirm != nil
             || !state.pendingText.isEmpty || state.session?.inputUnfinished == true
     }
 
@@ -359,7 +380,7 @@ final class UpdateController: NSObject {
     }
 
     func install(_ s: UpdateInstaller.Staged) {
-        guard phase != .installing else { return }
+        guard phase != .installing, !state.recordingOrSaving else { return }
         guard !appURL.path.contains("/AppTranslocation/") else {
             return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
@@ -405,7 +426,9 @@ final class UpdateController: NSObject {
     // MARK: - Rollback
 
     func brainResult(ok: Bool) {
-        if case .offerRollback = installer.recordBrain(ok: ok, version: current) {
+        let health = installer.recordBrain(ok: ok, version: current)
+        syncState()
+        if case .offerRollback = health {
             changed()
             DispatchQueue.main.async { self.askToRollback() }
         }
@@ -443,7 +466,7 @@ final class UpdateController: NSObject {
     }
 
     func rollback() {
-        guard phase != .installing else { return }
+        guard phase != .installing, !state.recordingOrSaving else { return }
         phase = .installing
         detachSessionForRestart()
         let brain = state.brain

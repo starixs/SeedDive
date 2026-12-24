@@ -165,7 +165,8 @@ class OpenAICompatibleProvider:
 
 def _deepseek_error(response) -> ProviderError:
     # Upstream errors can quote the user's key, task or image.
-    return ProviderError(f"HTTP {response.status_code} from api.deepseek.com", status=response.status_code)
+    host = getattr(getattr(response, "url", None), "host", None) or "api.deepseek.com"
+    return ProviderError(f"HTTP {response.status_code} from {host}", status=response.status_code)
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

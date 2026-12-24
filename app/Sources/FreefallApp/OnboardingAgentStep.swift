@@ -12,7 +12,9 @@ enum KeyCheckPhase: Equatable {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("Doubao", tr("火山方舟", "Volcengine Ark")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
+        ("OpenRouter", "OpenRouter"), ("Doubao", tr("火山方舟", "Volcengine Ark")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"),
+        (OpenAICompatible.name, tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)")),
+        ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
     ]
 
     var availableManualProviders: [(value: String, title: String)] {
@@ -22,6 +24,7 @@ extension OnboardingView {
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider, edition: state.edition) }
     var hasKey: Bool {
         if state.usesRaixis { return state.raixisStatus.isSignedIn }
+        if chosen.keyOptional { return true }
         return chosen.keyAccount.map { state.keyIsSaved($0) } ?? true
     }
 
@@ -40,7 +43,8 @@ extension OnboardingView {
         let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider, edition: state.edition)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.includesOpenAIKey(for: provider),
-                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
+                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
+                                      baseURL: { state.brainBaseURL(vendor: $0) })
         return r.isEmpty ? tr("仅在本机处理","Data stays on this Mac") : tr("接收方为\(r.map(AppState.recipientLabel).joined(separator: "、"))","Data goes to \(Disclosure.list(r))")
     }
 
@@ -64,7 +68,7 @@ extension OnboardingView {
             return
         }
         if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
             pick(keyed.name)
             return
         }
@@ -73,20 +77,24 @@ extension OnboardingView {
 
     func peerChoiceCard(title: String, line: String, selected: Bool, label: String, hint: String,
                         action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 10) {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        return Button(action: action) {
+            HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(P.ink)
-                    Text(line).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    Text(title).font(T.title).foregroundStyle(P.ink)
+                    Text(line).font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 19)).foregroundStyle(selected ? P.accent : P.ink3)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(selected ? P.ink : P.ink3)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(12)
-            .background(selected ? P.tint : P.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(selected ? P.accent : P.hairline, lineWidth: selected ? 1.25 : 1))
+            .padding(16)
+            .background(selected ? P.elevated : P.surfaceSunken, in: shape)
+            .overlay(shape.stroke(selected ? P.ink : P.hairline, lineWidth: selected ? 1.5 : 0.75))
+            .shadow(color: selected ? P.shadowPaper : .clear, radius: selected ? 4 : 0, y: selected ? 1 : 0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -100,78 +108,116 @@ extension OnboardingView {
     static let demoLine = "Demo runs on this Mac and never acts. It shows a plan and where it would act. Pick a real model to get work done."
 
     @ViewBuilder var agentStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 20) {
             if RaixisAccount.isRaixisOnly(edition: state.edition) {
-                RaixisSignInCard(state: state)
+                RaixisSignInCard(state: state, hero: true)
             } else {
-                HStack(spacing: 10) {
-                    peerChoiceCard(
-                        title: tr("锐识账号", "Raixis account"),
-                        line: tr("登录即用，按积分计费，无需配置密钥", "Sign in with credits, no API key needed"),
-                        selected: state.usesRaixis,
-                        label: tr("接入方式，锐识账号", "Connection: Raixis account"),
-                        hint: tr("使用锐识账号登录，按积分计费，免配 API 密钥", "Sign in with your Raixis account using credits, no API key needed")
-                    ) { pick(RaixisAccount.providerName) }
-
+                HStack(spacing: 12) {
                     peerChoiceCard(
                         title: tr("自有密钥 / 本地模型", "API key / Local model"),
-                        line: tr("无需锐识账号。可选方舟、OpenAI 或 Ollama 等", "Use Ark, OpenAI or Ollama without a Raixis account"),
+                        line: tr("自备密钥、本地 Ollama 或自定义兼容源", "Own API key, local Ollama, or custom compatible endpoint"),
                         selected: !state.usesRaixis,
                         label: tr("接入方式，自有密钥或本地模型", "Connection: API key or local model"),
-                        hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
+                        hint: tr("使用自有 API 密钥、自定义兼容地址、本机订阅账号或本地模型", "Use your own API key, custom endpoint, local account, or on-device model")
                     ) { pickOpenSource() }
+
+                    peerChoiceCard(
+                        title: tr("锐识账号（可选）", "Raixis account (optional)"),
+                        line: tr("可选 · 登录即用，按积分计费", "Optional · Sign in with credits"),
+                        selected: state.usesRaixis,
+                        label: tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)"),
+                        hint: tr("可选使用锐识账号登录，按积分计费，免配 API 密钥", "Optionally sign in with your Raixis account using credits, no API key needed")
+                    ) { pick(RaixisAccount.providerName) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
                 if state.usesRaixis {
                     RaixisSignInCard(state: state)
                 } else {
-                    VStack(alignment: .leading, spacing: 12) {
-                        SetupChoice(title: tr("火山方舟", "Volcengine Ark"),
-                                    line: tr("使用北京地域的 API 密钥，支持看屏与语音", "Beijing API key for screen and voice"),
-                                    selected: state.usesArk) { pick(Doubao.name) }
-                            .obControl(tr("模型服务商，火山方舟", "Provider: Volcengine Ark"),
-                                       hint: tr("使用自己的方舟 API 密钥", "Use your own Ark API key"))
-                        if state.usesArk {
-                            VStack(alignment: .leading, spacing: 8) {
-                                keyRow
-                                Button {
-                                    showArkModel.toggle()
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: showArkModel ? "chevron.down" : "chevron.right")
-                                        Text(tr("模型选项", "Model options"))
-                                        if state.model != Doubao.model {
-                                            Text(state.model).lineLimit(1).truncationMode(.middle)
-                                        }
-                                    }.font(T.callout)
+                    SeedCard(
+                        padding: 16,
+                        fill: state.usesArk ? P.elevated : P.surfaceSunken,
+                        border: state.usesArk ? P.accent : P.hairline,
+                        lineWidth: state.usesArk ? 1.5 : 0.75,
+                        elevated: state.usesArk
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Button { pick(Doubao.name) } label: {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(tr("火山方舟", "Volcengine Ark"))
+                                            .font(T.title).foregroundStyle(P.ink)
+                                        Text(tr("北京地域 API 密钥 · 看屏与语音", "Beijing API key · Screen & voice"))
+                                            .font(T.callout).foregroundStyle(P.ink2)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Image(systemName: state.usesArk ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 18, weight: .medium))
+                                        .foregroundStyle(state.usesArk ? P.accent : P.ink3)
                                 }
-                                .buttonStyle(.plain).foregroundStyle(P.ink2)
-                                .obControl(tr("模型选项", "Model options"),
-                                           hint: tr("查看或更改模型 ID", "Show or change the model ID"))
-                                if showArkModel { modelRow }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityElement(children: .ignore)
+                            .obControl(tr("模型服务商，火山方舟", "Provider: Volcengine Ark"),
+                                       hint: tr("使用自己的方舟 API 密钥", "Use your own Ark API key"),
+                                       value: state.usesArk ? tr("已选择", "Selected") : tr("未选择", "Not selected"))
+                            .accessibilityAddTraits(state.usesArk ? [.isButton, .isSelected] : .isButton)
+
+                            if state.usesArk {
+                                SeedInsetDivider()
+                                VStack(alignment: .leading, spacing: 12) {
+                                    keyRow
+                                    customBaseURLRow
+                                    modelRow
+                                    ArkKeyHelp()
+                                }
                             }
                         }
                     }
-                    Divider()
-                    if state.edition.supportsLocalAgentAccounts,
-                       state.agentAccounts.values.contains(.checking) || !signedInCLIs.isEmpty || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
-                        if state.usesArk && state.chatgptSigningIn == .idle {
-                            DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
-                                signedInSection.padding(.top, 8)
-                            }.font(T.headline)
-                        } else {
-                            signedInSection
+
+                    SeedCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            let hasAccountBlock = state.edition.supportsLocalAgentAccounts
+                                && (state.agentAccounts.values.contains(.checking)
+                                    || !signedInCLIs.isEmpty
+                                    || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex])
+                                    || state.chatgptSigningIn != .idle)
+                            if hasAccountBlock {
+                                if state.usesArk && state.chatgptSigningIn == .idle {
+                                    DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
+                                        signedInSection.padding(.top, 10)
+                                    }
+                                    .font(T.headline)
+                                    .foregroundStyle(P.ink)
+                                } else {
+                                    signedInSection
+                                }
+                                SeedInsetDivider()
+                            }
+                            manualSection
                         }
                     }
-                    manualSection
+
                     if state.provider == "Demo" {
-                        SetupStatus(on: true, onText: tr("已选择离线演示模型", "Offline demo selected"))
+                        SeedCard(padding: 12, fill: P.surfaceSunken, border: P.hairline) {
+                            HStack(spacing: 12) {
+                                SetupStatus(on: true, onText: tr("离线演示", "Offline demo"))
+                                Text(tr("仅预览步骤，不执行真实操作", "Previews steps without acting"))
+                                    .font(T.callout)
+                                    .foregroundStyle(P.ink2)
+                                Spacer(minLength: 0)
+                            }
+                        }
                     } else {
-                        Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
-                            .buttonStyle(SetupTextButton(accent: true))
-                            .obControl(tr("使用离线演示模型", "Use offline demo model"),
-                                       hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                        HStack(spacing: 12) {
+                            Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
+                                .buttonStyle(SetupTextButton(accent: true))
+                                .obControl(tr("使用离线演示模型", "Use offline demo model"),
+                                           hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
                     }
                 }
             }
@@ -276,12 +322,12 @@ extension OnboardingView {
     }
 
     @ViewBuilder var manualSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
             let providers = availableManualProviders.filter { $0.value != Doubao.name }
             let selected = providers.first { $0.value == state.provider }
             let title = tr("其他模型", "Configure manually")
             let value = selected?.title ?? tr("选择服务商", "Choose provider")
-            HStack {
+            HStack(spacing: 12) {
                 Text(title).font(T.headline).foregroundStyle(P.ink)
                 Spacer()
                 SeedSelect(
@@ -297,22 +343,27 @@ extension OnboardingView {
                     options: providers.map { SeedSelectOption(Optional($0.value), title: $0.title) },
                     placeholder: tr("选择服务商", "Choose provider")
                 )
-                .frame(width: 210)
+                .frame(width: 224)
                 .obControl(title, hint: tr("使用 API 密钥或本地模型", "Use an API key or an on-device model."), value: value)
             }
             if showManual {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 12) {
                     if selected != nil {
                         if state.provider == "Local" {
-                            Text(localSetupHint)
-                                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
                             localBaseURLRow
-                        } else { keyRow }
+                        } else if state.provider == OpenAICompatible.name {
+                            customBaseURLRow
+                            keyRow
+                        } else {
+                            keyRow
+                            customBaseURLRow
+                        }
                         modelRow
                     }
                     if state.edition.supportsChatGPTPlan, !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
                         Label(tr("ChatGPT：\(state.chatgptSignIn.displaySummary)", "ChatGPT: \(state.chatgptSignIn.displaySummary)"), systemImage: "info.circle")
-                            .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                            .font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -320,9 +371,10 @@ extension OnboardingView {
     }
 
     @ViewBuilder var keyRow: some View {
-        if chosen.keyAccount != nil {
+        if let account = chosen.keyAccount {
+            let isSaved = state.keyIsSaved(account)
             HStack(spacing: 8) {
-                if hasKey && !keyDraft.replacing {
+                if isSaved && !keyDraft.replacing {
                     let discovery = state.discoveryState(for: chosen.name)
                     let statusText: String = {
                         if case .verified(_, _) = discovery.phase, !discovery.models.isEmpty {
@@ -345,12 +397,23 @@ extension OnboardingView {
                     }
                     Button(tr("更换", "Replace")) { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(SetupTextButton(accent: true))
                         .obControl(tr("更换密钥", "Replace key"), hint: tr("粘贴新的 \(chosen.name) 密钥", "Paste a new \(chosen.name) key"))
+                    if chosen.keyOptional && !isStatic {
+                        Button(tr("清除", "Clear")) {
+                            KeychainStore.delete(account: account)
+                            state.keyRemoved(account: account)
+                            keyCheck = .idle
+                        }
+                        .buttonStyle(SetupTextButton(accent: false))
+                    }
                 } else {
+                    let placeholderText = chosen.keyOptional
+                        ? tr("API 密钥（可选，无鉴权服务可留空）", "API key (optional)")
+                        : tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key")
                     Group {
                         if isStatic {
-                            SetupField(text: tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key"), placeholder: true)
+                            SetupField(text: placeholderText, placeholder: true)
                         } else {
-                            SecureField(tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key"), text: $keyDraft.value)
+                            SecureField(placeholderText, text: $keyDraft.value)
                                 .modifier(SeedField()).font(.body)
                                 .disabled(keyCheck == .checking)
                                 .onSubmit(checkAndSaveKey)
@@ -370,44 +433,66 @@ extension OnboardingView {
                 }
             }
             if case .done(let verdict) = keyCheck {
-                HStack(spacing: 8) {
-                    Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.callout).foregroundStyle(verdict.saves ? P.success : P.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .obLabel(verdict.message)
-                    if verdict == .unreachable && keyDraft.canSave {
-                        Button(tr("不验证，直接保存", "Save without checking")) {
-                            saveKey()
-                            if hasKey { keyCheck = .done(.notVerified) }
-                        }
-                        .buttonStyle(SetupTextButton(accent: true))
+                SeedCard(
+                    padding: 12,
+                    fill: verdict.saves ? P.positive : P.negative,
+                    border: (verdict.saves ? P.success : P.danger).opacity(0.32)
+                ) {
+                    HStack(spacing: 12) {
+                        Label(verdict.message, systemImage: verdict.saves ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .lineSpacing(Theme.Leading.compact)
+                            .foregroundStyle(verdict.saves ? P.success : P.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .obLabel(verdict.message)
+                        Spacer(minLength: 8)
+                        if verdict == .unreachable && keyDraft.canSave {
+                            Button(tr("不验证，直接保存", "Save without checking")) {
+                                saveKey()
+                                if hasKey { keyCheck = .done(.notVerified) }
+                            }
+                            .buttonStyle(SeedSecondaryButton())
                             .obControl(tr("不验证，直接保存", "Save without checking"), hint: tr("跳过检查，直接存入钥匙串。", "Save to the login Keychain without verification."))
+                        }
                     }
                 }
             }
             if keyDraft.saveFailed {
-                Label(tr("未能写入钥匙串，请重试。", "Could not save to Keychain. Try again."), systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(P.ink)
+                SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                    Label(tr("未能写入钥匙串，请重试。", "Could not save to Keychain. Try again."), systemImage: "exclamationmark.triangle.fill")
+                        .font(T.callout.weight(.medium)).foregroundStyle(P.danger)
+                }
             }
-            if state.usesArk {
-                ArkKeyHelp()
-            } else if !SeedLanguage.chinese {
+            if !state.usesArk && !SeedLanguage.chinese {
                 Text("Get one at \(chosen.keyHint).")
-                    .font(.callout).foregroundStyle(P.ink2)
+                    .font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }
 
-    var localSetupHint: String {
-        tr("本机运行无需密钥，启动 Ollama 或 LM Studio 后点右侧刷新即可检测模型。",
-           "Runs locally with no API key. Start Ollama or LM Studio and refresh to detect models.")
+    var customBaseURLRow: some View {
+        let required = chosen.name == OpenAICompatible.name
+        return HStack(alignment: .top, spacing: 12) {
+            Text(required ? tr("服务地址", "Base URL") : tr("接口地址（可选）", "Base URL (opt.)"))
+                .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
+                .frame(width: 92, alignment: .leading)
+                .padding(.top, 8)
+            CustomBaseURLControl(state: state, provider: chosen.name) {
+                state.applyBrainSettings()
+                if !isStatic && chosen.name == OpenAICompatible.name {
+                    Task { @MainActor in await state.discoverCompatibleModels() }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
     }
 
     var localBaseURLRow: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             Text(tr("服务地址", "Base URL"))
-                .font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-                .padding(.top, 7)
+                .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
+                .frame(width: 60, alignment: .leading)
+                .padding(.top, 8)
             PresetURLControl(
                 title: tr("本地模型服务地址", "Local server base URL"),
                 presets: ModelCatalog.localEndpointPresets,
@@ -427,10 +512,11 @@ extension OnboardingView {
     }
 
     var modelRow: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(tr("模型", "Model"))
-                .font(.system(.callout, weight: .semibold)).foregroundStyle(P.ink2)
-                .padding(.top, 7)
+        HStack(alignment: .top, spacing: 12) {
+            Text(tr("桌面模型", "Desktop model"))
+                .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
+                .frame(width: 92, alignment: .leading)
+                .padding(.top, 8)
             ModelSelectorControl(
                 state: state,
                 provider: chosen.name,
@@ -464,9 +550,6 @@ extension OnboardingView {
             guard state.provider == provider else { return }
             if saved || (!inspection.verdict.saves && keyDraft.value == key) {
                 keyCheck = .done(inspection.verdict)
-                if saved && provider == Doubao.name && !inspection.models.isEmpty {
-                    showArkModel = true
-                }
             } else if keyDraft.value == key {
                 keyCheck = .idle
             }
@@ -482,9 +565,6 @@ extension OnboardingView {
             guard state.provider == provider else { return }
             if let inspection {
                 keyCheck = .done(inspection.verdict)
-                if inspection.verdict.saves && provider == Doubao.name && !inspection.models.isEmpty {
-                    showArkModel = true
-                }
             } else {
                 keyCheck = .idle
             }

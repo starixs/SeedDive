@@ -225,10 +225,12 @@ import Testing
     }
 
     @Test func everyOpenSourceProviderHasCuratedModelOptions() {
-        for p in BrainLaunch.providers(for: .openSource) where !p.scripted && p.vendor != "chatgpt" && p.vendor != "raixis" {
+        for p in BrainLaunch.providers(for: .openSource) where !p.scripted && p.vendor != "chatgpt" && p.vendor != "raixis" && !p.defaultModel.isEmpty {
             let options = ModelCatalog.options(for: p.name, discovered: [], currentModel: p.defaultModel)
             #expect(!options.isEmpty, "\(p.name) has no curated options")
             #expect(options.contains { $0.id == p.defaultModel }, "\(p.name) missing default model")
         }
+        #expect(ModelCatalog.options(for: OpenAICompatible.name, discovered: [], currentModel: "").isEmpty)
+        #expect(ModelCatalog.options(for: OpenAICompatible.name, discovered: [], currentModel: "custom-vl").map(\.id) == ["custom-vl"])
     }
 }

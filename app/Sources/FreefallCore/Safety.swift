@@ -200,6 +200,71 @@ public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// Downsampled luma samples for local target-patch freshness checks.
+/// Retained only in client memory (never logged or sent over the wire).
+public struct FrameLumaGrid: Equatable, Sendable {
+    public let cols: Int
+    public let rows: Int
+    public let width: Int
+    public let height: Int
+    public let samples: [UInt8]
+
+    public init(cols: Int, rows: Int, width: Int, height: Int, samples: [UInt8]) {
+        self.cols = cols
+        self.rows = rows
+        self.width = width
+        self.height = height
+        self.samples = samples
+    }
+
+    /// True when the local patch around `point` (frame pixels) changed
+    /// meaningfully compared to `other`, ignoring a 1-column vertical caret
+    /// blink and minor compression/anti-aliasing jitter. Supports both 1-plane
+    /// luma grids and 3-plane color grids (as emitted by `FrameGate.grid`).
+    package func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
+                               patchRadius: Int = 16, lumaThreshold: Int = 16,
+                               allowCaretBlink: Bool = true) -> Bool {
+        let cells = cols * rows
+        guard cols > 0, rows > 0, width > 0, height > 0,
+              cols == other.cols, rows == other.rows, width == other.width, height == other.height,
+              samples.count == other.samples.count,
+              samples.count == cells || samples.count == 3 * cells else { return true }
+        let planes = samples.count / cells
+        let x0 = max(0, point.x - patchRadius), x1 = min(width - 1, point.x + patchRadius)
+        let y0 = max(0, point.y - patchRadius), y1 = min(height - 1, point.y + patchRadius)
+        let c0 = max(0, min(cols - 1, x0 * cols / width))
+        let c1 = max(0, min(cols - 1, x1 * cols / width))
+        let r0 = max(0, min(rows - 1, y0 * rows / height))
+        let r1 = max(0, min(rows - 1, y1 * rows / height))
+        var changed = 0
+        var minC = Int.max, maxC = -1
+        for r in r0...r1 {
+            let rowOffset = r * cols
+            for c in c0...c1 {
+                let idx = rowOffset + c
+                var differs = false
+                for p in 0..<planes {
+                    let off = p * cells + idx
+                    if abs(Int(samples[off]) - Int(other.samples[off])) > lumaThreshold {
+                        differs = true
+                        break
+                    }
+                }
+                if differs {
+                    if !allowCaretBlink { return true }
+                    changed += 1
+                    if c < minC { minC = c }
+                    if c > maxC { maxC = c }
+                }
+            }
+        }
+        if changed == 0 { return false }
+        // A vertical blinking caret inside an input field spans <= 1 grid column.
+        if changed <= 5 && (maxC - minC) == 0 { return false }
+        return true
+    }
+}
+
 /// Stale-target check (PROTOCOL.md "Ordering and freshness"): drop a command
 /// whose frame is older than `staleMs` when the screen changed since.
 public struct FrameHistory: Sendable {
@@ -207,6 +272,7 @@ public struct FrameHistory: Sendable {
         public var seq: UInt32
         public var ts: Double
         public var changedRect: [Int]?
+        public var grid: FrameLumaGrid?
     }
 
     public var staleMs: Double
@@ -218,8 +284,9 @@ public struct FrameHistory: Sendable {
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?) {
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect))
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil) {
+        let resolvedGrid = grid ?? (changedRect == [] ? entries.last?.grid : nil)
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
@@ -234,6 +301,10 @@ public struct FrameHistory: Sendable {
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
+        if later.contains(where: { $0.changedRect == nil }) { return true }
+        if let baseGrid = base.grid, let latestGrid = later.last?.grid {
+            return baseGrid.targetChanged(comparedTo: latestGrid, around: p)
+        }
         for e in later {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame

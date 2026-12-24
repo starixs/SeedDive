@@ -159,7 +159,16 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    static let skydiveModel = "qwen3.8-omni-flash-realtime"
+    public static let qwenDirect = "qwen-direct:\(skydiveModel)"
+    public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
+
+    public static func isSkydive(_ spec: String?) -> Bool {
+        guard let spec else { return false }
+        return spec == qwenDirect || spec == raixisSkydive || spec.hasPrefix("qwen-direct:")
+    }
+
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
     public static let raixisRealtime = "raixis-realtime:1.3.0.0"
     public static func isSeedStream(_ spec: String?) -> Bool {
         spec == seedRealtime || spec == raixisRealtime
@@ -261,9 +270,11 @@ public struct LiveStart: Codable, Equatable, Sendable {
     /// Play the live model's voice. Spoken replies are opt-in: the brain sends
     /// no voice unless this is true.
     public var speak: Bool?
-    public init(provider: String? = nil, speak: Bool? = nil) {
+    public var record_replay: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil, record_replay: Bool? = nil) {
         self.provider = provider
         self.speak = speak
+        self.record_replay = record_replay
     }
 }
 
@@ -271,6 +282,7 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var on: Bool
     public var provider: String?
     public var fps: Double?
+    public var replay_id: String?
     public var error: String?
 }
 
@@ -291,8 +303,12 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
+    public var directory_side: String?
+    public var directory_app: String?
     public var directory_names: [String]?
     public var directory_frame: UInt32?
+    public var controls_frame: UInt32?
+    public var directory_choice: String?
     public var directory_gesture: String?
     public var directory_token: String?
     public var query_id: String
@@ -348,6 +364,8 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
 }
 
 public struct AXResult: Codable, Equatable, Sendable {
+    public var controls_table: String?
+    public var directory_options: [String]?
     public var directory_status: String?
     public var directory_token: String?
     public var query_id: String
@@ -435,10 +453,13 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
+    /// Optional realtime engine spec for typed commands routed through Qwen Live.
+    public var live_provider: String? = nil
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, liveProvider: String? = nil) {
         self.text = text
         self.replay = replay
         self.spoken = spoken
+        self.live_provider = replay == true ? nil : liveProvider
     }
 }
 
@@ -622,6 +643,14 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var image: Picture?
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
+    /// Source frame timestamp on the session/client clock for local temporal fencing.
+    public var frame_ts: Double?
+    /// Monotonic turn/arbitration epoch for dropping commands from superseded turns.
+    public var epoch: Int?
+    /// Elapsed milliseconds since frame capture already credited toward a wait line.
+    public var elapsed_credit_ms: Double?
+    /// True when the turn is read-only and must refuse mutating desktop input.
+    public var readonly_mode: Bool?
     public var element: ElementRef?
     /// The line took the brain's fast safety path: act through AX only, and
     /// refuse with `ax_focus_failed` rather than click or type at the
@@ -633,11 +662,18 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var open_folder: ElementRef?
     /// Only after input.single_window negotiation. Never send an unguarded replacement.
     public var single_window: Bool?
+    /// Windows-only proof. A Mac must refuse the command if this is present.
+    public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil) {
+                axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
+                readonlyMode: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
+        self.frame_ts = frameTs
+        self.epoch = epoch
+        self.elapsed_credit_ms = elapsedCreditMs
+        self.readonly_mode = readonlyMode
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
@@ -651,11 +687,18 @@ public struct WireCommand: Codable, Equatable, Sendable {
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         image = try c.decodeIfPresent(Picture.self, forKey: .image)
         frame_seq = try c.decodeIfPresent(UInt32.self, forKey: .frame_seq)
+        frame_ts = try c.decodeIfPresent(Double.self, forKey: .frame_ts)
+        epoch = try c.decodeIfPresent(Int.self, forKey: .epoch)
+        elapsed_credit_ms = try c.decodeIfPresent(Double.self, forKey: .elapsed_credit_ms)
+        readonly_mode = try c.decodeIfPresent(Bool.self, forKey: .readonly_mode)
         element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
         open_folder = try c.decodeIfPresent(ElementRef.self, forKey: .open_folder)
-        // An explicit null must not silently become an ordinary key press.
+        // A null guard must never become an ordinary click or key press.
+        if c.contains(.private_click_seq) {
+            private_click_seq = try c.decode(UInt32.self, forKey: .private_click_seq)
+        }
         if c.contains(.single_window) {
             single_window = try c.decode(Bool.self, forKey: .single_window)
         }
@@ -666,10 +709,17 @@ public struct CommandsEvent: Codable, Equatable, Sendable {
     public var cmds: [WireCommand]
     public var turn: String?
     public var frame_seq: UInt32?
-    public init(cmds: [WireCommand], turn: String? = nil, frameSeq: UInt32? = nil) {
+    public var frame_ts: Double?
+    public var epoch: Int?
+    public var readonly_mode: Bool?
+    public init(cmds: [WireCommand], turn: String? = nil, frameSeq: UInt32? = nil,
+                frameTs: Double? = nil, epoch: Int? = nil, readonlyMode: Bool? = nil) {
         self.cmds = cmds
         self.turn = turn
         self.frame_seq = frameSeq
+        self.frame_ts = frameTs
+        self.epoch = epoch
+        self.readonly_mode = readonlyMode
     }
 }
 
@@ -704,11 +754,20 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 public struct InkDraw: Codable, Equatable, Sendable {
     public var shape: String  // circle | rect | arrow | line | text | clear
     public var params: JSONValue
+    public var frame_seq: UInt32?
+    public var coord_space: String?  // pixels | norm_1000
+    public var frame_ts: Double?
+    public var epoch: Int?
     public var color: String?
     public var ttl_ms: Int?
-    public init(shape: String, params: JSONValue, color: String? = nil, ttlMs: Int? = nil) {
+    public init(shape: String, params: JSONValue, frameSeq: UInt32? = nil, coordSpace: String? = nil,
+                frameTs: Double? = nil, epoch: Int? = nil, color: String? = nil, ttlMs: Int? = nil) {
         self.shape = shape
         self.params = params
+        frame_seq = frameSeq
+        coord_space = coordSpace
+        frame_ts = frameTs
+        self.epoch = epoch
         self.color = color
         self.ttl_ms = ttlMs
     }
@@ -811,7 +870,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.17"
+    public static let version = "0.0.21"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

@@ -33,6 +33,49 @@ struct DirectoryChoice {
 }
 
 /// A single-use reference to one visible row, never a new session-wide input target.
+/// No directory name crosses the wire. A choice retains its original window
+/// and file identity for one fresh traversal, never a point to click later.
+struct DirectoryOption {
+    let id = "pick_" + UUID().uuidString
+    let label: String
+    let url: URL
+    let resource: NSObject
+    let owner: ProcessIdentity
+    let window: Int
+    let task: String
+    let created = ProcessInfo.processInfo.systemUptime
+}
+
+final class DirectorySearch: RandomAccessCollection {
+    private let names: [String]
+    var startIndex: Int { names.startIndex }
+    var endIndex: Int { names.endIndex }
+    subscript(i: Int) -> String { names[i] }
+    let task: String
+    let selected: DirectoryOption?
+    var candidates = [DirectoryOption]()
+    var offered = [DirectoryOption]()
+
+    init(_ names: [String], task: String, selected: DirectoryOption?) {
+        self.names = names
+        self.task = task
+        self.selected = selected
+    }
+
+    func remember(_ label: String, _ url: URL, _ owner: ProcessIdentity, _ number: Int) {
+        guard selected == nil, candidates.count < 32,
+              let id = ScreenDirectory.localDirectoryID(url, pid: owner.pid) else { return }
+        candidates.append(DirectoryOption(label: label, url: url, resource: id, owner: owner, window: number, task: task))
+    }
+
+    func offer(_ labels: [String]) {
+        guard selected == nil, !labels.isEmpty, labels.count <= 3 else { return }
+        let matches = labels.map { label in candidates.filter { $0.label == label } }
+        guard matches.allSatisfy({ $0.count == 1 }) else { return }
+        offered = matches.compactMap(\.first)
+    }
+}
+
 /// Only the hit rectangle and opaque token leave the Mac.
 final class ScreenDirectory {
     let token: String
@@ -179,11 +222,28 @@ final class ScreenDirectory {
         return label
     }
 
+    // Two disjoint standard windows have an unambiguous spatial relationship.
+    // Never infer a side from the only row whose name happens to match.
+    static func sideMatches(_ side: String, _ bounds: CGRect, _ frames: [CGRect]) -> Bool {
+        guard frames.count == 2, frames.contains(bounds), let other = frames.first(where: { $0 != bounds }),
+              !bounds.isEmpty, !other.isEmpty else { return false }
+        switch side {
+        case "left": return bounds.maxX <= other.minX
+        case "right": return bounds.minX >= other.maxX
+        case "top": return bounds.maxY <= other.minY
+        case "bottom": return bounds.minY >= other.maxY
+        default: return false
+        }
+    }
+
+    private var positionValid: () -> Bool = { true }
+
     /// Limit traversal to lists in on-screen, standard directory windows.
     /// Only hit-tested, visible rows may supply a local suggestion or input.
-    static func find(_ names: [String], gesture: String, mapping: Mapping, backend: Executor,
+    static func find(_ names: DirectorySearch, gesture: String, mapping: Mapping, backend: Executor,
                      bound: ProcessIdentity?, allowLocal: Bool, hint: (String) -> Void = { _ in },
-                     valid: @escaping () -> Bool) -> (ScreenDirectory?, String) {
+                     side: String?, appName: String?, valid: @escaping () -> Bool) -> (ScreenDirectory?, String) {
+        if let appName, appName.isEmpty || appName.count > 100 || key(appName).isEmpty { return (nil, "stale") }
         guard !names.isEmpty, names.count <= 3,
               names.allSatisfy({ !$0.isEmpty && $0.count <= 255 && !$0.contains("/") }),
               ["open", "double", "shortcut"].contains(gesture),
@@ -210,6 +270,10 @@ final class ScreenDirectory {
                   let app = NSRunningApplication(processIdentifier: pid), let identifier = app.bundleIdentifier,
                   let identity = ProcessIdentity.of(pid), bound == nil || bound == identity else { continue }
             guard valid(), ProcessInfo.processInfo.systemUptime - start < 1.8 else { return (nil, "stale") }
+            if let appName {
+                let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent
+                guard [app.localizedName, bundleName].compactMap({ $0 }).map(key).contains(key(appName)) else { continue }
+            }
             let root = AXNode.application(pid: pid)
             AXUIElementSetMessagingTimeout(root.element, 0.1)
             let candidates = root.windows.filter { $0.frame == bounds && $0.subrole == kAXStandardWindowSubrole }
@@ -218,6 +282,13 @@ final class ScreenDirectory {
                 CFEqual($0.element, win.element)
             } == true
             let title = win.title
+            func inPosition() -> Bool {
+                guard let side else { return true }
+                let frames = root.windows.filter { $0.subrole == kAXStandardWindowSubrole }
+                    .compactMap { $0.frame }.filter { $0.intersects(area) }
+                return win.frame == bounds && sideMatches(side, bounds, frames)
+            }
+            guard inPosition() else { continue }
             var queue = [win]
             var visited = 0
             while let node = queue.popLast() {
@@ -228,7 +299,13 @@ final class ScreenDirectory {
                     guard !node.isSecure, let f = node.frame, bounds.intersects(f),
                           let pixel = mapping.toShot(f.midX, f.midY),
                           let name = node.value else { continue }
-                    let exact = keys.contains(key(name))
+                    let exact: Bool
+                    if let pick = names.selected {
+                        guard allowLocal, pick.owner == identity, pick.window == number,
+                              let url = node.attr(kAXURLAttribute) as? URL, url == pick.url,
+                              name == url.lastPathComponent, Self.localDirectoryID(url, pid: pid) == pick.resource else { continue }
+                        exact = true
+                    } else { exact = keys.contains(key(name)) }
                     let possibleHint = !exact && similar.count < 24 && spoken.contains { $0.count == name.count }
                     guard exact || qualified || possibleHint,
                           let url = node.attr(kAXURLAttribute) as? URL,
@@ -245,9 +322,11 @@ final class ScreenDirectory {
                     }
                     guard matches else {
                         if !similar.contains(name) { similar.append(name) }
+                        if spoken.contains(where: { soundsLike($0, name) }) { names.remember(name, url, identity, number) }
                         continue
                     }
                     let label = allowLocal ? option(name: name, url: url, title: title) : nil
+                    if let label { names.remember(label, url, identity, number) }
                     guard choice.add(path: url.standardizedFileURL.path, focused: focused, available: true,
                                      label: label) else { continue }
                     let info = AXElementInfo(role: role, value: name, x: pixel.x, y: pixel.y, w: 1, h: 1, n: 1)
@@ -259,6 +338,7 @@ final class ScreenDirectory {
                     }
                     match = ScreenDirectory(target: identity, window: win, number: number, row: entry, url: url,
                                             mapping: mapping, gesture: gesture, point: center, backend: scoped, allowLocal: allowLocal)
+                    match?.positionValid = inPosition
                 } else { queue += listChildren(node, role: role) }
             }
             // No other window may outrank the unique frontmost focused window.
@@ -266,10 +346,12 @@ final class ScreenDirectory {
         }
         guard valid(), frontPID == Apps.frontmost?.processIdentifier else { return (nil, "stale") }
         if choice.status == "ambiguous", choice.options.count > 1 {
+            names.offer(choice.options)
             hint("可以说" + choice.options.map { "「打开" + $0 + "文件夹」" }.joined(separator: "或") + "。")
         } else if choice.status == "missing" {
             let alternatives = similar.filter { name in spoken.contains { soundsLike($0, name) } }
             if !alternatives.isEmpty {
+                names.offer(alternatives)
                 hint("有读音相近的文件夹「" + alternatives.prefix(3).joined(separator: "」「") + "」，请确认名称。")
             }
         }
@@ -384,7 +466,7 @@ final class ScreenDirectory {
     /// Called on the serial input queue. A failed or unknown open is never retried.
     func perform(_ command: Command) -> ExecOutcome {
         let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
-        guard !consumed, Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
+        guard !consumed, positionValid(), Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
               backend.boundTarget() == target, Executor.folderReceiver(point, target: target.pid) == number,
               row.ref.attr(kAXURLAttribute) as? URL == url, let hit = Executor.boundFolderHit(row, pid: target.pid, point: point),
               let current = row.ref.node(kAXWindowAttribute), CFEqual(current.element, window.element),

@@ -116,4 +116,64 @@ import Testing
         #expect((1...5).compactMap { p.delay(before: $0) } == [0.5, 1, 2, 4, 8])
         #expect(p.delay(before: 6) == nil && p.delay(before: 0) == nil && p.tries == 5)
     }
+
+    @Test func maxTurnsNoticePreservesActualTurnCountAndExtensions() {
+        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.turns == 10)
+        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.extended == nil)
+        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 1 turn without finishing")?.turns == 1)
+        let ext = CompanionNotice.maxTurnsCounts(from: "Stopped after 16 turns (extended 6) without finishing")
+        #expect(ext?.turns == 16 && ext?.extended == 6)
+
+        let plain = CompanionNotice.error(code: "max_turns", message: "Stopped after 10 turns without finishing")
+        #expect(plain.short.count <= CompanionNotice.limit)
+        #expect(plain.short.contains("10"))
+        #expect(plain.full.contains("10"))
+
+        let extended = CompanionNotice.error(code: "max_turns", message: "Stopped after 16 turns (extended 6) without finishing")
+        #expect(extended.short.count <= CompanionNotice.limit)
+        #expect(extended.short.contains("16") && extended.short.contains("6"))
+        #expect(extended.full.contains("16") && extended.full.contains("6"))
+
+        let fallback = CompanionNotice.error(code: "max_turns", message: "")
+        #expect(fallback.short == tr("已达最大步数，任务停止", "Ran out of steps before finishing"))
+    }
+
+    @Test func listeningGuidanceExplainsPausingWhileSilentWithoutFreezeJargon() {
+        #expect(ListeningGuidance.pauseAccessibility == tr("暂停聆听", "Pause listening"))
+        #expect(ListeningGuidance.resumeAccessibility == tr("继续聆听", "Resume listening"))
+        #expect(ListeningGuidance.listeningCaption.contains(tr("暂停", "pause"))
+                || ListeningGuidance.listeningCaption.localizedCaseInsensitiveContains("pause"))
+        #expect(ListeningGuidance.listeningCaption.contains(tr("不说话", "silent")))
+        #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening"))
+                && ListeningGuidance.pauseHelp.contains(tr("不说话", "silent")))
+        #expect(ListeningGuidance.pausedHeadline == tr("暂停聆听", "Listening paused"))
+        #expect(ListeningGuidance.pausedCaption.contains(tr("麦克风", "mic")))
+        #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening"))
+                && ListeningGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
+        #expect(!ListeningGuidance.listeningCaption.contains("冻结"))
+        #expect(!ListeningGuidance.pausedHeadline.contains("冻结"))
+        #expect(!ListeningGuidance.pausedCaption.contains("冻结"))
+        #expect(!ListeningGuidance.settingsHint.contains("冻结"))
+    }
+
+    @Test func voiceprintWaveMovesWhenListeningAndStaysStillWhenPaused() {
+        let pausedA = VoiceprintWaveMath.barHeights(active: false, level: nil, time: 0.0)
+        let pausedB = VoiceprintWaveMath.barHeights(active: false, level: 4, time: 1.7)
+        #expect(pausedA.count == 5)
+        #expect(pausedA == pausedB)
+        #expect(pausedA == VoiceprintWaveMath.pausedHeights)
+
+        let liveT0 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.0)
+        let liveT1 = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.45)
+        #expect(liveT0.count == 5 && liveT0 != liveT1)
+        #expect(liveT0.allSatisfy { $0 >= 0.18 && $0 <= 1.0 })
+
+        let quietPeak = VoiceprintWaveMath.barHeights(active: true, level: 0, time: 0.2).max() ?? 0
+        let loudPeak = VoiceprintWaveMath.barHeights(active: true, level: 5, time: 0.2).max() ?? 0
+        #expect(loudPeak > quietPeak)
+
+        let captured = [0.35, 0.82, 0.61, 0.94, 0.29]
+        #expect(VoiceprintWaveMath.freeze(lastHeights: captured) == captured)
+        #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
+    }
 }

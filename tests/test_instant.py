@@ -96,6 +96,10 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open com.apple.Messages", "open", dict(text="com.apple.Messages")),
         ("open the Messages.app", "open", dict(text="Messages.app")),
         ("open the Downloads folder", "open", dict(text="Downloads")),
+        # "Applications" is a real folder alias on macOS (OpenTarget.folders),
+        # not a bare kind word like "folder" in "open the folder".
+        ("open the Applications folder", "open", dict(text="Applications")),
+        ("open Applications", "open", dict(text="Applications")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
         ("open ~/Inbox", "open", dict(text="~/Inbox")),
@@ -123,6 +127,17 @@ def test_grammar_matches(text, kind, extra):
         "open first result",
         "open user menu",
         "StarDive, open unread messages",
+        # A bare kind word names no target: "open the app" must not become
+        # `open "app"`. With a name in front ("open the Messages app") it still
+        # matches, as test_grammar_matches checks.
+        "open the app",
+        "open app",
+        "open the application",
+        "open the apps",
+        "open the folder",
+        "open folder",
+        "open the folders",
+        "open the app folder",
         "type a reply to Anna",
         "type thanks, see you then",
         "press the blue button",

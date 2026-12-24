@@ -74,6 +74,9 @@ enum CatalogRender {
                 state.localModelBaseURL = "http://127.0.0.1:18080/v1"
                 state.settingsPane = .models
                 try save("settings-models-local", SettingsView(state: state))
+                state.modelDiscovery["Local"] = ModelDiscoveryState(phase: .localUnreachable, models: [])
+                try save("settings-models-local-unreachable", SettingsView(state: state))
+                state.modelDiscovery = [:]
                 state.provider = "OpenAI"
                 state.model = "gpt-6-luna"
                 state.keyIsSaved = { $0 == "OPENAI_API_KEY" }
@@ -86,6 +89,59 @@ enum CatalogRender {
                 )
                 try save("settings-models-verified", SettingsView(state: state))
                 state.modelDiscovery = [:]
+                // Clicked-open sub-sheets & missing-state fixtures
+                state.permissionRepairs = [.accessibility: .manual, .screenRecording: .failed]
+                try save("sheet-permission-repair", PermissionRepairSheet(state: state, missing: [.accessibility, .screenRecording]))
+                state.permissionRepairs = [:]
+                if let sampleTopology = DisplayTopology([
+                    ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2),
+                    ScreenEndpoint(id: 2, rect: CGRect(x: 1512, y: 0, width: 1920, height: 1080), scale: 2),
+                ], main: 1) {
+                    try save("sheet-display-selection", DisplaySelectionView(state: state, layout: sampleTopology, done: {}))
+                }
+                state.captureMode = .app
+                state.privateApp = ""
+                try save("sharing-missing-app", DisclosureView(state: state))
+                try save("onboarding-share-missing-app", OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [true, true, true]))
+                state.captureMode = .screen
+                // Official edition (Raixis-only) full retention states
+                let officialSuite = suite + ".official"
+                if let officialStore = UserDefaults(suiteName: officialSuite) {
+                    officialStore.removePersistentDomain(forName: officialSuite)
+                    defer { officialStore.removePersistentDomain(forName: officialSuite) }
+                    let official = AppState(store: officialStore, edition: .official)
+                    official.quietSessions = true
+                    official.keyIsSaved = { _ in false }
+                    official.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+                    official.status = .connected
+                    official.raixisStatus = .signedOut
+                    try save("official-onboarding-signedout", OnboardingView(state: official, flow: .walked(to: .agent)))
+                    official.settingsPane = .general
+                    try save("official-settings-general-signedout", SettingsView(state: official))
+                    official.settingsPane = .about
+                    try save("official-settings-about", SettingsView(state: official))
+                    official.raixisStatus = .signingIn
+                    try save("official-onboarding-signingin", OnboardingView(state: official, flow: .walked(to: .agent)))
+                    official.raixisStatus = .failed(tr("无法连接星图锐识，请检查网络后重试。", "Could not reach Raixis. Check your connection and try again."))
+                    try save("official-onboarding-failed", OnboardingView(state: official, flow: .walked(to: .agent)))
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 1280, creditDebt: 0))
+                    try save("official-onboarding-signedin", OnboardingView(state: official, flow: .walked(to: .agent)))
+                    try save("official-onboarding-step2-pending", OnboardingView(state: official, flow: .walked(to: .share), previewGrants: [true, false, false]))
+                    try save("official-onboarding-step2-all", OnboardingView(state: official, flow: .walked(to: .share), previewGrants: [true, true, true]))
+                    official.settingsPane = .voice
+                    try save("official-settings-voice", SettingsView(state: official))
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 2, skydiveAvailable: true))
+                    try save("official-settings-voice-qwen", SettingsView(state: official))
+                    official.wantsLive = true
+                    try save("official-share-qwen", DisclosureView(state: official))
+                    official.wantsLive = false
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 0, creditDebt: 0))
+                    try save("official-onboarding-lowcredits", OnboardingView(state: official, flow: .walked(to: .agent)))
+                    official.settingsPane = .general
+                    try save("official-settings-general-lowcredits", SettingsView(state: official))
+                    official.settingsPane = .models
+                    try save("official-settings-models-lowcredits", SettingsView(state: official))
+                }
                 let sampleAppURL = URL(fileURLWithPath: "/Applications/StarDive.app")
                 let guideDrag = PermissionGuideViewModel(
                     guide: PermissionGuideState(focus: .accessibility, grants: .init(screenRecording: false, accessibility: false, microphone: .notAsked)),

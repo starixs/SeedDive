@@ -393,12 +393,12 @@ import Testing
 
     @Test func capabilitiesSayWhatTheClientDraws() {
         var cfg = SessionConfig()
+        #expect(cfg.drawingsVisible == false)
         #expect(ClientSession(config: cfg).capabilities.contains("draw") == false)  // no overlay (stardive-client)
         let withOverlay = ClientSession(config: cfg, overlay: OverlayController()).capabilities
-        #expect(withOverlay.contains("draw") && withOverlay.contains("draw.visible"))
-        cfg.drawingsVisible = false
-        #expect(!ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
+        #expect(withOverlay.contains("draw") && !withOverlay.contains("draw.visible"))
         cfg.drawingsVisible = true
+        #expect(ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
         cfg.captureMode = .app
         cfg.targetApp = "FixtureApp"
         // Private mode frames never hold the drawing layer.
@@ -416,17 +416,24 @@ import Testing
             pointer.close()
             panel.close()
         }
-        #expect(pointer.sharingType == .readOnly)
+        // Overlay panels default to sharingType = .none so screen sharing and model captures never see them.
+        #expect(pointer.sharingType == .none)
+        #expect(panel.sharingType == .none)
         let c = DrawOverlayController()
+        #expect(c.visibleToModel == false)
         c.panels = [panel]
         c.setVisibleToModel(false)
-        #expect(panel.sharingType == .readOnly)
+        #expect(panel.sharingType == .none)
         #expect(OwnWindows.drawLayer().visible == false)
         let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: OwnWindows.drawLayer().visible, drawWindows: [77])
         #expect(!f.shows(77, isOurs: true))  // frames sent to the model exclude the drawing layer
-        c.panels = []
         c.setVisibleToModel(true)
+        #expect(panel.sharingType == .readOnly)
         #expect(OwnWindows.drawLayer().visible)
+        c.setVisibleToModel(false)
+        #expect(panel.sharingType == .none)
+        #expect(OwnWindows.drawLayer().visible == false)
+        c.panels = []
     }
 
     @Test func penStartsByAcknowledgementWithoutMovingThePointer() async throws {

@@ -7,21 +7,29 @@ import SwiftUI
 /// Uses `AppState.raixisStatus` and invokes `stardive whoami/login/logout --json`.
 struct RaixisSignInCard: View {
     @ObservedObject var state: AppState
+    var hero = false
     @Environment(\.onboardingStatic) var isStatic
 
+    private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            statusBody
+        let active = isOfficial || state.usesRaixis
+        SeedCard(
+            padding: 16,
+            fill: active ? P.elevated : P.surfaceSunken,
+            border: active ? P.hairlineStrong : P.hairline,
+            lineWidth: 0.75,
+            elevated: active
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                header
+                if isOfficial && !state.raixisStatus.isSignedIn {
+                    SeedInsetDivider()
+                    valueHighlights
+                }
+                statusBody
+            }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .seedSurface(radius: 15, fill: state.usesRaixis ? P.tint : P.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(state.usesRaixis ? P.accent : Color.clear, lineWidth: state.usesRaixis ? 1.25 : 0)
-                .allowsHitTesting(false)
-        )
         .onAppear {
             if !isStatic && state.raixisStatus == .unchecked {
                 state.refreshRaixisAccount()
@@ -29,21 +37,58 @@ struct RaixisSignInCard: View {
         }
     }
 
-    private var header: some View {
+    private var valueHighlights: some View {
         HStack(spacing: 12) {
-            SeedMark(size: 30)
-                .padding(6)
-                .background(P.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(tr("星图锐识账号", "Raixis Account"))
-                    .font(.system(size: 15, weight: .semibold))
+            highlightItem(icon: "eye", title: tr("看屏理解", "Screen context"), detail: tr("读懂当前窗口与报错", "Understands the active window"))
+            highlightItem(icon: "waveform", title: tr("语音协作", "Voice control"), detail: tr("开口即问，支持连续语音", "Speak naturally or hands-free"))
+            highlightItem(icon: "bolt", title: tr("开箱即用", "Zero setup"), detail: tr("免配密钥，按积分计费", "No API keys, pay by credits"))
+        }
+    }
+
+    private func highlightItem(icon: String, title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(P.accent)
+                Text(title)
+                    .font(T.label)
                     .foregroundStyle(P.ink)
-                Text(tr("注册并登录锐识账号即可使用看屏理解、中文语音与桌面操作，按积分计费，无需配置 API 密钥。",
-                        "Sign up or sign in with Raixis for screen understanding, Chinese voice and desktop actions using credits — no API keys needed."))
-                    .font(T.callout)
-                    .foregroundStyle(P.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(detail)
+                .font(T.caption)
+                .foregroundStyle(P.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(P.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var header: some View {
+        let heroWelcome = hero && isOfficial && !state.raixisStatus.isSignedIn
+        return HStack(spacing: 12) {
+            SeedMark(size: heroWelcome ? 36 : 30)
+                .padding(6)
+                .background(P.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous).stroke(P.hairline, lineWidth: 0.75))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(heroWelcome
+                     ? tr("看屏、听懂、帮你操作桌面", "See, listen, and act on your Mac")
+                     : tr("星图锐识账号", "Raixis Account"))
+                    .font(T.title)
+                    .foregroundStyle(P.ink)
+                if heroWelcome {
+                    Text(tr("登录锐识账号即可开箱使用", "Sign in with Raixis to get started"))
+                        .font(T.callout)
+                        .foregroundStyle(P.ink2)
+                } else if !state.raixisStatus.isSignedIn && !isOfficial {
+                    Text(tr("免配 API 密钥 · 按积分计费", "No API key needed · Pay by credits"))
+                        .font(T.callout)
+                        .foregroundStyle(P.ink2)
+                }
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: 4)
@@ -63,82 +108,94 @@ struct RaixisSignInCard: View {
                 Button(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")) {
                     state.signInRaixis()
                 }
-                .buttonStyle(SeedPrimaryButton())
+                .buttonStyle(SeedPrimaryButton(large: isOfficial))
                 .obControl(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis"),
                            hint: tr("打开浏览器完成锐识账号注册或登录授权。", "Open Raixis in your browser to sign up or sign in."))
 
-                Button(tr("刷新", "Refresh")) {
-                    state.refreshRaixisAccount(showError: true)
+                if !isOfficial {
+                    Button(tr("刷新状态", "Refresh")) {
+                        state.refreshRaixisAccount(showError: true)
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                    .obControl(tr("刷新锐识账号状态", "Refresh Raixis status"),
+                               hint: tr("检查本机是否已保存锐识账号登录状态。", "Check your saved Raixis sign-in status."))
                 }
-                .buttonStyle(SeedActionLink())
-                .obControl(tr("刷新锐识账号状态", "Refresh Raixis status"),
-                           hint: tr("检查本机是否已保存锐识账号登录状态。", "Check your saved Raixis sign-in status."))
                 Spacer(minLength: 0)
             }
 
         case .signingIn:
-            HStack(spacing: 9) {
-                if !isStatic {
-                    ProgressView().controlSize(.small)
+            SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.25)) {
+                HStack(spacing: 10) {
+                    if !isStatic {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(tr("等待浏览器完成授权…", "Waiting for browser sign-in…"))
+                        .font(T.callout)
+                        .foregroundStyle(P.ink)
+                        .obLabel(tr("正在等待浏览器登录授权", "Waiting for Raixis sign-in in browser"))
+                    Spacer(minLength: 8)
+                    Button(tr("取消", "Cancel")) {
+                        state.cancelRaixisSignIn()
+                    }
+                    .buttonStyle(SeedSecondaryButton())
+                    .obControl(tr("取消登录", "Cancel sign-in"),
+                               hint: tr("中止正在进行的锐识账号浏览器登录。", "Cancel the pending Raixis sign-in."))
                 }
-                Text(tr("请在浏览器中完成锐识账号登录授权…", "Finish signing in to Raixis in your browser…"))
-                    .font(T.callout)
-                    .foregroundStyle(P.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .obLabel(tr("正在等待浏览器登录授权", "Waiting for Raixis sign-in in browser"))
-                Spacer(minLength: 4)
-                Button(tr("取消", "Cancel")) {
-                    state.cancelRaixisSignIn()
-                }
-                .buttonStyle(SeedActionLink())
-                .obControl(tr("取消登录", "Cancel sign-in"),
-                           hint: tr("中止正在进行的锐识账号浏览器登录。", "Cancel the pending Raixis sign-in."))
             }
 
         case .signedIn(let profile):
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.label)
-                            .font(T.headline)
-                            .foregroundStyle(P.ink)
-                            .lineLimit(1)
-                        if !profile.email.isEmpty && profile.email != profile.label {
-                            Text(profile.email)
-                                .font(T.caption)
-                                .foregroundStyle(P.ink2)
+            let lowCredits = profile.credits <= 0 || profile.creditDebt > 0
+            VStack(alignment: .leading, spacing: 12) {
+                SeedCard(padding: 12, fill: P.surfaceSunken) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.label)
+                                .font(T.headline)
+                                .foregroundStyle(P.ink)
                                 .lineLimit(1)
+                            if !profile.email.isEmpty && profile.email != profile.label {
+                                Text(profile.email)
+                                    .font(T.caption)
+                                    .foregroundStyle(P.ink2)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                        Spacer(minLength: 8)
+                        StatusTag(
+                            text: tr("积分 \(profile.credits)", "\(profile.credits) credits"),
+                            color: lowCredits ? P.hold : P.accent,
+                            symbol: "sparkles",
+                            pillFill: lowCredits ? P.warning : P.tint
+                        )
+                        .accessibilityElement(children: .ignore)
+                        .obLabel(tr("剩余积分 \(profile.credits)", "\(profile.credits) credits remaining"))
+                    }
+                }
+
+                if lowCredits {
+                    let warning = profile.creditDebt > 0
+                        ? tr("当前欠费 \(profile.creditDebt) 积分", "Owes \(profile.creditDebt) credits")
+                        : tr("积分余额不足", "Out of credits")
+                    SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+                        HStack(spacing: 12) {
+                            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                .font(T.headline)
+                                .foregroundStyle(P.hold)
+                                .obLabel(warning)
+                            Spacer(minLength: 8)
+                            Button(tr("立即充值", "Top up now")) {
+                                NSWorkspace.shared.open(profile.rechargeURL)
+                            }
+                            .buttonStyle(SeedPrimaryButton())
+                            .disabled(state.raixisSigningOut)
+                            .obControl(tr("立即充值积分", "Top up credits now"),
+                                       hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
                         }
                     }
-                    .accessibilityElement(children: .combine)
-                    Spacer(minLength: 6)
-                    let lowCredits = profile.credits <= 0 || profile.creditDebt > 0
-                    StatusTag(
-                        text: tr("积分 \(profile.credits)", "\(profile.credits) credits"),
-                        color: lowCredits ? P.hold : P.accent,
-                        symbol: "sparkles"
-                    )
-                    .accessibilityElement(children: .ignore)
-                    .obLabel(tr("剩余积分 \(profile.credits)", "\(profile.credits) credits remaining"))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(P.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                if profile.credits <= 0 || profile.creditDebt > 0 {
-                    let warning = profile.creditDebt > 0
-                        ? tr("当前存在 \(profile.creditDebt) 积分欠费，请充值后继续使用。",
-                             "Your account owes \(profile.creditDebt) credits. Top up to continue.")
-                        : tr("当前积分不足，请充值后继续使用。",
-                             "You are out of credits. Top up to continue.")
-                    Label(warning, systemImage: "exclamationmark.triangle.fill")
-                        .font(T.callout)
-                        .foregroundStyle(P.hold)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .obLabel(warning)
                 }
 
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     if !state.usesRaixis {
                         Button(tr("使用锐识", "Use Raixis")) {
                             state.chooseModel(RaixisAccount.providerName)
@@ -156,13 +213,15 @@ struct RaixisSignInCard: View {
                     .obControl(tr("刷新积分", "Refresh credits"),
                                hint: tr("重新获取锐识账号信息与积分余额。", "Refresh your Raixis account profile and credit balance."))
 
-                    Button(tr("充值积分", "Top up credits")) {
-                        NSWorkspace.shared.open(profile.rechargeURL)
+                    if !lowCredits {
+                        Button(tr("充值积分", "Top up credits")) {
+                            NSWorkspace.shared.open(profile.rechargeURL)
+                        }
+                        .buttonStyle(SeedActionLink())
+                        .disabled(state.raixisSigningOut)
+                        .obControl(tr("充值积分", "Top up credits"),
+                                   hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
                     }
-                    .buttonStyle(SeedActionLink())
-                    .disabled(state.raixisSigningOut)
-                    .obControl(tr("充值积分", "Top up credits"),
-                               hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
 
                     Spacer(minLength: 4)
 
@@ -185,26 +244,29 @@ struct RaixisSignInCard: View {
             }
 
         case .failed(let message):
-            VStack(alignment: .leading, spacing: 9) {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(T.callout)
-                    .foregroundStyle(P.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .obLabel(message)
-                HStack(spacing: 12) {
-                    Button(tr("重试登录锐识账号", "Retry Raixis sign-in")) {
-                        state.signInRaixis()
+            SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(T.callout.weight(.medium))
+                        .lineSpacing(Theme.Leading.compact)
+                        .foregroundStyle(P.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .obLabel(message)
+                    HStack(spacing: 8) {
+                        Button(tr("重试登录锐识账号", "Retry Raixis sign-in")) {
+                            state.signInRaixis()
+                        }
+                        .buttonStyle(SeedPrimaryButton())
+                        .obControl(tr("重试登录锐识账号", "Retry Raixis sign-in"),
+                                   hint: tr("重新打开浏览器登录锐识账号。", "Try signing in to your Raixis account again."))
+                        Button(tr("刷新状态", "Refresh")) {
+                            state.refreshRaixisAccount(showError: true)
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                        .obControl(tr("刷新锐识账号状态", "Refresh Raixis status"),
+                                   hint: tr("重新检查锐识账号登录状态。", "Check your Raixis sign-in status again."))
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(SeedPrimaryButton())
-                    .obControl(tr("重试登录锐识账号", "Retry Raixis sign-in"),
-                               hint: tr("重新打开浏览器登录锐识账号。", "Try signing in to your Raixis account again."))
-                    Button(tr("刷新", "Refresh")) {
-                        state.refreshRaixisAccount(showError: true)
-                    }
-                    .buttonStyle(SeedActionLink())
-                    .obControl(tr("刷新锐识账号状态", "Refresh Raixis status"),
-                               hint: tr("重新检查锐识账号登录状态。", "Check your Raixis sign-in status again."))
-                    Spacer(minLength: 0)
                 }
             }
         }

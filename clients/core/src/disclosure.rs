@@ -77,6 +77,38 @@ fn self_hosted(vendor: &str) -> Option<&'static str> {
     })
 }
 
+fn default_host(vendor: &str) -> Option<&'static str> {
+    Some(match vendor {
+        "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions" => {
+            "api.openai.com"
+        }
+        "anthropic" | "claude" => "api.anthropic.com",
+        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "generativelanguage.googleapis.com",
+        "openrouter" => "openrouter.ai",
+        "ark" => "ark.cn-beijing.volces.com",
+        "deepseek" => "api.deepseek.com",
+        "vercel" => "ai-gateway.vercel.sh",
+        "bailian" | "dashscope" | "qwen" | "qwen-omni" => "maas.qianwenaiapi.com",
+        _ => return None,
+    })
+}
+
+fn is_default_host(vendor: &str, h: &str) -> bool {
+    let lower = h.to_ascii_lowercase();
+    if matches!(vendor, "bailian" | "dashscope" | "qwen" | "qwen-omni") {
+        return lower == "maas.qianwenaiapi.com"
+            || lower == "dashscope.aliyuncs.com"
+            || lower.ends_with(".dashscope.aliyuncs.com");
+    }
+    default_host(vendor).is_some_and(|def| lower == def)
+}
+
+fn custom_gateway_host<'a>(vendor: &str, url: &'a str) -> Option<&'a str> {
+    default_host(vendor)?;
+    let h = host(url.trim());
+    (!h.is_empty() && !is_default_host(vendor, h)).then_some(h)
+}
+
 /// The host of `url`, without scheme, credentials, port or IPv6 brackets.
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -124,9 +156,14 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     let Some(company) = company(&vendor) else {
         return Some(vendor); // unknown here: say what the brain said
     };
-    match model_company(rest) {
-        Some(routed) if routed != company => Some(format!("{company} ({routed} model)")),
-        _ => Some(company.into()),
+    let gateway = default_host(&vendor)
+        .and_then(|_| base_url(&vendor))
+        .and_then(|url| custom_gateway_host(&vendor, &url).map(str::to_string));
+    match (model_company(rest).filter(|routed| *routed != company), gateway) {
+        (Some(routed), Some(gw)) => Some(format!("{company} ({routed} model, {gw})")),
+        (Some(routed), None) => Some(format!("{company} ({routed} model)")),
+        (None, Some(gw)) => Some(format!("{company} ({gw})")),
+        (None, None) => Some(company.into()),
     }
 }
 
@@ -142,6 +179,28 @@ pub fn brain_recipient(brain_url: &str) -> Option<String> {
 pub fn env_base_url(vendor: &str) -> Option<String> {
     // Short lines: the public export renames the prefix, and rustfmt must lay
     // this out the same before and after.
+    let lower = vendor.to_ascii_lowercase();
+    let exit_with_app = std::env::var("FREEFALL_EXIT_WITH_APP").ok().as_deref() == Some("1");
+    if lower == "raixis" && exit_with_app {
+        return None;
+    }
+    let official = std::env::var("STARDIVE_EDITION")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("official"));
+    let app_urls = std::env::var("FREEFALL_APP_BASE_URLS").ok().unwrap_or_default();
+    let app_allowed = !official && app_urls.split(',').any(|s| s.trim().eq_ignore_ascii_case(&lower));
+    let desktop_ui = std::env::var("STARDIVE_DESKTOP_UI").ok().as_deref() == Some("1");
+    if !app_allowed {
+        if matches!(lower.as_str(), "bailian" | "dashscope" | "qwen" | "qwen-omni") {
+            return None;
+        }
+        if lower == "ark" && exit_with_app {
+            return None;
+        }
+        if lower == "deepseek" && exit_with_app && desktop_ui {
+            return None;
+        }
+    }
     let upper = vendor.to_ascii_uppercase().replace('-', "_");
     let name = format!("FREEFALL_{upper}_BASE_URL");
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -345,5 +404,37 @@ mod tests {
         assert_eq!(brain_recipient("ws://127.0.0.1:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://[::1]:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://localhost:8765/v1/session"), None);
+    }
+
+    #[test]
+    fn custom_cloud_gateway_host_is_disclosed_and_default_hosts_are_not_duplicated() {
+        let proxy = |_: &str| Some("https://proxy.example.com/v1".to_string());
+        let openai_default = |_: &str| Some("https://api.openai.com/v1".to_string());
+        let bailian_default = |_: &str| Some("https://ws1.dashscope.aliyuncs.com/compatible-mode/v1".to_string());
+        assert_eq!(
+            recipient("openai:gpt-6-luna", &proxy).as_deref(),
+            Some("OpenAI (proxy.example.com)")
+        );
+        assert_eq!(
+            recipient("ark:coze-2-2-turbo-261215", &proxy).as_deref(),
+            Some("Volcengine Ark (Doubao) (proxy.example.com)")
+        );
+        assert_eq!(
+            recipient("openrouter:anthropic/claude-haiku-5.5", &proxy).as_deref(),
+            Some("OpenRouter (Anthropic model, proxy.example.com)")
+        );
+        assert_eq!(
+            recipient("openai:gpt-6-luna", &openai_default).as_deref(),
+            Some("OpenAI")
+        );
+        assert_eq!(
+            recipient("bailian:qwen3-vl-plus", &bailian_default).as_deref(),
+            Some("Alibaba Cloud")
+        );
+        // Raixis never discloses a custom gateway host.
+        assert_eq!(
+            recipient("raixis:doubao-seed-2-2-turbo", &proxy).as_deref(),
+            Some("Raixis")
+        );
     }
 }

@@ -1,13 +1,17 @@
 <h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mac 和 Windows 中文语音助手"></h1>
 
 <p align="center"><strong>用中文语音控制 Mac 和 Windows。</strong> 先让它指给你看，再决定哪一步交给它。</p>
-<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="#contribute">一起提 PR</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
+<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="#community">交流群</a>　·　<a href="#contribute">一起提 PR</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="macOS 上的 Agent Island 正在听，可随时开口打断"></p>
 
 **StarDive** 由 [Starixs](https://github.com/starixs/StarDive) 基于 [Freefall](https://github.com/walidboulanouar/freefall) 独立开发，针对 macOS 和 Windows 上的中文语音操作做了优化。你可以用语音或文字让它指出按钮、预演步骤，也可以授权它帮你点击和输入。
 
-官方发行版通过锐识调用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规划操作。想把录音留在本机，可以选用阿里通义千问 Qwen3-ASR 转写语音。
+> **两个版本与登录方式**
+> - **开源自编译版**：支持所有登录和使用方式（自有 API Key、本地模型、自定义 OpenAI 兼容接口及可选自定义 Base URL 等），**锐识登录为可选**。
+> - **官方发行版**：使用锐识账号登录，按积分计费，内置通过锐识调用字节跳动豆包 Seed 2.2 Turbo 理解画面并规划操作（语音如需留在本机，可选用阿里通义千问 Qwen3-ASR 本地转写）。
+>
+> **许可与历史说明**：本仓库完整保留上游 [Freefall](https://github.com/walidboulanouar/freefall) 的提交历史与 [MIT 许可](LICENSES/Freefall-MIT.txt)（独立发布前的既有提交继续按 MIT 公开）；Starixs 在此之上新增的 StarDive 原创代码与改动采用 [PolyForm Noncommercial 1.0.0](LICENSE) 非商业许可，详见 [许可与致谢](NOTICE.md)。
 
 <a id="contribute"></a>
 
@@ -34,7 +38,7 @@
 
 ## 下载与首次使用
 
-**官方发行版**使用锐识账号和积分。**自行从源码打包**可以使用自己的 API Key 或本机 Ollama，无需登录锐识。选择锐识服务时仍需登录。参见 [Mac 构建与模型设置](DOUBAO.zh-CN.md)和 [Windows 构建说明](clients/windows-app/README.md)。
+**官方发行版**使用锐识账号登录，按积分计费。**开源自编译版**支持所有登录和使用方式：默认进入「自有密钥 / 本地模型 / 自定义」，可使用全部内置云端厂商的自有 API Key（支持自定义模型 ID 与可选自定义 Base URL）、本地模型（Ollama / LM Studio / llama-server / vLLM）或任意 OpenAI 兼容接口（API Key 可选），**锐识账号为可选**，无需强制登录。参见 [Mac 构建与模型设置](DOUBAO.zh-CN.md)和 [Windows 构建说明](clients/windows-app/README.md)。
 
 | 平台 | 下载 | 锐识账号登录 |
 |---|---|---|
@@ -45,7 +49,19 @@
 
 初次试用时，只共享一个不含敏感信息的应用。选「指导」，问 **「搜索框在哪儿？指给我看。」** 看清标注后，切到「预演」，说「在搜索框输入苹果并搜索」。这两种模式都不会点击或输入，但仍可能把共享画面发给模型。
 
-**连按两次 Esc 可停止任务并关麦。** 在 Mac 上使用连续语音时，「停止任务」后仍可收音，点「停止监听」可关麦。已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
+**连按两次 Esc 可停止任务和语音传输。** 在 Mac 上使用连续语音时，「停止任务」后仍可收音，点「停止监听」结束监听。若已在开源版手动录制，点菜单栏红色计时器结束本机录制。已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
+
+<a id="community"></a>
+
+## 💬 交流与反馈
+
+使用 StarDive 遇到问题？欢迎加入 StarDive QQ 交流群，一起交流使用技巧、反馈问题、提出功能建议。
+
+使用 QQ 扫描下方二维码加入群聊。
+
+<p align="center"><img width="280" src="assets/stardive-qq-group.jpg" alt="StarDive QQ 交流群二维码"></p>
+
+也欢迎通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 提交问题和建议。
 
 ## 选一种工作方式
 
@@ -58,7 +74,7 @@
 
 ## 在 Windows 上试用
 
-1. **选择模型**　确保已安装 WebView2。在「模型与语音」中，官方发行版请登录锐识账号。[自行构建的桌面版](clients/windows-app/README.md)也可以填入自己的服务密钥或选择 Ollama。
+1. **选择模型**　确保已安装 WebView2。在「模型与语音」中，官方发行版使用锐识账号登录。[自行构建的开源桌面版](clients/windows-app/README.md)默认提供「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及火山方舟、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter 自有密钥与可选自定义 Base URL；星图锐识账号为可选项。
 2. **选择共享应用**　在「隐私与安全」中选一个可见的应用，确认共享范围和接收方，先用「指导」或「预演」。
 3. **开始说话**　点小岛麦克风录音，再点一次结束，核对转写后按回车。自备密钥和 Ollama 可用本机单次转写或文字。连续语音需要锐识账号，支持指导、预演和前台模式。
 
@@ -75,19 +91,21 @@ make app-adhoc
 make open
 ```
 
-- **选择模型**　在首次设置中选「自有密钥 / 本地模型」。可以直接填写火山方舟密钥，也可以展开「其他模型」选择 OpenAI 或本地模型（Ollama）。使用本地模型前，请先启动 Ollama 并下载支持看图的模型。也可选「锐识账号」登录。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
+- **选择模型**　开源自编译版在首次设置中默认选「自有密钥 / 本地模型」，支持 OpenAI、Anthropic、Gemini、OpenRouter、火山方舟、千问、DeepSeek 自有密钥（均可自定义模型 ID 与可选自定义 Base URL）、自定义 OpenAI 兼容接口（API Key 可选）、本地模型（Ollama 等）以及 ChatGPT 订阅（经 Codex CLI）；也提供「锐识账号（可选）」。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
 - **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
 - **发出指令**　按 Shift + Command + 空格唤出 Agent Island，可以直接打字。启用连续语音后，看到「正在听」再说话。单句提问需先配置语音识别，再按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
 
 本项目原名 SeedDive。从旧版 SeedDive、0.5.x 或 `base` 升级时，应用名称、钥匙串服务和存储目录均已更换（`com.starixs.StarDive`）。请重新授权并选择模型。新版不会自动复制旧密钥、同意记录或历史。先退出占用同一端口的旧版服务。
 
-使用锐识按句识别时，StarDive 会在停顿后把录音片段发给星图锐识识别，确认是请求后再取当前画面和控件文字规划。如需将录音留在本机，可在「设置 → 语音」切换到 SenseVoice、Qwen3-ASR 或本机 Whisper 服务。直接说话可以打断，单独说「停一下」可取消当前任务。Mac 上停止任务后仍可继续说话。点「停止监听」或「冻结监听」可关麦，连按两次 Esc 可同时停止任务和关麦。语音识别无法核验说话人，请留意周围人声和外放。
+使用锐识按句识别时，StarDive 会在停顿后把录音片段发给星图锐识识别，确认是请求后再取当前画面和控件文字规划。如需将录音留在本机，可在「设置 → 语音」切换到 SenseVoice、Qwen3-ASR 或本机 Whisper 服务。直接说话可以打断，单独说「停一下」可取消当前任务。Mac 上停止任务后仍可继续说话。点「停止监听」或「冻结监听」可关麦，连按两次 Esc 可同时停止任务和语音传输。语音识别无法核验说话人，请留意周围人声和外放。
 
 任务记录可按标题、结果或应用搜索，支持复制结果、查看步骤和核对已批准的操作。旧记录缺失的应用或审批不会补写。下次保存历史时，旧步骤中的键入原文会替换为操作类别。
 
 **多屏联动（macOS）**　在「设置 → 隐私与共享 → 多屏联动」选择操作屏和只读参考屏。镜像显示器共用一个画面。可以问「比较第 1 屏和第 2 屏的金额」，或者先把需要输入的屏幕选为操作屏。布局变化后请重新确认。[共享范围与测试方法](docs/linked-displays.md)
 
-**锐识实时音视频（macOS）**　账号开通并确认共享后，本机检测到语音才连接锐识，向豆包转发所选画面和声音，包括开口前最多半秒的音频。连接期间按时长计费。任务和回复结束后，连续静默约 5 秒会尝试断开云端，桌面会话保留。点雪花键「冻结监听」可立即停止传输。
+**锐识实时语音（macOS）**　在官方版打开「账号与语音 → 语音」，开源版打开「模型与语音 → 语音」。如果显示「千问实时语音」，确认共享并开启监听后，锐识会把麦克风声音和所选画面转发给阿里云千问。可以在多步任务中直接改口，回复显示在小岛。实际可用的语音通道以账号设置显示为准。
+
+**锐识实时音视频（macOS，豆包通道）**　账号开通并确认共享后，本机检测到语音才连接锐识，向豆包转发所选画面和声音，包括开口前最多半秒的音频。连接期间按时长计费。任务和回复结束后，连续静默约 5 秒会尝试断开云端，桌面会话保留。点雪花键「冻结监听」可立即停止传输。
 
 ## 在 Mac 上试玩 2048
 
@@ -134,7 +152,7 @@ make open
 
 ## 版本与来源
 
-- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.17。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
+- [main](https://github.com/starixs/StarDive/tree/main) 是 StarDive 0.0.21。参见[设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md)和[实现核对表](docs/design/implementation.md)。
 - [base](https://github.com/starixs/StarDive/tree/base) 保留界面更换前的 0.6.0 基线，以 [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) 及其后 6 个主线提交为基础。124 项公开提案经选择整合，部分采用移植或适配。逐项来源和署名见[整合记录](docs/base/upstream.md)。
 - [0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)保留早期实现。[四轮相册演示](docs/seeddive/DEMO.md)、[语音测试](docs/seeddive/voice-checks.json)和[原始基准报告](BENCHMARKS.md)都有各自的实验环境，不能据此推断当前版本的成功率或耗时。
 

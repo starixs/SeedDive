@@ -85,7 +85,8 @@ import Testing
         #expect(s.overlay?.model.state == .idle)
     }
 
-    @Test func spokenPermissionBelongsToOneVisibleRequest() throws {
+    @Test(arguments: [LiveProviders.doubao, LiveProviders.raixisRealtime])
+    func spokenPermissionBelongsToOneVisibleRequest(provider: String) throws {
         let s = session(sendsMicrophone: true)
         let model = try #require(s.overlay?.model)
         s.overlay?.islandMode = true
@@ -99,8 +100,8 @@ import Testing
         let speech = FakeSpeech()
         s.speaker = speech
         s.microphoneOpen = { true }
-        s.startLive(provider: LiveProviders.doubao)
-        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(LiveProviders.doubao)]))
+        s.startLive(provider: provider)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
         func request(_ id: String, voice: Bool = true) {
             s.handle(Envelope(type: EventType.confirmRequest, ts: 1, data: [
                 "confirm_id": .string(id), "summary": "Send?", "countdown_s": 60, "voice": .bool(voice),
@@ -280,5 +281,89 @@ extension HeadlessLiveTests {
         s.stopLive()
         s.receiveMedia(frame)
         #expect(output.queued.isEmpty)
+    }
+
+    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisSkydive, "qwen-direct:custom-fast"])
+    func fastBrainLocksAudioInOnlyForBothDirectAndHosted(provider: String) throws {
+        final class Output: LiveVoiceOutput {
+            var queued: [Data] = []
+            func play(_ pcm: Data) { queued.append(pcm) }
+            func flush() { queued.removeAll() }
+        }
+        let s = session(sendsMicrophone: true)
+        let output = Output()
+        let speech = FakeSpeech()
+        s.voice = output
+        s.speaker = speech
+        s.speakLive = true
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+
+        s.startLive(provider: provider)
+        let start = try #require(sent.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
+        #expect(start.provider == provider)
+        #expect(start.speak == false)
+
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+        let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: PCMChunker.littleEndian(Array(0..<480)))
+        s.receiveMedia(frame)
+        #expect(output.queued.isEmpty)
+
+        s.say("fast-brain subtitle only")
+        #expect(speech.spoken.isEmpty)
+        s.stopLive()
+    }
+
+    @Test func playbackEchoSubtracts20msPackets() {
+        var filter = PlaybackEcho()
+        let echo = (0..<480).map { Int16(6000 * sin(Double($0) * 0.1)) }
+        let quiet = (0..<480).map { Int16(500 * sin(Double($0) * 0.23)) }
+        filter.append(PCMChunker.littleEndian(echo), at: 1)
+        let mixed = PCMChunker.littleEndian(zip(echo, quiet).map(+))
+        let result = filter.subtract(from: mixed, capturedAt: 1.08)
+        let residual = result.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        #expect(residual.count == quiet.count)
+        #expect(zip(residual, quiet).allSatisfy { abs(Int($0) - Int($1)) < 20 })
+    }
+
+    @Test func wireCommandRespectsReadonlyModeAndElapsedCreditMs() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        let s = ClientSession(config: cfg, overlay: OverlayController())
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 2)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: 10.0, width: 640, height: 400, display: display))
+        s.handle(Envelope(type: EventType.liveState, ts: 10, data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
+        var results: [CommandResult] = []
+        s.connection.sentTap = { env in
+            if env.type == EventType.commandResults, let batch = try? env.payload(CommandResults.self) {
+                results.append(contentsOf: batch.results)
+            }
+        }
+        s.handle(Envelope(type: EventType.commands, ts: 11, data: [
+            "frame_seq": 1,
+            "frame_ts": 10.0,
+            "epoch": 2,
+            "readonly_mode": true,
+            "cmds": [
+                ["cmd_id": "ro_click", "line": "click 100 100", "mode": "dry-run"],
+                ["cmd_id": "ro_skipped", "line": "wait 10", "mode": "dry-run"],
+            ],
+        ]))
+        let clickResult = try #require(results.first { $0.cmd_id == "ro_click" })
+        #expect(!clickResult.ok && clickResult.error == "readonly_mode")
+        let skippedResult = try #require(results.first { $0.cmd_id == "ro_skipped" })
+        #expect(!skippedResult.ok && skippedResult.error == "stale_target")
+
+        s.handle(Envelope(type: EventType.commands, ts: 12, data: [
+            "frame_seq": 1,
+            "frame_ts": 10.0,
+            "epoch": 3,
+            "cmds": [
+                ["cmd_id": "credited_wait", "line": "wait 300", "mode": "dry-run", "elapsed_credit_ms": 350.0],
+            ],
+        ]))
+        let waitResult = try #require(results.first { $0.cmd_id == "credited_wait" })
+        #expect(waitResult.ok && waitResult.observed?["via"]?.string == "noop")
     }
 }

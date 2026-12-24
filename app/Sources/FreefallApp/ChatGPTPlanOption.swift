@@ -69,6 +69,12 @@ extension AppState {
         brainSettingsChanged()
     }
 
+    /// A saved key was removed from the Keychain (e.g. switching an OpenAI-compatible endpoint to keyless).
+    func keyRemoved(account: String) {
+        AppState.keyPresence.clear()
+        brainSettingsChanged()
+    }
+
     /// Look for the Codex CLI and ask it whether it is signed in. Runs only
     /// `codex login status`; its output becomes a category and is dropped.
     /// Codex's own credential files are never opened.
@@ -325,17 +331,24 @@ struct ChatGPTPlanRow: View {
     @ObservedObject var state: AppState
     @Environment(\.onboardingStatic) var preview
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 12) {
             PreferenceSwitch(tr("使用 ChatGPT 订阅", "Use my ChatGPT plan"),
                              tr("通过已登录的 Codex CLI 进行规划。无需单独的 API 密钥，StarDive 不会读取登录凭据。", ChatGPTPlan.explainer),
                              Binding(get: { state.useChatGPTPlan }, set: { state.setUseChatGPTPlan($0) }))
                 .disabled(!state.useChatGPTPlan && !state.chatgptSignIn.usable)
-            HStack(spacing: 9) {
-                Circle().fill(state.chatgptSignIn.usable ? P.success : P.ink3).frame(width: 7, height: 7)
-                PreferenceHint(state.chatgptSignIn.displaySummary)
-                Spacer()
-                Button(tr("重新检查", "Check again")) { state.checkChatGPTPlan() }.buttonStyle(SeedActionLink()).fixedSize()
-            }.padding(12).background(P.quiet, in: RoundedRectangle(cornerRadius: 10))
+            SeedCard(padding: 12, fill: P.elevated) {
+                HStack(spacing: 12) {
+                    StatusTag(
+                        text: state.chatgptSignIn.usable ? tr("已登录", "Signed in") : tr("未就绪", "Not ready"),
+                        color: state.chatgptSignIn.usable ? P.success : P.ink2,
+                        symbol: state.chatgptSignIn.usable ? "checkmark" : nil,
+                        pillFill: state.chatgptSignIn.usable ? P.positive : P.quiet
+                    )
+                    PreferenceHint(state.chatgptSignIn.displaySummary)
+                    Spacer()
+                    Button(tr("重新检查", "Check again")) { state.checkChatGPTPlan() }.buttonStyle(SeedActionLink()).fixedSize()
+                }
+            }
             ChatGPTSignInControls(state: state)
         }.onAppear { if !preview && state.chatgptSignIn == .unchecked { state.checkChatGPTPlan() } }
     }
@@ -350,23 +363,30 @@ struct ChatGPTSignInControls: View {
     var body: some View {
         switch state.chatgptSigningIn {
         case .waiting(let page):
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(tr("请在 Codex 打开的浏览器页面完成登录。", "Finish signing in on the page Codex opened in your browser.")).font(T.callout).foregroundStyle(P.ink2)
-                    Button(tr("取消", "Cancel")) { state.cancelChatGPTSignIn?() }.buttonStyle(SeedActionLink())
-                }
-                if let page {
-                    Button(tr("打开登录页", "No page opened? Open the sign-in page")) { NSWorkspace.shared.open(page) }
-                        .buttonStyle(SeedActionLink())
-                        .help(page.absoluteString)
+            SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.25)) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(tr("请在 Codex 打开的浏览器页面完成登录。", "Finish signing in on the page Codex opened in your browser."))
+                            .font(T.callout).foregroundStyle(P.ink)
+                        Spacer()
+                        Button(tr("取消", "Cancel")) { state.cancelChatGPTSignIn?() }.buttonStyle(SeedSecondaryButton())
+                    }
+                    if let page {
+                        Button(tr("打开登录页", "No page opened? Open the sign-in page")) { NSWorkspace.shared.open(page) }
+                            .buttonStyle(SeedActionLink())
+                            .help(page.absoluteString)
+                    }
                 }
             }
         case .failed(let why):
-            HStack(spacing: 8) {
-                Text(why).font(T.callout).foregroundStyle(P.danger).fixedSize(horizontal: false, vertical: true)
-                if state.chatgptSignIn != .missing {
-                    Button(tr("重试", "Try again")) { state.signInToChatGPT() }.buttonStyle(SeedActionLink())
+            SeedCard(padding: 12, fill: P.negative, border: P.danger.opacity(0.32)) {
+                HStack(spacing: 12) {
+                    Text(why).font(T.callout).foregroundStyle(P.danger).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if state.chatgptSignIn != .missing {
+                        Button(tr("重试", "Try again")) { state.signInToChatGPT() }.buttonStyle(SeedSecondaryButton())
+                    }
                 }
             }
         case .idle:

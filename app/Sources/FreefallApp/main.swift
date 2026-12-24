@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
     private var indicatorObserver: AnyCancellable?
+    private var sleepObserver: NSObjectProtocol?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// tr("检查更新…", "Check for Updates…") or turns on the daily check.
     var updates: UpdateController?
@@ -79,7 +80,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.island.send(.dismiss)
             u?.menuAction()
         }
+        state.checkForUpdates = { [weak u] in
+            u?.menuAction()
+        }
+        state.rollbackUpdate = { [weak u] in
+            u?.rollbackAction()
+        }
         updates = u
+        state.installingUpdate = { [weak u] in u?.phase == .installing }
         installMenu()
         u.start()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -89,6 +97,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.setAccessibilityLabel("StarDive")
         statusItem = item
+        recordingObserver = state.$testRun.sink { [weak self] run in
+            self?.showRecording(run)
+            DispatchQueue.main.async { self?.refreshIndicator() }
+        }
 
         _ = islandPanel
         state.overlay.islandMode = true
@@ -98,6 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         indicatorObserver = state.observeMenuBar { [weak self] in
             // Published emits before the properties are set.
             DispatchQueue.main.async { self?.refreshIndicator() }
+        }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.state.handleSystemSleep() }
         }
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
@@ -111,6 +128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.showFeedback = { [weak self] context in
+            guard let self else { return }
+            self.state.feedbackContext = context
+            self.windows["feedback"]?.close()
+            self.windows["feedback"] = nil
+            self.show("feedback")
+        }
         let guide = MainActor.assumeIsolated { PermissionGuideController(state: state) }
         permissionGuide = guide
         state.showPermissionGuide = { [weak guide] kind, fromSetup in
@@ -212,25 +236,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopHotkey = nil
         openHotkey = nil
         var taken: [String] = []
+        let useTalk = state.usesPushToTalkShortcut
         let talk = state.companion.talk
-        refreshIndicator()  // the tooltip names the chosen talk shortcut
-        let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
-                       down: { [weak self] in
-                           guard let self else { return }
-                           if state.onboarded { island.send(.beginSpeech) }
-                           else { show("onboarding") }
-                       },
-                       up: { [weak self] in self?.island.send(.endSpeech) })
-        if h.registered { hotkey = h } else { taken.append(talk.display) }
+        refreshIndicator()  // the tooltip names the chosen invoke/talk shortcut
+        if useTalk {
+            let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
+                           down: { [weak self] in
+                               guard let self else { return }
+                               if state.onboarded { island.send(.beginSpeech) }
+                               else { show("onboarding") }
+                           },
+                           up: { [weak self] in self?.island.send(.endSpeech) })
+            if h.registered { hotkey = h } else { taken.append(talk.display) }
+        }
         if let stop = state.companion.stop {
             let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
                            down: { [weak self] in self?.island.send(.stop) }, up: {})
             if s.registered { stopHotkey = s } else { taken.append(stop.display) }
         }
-        // The open shortcut: refused when it is the talk or stop shortcut, or
+        // The open shortcut: refused when it is the active talk or stop shortcut, or
         // one macOS holds itself; said so in Settings and onboarding.
         let c = state.companion
-        var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: c.talk, stop: c.stop,
+        let activeTalk: Shortcut? = useTalk ? c.talk : nil
+        var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: activeTalk, stop: c.stop,
                                                          systemHeld: c.open.map(systemHolds) ?? false)
         if let open = c.open, openProblem == nil {
             let o = Hotkey(id: 3, keyCode: UInt32(open.keyCode), modifiers: open.carbonModifiers,
@@ -242,16 +270,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if o.registered {
                 openHotkey = o
             } else {
-                openProblem = CommandBox.openShortcutProblem(open: open, talk: c.talk, stop: c.stop,
+                openProblem = CommandBox.openShortcutProblem(open: open, talk: activeTalk, stop: c.stop,
                                                              systemHeld: false, registered: false)
             }
         }
         state.openShortcutNote = openProblem
-        let held = systemHolds(talk)
+        let held = useTalk && systemHolds(talk)
         state.shortcutNote = !taken.isEmpty
             ? tr("\(taken.joined(separator: "、")) 已被其他应用占用，请更换快捷键。",
                  "\(taken.joined(separator: " and ")) is already used by another app. Pick another shortcut.")
             : (held ? SystemShortcuts.note(talk) : nil)
+    }
+
+    private var recordingObserver: AnyCancellable?
+    private var recordingItem: NSStatusItem?
+    private var recordingTick: Timer?
+
+    private func showRecording(_ run: LocalTestRun?) {
+        recordingTick?.invalidate()
+        recordingTick = nil
+        if let item = recordingItem { NSStatusBar.system.removeStatusItem(item) }
+        recordingItem = nil
+        guard let run else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        recordingItem = item
+        guard let button = item.button else { return }
+        button.target = self
+        button.action = #selector(stopRecording)
+        button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        button.contentTintColor = .systemRed
+        button.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        let stop = tr("停止录制", "Stop recording")
+        button.setAccessibilityLabel(stop)
+        let tick = Timer(timeInterval: 1, repeats: true) { [weak self, weak button, weak run] _ in
+            guard let self, let run, let button else { return }
+            button.title = " " + run.elapsed() + (self.state.testIssue == nil ? "" : " !")
+            button.toolTip = self.state.testIssue.map { $0 + "\n" + stop }
+                ?? tr("本机正在录制麦克风和共享画面。点击停止录制和监听。",
+                      "Recording the microphone and shared screen locally. Click to stop recording and listening.")
+        }
+        recordingTick = tick
+        RunLoop.main.add(tick, forMode: .common)
+        tick.fire()
+    }
+
+    @MainActor @objc func stopRecording() { state.stopTestRecording() }
+
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if state.testRun != nil {
+            let alert = NSAlert()
+            alert.messageText = tr("本机仍在录制", "Local recording is still active")
+            alert.informativeText = tr("退出会结束录制和监听，并保存已录下的内容。", "Quitting ends recording and listening and saves the recording.")
+            alert.addButton(withTitle: tr("继续录制", "Keep recording"))
+            alert.addButton(withTitle: tr("停止录制并退出", "Stop recording and quit"))
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            state.stopTestRecording()
+        }
+        guard let save = state.testSave else { return .terminateNow }
+        Task { @MainActor in
+            await save.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -260,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.cancelRaixisSignIn()  // a `stardive login` still waiting stops with the app
         state.cancelRaixisRefresh()  // an in-flight `stardive whoami` stops with the app
+        state.cancelFeedbackSubmission()  // an in-flight `stardive feedback` stops with the app
         HistoryStore.shared.flush()
         state.brain.stop()  // only stops a brain this app started
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
@@ -272,12 +354,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let activity = state.menuBarActivity
         b.image = StatusIcon.image(running: activity.isActive)
         let voiceHint: String
-        if state.live {
-            voiceHint = tr("连续语音已开启。连按两次 Esc 停止并关麦。", "Hands-free voice is on. Press Esc twice to stop and mute.")
+        if state.testRun != nil {
+            voiceHint = tr("本机录制中。暂停监听不会停止录制。点红色计时器停止录制。", "Recording locally. Pausing listening keeps recording. Click the red timer to stop.")
+        } else if state.live {
+            voiceHint = state.hostedVoice
+                ? ListeningGuidance.menuBarLiveHint
+                : tr("实时聆听已开启。连按两次 Esc 暂停并关麦。", "Hands-free listening is on. Press Esc twice to pause and mute.")
         } else if state.listeningPaused && !state.listening {
-            voiceHint = tr("已停止监听。点麦克风恢复。", "Listening paused. Click the microphone to resume.")
+            voiceHint = ListeningGuidance.menuBarPausedHint
         } else if state.automaticIslandVoice && !state.listening {
             voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
+        } else if !state.usesPushToTalkShortcut {
+            if let key = state.workingOpenShortcut {
+                voiceHint = tr("按 \(key.display) 唤起小岛。", "Press \(key.display) to summon the island.")
+            } else {
+                voiceHint = tr("点击菜单栏图标唤起小岛。", "Click the menu bar icon to summon the island.")
+            }
         } else {
             voiceHint = tr("按住 \(state.companion.talk.display) 说话。", "Hold \(state.companion.talk.display) to talk.")
         }
@@ -316,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func statusMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        let title = NSMenuItem(title: "StarDive  " + StarDive.version, action: nil, keyEquivalent: "")
+        let title = NSMenuItem(title: "StarDive", action: nil, keyEquivalent: "")
         title.image = SeedMark.menuIcon(active: false)
         title.isEnabled = false
         m.addItem(title)
@@ -328,8 +420,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wake = m.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "")
         wake.target = self
         wake.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+        if state.testRun != nil {
+            let record = m.addItem(withTitle: tr("停止录制", "Stop recording"), action: #selector(stopRecording), keyEquivalent: "")
+            record.target = self
+            record.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
+        }
         if state.live {
-            let pause = m.addItem(withTitle: tr("停止监听", "Stop Listening"), action: #selector(stopListening), keyEquivalent: "")
+            let pause = m.addItem(withTitle: tr("暂停聆听", "Pause listening"), action: #selector(stopListening), keyEquivalent: "")
             pause.target = self
             pause.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: nil)
         }
@@ -357,6 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tuner = m.addItem(withTitle: tr("调试岛屿动效…", "Tune Island Motion…"), action: #selector(tuneMotion), keyEquivalent: "")
         tuner.target = self
         #endif
+        let feedback = NSMenuItem(title: tr("反馈与报障…", "Send Feedback…"), action: #selector(openFeedbackWindow), keyEquivalent: "")
+        feedback.image = NSImage(systemSymbolName: "bubble.left.and.exclamationmark.bubble.right", accessibilityDescription: nil)
+        feedback.target = self
+        m.addItem(feedback)
         let settings = NSMenuItem(title: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
         settings.target = self
@@ -378,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openHistoryWindow() { show("history") }
     @objc func openSettingsWindow() { show("settings") }
+    @objc func openFeedbackWindow() { state.showFeedback(UserFeedback.Context(source: .menuBar)) }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
     func refreshUpdateItem() {
@@ -437,6 +539,12 @@ enum AppWindows {
         case "history":
             view = AnyView(HistoryView(state: state))
             title = tr("任务记录", "History")
+            style.insert(.fullSizeContentView)
+        case "feedback":
+            view = AnyView(FeedbackView(state: state, context: state.feedbackContext, dismiss: onboardingDone))
+            title = UserFeedback.prefersOfficialFlow(edition: state.edition)
+                ? tr("提交反馈", "Send feedback")
+                : tr("反馈与报障", "Feedback & issues")
             style.insert(.fullSizeContentView)
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))

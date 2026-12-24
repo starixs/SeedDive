@@ -30,6 +30,18 @@ def check():
         assert task.cancelled.is_set()
     print("PASS audio close race and explicit stop")
 
+    task = Task()
+    task.service = MagicMock()
+    task.service.poll.return_value = None
+    task.record = MagicMock()
+    task.draws.add("drawing")
+    with patch("sys.stdin") as source, patch("os._exit"):
+        source.buffer = io.BytesIO(b'{"action":"clear"}\n{"draw":"drawing","ok":true}\n{"stop":true}\n')
+        task.commands()
+    replies = [json.loads(c.args[0]) for c in task.service.stdin.write.call_args_list]
+    assert replies == [{"id": None, "ok": True, "action": "clear"}, {"id": "drawing", "ok": True}], replies
+    print("PASS manual clear remains separate from a drawing receipt")
+
 
 if __name__ == "__main__":
     check()

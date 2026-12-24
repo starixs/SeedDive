@@ -689,7 +689,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// The live probe: the focused application's focus on the whole screen,
     /// the shared app's focus in Private mode, at most `focusWait` seconds.
     static func probeFocused(_ scope: Scope) -> FocusedField {
-        prober.run(limit: focusWait) {
+        prober.run(limit: focusWait, scope: scope) {
             switch scope {
             case .screen(let front): if let front { enableManualAccessibility(pid: front) }
             case .app(let pid): enableManualAccessibility(pid: pid)
@@ -971,23 +971,39 @@ public final class SecureFieldMask: @unchecked Sendable {
 /// Runs one focused-element probe at a time on its own queue and waits at
 /// most `limit` seconds. A probe still running (a hung app) means the next
 /// frames get `unknown` until it returns, so they are held, never sent blind.
+/// If a scoped probe exceeds `limit` (including when `DispatchSemaphore.wait`
+/// wakes late with `.success`), the late answer is discarded and the same
+/// scope keeps returning `unknown` for `limit` seconds.
 final class Prober: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.starixs.StarDive.secure-focus", qos: .userInitiated)
     private let admission = DispatchSemaphore(value: 1)
     private let lock = NSLock()
     private var busy = false
+    /// Owned solely by the caller holding `admission`.
+    private var timedOut: (scope: SecureFieldMask.Scope, until: DispatchTime)?
+    private let now: () -> DispatchTime
+
+    init(now: @escaping () -> DispatchTime = DispatchTime.now) {
+        self.now = now
+    }
 
     final class Box: @unchecked Sendable { var value = SecureFieldMask.FocusedField.unknown }
 
-    func run(limit: Double, _ work: @escaping () -> SecureFieldMask.FocusedField) -> SecureFieldMask.FocusedField {
+    func run(limit: Double, scope: SecureFieldMask.Scope? = nil,
+             _ work: @escaping () -> SecureFieldMask.FocusedField) -> SecureFieldMask.FocusedField {
         // Display streams can sample on the same refresh. Give each caller
         // its own probe within one budget, including time in the queue.
         // If the previous probe timed out and is still running, busy keeps
-        // rejecting new work immediately. Never reuse a password verdict.
-        let deadline = DispatchTime.now() + limit
+        // rejecting new work immediately. Never reuse a pass verdict: only a
+        // same-scope hold after exceeding `limit` is kept for one `limit`.
+        let deadline = now() + limit
         guard admission.wait(timeout: deadline) == .success else { return .unknown }
         defer { admission.signal() }
-        guard DispatchTime.now() < deadline else { return .unknown }
+        let admitted = now()
+        guard admitted < deadline else { return .unknown }
+        if let scope, let prev = timedOut, prev.scope == scope, admitted < prev.until {
+            return .unknown
+        }
         lock.lock()
         if busy {
             lock.unlock()
@@ -1005,7 +1021,13 @@ final class Prober: @unchecked Sendable {
             lock.unlock()
             done.signal()
         }
-        guard done.wait(timeout: deadline) == .success else { return .unknown }
+        let waited = done.wait(timeout: deadline)
+        let finished = now()
+        guard waited == .success, finished < deadline else {
+            if let scope { timedOut = (scope, finished + limit) }
+            return .unknown
+        }
+        if let scope, timedOut?.scope == scope { timedOut = nil }
         lock.lock()
         defer { lock.unlock() }
         return box.value

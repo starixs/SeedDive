@@ -145,9 +145,15 @@ pub fn plan_capture(
     })
 }
 
-/// Answers whether a pid is still the same process.
+/// Answers whether a pid is still the same process, and optionally which
+/// process instance owns the foreground window.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+    /// Foreground process instance, if this OS probe supports reading it.
+    /// `None` means unsupported; `Some(None)` means no readable foreground app.
+    fn frontmost(&self) -> Option<Option<TargetBinding>> {
+        None
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from

@@ -22,6 +22,8 @@
 
 pub mod background;
 pub mod brain;
+pub mod catalog;
+pub mod draw;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -33,6 +35,8 @@ pub mod win;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
+#[cfg(windows)]
+use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -183,6 +187,13 @@ fn desktop_launch(a: &Args) -> bool {
         && freefall_client_core::owner::from_env(&a.brain).is_some()
 }
 
+/// Only full-screen desktop Drive sessions can invoke `win::launch::activate`,
+/// so prewarm `shell:AppsFolder` and the default browser only in that scope.
+#[cfg(any(windows, test))]
+fn should_prewarm_catalog(a: &Args, desktop: bool, has_display: bool) -> bool {
+    a.private.is_none() && a.mode == freefall_client_core::protocol::Mode::Drive && desktop && has_display
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
@@ -241,20 +252,42 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
+fn parse_bound_instance() -> Option<TargetBinding> {
+    let raw = std::env::var("STARDIVE_BOUND_INSTANCE").ok()?;
+    let (pid, start_time) = raw.split_once(',')?;
+    Some(TargetBinding {
+        pid: pid.parse().ok()?,
+        start_time: start_time.parse().ok()?,
+    })
+}
+
+#[cfg(windows)]
 fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     let _com_apartment = win::init()?;
-    let target = a.private.as_deref().map(win::find_target).transpose()?;
+    let expected = if desktop_launch(a) && std::env::var_os("STARDIVE_BOUND_INSTANCE").is_some() {
+        Some(parse_bound_instance().ok_or_else(|| "selected application changed".to_string())?)
+    } else {
+        None
+    };
+    let background = a.mode == freefall_client_core::protocol::Mode::Background;
+    let target = a
+        .private
+        .as_deref()
+        .map(|name| win::prepare_target(name, expected, background))
+        .transpose()?;
     // A second instance with the same executable name may have appeared
     // while the user was reviewing the sharing prompt.
     if let Some(binding) = target
-        && desktop_launch(a)
-        && let Some(expected) = std::env::var_os("STARDIVE_BOUND_INSTANCE")
-        && expected != format!("{},{}", binding.pid, binding.start_time).as_str()
+        && let Some(expected) = expected
+        && expected != binding
     {
         return Err("selected application changed".into());
     }
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target, background)?;
     let monitor = win::monitor::Monitor::start()?;
+    if should_prewarm_catalog(a, desktop_launch(a), std::env::var_os("STARDIVE_DISPLAY").is_some()) {
+        win::catalog::prewarm_async();
+    }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     if desktop_launch(a) {
         // Closing the launcher's pipe follows the same release path as Esc twice.
@@ -426,6 +459,31 @@ mod tests {
         assert!(explained.contains("--host ::1 --port"), "{explained}");
         let other = "handshake failed: bad response".to_string();
         assert_eq!(explain(other.clone()), other);
+    }
+
+    #[test]
+    fn catalog_prewarm_only_runs_for_full_screen_desktop_drive_sessions() {
+        use freefall_client_core::protocol::Mode;
+
+        let base = runner::parse_args(&["--yes".into(), "--text".into(), "打开飞书".into()]).unwrap();
+        let drive_full = Args {
+            mode: Mode::Drive,
+            ..base.clone()
+        };
+        assert!(should_prewarm_catalog(&drive_full, true, true));
+        assert!(!should_prewarm_catalog(&drive_full, false, true));
+        assert!(!should_prewarm_catalog(&drive_full, true, false));
+        assert!(!should_prewarm_catalog(
+            &Args {
+                private: Some("飞书".into()),
+                ..drive_full.clone()
+            },
+            true,
+            true
+        ));
+        for mode in [Mode::Background, Mode::DryRun, Mode::Guide] {
+            assert!(!should_prewarm_catalog(&Args { mode, ..base.clone() }, true, true));
+        }
     }
 
     #[test]

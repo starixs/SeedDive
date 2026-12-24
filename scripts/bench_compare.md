@@ -19,6 +19,9 @@ clock. Endpoint-only replays have no task success flag and are not accepted.
   p50 and p95 are recomputed with inclusive linear interpolation over
   successes with a recorded time. This deliberately differs from the
   nearest-rank p95 displayed by `bench live`. Missing times stay missing.
+- For speed reports recorded with `--scenario all`, a full comparison
+  requires all five scenarios, even when both reports omit the same one.
+  Use `--left` and `--right` to compare one complete scenario on its own.
 - A failed speed run with `"state": null` counts as `incomplete`. This can
   happen when the connection closes before the final task update. An
   absent state field still defaults to `unknown`. Failed attempts never

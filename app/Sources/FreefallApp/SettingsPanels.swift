@@ -13,6 +13,27 @@ extension SettingsView {
             if let launchNote { PreferenceHint(launchNote) }
             PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
                              tr("仅检查新版本，下载前会先询问。", "Notifies on new releases; never downloads without asking."), $state.updateDaily)
+            PreferenceRow(tr("软件更新", "Software update")) {
+                HStack(spacing: 8) {
+                    Text("v\(StarDive.version)")
+                        .font(T.mono)
+                        .foregroundStyle(P.ink3)
+                    Button(state.updateActionTitle) {
+                        state.checkForUpdates()
+                    }
+                    .disabled(!state.updateMenuEnabled)
+                }
+            }
+            if let note = state.updateNote {
+                PreferenceHint(note, color: P.accent)
+            }
+            if let old = state.updateRollbackVersion {
+                Button(tr("退回 StarDive \(old)…", "Go back to StarDive \(old)…")) {
+                    state.rollbackUpdate()
+                }
+                .buttonStyle(SeedActionLink())
+                .disabled(!state.updateMenuEnabled)
+            }
         }
         .onAppear {
             guard !preview else { return }
@@ -22,28 +43,33 @@ extension SettingsView {
     }
 
     @ViewBuilder var shortcuts: some View {
+        let useTalk = state.usesPushToTalkShortcut
+        let openOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.stop] : [state.companion.stop]
+        let stopOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.open] : [state.companion.open]
         PreferenceGroup(tr("唤起与输入", "Start and talk"), icon: "mic") {
-            PreferenceRow(tr("按住说话", "Push to talk")) {
-                ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open], clearable: false) {
-                    if let shortcut = $0 { state.companion.talk = shortcut }
+            if useTalk {
+                PreferenceRow(tr("按住说话", "Push to talk")) {
+                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open], clearable: false) {
+                        if let shortcut = $0 { state.companion.talk = shortcut }
+                    }
                 }
             }
-            PreferenceRow(tr("打开指令框", "Open the command box")) {
-                ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop], clearable: true) {
+            PreferenceRow(useTalk ? tr("打开指令框", "Open the command box") : tr("唤起小岛", "Summon island")) {
+                ShortcutRecorder(current: state.companion.open, others: openOthers, clearable: true) {
                     state.companion.open = $0
                 }
             }
             if let note = state.openShortcutNote { PreferenceHint(note, color: P.danger) }
-            if state.companion.talk != .defaultTalk {
+            if useTalk && state.companion.talk != .defaultTalk {
                 Button(tr("恢复为 ⌃Space", "Restore ⌃Space")) { state.companion.talk = .defaultTalk }.buttonStyle(SeedActionLink())
             }
         }
         PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
-            PreferenceRow(tr("立即停止所有任务", "Stop everything")) {
+            PreferenceRow(tr("暂停聆听并停止任务", "Pause listening & stop tasks")) {
                 StopShortcutHint()
             }
             PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
-                ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open], clearable: true) {
+                ShortcutRecorder(current: state.companion.stop, others: stopOthers, clearable: true) {
                     state.companion.stop = $0
                 }
             }
@@ -51,6 +77,10 @@ extension SettingsView {
                 SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
             }
             if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
+            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+                PreferenceHint(tr("暂停聆听后小岛片刻后会自动收起；按 \(key.display) 唤起小岛即可解除暂停并恢复聆听。",
+                                  "The island hides automatically after pausing; press \(key.display) to summon it and resume listening."))
+            }
         }
     }
 
@@ -60,11 +90,11 @@ extension SettingsView {
                            "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
             return state.liveAudioNote + " " + scope
         }
-        if state.usesSeedRealtime {
+        if state.usesSeedRealtime || state.hostedSkydive {
             let scope = state.captureMode == .app
                 ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
                 : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
-            return state.seedRealtimeNote + " " + scope
+            return state.liveAudioNote + " " + scope
         }
         if state.captureMode == .app {
             return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
@@ -103,18 +133,19 @@ extension SettingsView {
                 }
                 .buttonStyle(SeedActionLink())
                 .popover(isPresented: $showSharingDetails, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text(tr("数据与共享说明", "Sharing & data details"))
-                            .font(T.headline).foregroundStyle(P.ink)
+                            .font(T.section).foregroundStyle(P.ink)
+                        SeedInsetDivider()
                         PreferenceHint(state.disclosureText)
                         PreferenceHint(captureNote)
                         if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
                             PreferenceHint(appNotesDisclosure)
                         }
                     }
-                    .padding(14)
+                    .padding(16)
                     .frame(width: 380, alignment: .leading)
-                    .background(P.surface)
+                    .background(P.elevated)
                 }
             }
             PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
@@ -143,60 +174,68 @@ extension SettingsView {
     var permissionsSection: some View {
         PreferenceGroup(tr("系统权限", "Permissions"), icon: "hand.raised") {
             let granted = perms.grants ?? state.currentPermissions()
-            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted)
             let refused = state.screenCaptureRefused
+            let missingResettable = PermissionRecovery.missingResettablePermissions(from: granted, screenCaptureRefused: refused)
             let screenOK = granted.screenRecording && !refused
             let micOK = granted.microphone == .allowed || (!preview && mic.status == .authorized)
             let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
             let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
 
             if !preview, case .differentInstall(let peers) = runningConflict {
-                HStack(alignment: .center, spacing: 10) {
-                    PreferenceHint(
-                        tr("检测到另有 \(peers.count) 个其他位置的 StarDive 正在运行，可能导致系统权限开关不生效。",
-                           "Another copy of StarDive is running from a different location, which can stop permissions from taking effect."),
-                        color: P.hold
-                    )
-                    Spacer(minLength: 8)
-                    Button(tr("关闭旧副本", "Quit other copy")) {
-                        AppInstallLifecycle.terminateOtherCopies()
-                        runningConflict = AppInstallLifecycle.currentRunningConflict()
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("另有 \(peers.count) 个其他位置副本正在运行", "\(peers.count) other copy running elsewhere"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("关闭旧副本", "Quit other copy")) {
+                            AppInstallLifecycle.terminateOtherCopies()
+                            runningConflict = AppInstallLifecycle.currentRunningConflict()
+                        }
+                        .buttonStyle(SeedSecondaryButton())
                     }
-                    .buttonStyle(SeedSecondaryButton())
                 }
             }
 
             if !preview, case .needsMoveToApplications(_, let targetPath) = installStatus {
-                HStack(alignment: .center, spacing: 10) {
-                    PreferenceHint(
-                        tr("当前未从「应用程序」文件夹运行，可能导致权限无法持久保存。",
-                           "StarDive is not running from Applications, which can keep macOS permissions from sticking."),
-                        color: P.hold
-                    )
-                    Spacer(minLength: 8)
-                    Button(tr("移到应用程序并重启", "Move to Applications")) {
-                        AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("未从「应用程序」文件夹运行", "Not running from Applications"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("移到应用程序", "Move to Applications")) {
+                            state.performRelaunch {
+                                AppInstallLifecycle.moveToApplicationsAndRelaunch(targetPath: targetPath)
+                            }
+                        }
+                        .disabled(state.recordingOrSaving)
+                        .buttonStyle(SeedSecondaryButton())
                     }
-                    .buttonStyle(SeedSecondaryButton())
                 }
             }
 
-            if !preview, let resumed = state.resumedPermissionFlow,
-               resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
-                let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
-                let resumeText: String = {
-                    if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
-                        return tr(
-                            "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
-                            "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
-                        )
-                    }
-                    return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
-                }()
-                Label(resumeText, systemImage: "checkmark.circle.fill")
-                    .font(.system(.callout, weight: .medium))
-                    .foregroundStyle(P.success)
-                    .fixedSize(horizontal: false, vertical: true)
+            if !preview, let resumed = state.resumedPermissionFlow {
+                if resumed.pendingKind.isGranted(in: granted, screenCaptureRefused: refused) {
+                    let doneCount = [granted.accessibility, screenOK, micOK].filter { $0 }.count
+                    let resumeText: String = {
+                        if let next = resumed.nextMissing(in: granted, screenCaptureRefused: refused) {
+                            return tr(
+                                "「\(resumed.pendingKind.displayName())」已生效，点击下方继续完成「\(next.displayName())」（\(doneCount)/3）",
+                                "\(resumed.pendingKind.displayName()) is active. Continue with \(next.displayName()) below (\(doneCount)/3)."
+                            )
+                        }
+                        return tr("全部 3 项系统权限已就绪。", "All 3 macOS permissions are ready.")
+                    }()
+                    Label(resumeText, systemImage: "checkmark.circle.fill")
+                        .font(.system(.callout, weight: .medium))
+                        .foregroundStyle(P.success)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    PermissionRelaunchStaleBanner(state: state, kind: resumed.pendingKind)
+                }
             }
 
             permissionRow(.accessibility, granted.accessibility, emphasized: focus[0] == .current) {
@@ -222,7 +261,7 @@ extension SettingsView {
             }
             .disabled(mic.requesting)
             if state.canReconnectCapture(granted) {
-                PreferenceRow(tr("重新验证当前应用能否录屏", "Verify capture for this copy of StarDive")) {
+                PreferenceRow(tr("验证录屏状态", "Verify screen capture")) {
                     Button(tr("验证录屏并连接", "Check and reconnect")) {
                         guard !preview else { return }
                         state.reconnectAfterPermissionCheck()
@@ -286,7 +325,7 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("保存在 ~/.stardive/memory.json。", "Stored locally in ~/.stardive/memory.json."), $state.companion.memoryEnabled)
+                             tr("仅保存在本机", "Stored on this Mac"), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
                     Text(entry.text).font(T.callout).lineLimit(2).textSelection(.enabled)
@@ -317,7 +356,7 @@ extension SettingsView {
             }
             HStack(spacing: 8) {
                 TextField(tr("添加一条偏好，例如：默认用中文回复", "Add a preference, e.g. Always reply concisely"), text: $memoryPreferenceDraft)
-                    .textFieldStyle(.roundedBorder)
+                    .modifier(SeedField())
                     .onSubmit { saveMemoryPreference() }
                 Button(tr("添加", "Add")) { saveMemoryPreference() }
                     .disabled(memoryPreferenceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -345,7 +384,7 @@ extension SettingsView {
 
     var appNotesSection: some View {
         PreferenceGroup(tr("单个应用的备注", "Notes for one app"), icon: "note.text") {
-            if !appNotes.answer.enabled { PreferenceHint(tr("服务已通过 app_notes = false 停用备注，不会发送。", "Notes are off (app_notes = false). None are sent.")) }
+            if !appNotes.answer.enabled { PreferenceHint(tr("服务已停用备注", "Notes disabled by service")) }
             ForEach(appNotes.answer.appNames, id: \.self) { app in
                 PreferenceRow(app) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -398,25 +437,44 @@ extension SettingsView {
     }
 
     @ViewBuilder var about: some View {
-        HStack(spacing: 14) {
-            SeedMark(size: 90)
-            VStack(alignment: .leading, spacing: 10) {
-                SeedWordmark(size: 23)
-                Text(tr("版本 \(StarDive.version)", "Version \(StarDive.version)")).font(T.mono).foregroundStyle(P.ink2)
-                Text(tr("用语音或文字，和模型一起操作桌面。", "Work on your desktop with voice and text.")).font(T.callout)
+        SeedCard(padding: 20) {
+            HStack(spacing: 16) {
+                SeedMark(size: 64)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("StarDive")
+                        .font(.system(size: 22, weight: .semibold))
+                        .tracking(-0.4)
+                        .foregroundStyle(P.ink)
+                    Text(tr("版本 \(StarDive.version)", "Version \(StarDive.version)"))
+                        .font(T.mono).foregroundStyle(P.ink2)
+                    Text(tr("用语音或文字，和模型一起操作桌面。", "Work on your desktop with voice and text."))
+                        .font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
+                }
+                Spacer()
+                Button(state.updateActionTitle) {
+                    state.checkForUpdates()
+                }
+                .disabled(!state.updateMenuEnabled)
             }
-            Spacer()
-        }.padding(.horizontal, 32).padding(.vertical, 17).frame(maxWidth: .infinity).seedSurface(fill: P.tint)
+        }
         PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
-            PreferenceHint(tr("StarDive 采用 PolyForm Noncommercial 许可。上游项目及第三方组件遵循各自许可。",
-                              "StarDive uses the PolyForm Noncommercial license. Upstream and third-party components retain their licenses."))
-            HStack(spacing: 22) {
+            PreferenceRow(tr("许可协议", "License")) {
+                Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+            }
+            HStack(spacing: 20) {
                 Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
                 Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
             }.buttonStyle(SeedActionLink())
         }
-        PreferenceGroup(tr("故障诊断", "Troubleshooting"), icon: "waveform.path.ecg") {
+        PreferenceGroup(tr("反馈与故障诊断", "Feedback & troubleshooting"), icon: "waveform.path.ecg") {
             HStack(spacing: 12) {
+                Button(UserFeedback.prefersOfficialFlow(edition: state.edition)
+                       ? tr("提交反馈", "Send feedback")
+                       : tr("报告问题或提建议", "Report issue / idea")) {
+                    state.showFeedback(UserFeedback.Context(source: .settings))
+                }
+                .buttonStyle(SeedPrimaryButton())
                 Button(tr("复制诊断报告", "Copy diagnostic report")) {
                     reportNote = state.pasteboard.write(state.diagnosticReport()) ? tr("已复制", "Copied") : tr("复制失败", "Could not copy")
                 }
@@ -426,17 +484,133 @@ extension SettingsView {
                 }
                 .buttonStyle(SeedActionLink())
                 .popover(isPresented: $showDiagnosticDetails, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text(tr("诊断报告内容", "Diagnostic report contents"))
-                            .font(T.headline).foregroundStyle(P.ink)
-                        PreferenceHint(tr("包含应用与系统版本、模式、模型名、权限与密钥配置状态、最近任务状态和错误日志；不包含密钥内容、请求正文与屏幕画面。",
-                                          DiagnosticReport.contents))
+                            .font(T.section).foregroundStyle(P.ink)
+                        SeedInsetDivider()
+                        HStack(alignment: .top, spacing: 10) {
+                            StatusTag(text: tr("包含", "Included"), color: P.success, symbol: "checkmark", pillFill: P.positive)
+                            Text(tr("应用与系统版本、模式、模型名、权限与配置状态、错误日志", "App & OS versions, mode, model, permission status and error logs"))
+                                .font(T.callout).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(alignment: .top, spacing: 10) {
+                            StatusTag(text: tr("不含", "Excluded"), color: P.ink2, symbol: "xmark", pillFill: P.quiet)
+                            Text(tr("API 密钥内容、请求正文、屏幕画面", "API keys, prompt text and screenshots"))
+                                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .padding(14)
-                    .frame(width: 340, alignment: .leading)
-                    .background(P.surface)
+                    .padding(16)
+                    .frame(width: 360, alignment: .leading)
+                    .background(P.elevated)
                 }
                 if let reportNote { PreferenceHint(reportNote) }
+            }
+            if state.canAccessSkydiveReplay {
+                SkydiveReplayTools(state: state, busy: voiceBusy)
+            }
+        }
+    }
+}
+
+private struct SkydiveReplayTools: View {
+    @ObservedObject var state: AppState
+    let busy: Bool
+    @ViewState private var expanded = false
+    @ViewState private var replayError: String?
+
+    private func openReplay(folder: Bool) {
+        guard let url = state.replay.destination(folder: folder, root: state.testRoot, saved: state.savedTest), NSWorkspace.shared.open(url) else {
+            replayError = folder ? tr("找不到或无法打开本机回放文件夹。", "Could not find or open the local replay folder.")
+                                 : tr("无法打开本次回放，请检查回放文件夹。", "Could not open this replay. Check the replay folder.")
+            return
+        }
+        replayError = nil
+    }
+
+    var body: some View {
+        DisclosureGroup(tr("开发者工具", "Developer tools"), isExpanded: $expanded) {
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) { controls }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+            }
+        }
+        .sheet(isPresented: $state.reviewingReplay) {
+            VStack {
+                DisclosureView(state: state, done: state.finishReplayDisclosure)
+                Button(tr("取消录制", "Cancel recording")) { state.reviewingReplay = false }
+                    .keyboardShortcut(.cancelAction).padding(.bottom)
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if let issue = state.testIssue { PreferenceHint(issue, color: P.danger) }
+        if let run = state.testRun {
+            TimelineView(.periodic(from: run.started, by: 1)) { tick in
+                Label(tr("本机录制中", "Recording locally") + "  " + run.elapsed(at: tick.date), systemImage: "record.circle.fill")
+                    .monospacedDigit().foregroundStyle(P.danger)
+            }
+            if state.testScope == nil {
+                PreferenceHint(tr("画面已暂停。请选择一个屏幕或应用。麦克风仍在本机录制。",
+                                  "Screen paused. Select one display or app. The local microphone recording continues."), color: P.hold)
+            } else {
+                PreferenceHint(state.live
+                    ? tr("暂停聆听后，本机仍会录下麦克风和共享画面。", "Pausing listening keeps recording your microphone and shared screen locally.")
+                    : tr("聆听已暂停。本机仍在录制麦克风和共享画面。", "Listening is paused. Your microphone and shared screen are still being recorded locally."))
+            }
+            HStack {
+                Button(tr("停止录制", "Stop recording")) { state.stopTestRecording() }
+                    .tint(P.danger)
+                if state.live {
+                    Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
+                } else if state.localSkydive {
+                    Button(tr("恢复聆听", "Resume listening")) { state.setLive(true) }
+                        .disabled(state.testScope == nil)
+                }
+            }
+        } else if state.testSave != nil {
+            PreferenceHint(tr("正在保存整场回放…", "Saving your recording…"))
+        } else {
+            HStack {
+                if state.savedTest != nil {
+                    Button(tr("打开整场回放", "Open full replay")) { openReplay(folder: false) }
+                }
+                if state.replay.destination(folder: true, root: state.testRoot) != nil {
+                    Button(tr("在 Finder 显示回放文件夹", "Show replays in Finder")) { openReplay(folder: true) }
+                        .buttonStyle(SeedActionLink())
+                }
+            }
+            if let replayError { PreferenceHint(replayError, color: P.danger) }
+            if state.live {
+                PreferenceHint(tr("请先暂停当前聆听，再录制新会话。", "Pause listening before recording a new session."))
+                Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
+            } else {
+                start
+            }
+        }
+    }
+
+    @ViewBuilder private var start: some View {
+        if state.usesSkydive && !state.localSkydive {
+            PreferenceHint(tr("录制仅支持由 StarDive 自动启动的本机服务。", "Recording requires the local service started by StarDive."))
+        } else if state.startingLocalService {
+            PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
+        } else if !state.usesSkydive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
+            PreferenceHint(tr("录制前请先选择「多步任务」、保存千问密钥并允许连续语音。",
+                              "To record, select Multi-step tasks, save your Qwen key and allow live voice."))
+            Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
+                .buttonStyle(SeedActionLink())
+        } else {
+            PreferenceHint(tr("开始录制会同时开启监听，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
+                              "Recording starts live voice. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
+            PreferenceRow("\(state.effectiveMode.title) · \(state.sharingScope)") {
+                Button {
+                    replayError = nil
+                    state.recordSkydive()
+                } label: {
+                    Label(tr("录制本次实测", "Record this session"), systemImage: "record.circle")
+                }.disabled(busy || state.canStop || !state.onboarded || state.firstLook)
             }
         }
     }
@@ -461,17 +635,26 @@ struct PermissionSettingRow: View {
         let title = request ? tr("允许", "Allow") : tr("系统设置", "System Settings")
         let value = sawFrame ? tr("已收到画面，权限待核实", "Frame received. Access unconfirmed.") : status
         return PreferenceRow(name) {
-            StatusTag(text: status, color: allowed ? P.success : P.hold)
-                .accessibilityHidden(true)
+            StatusTag(
+                text: status,
+                color: allowed ? P.success : P.hold,
+                symbol: allowed ? "checkmark" : nil,
+                pillFill: allowed ? P.positive : P.warning
+            )
+            .accessibilityHidden(true)
             if emphasized && !allowed {
-                Button(title, action: action)
-                    .buttonStyle(SeedPrimaryButton())
-                    .accessibilityLabel(name + " " + title)
-                    .accessibilityValue(value)
+                Button(action: action) {
+                    Text(title).frame(minWidth: 56)
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(value)
             } else {
-                Button(title, action: action)
-                    .accessibilityLabel(name + " " + title)
-                    .accessibilityValue(value)
+                Button(action: action) {
+                    Text(title).frame(minWidth: 56)
+                }
+                .accessibilityLabel(name + " " + title)
+                .accessibilityValue(value)
             }
         }
     }

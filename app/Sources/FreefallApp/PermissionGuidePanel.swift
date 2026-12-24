@@ -207,6 +207,7 @@ final class PermissionGuideController {
 
         // 1. Live non-prompting permission check synced immediately with Onboarding / Settings.
         let grants = state.currentPermissions()
+        state.clearScreenCaptureRefusalIfPreflightCleared(grants)
         if grants != lastGrants {
             lastGrants = grants
             NotificationCenter.default.post(name: PermissionsModel.didChangeNotification, object: nil)
@@ -527,18 +528,18 @@ struct PermissionGuideView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
             }
-            .buttonStyle(SeedIconButton(size: 24))
+            .buttonStyle(SeedIconButton(size: 28))
             .accessibilityLabel(tr("关闭拖拽提示", "Close drag guide"))
             .help(tr("关闭", "Close"))
         }
         .padding(.leading, 12)
-        .padding(.trailing, 10)
+        .padding(.trailing, 12)
         .frame(width: PermissionGuideController.panelSize.width, height: PermissionGuideController.panelSize.height)
-        .background(P.surface, in: shape)
+        .background(P.elevated, in: shape)
         .overlay(
             shape.stroke(
                 Theme.Accessibility.increaseContrast ? P.ink.opacity(0.45) : P.hairlineStrong,
-                lineWidth: Theme.Accessibility.increaseContrast ? 1.2 : 0.85
+                lineWidth: Theme.Accessibility.increaseContrast ? 1.2 : 0.75
             ).allowsHitTesting(false)
         )
         .clipShape(shape)
@@ -547,27 +548,27 @@ struct PermissionGuideView: View {
     }
 
     private var dragRow: some View {
-        let pillShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let pillShape = RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous)
         let lit = model.isDraggingApp || hoverPill
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             ZStack {
-                HStack(spacing: 7) {
-                    SeedMark(size: 28)
+                HStack(spacing: 8) {
+                    SeedMark(size: 26)
                     Text("StarDive")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(T.headline)
                         .foregroundStyle(P.ink)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 44)
+                .padding(.horizontal, 12)
+                .frame(height: 40)
                 .background(lit ? P.tint : P.surfaceSunken, in: pillShape)
                 .overlay(
                     pillShape.stroke(
-                        lit ? P.accent : P.accent.opacity(0.45),
+                        lit ? P.accent : P.accent.opacity(0.42),
                         style: StrokeStyle(lineWidth: lit ? 1.5 : 1.0, dash: [4, 3])
                     )
                 )
-                .scaleEffect(model.isDraggingApp && !reduceMotion ? 0.95 : hoverPill && !reduceMotion ? 1.02 : 1)
+                .scaleEffect(model.isDraggingApp && !reduceMotion ? 0.96 : hoverPill && !reduceMotion ? 1.02 : 1)
                 .animation(Theme.Motion.snappy, value: lit)
 
                 if !isStatic {
@@ -588,7 +589,7 @@ struct PermissionGuideView: View {
             CurvedDragArrow(color: P.accent)
 
             Text(dragInstructionText)
-                .font(.system(size: 13, weight: .medium))
+                .font(T.body.weight(.medium))
                 .foregroundStyle(P.ink)
                 .lineLimit(1)
                 .minimumScaleFactor(0.9)

@@ -24,7 +24,7 @@ ERRORS = frozenset(
     target_changed target_not_front no_target_app off_target_window no_frame_mapping mode_unavailable
     selection_unverified replacement_unverified press_unverified element_disabled ax_focus_failed
     post_permission_denied event_creation_failed bad_command off_target_element invalid_arguments invalid_cua_program invalid_pixel_target
-    target_unverified read_only_display display_answer_changed
+    target_unverified read_only_display display_answer_changed local_ax_guard_cancelled
 """.split()
 )
 CHANNELS = frozenset(
@@ -37,13 +37,16 @@ CHANNELS = frozenset(
 # Both the live snapshot and the journal use this projection. Unrecognised fields are never text logs.
 EVENTS = frozenset(
     """
+    voice_task voice_wake local_standby voice_reply_timeout voice_context_reset
     session_start connected session_end stream_error speech_started speech_failed speech_completed
     ignored_no_input playback_interrupted interrupted response_started turn_complete error audio_started
     takeover correction views_reset view_sent tool_call program stale lookup target_rejected
     jev_speech jev_effect jev_point text_target_check dispatch ack failed no_ack result tool_delivery
 """.split()
 )
-_NUMBERS = frozenset("stream view latest serial age_ms elapsed_ms count candidates rows attempts steps dropped".split())
+_NUMBERS = frozenset(
+    "task_id stream view latest serial age_ms elapsed_ms count candidates rows attempts steps dropped".split()
+)
 _FLAGS = frozenset(
     """
     direct jev ax context memory app_only had_click playing waiting stop speak text_present send_claim_hint audio
@@ -51,6 +54,11 @@ _FLAGS = frozenset(
 """.split()
 )
 _VALUES = {
+    "phase": set("created frames planning dispatch ack rejected no_ack verify feedback published terminal".split()),
+    "cause": ERRORS
+    | set(
+        "stop cancelled done asked error timeout refused stopped input escape spoken_stop scope_changed closed supplement replace unverified interrupted".split()
+    ),
     "tool": TOOLS,
     "verb": VERBS,
     "via": CHANNELS,

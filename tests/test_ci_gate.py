@@ -406,3 +406,29 @@ def test_python_shards_keep_statistics_separate_from_stderr(tmp_path, monkeypatc
     else:
         assert "[shard 1/1] stderr (2 line(s)) — late diagnostic" in output.err
         assert "server warning" not in output.err
+
+
+def test_python_shards_decode_utf8_child_output(tmp_path, monkeypatch):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    test_file = tests / "test_chinese.py"
+    test_file.write_text(
+        "def test_x():\n    print('中文输出🚀', flush=True)\n    assert False, '中文断言🚀'\n",
+        encoding="utf-8",
+    )
+
+    _, _, proc = runner._run_shard(
+        1,
+        [test_file],
+        python=sys.executable,
+        basetemp_root=tmp_path / "temps",
+        coverage_dir=None,
+    )
+
+    assert proc.returncode == 1
+    assert "中文输出🚀" in proc.stdout
+    assert "中文断言🚀" in proc.stdout
+    assert "1 failed" in runner._summary(proc.stdout)
