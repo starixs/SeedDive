@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mac 和 Windows 中文语音助手"></h1>
 
 <p align="center"><strong>用中文语音控制 Mac 和 Windows。</strong> 先让它指给你看，再决定哪一步交给它。</p>
-<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="#contribute">一起提 PR</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
+<p align="center"><a href="README.en.md">English</a>　·　<a href="https://www.starixs.com/downloads/stardive">下载桌面版</a>　·　<a href="DOUBAO.zh-CN.md">首次设置</a>　·　<a href="#community">交流群</a>　·　<a href="#contribute">一起提 PR</a>　·　<a href="docs/design/README.md">设计规范</a>　·　<a href="MCP-CLIENTS.md">MCP 接入</a>　·　<a href="NOTICE.md">许可与致谢</a></p>
 
 <p align="center"><img width="348" src="assets/stardive-island-zh.png" alt="macOS 上的 Agent Island 正在听，可随时开口打断"></p>
 
@@ -50,6 +50,18 @@
 初次试用时，只共享一个不含敏感信息的应用。选「指导」，问 **「搜索框在哪儿？指给我看。」** 看清标注后，切到「预演」，说「在搜索框输入苹果并搜索」。这两种模式都不会点击或输入，但仍可能把共享画面发给模型。
 
 **连按两次 Esc 可停止任务和语音传输。** 在 Mac 上使用连续语音时，「停止任务」后仍可收音，点「停止监听」结束监听。若已在开源版手动录制，点菜单栏红色计时器结束本机录制。已执行的操作不会自动撤销。Windows 管理员窗口可能拦截快捷键，此时请点浮窗上的「停止」。[了解数据去向](SECURITY.md)
+
+<a id="community"></a>
+
+## 💬 交流与反馈
+
+使用 StarDive 遇到问题？欢迎加入 StarDive QQ 交流群，一起交流使用技巧、反馈问题、提出功能建议。
+
+使用 QQ 扫描下方二维码加入群聊。
+
+<p align="center"><img width="280" src="assets/stardive-qq-group.jpg" alt="StarDive QQ 交流群二维码"></p>
+
+也欢迎通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 提交问题和建议。
 
 ## 选一种工作方式
 

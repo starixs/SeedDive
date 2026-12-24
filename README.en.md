@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mandarin voice control for Mac and Windows"></h1>
 
 <p align="center"><strong>Control your Mac or Windows PC in Mandarin.</strong> Ask for a pointer, preview the steps, or let StarDive click and type.</p>
-<p align="center"><a href="README.md">中文</a> · <a href="https://www.starixs.com/downloads/stardive/en">Download</a> · <a href="#contribute">Contribute</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
+<p align="center"><a href="README.md">中文</a> · <a href="https://www.starixs.com/downloads/stardive/en">Download</a> · <a href="#community">Community</a> · <a href="#contribute">Contribute</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
 
 <p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island on macOS listening, with a Stop button"></p>
 
@@ -50,6 +50,18 @@ On Mac, open the DMG, drag **StarDive** to Applications and open it there. You c
 Share one app without sensitive content. In Guide, ask **“搜索框在哪儿？指给我看。”** (“Where’s the search box? Point it out.”) Switch to Dry run and ask it to type “apple” and search. Both modes can send real screen data to the model. Neither clicks or types.
 
 **Press Esc twice to stop the task and voice transmission.** In hands-free mode on Mac, Stop Task keeps the mic on. Choose Stop Listening to end voice transmission. If you started a local recording in the open-source Mac app, click the red menu bar timer to end it. Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
+
+<a id="community"></a>
+
+## 💬 Community and feedback
+
+Running into trouble with StarDive? Join the StarDive QQ group to share tips, report issues, and suggest features.
+
+Scan the QR code below with QQ to join the group.
+
+<p align="center"><img width="280" src="assets/stardive-qq-group.jpg" alt="StarDive QQ group QR code"></p>
+
+You are also welcome to submit bug reports and feature requests on [GitHub Issues](https://github.com/starixs/StarDive/issues).
 
 ## Work by voice or text
 
