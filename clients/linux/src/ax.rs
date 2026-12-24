@@ -72,13 +72,10 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         match action {
             AxAction::Press => self.src.do_action(&found, preferred).map(|_| "ax-press"),
             AxAction::Focus => self.src.grab_focus(&found).map(|_| "ax-focus"),
-            // Qt's AT-SPI bridge answers EditableText.InsertText with true on
-            // objects that have no EditableText at all (KWrite's File menu
-            // item, a toolbar button): the text goes nowhere and the planner
-            // would be told it was typed. Only an object that lists
-            // EditableText gets the call.
+            // Qt may acknowledge InsertText even on a button. Recheck both
+            // interfaces and the password role immediately before editing.
             AxAction::Insert(text) => match self.src.info(&found) {
-                Ok(info) if info.has("EditableText") => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+                Ok(info) if info.can_insert() => self.src.insert_text(&found, text).map(|_| "ax-insert"),
                 Ok(_) => Err("bad_command: that element does not take text; type into a text field".into()),
                 Err(_) => Err("stale_target".into()),
             },
@@ -124,6 +121,10 @@ mod tests {
             Err("bad_command: that element does not take text; type into a text field".into())
         );
         assert_eq!(ax.src.acted.len(), 3, "no InsertText call for the button");
+        // The field became secure after the last tree read.
+        ax.src.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.role_name = "password text".into();
+        assert!(ax.act(target, &name, &AxAction::Insert("hi".into())).is_err());
+        assert_eq!(ax.src.acted.len(), 3);
         let mut moved = go.clone();
         moved.x += 5;
         assert_eq!(ax.act(target, &moved, &AxAction::Press), Err("stale_target".into()));

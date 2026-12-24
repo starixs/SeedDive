@@ -154,14 +154,26 @@ fn xvfb_end_to_end() {
     wait_for("the press", || status("FREEFALL_FIXTURE_STATUS")["pressed"] == 1);
     assert_eq!(ax.act(target, &el("Name"), &AxAction::Focus), Ok("ax-focus"));
     assert_eq!(
-        ax.act(target, &el("Name"), &AxAction::Insert("Ada".into())),
+        ax.act(target, &el("Name"), &AxAction::Insert("Ada上海会议".into())),
         Ok("ax-insert")
     );
     wait_for("the text", || {
-        status("FREEFALL_FIXTURE_STATUS")["name"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ada")
+        status("FREEFALL_FIXTURE_STATUS")["name"] == "Ada上海会议"
+    });
+    // The second insertion starts after multibyte characters.
+    assert_eq!(
+        ax.act(target, &el("Name"), &AxAction::Insert("中文ABC".into())),
+        Ok("ax-insert")
+    );
+    wait_for("the complete UTF-8 input", || {
+        status("FREEFALL_FIXTURE_STATUS")["name"] == "Ada上海会议中文ABC"
+    });
+    // The entry has room for two more characters. GTK acknowledges
+    // InsertText even when its length limit clips the edit.
+    let partial = ax.act(target, &el("Name"), &AxAction::Insert("超出上限".into()));
+    assert!(partial.unwrap_err().contains("insertion unverified"));
+    wait_for("the truncated edit", || {
+        status("FREEFALL_FIXTURE_STATUS")["name"] == "Ada上海会议中文ABC超出"
     });
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],

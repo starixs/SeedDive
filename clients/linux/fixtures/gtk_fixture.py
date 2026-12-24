@@ -53,6 +53,7 @@ def main():
     win.add(box)
 
     name = Gtk.Entry()
+    name.set_max_length(14)  # Exercise a partial AT-SPI insertion in xvfb_e2e.
     name.get_accessible().set_name("Name")
     password = Gtk.Entry()
     password.set_visibility(False)

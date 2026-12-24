@@ -52,10 +52,12 @@ Linux Background mode acts on accessibility elements. If the first
 captured frame has no usable elements, the client says so. The capture
 succeeded, and controls can still appear in later frames.
 
-In Background mode the client marks fields without the AT-SPI EditableText
-interface with (no type #N). A planner cannot type through that reference.
-The client does not fall back to global keystrokes. Other supported operations
-on the field, such as pressing or focusing it, remain available.
+Background typing requires both AT-SPI EditableText and Text. The client marks
+fields missing either interface with (no type #N). Other supported actions
+remain available. The client sends the UTF-8 byte length to InsertText and
+checks the resulting character count and inserted range. If a field clips or
+reformats the text, or verification fails, check its contents before trying
+again. The client never retries the edit with global keystrokes.
 
 ```
 stardive-linux [--brain URL] [--text TEXT | --stay SECONDS]
