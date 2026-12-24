@@ -3,6 +3,10 @@
 //! the target's own window captures on black, nothing else), downscaling,
 //! and the 24-bit BGR rows the JPEG encoder takes.
 
+use std::time::{Duration, Instant};
+
+use freefall_client_core::backend::FrameCaptureTime;
+
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgra {
@@ -32,6 +36,49 @@ pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
 /// minimized or being resized; such a frame is skipped.
 pub fn has_pixels(width: i32, height: i32) -> bool {
     width > 0 && height > 0
+}
+
+const QPC_HNS_PER_SEC: i128 = 10_000_000;
+
+/// Convert a WGC frame's `SystemRelativeTime` (100 ns QPC ticks) into a
+/// conservative `Instant` lower bound using a `(now, qpc_now, qpc_freq)`
+/// snapshot where `now` was sampled at or before `qpc_now`.
+///
+/// Returns `None` if any clock reading is non-positive, the frame timestamp is
+/// in the future relative to `qpc_now`, or the elapsed age underflows `Instant`.
+pub fn wgc_capture_instant(now: Instant, qpc_now: i64, qpc_freq: i64, system_relative_100ns: i64) -> Option<Instant> {
+    if qpc_now <= 0 || qpc_freq <= 0 || system_relative_100ns <= 0 {
+        return None;
+    }
+    let freq = qpc_freq as i128;
+    let scaled_now = qpc_now as i128 * QPC_HNS_PER_SEC;
+    let now_100ns_floor = scaled_now / freq;
+    let frame_100ns = system_relative_100ns as i128;
+    if frame_100ns > now_100ns_floor {
+        return None;
+    }
+    let now_100ns_ceil = (scaled_now + (freq - 1)) / freq;
+    let age_100ns = now_100ns_ceil - frame_100ns;
+    let secs = u64::try_from(age_100ns / QPC_HNS_PER_SEC).ok()?;
+    let nanos = ((age_100ns % QPC_HNS_PER_SEC) * 100) as u32;
+    now.checked_sub(Duration::new(secs, nanos))
+}
+
+/// Resolve the single-window capture timestamp for a private grab.
+/// Non-single-window plans report `Unsupported`; a single-window plan needs
+/// exactly one captured window with a known timestamp, otherwise `Unavailable`.
+pub fn single_window_capture_time(
+    plan_windows: Option<u32>,
+    captured: impl IntoIterator<Item = Option<Instant>>,
+) -> FrameCaptureTime {
+    if plan_windows != Some(1) {
+        return FrameCaptureTime::Unsupported;
+    }
+    let mut iter = captured.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(Some(at)), None) => FrameCaptureTime::Known(at),
+        _ => FrameCaptureTime::Unavailable,
+    }
 }
 
 impl Bgra {
@@ -685,5 +732,68 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn wgc_capture_instant_computes_conservative_bound_and_rejects_invalid_times() {
+        let now = Instant::now();
+        let freq_10m = 10_000_000i64;
+
+        // 68 ms and 49 ms older than `now` (exact 10 MHz QPC).
+        let qpc_now = 500 * freq_10m;
+        let rel_68ms_ago = qpc_now - 680_000;
+        let t68 = wgc_capture_instant(now, qpc_now, freq_10m, rel_68ms_ago).unwrap();
+        assert_eq!(now.duration_since(t68), Duration::from_millis(68));
+
+        let rel_49ms_ago = qpc_now - 490_000;
+        let t49 = wgc_capture_instant(now, qpc_now, freq_10m, rel_49ms_ago).unwrap();
+        assert_eq!(now.duration_since(t49), Duration::from_millis(49));
+
+        // Exact current tick returns `now` without falsely rejecting as future.
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, qpc_now), Some(now));
+
+        // Non-10MHz frequency rounds `now` up by at most 100 ns (conservative lower bound),
+        // and large uptime values do not overflow 64-bit arithmetic.
+        let freq_3m = 3_000_000i64;
+        let big_qpc = 100 * 86_400 * freq_3m + 1; // 100 days + 1/3 us
+        let floor_100ns = ((big_qpc as i128 * 10_000_000) / freq_3m as i128) as i64;
+        let t_non10 = wgc_capture_instant(now, big_qpc, freq_3m, floor_100ns - 250_000).unwrap();
+        assert_eq!(now.duration_since(t_non10), Duration::from_nanos(25_000_100));
+
+        // Future, zero, negative, and invalid frequency readings must be rejected.
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, qpc_now + 1), None);
+        assert_eq!(wgc_capture_instant(now, big_qpc, freq_3m, floor_100ns + 1), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, 0), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, freq_10m, -100), None);
+        assert_eq!(wgc_capture_instant(now, 0, freq_10m, 100), None);
+        assert_eq!(wgc_capture_instant(now, -1, freq_10m, 100), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, 0, 100), None);
+        assert_eq!(wgc_capture_instant(now, qpc_now, -1, 100), None);
+    }
+
+    #[test]
+    fn single_window_capture_time_requires_one_known_window_timestamp() {
+        let t = Instant::now();
+        assert_eq!(
+            single_window_capture_time(Some(1), [Some(t)]),
+            FrameCaptureTime::Known(t)
+        );
+        assert_eq!(
+            single_window_capture_time(Some(1), [None]),
+            FrameCaptureTime::Unavailable
+        );
+        assert_eq!(single_window_capture_time(Some(1), []), FrameCaptureTime::Unavailable);
+        assert_eq!(
+            single_window_capture_time(Some(1), [Some(t), Some(t)]),
+            FrameCaptureTime::Unavailable
+        );
+        assert_eq!(
+            single_window_capture_time(Some(2), [Some(t), Some(t)]),
+            FrameCaptureTime::Unsupported
+        );
+        assert_eq!(
+            single_window_capture_time(None, [Some(t)]),
+            FrameCaptureTime::Unsupported
+        );
     }
 }

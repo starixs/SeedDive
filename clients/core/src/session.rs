@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, ElementSource};
+use crate::backend::{AxAction, Backends, ElementSource, FrameCaptureTime};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -121,6 +121,35 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
 
 fn parse_private_click_seq(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|&s| s >= 1)
+}
+
+fn single_window_captured_at(
+    started: Instant,
+    grab_started: Instant,
+    post_grab: Instant,
+    reported: FrameCaptureTime,
+) -> f64 {
+    let pre_grab = grab_started.saturating_duration_since(started).as_secs_f64();
+    match reported {
+        FrameCaptureTime::Unsupported => pre_grab,
+        FrameCaptureTime::Unavailable => 0.0,
+        FrameCaptureTime::Known(at) if at > post_grab => 0.0,
+        FrameCaptureTime::Known(at) => at.min(grab_started).saturating_duration_since(started).as_secs_f64(),
+    }
+}
+
+fn command_ack_at(
+    started: Instant,
+    pre_run: Instant,
+    post_run: Instant,
+    input_posted: Option<Instant>,
+    ax_posted: Option<Instant>,
+) -> f64 {
+    let at = match (input_posted, ax_posted) {
+        (Some(t), None) | (None, Some(t)) if t >= pre_run && t <= post_run => t,
+        _ => post_run,
+    };
+    at.saturating_duration_since(started).as_secs_f64()
 }
 
 #[derive(Clone, Copy)]
@@ -436,7 +465,8 @@ impl<T: Transport> Client<T> {
         };
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
+        let grab_started = Instant::now();
+        let pre_grab = grab_started.saturating_duration_since(self.started).as_secs_f64();
         if self.cfg.mode == Mode::Background
             && let Some(target) = self.binding()
         {
@@ -474,6 +504,17 @@ impl<T: Transport> Client<T> {
                 self.clear_private_frames();
                 return Err(err);
             }
+        };
+        let post_grab = Instant::now();
+        let captured = if self.private_click_active() && plan.windows == Some(1) {
+            single_window_captured_at(
+                self.started,
+                grab_started,
+                post_grab,
+                self.b.capture.last_single_window_captured_at(),
+            )
+        } else {
+            pre_grab
         };
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.clear_private_frames();
@@ -888,8 +929,19 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         #[cfg(windows)]
         let trace = crate::timing::begin(&c.cmd_id);
+        let _ = self.b.input.take_posted_at();
+        let _ = self.b.ax.take_posted_at();
+        let track_posted = self.private_click_active();
+        let pre_run = Instant::now();
         let outcome = self.run(c);
-        let at = self.now();
+        let post_run = Instant::now();
+        let input_posted = self.b.input.take_posted_at();
+        let ax_posted = self.b.ax.take_posted_at();
+        let at = if outcome.is_ok() && track_posted && self.private_click_active() {
+            command_ack_at(self.started, pre_run, post_run, input_posted, ax_posted)
+        } else {
+            post_run.saturating_duration_since(self.started).as_secs_f64()
+        };
         #[cfg(windows)]
         if let Some(start) = trace {
             crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
@@ -1715,6 +1767,10 @@ mod tests {
         verify_ok: bool,
         grab_ok: bool,
         ax_ok: bool,
+        last_single_window_captured_at: FrameCaptureTime,
+        input_posted_at: std::cell::Cell<Option<Instant>>,
+        ax_posted_at: std::cell::Cell<Option<Instant>>,
+        last_dispatched_at: std::cell::Cell<Option<Instant>>,
     }
 
     struct CaptureWrap(
@@ -1754,6 +1810,9 @@ mod tests {
             frame.height = height;
             Ok(frame)
         }
+        fn last_single_window_captured_at(&self) -> FrameCaptureTime {
+            self.1.borrow().last_single_window_captured_at
+        }
     }
 
     struct AxWrap(
@@ -1779,7 +1838,17 @@ mod tests {
             element: &AxElement,
             action: &AxAction,
         ) -> Result<&'static str, String> {
-            self.0.act(target, element, action)
+            let out = self.0.act(target, element, action);
+            if out.is_ok() {
+                let at = Instant::now();
+                let s = self.1.borrow();
+                s.ax_posted_at.set(Some(at));
+                s.last_dispatched_at.set(Some(at));
+            }
+            out
+        }
+        fn take_posted_at(&mut self) -> Option<Instant> {
+            self.1.borrow().ax_posted_at.take()
         }
     }
 
@@ -1809,7 +1878,13 @@ mod tests {
         ) -> Result<&'static str, String> {
             let mut s = self.1.borrow_mut();
             s.guarded.push((events.to_vec(), target, source, latest));
-            s.guarded_result.clone()
+            let out = s.guarded_result.clone();
+            if out.is_ok() {
+                let at = Instant::now();
+                s.input_posted_at.set(Some(at));
+                s.last_dispatched_at.set(Some(at));
+            }
+            out
         }
         fn name(&self) -> &'static str {
             self.0.name()
@@ -1820,13 +1895,23 @@ mod tests {
             mode: Mode,
             target: Option<TargetBinding>,
         ) -> Result<&'static str, String> {
-            self.0.post(events, mode, target)
+            let out = self.0.post(events, mode, target);
+            if out.is_ok() {
+                let at = Instant::now();
+                let s = self.1.borrow();
+                s.input_posted_at.set(Some(at));
+                s.last_dispatched_at.set(Some(at));
+            }
+            out
         }
         fn held(&self) -> Vec<String> {
             self.0.held()
         }
         fn release_all(&mut self) -> Result<Vec<String>, String> {
             self.0.release_all()
+        }
+        fn take_posted_at(&mut self) -> Option<Instant> {
+            self.1.borrow().input_posted_at.take()
         }
     }
 
@@ -1855,6 +1940,10 @@ mod tests {
             verify_ok: true,
             grab_ok: true,
             ax_ok: true,
+            last_single_window_captured_at: FrameCaptureTime::Unsupported,
+            input_posted_at: std::cell::Cell::new(None),
+            ax_posted_at: std::cell::Cell::new(None),
+            last_dispatched_at: std::cell::Cell::new(None),
         }));
         backends.capture = Box::new(CaptureWrap(backends.capture, state.clone()));
         backends.ax = Box::new(AxWrap(backends.ax, state.clone()));
@@ -2435,5 +2524,271 @@ mod tests {
         let plain = json!({"cmd_id":"plain","line":"click 640 400","seq":2,"frame_seq":2,"mode":"background"});
         assert_eq!(send_cmd(&mut c, &mut peer, json!([plain]))[0]["ok"], true);
         assert_eq!((s.borrow().guarded.len(), h.posted.borrow().len()), (1, 3));
+    }
+
+    fn last_frame_meta(peer: &mut MemTransport) -> Value {
+        drain(peer)
+            .into_iter()
+            .rfind(|m| m["type"] == ev::FRAME_META)
+            .expect("missing media.frame.meta")["data"]
+            .clone()
+    }
+
+    #[test]
+    fn single_window_captured_at_bounds_conservative_time_and_rejects_invalid() {
+        let started = Instant::now();
+        let grab_started = started + Duration::from_millis(200);
+        let post_grab = started + Duration::from_millis(210);
+
+        assert_eq!(
+            single_window_captured_at(
+                started,
+                grab_started,
+                post_grab,
+                FrameCaptureTime::Known(started + Duration::from_millis(100)),
+            ),
+            0.1
+        );
+        assert_eq!(
+            single_window_captured_at(
+                started,
+                grab_started,
+                post_grab,
+                FrameCaptureTime::Known(started + Duration::from_millis(205)),
+            ),
+            0.2
+        );
+        assert_eq!(
+            single_window_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unsupported),
+            0.2
+        );
+        assert_eq!(
+            single_window_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unavailable),
+            0.0
+        );
+        assert_eq!(
+            single_window_captured_at(
+                started,
+                grab_started,
+                post_grab,
+                FrameCaptureTime::Known(post_grab + Duration::from_millis(1)),
+            ),
+            0.0
+        );
+        if let Some(before_session) = started.checked_sub(Duration::from_millis(50)) {
+            assert_eq!(
+                single_window_captured_at(
+                    started,
+                    grab_started,
+                    post_grab,
+                    FrameCaptureTime::Known(before_session)
+                ),
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn single_window_wgc_capture_time_bounds_meta_captured_and_preserves_other_modes() {
+        let (mut c, mut peer, _, s) = private_click_client(true);
+        let started = Instant::now() - Duration::from_secs(1);
+        c.started = started;
+        c.start_seed_live("Raixis-Qwen").unwrap();
+
+        let stale = started + Duration::from_millis(100);
+        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Known(stale);
+        assert!(c.capture_once().unwrap());
+        assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.1);
+
+        let click = json!({"cmd_id":"c1","line":"click 640 400","seq":1,"frame_seq":1,"mode":"background"});
+        let res = send_cmd(&mut c, &mut peer, json!([click]));
+        assert_eq!(res[0]["ok"], true);
+        let cmd_at = res[0]["at"].as_f64().unwrap();
+        assert!(cmd_at >= 1.0, "{cmd_at}");
+
+        // Stale frame and repeated empty-pool reuse keep the same pre-input timestamp.
+        assert!(c.capture_once().unwrap());
+        let stale_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
+        assert!(c.capture_once().unwrap());
+        let reused_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
+        assert_eq!((stale_cap, reused_cap), (0.1, 0.1));
+        assert!(reused_cap <= cmd_at);
+
+        // Fresh post-input frame is not falsely rejected.
+        let fresh = Instant::now();
+        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Known(fresh);
+        assert!(c.capture_once().unwrap());
+        let fresh_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
+        assert!(fresh_cap > cmd_at, "{fresh_cap} > {cmd_at}");
+
+        // Unavailable or future timestamps never masquerade as fresh frames.
+        for bad in [
+            FrameCaptureTime::Unavailable,
+            FrameCaptureTime::Known(Instant::now() + Duration::from_secs(60)),
+        ] {
+            s.borrow_mut().last_single_window_captured_at = bad;
+            assert!(c.capture_once().unwrap());
+            assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.0);
+        }
+
+        // Unsupported backend and multi-window plans keep the pre-grab timestamp.
+        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unsupported;
+        assert!(c.capture_once().unwrap());
+        assert!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap() >= cmd_at);
+
+        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unavailable;
+        s.borrow_mut().windows.push(privacy::WindowInfo {
+            owner: APP,
+            rect: [950.0, 100.0, 200.0, 200.0],
+            on_screen: true,
+        });
+        assert!(c.capture_once().unwrap());
+        assert!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap() >= cmd_at);
+
+        // Non-negotiated, non-Qwen live, and ordinary sessions keep pre-grab timestamps.
+        for (handshake, route) in [
+            (false, Some("Raixis-Qwen")),
+            (true, Some("Raixis-Realtime")),
+            (true, None),
+        ] {
+            let (mut c2, mut peer2, _, s2) = private_click_client(handshake);
+            c2.started = Instant::now() - Duration::from_secs(1);
+            if let Some(r) = route {
+                c2.start_seed_live(r).unwrap();
+            }
+            s2.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unavailable;
+            assert!(c2.capture_once().unwrap());
+            let cap2 = last_frame_meta(&mut peer2)["captured"].as_f64().unwrap();
+            assert!(cap2 >= 1.0, "handshake={handshake} route={route:?} cap={cap2}");
+        }
+    }
+
+    #[test]
+    fn command_ack_at_uses_posted_instant_within_bounds_and_falls_back() {
+        let started = Instant::now();
+        let pre_run = started + Duration::from_millis(100);
+        let validation_frame = started + Duration::from_millis(120);
+        let posted = started + Duration::from_millis(130);
+        let in_action_repaint = started + Duration::from_millis(145);
+        let post_run = started + Duration::from_millis(160);
+
+        // Validation-phase frame <= at < in-action repaint < post_run.
+        for ack in [
+            command_ack_at(started, pre_run, post_run, Some(posted), None),
+            command_ack_at(started, pre_run, post_run, None, Some(posted)),
+        ] {
+            let val_cap =
+                single_window_captured_at(started, post_run, post_run, FrameCaptureTime::Known(validation_frame));
+            let repaint_cap =
+                single_window_captured_at(started, post_run, post_run, FrameCaptureTime::Known(in_action_repaint));
+            assert_eq!(ack, 0.13);
+            assert!(val_cap <= ack && repaint_cap > ack);
+        }
+        assert_eq!(command_ack_at(started, pre_run, post_run, None, None), 0.16);
+        assert_eq!(
+            command_ack_at(
+                started,
+                pre_run,
+                post_run,
+                Some(started + Duration::from_millis(99)),
+                None
+            ),
+            0.16
+        );
+        assert_eq!(
+            command_ack_at(
+                started,
+                pre_run,
+                post_run,
+                None,
+                Some(post_run + Duration::from_millis(1))
+            ),
+            0.16
+        );
+        assert_eq!(
+            command_ack_at(started, pre_run, post_run, Some(posted), Some(posted)),
+            0.16
+        );
+    }
+
+    #[test]
+    fn command_ack_at_tracks_dispatch_instant_for_active_private_qwen_only() {
+        let (mut c, mut peer, _, s) = private_click_client(true);
+        c.started = Instant::now() - Duration::from_secs(1);
+        c.start_seed_live("Raixis-Qwen").unwrap();
+        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Active Raixis-Qwen: UIA act, plain post, and guarded_click report the exact posted instant.
+        for cmd in [
+            json!({"cmd_id":"ax1","line":"press #1","frame_seq":2,"mode":"background","element":{"table":"t1","n":1}}),
+            json!({"cmd_id":"post1","line":"click 640 400","seq":2,"frame_seq":2,"mode":"background"}),
+            pclick("g1", 3, 4),
+        ] {
+            if cmd["cmd_id"] == "g1" {
+                assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
+                drain(&mut peer);
+            }
+            s.borrow().last_dispatched_at.set(None);
+            let res = send_cmd(&mut c, &mut peer, json!([cmd]));
+            assert_eq!(res[0]["ok"], true, "{res:?}");
+            let expected = s
+                .borrow()
+                .last_dispatched_at
+                .get()
+                .unwrap()
+                .saturating_duration_since(c.started)
+                .as_secs_f64();
+            assert_eq!(res[0]["at"].as_f64().unwrap(), expected);
+            assert!(s.borrow().input_posted_at.get().is_none() && s.borrow().ax_posted_at.get().is_none());
+        }
+
+        // Pre-existing posted_at never leaks into a noop or failed command.
+        let stale = c.started + Duration::from_millis(50);
+        s.borrow().input_posted_at.set(Some(stale));
+        let noop = send_cmd(&mut c, &mut peer, json!([{"cmd_id":"n1","line":"say \"ok\""}]));
+        assert_eq!(noop[0]["ok"], true);
+        assert!(noop[0]["at"].as_f64().unwrap() >= 1.0);
+        assert!(s.borrow().input_posted_at.get().is_none());
+
+        s.borrow_mut().guarded_result = Err("off_target_window".into());
+        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
+        drain(&mut peer);
+        s.borrow().input_posted_at.set(Some(stale));
+        let fail_seq = c.seq;
+        let failed = send_cmd(&mut c, &mut peer, json!([pclick("fail1", fail_seq - 1, fail_seq)]));
+        assert_eq!(failed[0]["ok"], false);
+        assert!(failed[0]["at"].as_f64().unwrap() >= 1.0);
+        assert!(s.borrow().input_posted_at.get().is_none());
+
+        // Non-target scopes (no handshake, non-Qwen live, ordinary session) ignore posted_at and drain it.
+        for (handshake, route) in [
+            (false, Some("Raixis-Qwen")),
+            (true, Some("Raixis-Realtime")),
+            (true, None),
+        ] {
+            let (mut c2, mut peer2, _, s2) = private_click_client(handshake);
+            c2.started = Instant::now() - Duration::from_secs(1);
+            if let Some(r) = route {
+                c2.start_seed_live(r).unwrap();
+            }
+            assert!(c2.capture_once().unwrap());
+            drain(&mut peer2);
+            let res2 = send_cmd(
+                &mut c2,
+                &mut peer2,
+                json!([{"cmd_id":"other1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]),
+            );
+            assert_eq!(res2[0]["ok"], true);
+            let dispatched = s2
+                .borrow()
+                .last_dispatched_at
+                .get()
+                .unwrap()
+                .saturating_duration_since(c2.started)
+                .as_secs_f64();
+            assert!(res2[0]["at"].as_f64().unwrap() >= dispatched);
+            assert!(s2.borrow().ax_posted_at.get().is_none());
+        }
     }
 }

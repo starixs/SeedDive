@@ -13,6 +13,8 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::time::Instant;
+
 use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -76,6 +78,7 @@ pub struct WinAx {
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
     explorer: bool,
+    posted_at: Option<Instant>,
 }
 
 impl WinAx {
@@ -116,6 +119,7 @@ impl WinAx {
                 store: Vec::new(),
                 last: Vec::new(),
                 explorer: false,
+                posted_at: None,
             })
         }
     }
@@ -363,6 +367,7 @@ impl Accessibility for WinAx {
     }
 
     fn open_folder(&mut self, target: TargetBinding, element: &AxElement) -> Result<&'static str, String> {
+        self.posted_at = None;
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target).ok_or("stale_target")?;
         if !self.explorer
@@ -385,12 +390,15 @@ impl Accessibility for WinAx {
             {
                 return Err("stale_target".into());
             }
+            let posted_at = Instant::now();
             invoke.Invoke().map_err(|_| "folder_unverified")?;
+            self.posted_at = Some(posted_at);
         }
         Ok("ax-press")
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        self.posted_at = None;
         let start = probe::memo_start_time();
         let found = uia::locate_in_window(&self.last, element, &start, target)
             .ok_or("stale_target")?
@@ -419,30 +427,64 @@ impl Accessibility for WinAx {
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
         // SAFETY: pattern calls on a live element of the bound target.
-        unsafe {
+        let posted_at = unsafe {
             match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
-                UiaAct::Toggle => live
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.Toggle()),
-                UiaAct::Select => live
-                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    .and_then(|p| p.Select()),
-                UiaAct::Expand => live
-                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                    .and_then(|p| p.Expand()),
-                UiaAct::DefaultAction => live
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|p| p.DoDefaultAction()),
-                UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                UiaAct::Invoke => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Invoke().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Toggle => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Toggle().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Select => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Select().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Expand => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.Expand().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::DefaultAction => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                        .map_err(err("act"))?;
+                    let at = Instant::now();
+                    p.DoDefaultAction().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::Focus => {
+                    let at = Instant::now();
+                    live.SetFocus().map_err(err("act"))?;
+                    at
+                }
+                UiaAct::SetValue(v) => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .map_err(err("act"))?;
+                    let value = BSTR::from(v.as_str());
+                    let at = Instant::now();
+                    p.SetValue(&value).map_err(err("act"))?;
+                    at
+                }
             }
-        }
-        .map_err(err("act"))?;
+        };
         // A posted UIA call is not proof of focus or a completed edit. Re-read
         // this element only, never the desktop, and never post a second time.
         if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
@@ -474,7 +516,12 @@ impl Accessibility for WinAx {
                 }
             })?;
         }
+        self.posted_at = Some(posted_at);
         Ok(act.via())
+    }
+
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        self.posted_at.take()
     }
 }
 
@@ -483,7 +530,7 @@ pub(super) fn background_press(
     point: windows::Win32::Foundation::POINT,
     target: TargetBinding,
     still_hit: impl Fn() -> bool,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<(&'static str, Instant)>, String> {
     let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
     // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
     unsafe {
@@ -533,13 +580,14 @@ pub(super) fn background_press(
                 }
                 Ok(())
             };
-            let call = match role {
+            let (posted_at, call) = match role {
                 "checkbox" => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
                         return Ok(None);
                     };
                     verify()?;
-                    p.Toggle()
+                    let at = Instant::now();
+                    (at, p.Toggle())
                 }
                 "radio" | "tab" => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -547,17 +595,21 @@ pub(super) fn background_press(
                         return Ok(None);
                     };
                     verify()?;
-                    p.Select()
+                    let at = Instant::now();
+                    (at, p.Select())
                 }
                 _ => {
                     let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
                         return Ok(None);
                     };
                     verify()?;
-                    p.Invoke()
+                    let at = Instant::now();
+                    (at, p.Invoke())
                 }
             };
-            return call.map(|_| Some("ax-press")).map_err(|_| "press_unverified".into());
+            return call
+                .map(|_| Some(("ax-press", posted_at)))
+                .map_err(|_| "press_unverified".into());
         }
     }
     Ok(None)

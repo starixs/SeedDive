@@ -1,9 +1,24 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Instant;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
+
+/// Conservative capture timestamp reported by a backend for its last
+/// single-window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCaptureTime {
+    /// This capture backend does not report per-frame capture timestamps.
+    Unsupported,
+    /// Conservative capture instant of the pixels returned by the last single-window grab.
+    Known(Instant),
+    /// The backend tracks frame timestamps, but the last frame's timestamp was
+    /// unavailable, invalid, or in the future; never treat it as freshly captured.
+    Unavailable,
+}
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -38,6 +53,12 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Conservative capture instant of the pixels returned by the most recent
+    /// single-window `grab`. Defaults to `Unsupported` for backends that do not
+    /// track per-frame capture times.
+    fn last_single_window_captured_at(&self) -> FrameCaptureTime {
+        FrameCaptureTime::Unsupported
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +110,11 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Take the timestamp sampled immediately before the last actual UIA
+    /// dispatch, clearing it so it cannot be reused by a later command.
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +200,11 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    /// Take the timestamp sampled immediately before the last actual OS/UIA
+    /// input dispatch, clearing it so it cannot be reused by a later command.
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        None
     }
 }
 
