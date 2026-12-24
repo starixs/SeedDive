@@ -592,6 +592,7 @@ struct CustomBaseURLControl: View {
 
     @Environment(\.onboardingStatic) private var isStatic
     @ViewState private var draft = ""
+    @ViewState private var appliedValue = ""
 
     private var isRequired: Bool { provider == OpenAICompatible.name }
     private var stored: String { state.customBaseURL(for: provider) }
@@ -601,7 +602,7 @@ struct CustomBaseURLControl: View {
     }
     private var issue: String? { state.customBaseURLIssue(for: provider) }
     private var hasUnsavedChange: Bool {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines) != stored
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) != appliedValue
     }
 
     var body: some View {
@@ -651,20 +652,28 @@ struct CustomBaseURLControl: View {
         }
         .onAppear { sync() }
         .onChange(of: provider) { _, _ in sync() }
+        .onChange(of: draft) { _, next in
+            guard !isStatic else { return }
+            state.setCustomBaseURL(next, for: provider)
+        }
         .onChange(of: stored) { _, next in
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) != next {
                 draft = next
+                appliedValue = next
             }
         }
     }
 
     private func sync() {
-        draft = stored
+        let current = stored
+        draft = current
+        appliedValue = current
     }
 
     private func commit() {
         let next = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = next
+        appliedValue = next
         state.setCustomBaseURL(next, for: provider)
         onApply()
     }

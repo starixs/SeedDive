@@ -131,6 +131,31 @@ import Testing
         #expect(state.discoveryState(for: OpenAICompatible.name).phase == .verified(verdict: .valid, preselected: "gpt-4o-mini"))
     }
 
+    @Test func verifyingCloudKeyUsesConfiguredCustomBaseURL() async {
+        let state = onboardingState()
+        state.provider = "OpenAI"
+        state.model = "gpt-6-luna"
+        state.applyBrainSettings = {}
+        state.setCustomBaseURL("https://proxy.example.com/v1", for: "OpenAI")
+        var checkedURL: String?
+        state.performHTTPCheck = { req in
+            checkedURL = req.url?.absoluteString
+            let body = Data(#"{"data":[{"id":"gpt-6-luna"}]}"#.utf8)
+            return .init(status: 200, body: body)
+        }
+
+        let (inspection, saved) = await state.verifyAndSaveKey(
+            provider: "OpenAI",
+            keyAccount: "OPENAI_API_KEY",
+            rawKey: "sk-custom-gw",
+            save: { _ in true }
+        )
+
+        #expect(saved)
+        #expect(inspection.verdict == .valid)
+        #expect(checkedURL == "https://proxy.example.com/v1/models")
+    }
+
     @Test func onboardingModelReadyValidatesOpenAICompatibleAndCustomBaseURL() {
         let state = onboardingState()
         state.provider = OpenAICompatible.name

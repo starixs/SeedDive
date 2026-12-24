@@ -82,7 +82,7 @@ class AccountTests(unittest.TestCase):
                 bridge.check_model_id("openai", bad_model)
         for bad_url in (
             "http://remote.example.test/v1",
-            "https://user:pass@proxy.example.test/v1",
+            "https://user:pass@example.com/v1",
             "ftp://example.test/v1",
             "https://example.test/v1\nfoo",
             "https://example.test/v1 bad",
@@ -198,7 +198,7 @@ class AccountTests(unittest.TestCase):
                 "OPENAI_API_KEY",
                 "FREEFALL_OPENAI_BASE_URL",
                 "https://proxy.example.test/v1",
-                bridge.OPENAI_RECIPIENT,
+                "hosted services the brain sends screen, text or audio to: OpenAI (proxy.example.test) (planner)",
             ),
             (
                 "anthropic",
@@ -207,7 +207,7 @@ class AccountTests(unittest.TestCase):
                 "ANTHROPIC_API_KEY",
                 "FREEFALL_ANTHROPIC_BASE_URL",
                 "https://claude-proxy.example.test/v1",
-                bridge.ANTHROPIC_RECIPIENT,
+                "hosted services the brain sends screen, text or audio to: Anthropic (claude-proxy.example.test) (planner)",
             ),
             (
                 "gemini",
@@ -291,6 +291,18 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(
             bridge.expected_recipient("openrouter", spec="openrouter:google/gemini-3.1-flash-lite"),
             "hosted services the brain sends screen, text or audio to: OpenRouter (Google model) (planner)",
+        )
+        self.assertEqual(
+            bridge.expected_recipient(
+                "openrouter",
+                spec="openrouter:anthropic/claude-haiku-5.5",
+                base_url="https://gw.example.com/api/v1",
+            ),
+            "hosted services the brain sends screen, text or audio to: OpenRouter (Anthropic model, gw.example.com) (planner)",
+        )
+        self.assertEqual(
+            bridge.expected_recipient("openai", spec="openai:gpt-6-luna", base_url="https://api.openai.com/v1"),
+            bridge.OPENAI_RECIPIENT,
         )
         self.assertEqual(
             bridge.expected_recipient("openai", spec="openai:qwen/qwen3-vl"),

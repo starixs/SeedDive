@@ -272,7 +272,7 @@ def test_app_base_urls_override_open_source_and_never_affect_official_or_raixis(
     monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "http://remote-cleartext.example.test/v1")
     with pytest.raises(ValueError):
         cfg.base_url("openai")
-    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://user:pass@proxy.example.test/v1")
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://user:pass@example.com/v1")
     with pytest.raises(ValueError):
         cfg.base_url("openai")
 

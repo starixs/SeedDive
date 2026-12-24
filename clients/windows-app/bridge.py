@@ -739,6 +739,15 @@ _COMPANY_NAMES = {
     "openrouter": "OpenRouter",
     "bailian": "Alibaba Cloud",
 }
+_DEFAULT_HOSTS = {
+    "ark": "ark.cn-beijing.volces.com",
+    "deepseek": "api.deepseek.com",
+    "openai": "api.openai.com",
+    "anthropic": "api.anthropic.com",
+    "gemini": "generativelanguage.googleapis.com",
+    "openrouter": "openrouter.ai",
+    "bailian": "maas.qianwenaiapi.com",
+}
 
 
 def _url_host(url):
@@ -750,6 +759,25 @@ def _url_host(url):
     if authority.startswith("["):
         return authority[1:].split("]", 1)[0] or None
     return authority.split(":", 1)[0] or None
+
+
+def _custom_gateway_host(provider, base_url):
+    default = _DEFAULT_HOSTS.get(provider)
+    if not default or not base_url:
+        return None
+    host = _url_host(base_url)
+    if not host:
+        return None
+    lower = host.lower()
+    if provider == "bailian" and (
+        lower == "maas.qianwenaiapi.com"
+        or lower == "dashscope.aliyuncs.com"
+        or lower.endswith(".dashscope.aliyuncs.com")
+    ):
+        return None
+    if lower == default:
+        return None
+    return host
 
 
 def expected_recipient(provider="raixis", *, spec=None, base_url=None):
@@ -769,10 +797,20 @@ def expected_recipient(provider="raixis", *, spec=None, base_url=None):
     if not company:
         return None
     model = spec.split(":", 1)[1].strip() if isinstance(spec, str) and ":" in spec else ""
+    routed = None
     if "/" in model:
-        routed = _ROUTED_COMPANIES.get(model.split("/", 1)[0].lower())
-        if routed and routed != company:
-            return f"hosted services the brain sends screen, text or audio to: {company} ({routed} model) (planner)"
+        candidate = _ROUTED_COMPANIES.get(model.split("/", 1)[0].lower())
+        if candidate and candidate != company:
+            routed = candidate
+    gateway = _custom_gateway_host(provider, base_url)
+    if routed and gateway:
+        return (
+            f"hosted services the brain sends screen, text or audio to: {company} ({routed} model, {gateway}) (planner)"
+        )
+    if routed:
+        return f"hosted services the brain sends screen, text or audio to: {company} ({routed} model) (planner)"
+    if gateway:
+        return f"hosted services the brain sends screen, text or audio to: {company} ({gateway}) (planner)"
     return f"hosted services the brain sends screen, text or audio to: {company} (planner)"
 
 

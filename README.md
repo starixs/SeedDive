@@ -7,7 +7,11 @@
 
 **StarDive** 由 [Starixs](https://github.com/starixs/StarDive) 基于 [Freefall](https://github.com/walidboulanouar/freefall) 独立开发，针对 macOS 和 Windows 上的中文语音操作做了优化。你可以用语音或文字让它指出按钮、预演步骤，也可以授权它帮你点击和输入。
 
-官方发行版通过锐识调用字节跳动的豆包 Seed 2.2 Turbo 理解你共享的画面并规划操作。想把录音留在本机，可以选用阿里通义千问 Qwen3-ASR 转写语音。
+> **两个版本与登录方式**
+> - **开源自编译版**：支持所有登录和使用方式（自有 API Key、本地模型、自定义 OpenAI 兼容接口及可选自定义 Base URL 等），**锐识登录为可选**。
+> - **官方发行版**：使用锐识账号登录，按积分计费，内置通过锐识调用字节跳动豆包 Seed 2.2 Turbo 理解画面并规划操作（语音如需留在本机，可选用阿里通义千问 Qwen3-ASR 本地转写）。
+>
+> **许可与历史说明**：本仓库完整保留上游 [Freefall](https://github.com/walidboulanouar/freefall) 的提交历史与 [MIT 许可](LICENSES/Freefall-MIT.txt)（独立发布前的既有提交继续按 MIT 公开）；Starixs 在此之上新增的 StarDive 原创代码与改动采用 [PolyForm Noncommercial 1.0.0](LICENSE) 非商业许可，详见 [许可与致谢](NOTICE.md)。
 
 <a id="contribute"></a>
 
@@ -34,7 +38,7 @@
 
 ## 下载与首次使用
 
-**官方发行版**使用锐识账号和积分。**自行从源码打包**可以使用自己的 API Key 或本机 Ollama，无需登录锐识。选择锐识服务时仍需登录。参见 [Mac 构建与模型设置](DOUBAO.zh-CN.md)和 [Windows 构建说明](clients/windows-app/README.md)。
+**官方发行版**使用锐识账号登录，按积分计费。**开源自编译版**支持所有登录和使用方式：默认进入「自有密钥 / 本地模型 / 自定义」，可使用全部内置云端厂商的自有 API Key（支持自定义模型 ID 与可选自定义 Base URL）、本地模型（Ollama / LM Studio / llama-server / vLLM）或任意 OpenAI 兼容接口（API Key 可选），**锐识账号为可选**，无需强制登录。参见 [Mac 构建与模型设置](DOUBAO.zh-CN.md)和 [Windows 构建说明](clients/windows-app/README.md)。
 
 | 平台 | 下载 | 锐识账号登录 |
 |---|---|---|
@@ -58,7 +62,7 @@
 
 ## 在 Windows 上试用
 
-1. **选择模型**　确保已安装 WebView2。在「模型与语音」中，官方发行版请登录锐识账号。[自行构建的桌面版](clients/windows-app/README.md)也可以填入自己的服务密钥或选择 Ollama。
+1. **选择模型**　确保已安装 WebView2。在「模型与语音」中，官方发行版使用锐识账号登录。[自行构建的开源桌面版](clients/windows-app/README.md)默认提供「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及火山方舟、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter 自有密钥与可选自定义 Base URL；星图锐识账号为可选项。
 2. **选择共享应用**　在「隐私与安全」中选一个可见的应用，确认共享范围和接收方，先用「指导」或「预演」。
 3. **开始说话**　点小岛麦克风录音，再点一次结束，核对转写后按回车。自备密钥和 Ollama 可用本机单次转写或文字。连续语音需要锐识账号，支持指导、预演和前台模式。
 
@@ -75,7 +79,7 @@ make app-adhoc
 make open
 ```
 
-- **选择模型**　在首次设置中选「自有密钥 / 本地模型」。可以直接填写火山方舟密钥，也可以展开「其他模型」选择 OpenAI 或本地模型（Ollama）。使用本地模型前，请先启动 Ollama 并下载支持看图的模型。也可选「锐识账号」登录。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
+- **选择模型**　开源自编译版在首次设置中默认选「自有密钥 / 本地模型」，支持 OpenAI、Anthropic、Gemini、OpenRouter、火山方舟、千问、DeepSeek 自有密钥（均可自定义模型 ID 与可选自定义 Base URL）、自定义 OpenAI 兼容接口（API Key 可选）、本地模型（Ollama 等）以及 ChatGPT 订阅（经 Codex CLI）；也提供「锐识账号（可选）」。需要长期重建时可参考[本机签名说明](DOUBAO.zh-CN.md#签名与升级)。
 - **限定范围**　用 `open -g app/build/FixtureApp.app` 打开测试窗口，选择「仅一个应用」并指定 FixtureApp。确认接收方和内容后再继续。全屏共享可能包括所有可见窗口。
 - **发出指令**　按 Shift + Command + 空格唤出 Agent Island，可以直接打字。启用连续语音后，看到「正在听」再说话。单句提问需先配置语音识别，再按住 Control + 空格，松开提交。快捷键冲突时可在设置的「快捷键」页更改。
 

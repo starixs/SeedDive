@@ -24,16 +24,18 @@ make open
 
 ## 自编译版的模型选择
 
-`make app`、`make app-adhoc` 和 `make dmg` 默认构建自编译版。首次设置时选择「自有密钥 / 本地模型」，或在设置里切换。以下两种方式均无需锐识账号。
+`make app`、`make app-adhoc` 和 `make dmg` 默认构建开源自编译版，支持所有登录和使用方式。首次设置和设置页均默认将「自有密钥 / 本地模型」放在首位，以下方式均无需锐识账号：
 
-- **自有 API Key**　选火山方舟，填写北京地域的密钥和可用的模型 ID，例如 `coze-2-2-turbo-261215`。使用 OpenAI 等服务时，在「其他模型」里选择对应服务商。应用把密钥保存在 macOS 钥匙串里，由所选服务商计费。
-- **本地模型**　先启动 Ollama 并下载支持图像的模型，例如运行 `ollama pull qwen3-vl:4b-instruct`。在「其他模型」里选「本地模型 (Ollama)」，填入已下载的模型名。语音识别单独配置，需要音频留在本机时选本机转写或只用文字。
+- **自有 API Key（支持可选自定义 Base URL）**　支持火山方舟、千问、DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter。每个服务商均支持自定义模型 ID 与可选自定义接口地址（Base URL，留空走官方默认地址，也可填写中转网关）。密钥保存在 macOS 钥匙串中，由所选服务商计费。
+- **自定义（OpenAI 兼容）**　在「其他模型」或设置页选择「自定义（OpenAI 兼容）」，填写任意合法的 OpenAI 兼容 `/v1` 接口地址（中转站、自建网关、vLLM、OneAPI 等）与模型 ID；API 密钥为可选，无鉴权服务可直接留空探测模型并运行。
+- **本地模型**　支持 Ollama、LM Studio、llama-server、vLLM 等本地兼容服务（支持自定义服务地址与模型 ID，例如 `ollama pull qwen3-vl:4b-instruct`）。语音识别单独配置，需要音频留在本机时选本机转写或只用文字。
+- **ChatGPT 订阅（经 Codex CLI）**　若本机 Codex CLI 已登录 ChatGPT，可在设置中免 API 密钥使用。
 
-安装官方发行版后会改用锐识账号。要继续使用自己的模型，请从新版源码重新构建。发布工作流和 Starixs 的 `make app-signed`、`make dmg-signed` 均构建官方版。开发时可用 `STARDIVE_EDITION=official make app-adhoc` 验证官方流程。
+安装官方发行版后会固定使用锐识账号登录、按积分计费。要继续使用自有密钥、自定义兼容源或本地模型，请从新版源码重新构建。发布工作流和 Starixs 的 `make app-signed`、`make dmg-signed` 均构建官方版。开发时可用 `STARDIVE_EDITION=official make app-adhoc` 验证官方流程。
 
-## 登录锐识账号
+## 登录锐识账号（官方版默认 / 开源版可选）
 
-官方下载包需要登录。自编译版选择「锐识账号」后也可使用以下流程。
+官方下载包使用锐识账号登录。开源自编译版中「锐识账号（可选）」位于次位，仅在你主动选择时才需要登录：
 
 1. 在首次设置中点「登录 / 注册锐识账号」，按浏览器提示完成登录。看屏、语音和桌面操作使用锐识积分，无需配置第三方 API 密钥。
 2. 共享范围选择「仅一个应用」，指定 FixtureApp。核对接收方后继续。同一应用的多个窗口都可能包含在内。

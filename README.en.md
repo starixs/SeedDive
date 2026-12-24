@@ -7,7 +7,11 @@
 
 [Starixs](https://github.com/starixs/StarDive) built **StarDive** on [Freefall](https://github.com/walidboulanouar/freefall) and optimized it for Mandarin voice control on macOS and Windows. Speak or type a request to find a button, preview the steps or authorize a click or keystroke.
 
-In the official release, Raixis routes screen interpretation and planning to ByteDance’s Doubao Seed 2.2 Turbo. To keep recordings on your device, you can choose Alibaba’s Qwen3-ASR for local transcription.
+> **Editions and sign-in**
+> - **Source-built open edition**: supports all sign-in and model options — your own API keys (all built-in cloud providers with optional custom Base URLs), local models, any custom OpenAI-compatible endpoint (API key optional), and **optional Raixis sign-in**.
+> - **Official release**: uses Raixis account sign-in billed in credits, routing screen interpretation and planning to ByteDance’s Doubao Seed 2.2 Turbo (with Alibaba’s Qwen3-ASR available for on-device speech transcription).
+>
+> **License and history**: the full commit history and [MIT license](LICENSES/Freefall-MIT.txt) of upstream [Freefall](https://github.com/walidboulanouar/freefall) are preserved in full; StarDive additions and modifications by Starixs are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). See [License and credits](NOTICE.md).
 
 <a id="contribute"></a>
 
@@ -34,7 +38,7 @@ Got stuck during setup? Clarifying that step makes a great first pull request. Y
 
 ## Download and get started
 
-**Official releases** require a Raixis account and use credits. **Source builds** can use your own API key or a local Ollama model without signing in to Raixis. You can still choose Raixis and sign in.
+**Official releases** use Raixis account sign-in and credits. **Source builds** default to “API key / Local model / Custom” and support all built-in cloud providers with custom model IDs and optional custom Base URLs, local servers (Ollama / LM Studio / llama-server / vLLM), and any OpenAI-compatible endpoint (API key optional); **Raixis sign-in is optional**. See [Mac setup](DOUBAO.zh-CN.md) and [Windows desktop guide](clients/windows-app/README.md).
 
 | Platform | Download | Raixis sign-in |
 |---|---|---|
@@ -58,7 +62,7 @@ Share one app without sensitive content. In Guide, ask **“搜索框在哪儿�
 
 ## Get started on Windows
 
-1. **Choose a model.** Make sure WebView2 is installed. Open 模型与语音 and sign in to Raixis for an official release. [Build from source](clients/windows-app/README.md) to use a provider key or Ollama.
+1. **Choose a model.** Make sure WebView2 is installed. Open 模型与语音 and sign in to Raixis for an official release. [Build from source](clients/windows-app/README.md) to use local/remote Ollama, any custom OpenAI-compatible endpoint (API key optional), or your own API key for Ark, DeepSeek, Qwen, OpenAI, Anthropic, Gemini, or OpenRouter (all with custom model IDs and optional custom Base URLs); Raixis sign-in is optional.
 2. **Choose what to share.** Select one visible app under 隐私与安全. Check the recipient and sharing scope, then try Guide or Dry run.
 3. **Speak a command.** Click the microphone to record, click again to finish, then review the transcript and press Enter. With Ollama or your own key, use local transcription for single recordings or type your request. Continuous speech requires Raixis and works in Guide, Dry run and Drive.
 
@@ -78,7 +82,7 @@ make open
 
 The build creates `app/build/StarDive.app`. The ad hoc signature can require new permissions on each rebuild. For recurring local builds, `make app` uses the stable-signing flow and can create a dedicated local signing keychain.
 
-1. **Choose a model.** Select “API key / Local model” during setup. Enter an Ark key or expand “Configure manually” to choose another provider or Local (Ollama). For local inference, start Ollama and load a vision model first. To use Raixis credits, choose “Raixis account” and sign in.
+1. **Choose a model.** Source builds default to “API key / Local model”. Use your own API key (OpenAI, Anthropic, Gemini, OpenRouter, Ark, Qwen, DeepSeek — each with optional custom Base URL), any custom OpenAI-compatible endpoint (API key optional), a local model (Ollama / LM Studio / llama-server / vLLM), or a ChatGPT plan via Codex CLI. “Raixis account (optional)” is also available if you prefer credit-based sign-in.
 2. **Share one app.** Choose FixtureApp, read the recipient list, then confirm. With full-screen sharing, the model may receive any visible window. Guide and Dry run can also use real screen data.
 3. **Check permissions.** Grant screen recording, Accessibility and microphone access to StarDive as needed. Follow the macOS relaunch request if one appears.
 4. **Find the search field.** In Guide, ask “Where is Search? Point to it.” Then try “Type apple and search” in Background. The test window should show `Results for apple`. Verify the result before retrying a task.
