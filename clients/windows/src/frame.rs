@@ -64,6 +64,30 @@ pub fn wgc_capture_instant(now: Instant, qpc_now: i64, qpc_freq: i64, system_rel
     now.checked_sub(Duration::new(secs, nanos))
 }
 
+/// Whether `system_relative_100ns` is a valid positive WGC timestamp ahead of
+/// `(qpc_now, qpc_freq)` that may be verified once later in the same grab.
+pub fn wgc_is_leading(qpc_now: i64, qpc_freq: i64, system_relative_100ns: i64) -> bool {
+    qpc_now > 0
+        && qpc_freq > 0
+        && system_relative_100ns > 0
+        && (system_relative_100ns as i128) > (qpc_now as i128 * QPC_HNS_PER_SEC) / qpc_freq as i128
+}
+
+/// Verify a leading WGC timestamp once against a later `(now, qpc_now, qpc_freq)`
+/// reading in the same grab, bounded by the first-grab `upper_bound`.
+pub fn wgc_recheck_capture_instant(
+    upper_bound: Instant,
+    now: Instant,
+    qpc_now: i64,
+    qpc_freq: i64,
+    system_relative_100ns: i64,
+) -> Option<Instant> {
+    if now < upper_bound {
+        return None;
+    }
+    wgc_capture_instant(now, qpc_now, qpc_freq, system_relative_100ns).map(|at| at.min(upper_bound))
+}
+
 /// Resolve the single-window capture timestamp for a private grab.
 /// Non-single-window plans report `Unsupported`; a single-window plan needs
 /// exactly one captured window with a known timestamp, otherwise `Unavailable`.
@@ -795,5 +819,91 @@ mod tests {
             single_window_capture_time(None, [Some(t)]),
             FrameCaptureTime::Unsupported
         );
+    }
+
+    #[test]
+    fn wgc_leading_recheck_bounds_and_rejections() {
+        let freq_10m = 10_000_000i64;
+        let grab_started = Instant::now();
+        let fetch_now = grab_started + Duration::from_micros(300);
+        let qpc_fetch = 500 * freq_10m;
+
+        // Real Windows 11 Chrome WGC leads (in 100 ns ticks): unresolved at -1 tick,
+        // resolved at exact or later tick without advancing past first-grab upper bound.
+        for lead_100ns in [1_576i64, 9_050, 23_120, 37_270, 80_840] {
+            let rel = qpc_fetch + lead_100ns;
+            assert_eq!(wgc_capture_instant(fetch_now, qpc_fetch, freq_10m, rel), None);
+            assert!(wgc_is_leading(qpc_fetch, freq_10m, rel));
+
+            for (recheck_qpc, want) in [
+                (rel - 1, FrameCaptureTime::Unavailable),
+                (rel, FrameCaptureTime::Known(grab_started)),
+                (qpc_fetch + 120_000, FrameCaptureTime::Known(grab_started)),
+            ] {
+                let got = wgc_recheck_capture_instant(
+                    grab_started,
+                    grab_started + Duration::from_millis(12),
+                    recheck_qpc,
+                    freq_10m,
+                    rel,
+                );
+                assert_eq!(single_window_capture_time(Some(1), [got]), want);
+            }
+        }
+
+        // Non-10MHz +100 ns lead resolves once QPC advances by one tick.
+        let freq_3m = 3_000_000i64;
+        let qpc_3m = 100 * 86_400 * freq_3m + 1;
+        let floor_100ns = ((qpc_3m as i128 * 10_000_000) / freq_3m as i128) as i64;
+        assert!(wgc_is_leading(qpc_3m, freq_3m, floor_100ns + 1));
+        assert_eq!(
+            wgc_recheck_capture_instant(
+                grab_started,
+                grab_started + Duration::from_millis(2),
+                qpc_3m + 1,
+                freq_3m,
+                floor_100ns + 1,
+            ),
+            Some(grab_started)
+        );
+
+        // Preemption between Instant::now() and QPC stays conservative (< upper_bound).
+        let rel = qpc_fetch + 23_120;
+        let recheck_now = grab_started + Duration::from_millis(5);
+        let preempt_qpc = qpc_fetch + 250_000;
+        if let Some(earlier) = wgc_capture_instant(recheck_now, preempt_qpc, freq_10m, rel) {
+            assert!(earlier < grab_started);
+            assert_eq!(
+                wgc_recheck_capture_instant(grab_started, recheck_now, preempt_qpc, freq_10m, rel),
+                Some(earlier)
+            );
+        }
+
+        // Non-leading or invalid readings never qualify as leading or valid rechecks.
+        for (qpc, freq, ts) in [
+            (qpc_fetch, freq_10m, qpc_fetch),
+            (qpc_fetch, freq_10m, qpc_fetch - 1),
+            (qpc_fetch, freq_10m, 0),
+            (qpc_fetch, freq_10m, -100),
+            (0, freq_10m, 100),
+            (-1, freq_10m, 100),
+            (qpc_fetch, 0, 100),
+            (qpc_fetch, -1, 100),
+        ] {
+            assert!(!wgc_is_leading(qpc, freq, ts));
+        }
+        for (now, qpc, freq) in [
+            (grab_started, qpc_fetch, freq_10m),
+            (grab_started, 0, freq_10m),
+            (grab_started, qpc_fetch + 50_000, 0),
+        ] {
+            assert_eq!(wgc_recheck_capture_instant(grab_started, now, qpc, freq, rel), None);
+        }
+        if let Some(earlier) = grab_started.checked_sub(Duration::from_millis(1)) {
+            assert_eq!(
+                wgc_recheck_capture_instant(grab_started, earlier, qpc_fetch + 50_000, freq_10m, rel),
+                None
+            );
+        }
     }
 }
