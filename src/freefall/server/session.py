@@ -467,6 +467,8 @@ class Session:
         self.display = 0
         self.display_inbox: DisplayInbox | None = None
         self.live = None
+        self._qwen_text_agent = None
+        self._qwen_text_scope = None
         self._live_writes: set[asyncio.Task[None]] = set()
         self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
@@ -1319,6 +1321,9 @@ class Session:
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
                 else:
+                    live_provider = d.get("live_provider")
+                    if live_provider is not None and not isinstance(live_provider, str):
+                        raise ValueError("invalid live_provider")
                     self.request_pointer = None
                     pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -1330,7 +1335,19 @@ class Session:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
                     await self.acknowledge_manual_input()
                     self._start_pointer = pointer
-                    await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
+                    from ..live.qwen_direct import QwenDirectLiveAgent
+
+                    if not replay and not required and isinstance(self.live, QwenDirectLiveAgent):
+                        self.live.submit_text(d["text"], pointer=pointer, selection=selection)
+                    elif (
+                        not replay
+                        and not required
+                        and self.live is None
+                        and (qwen_spec := self._resolve_qwen_text_spec(live_provider)) is not None
+                    ):
+                        await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer, selection=selection)
+                    else:
+                        await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1793,9 +1810,77 @@ class Session:
         self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
-    def turn_busy(self):
+    def turn_busy(self, *, excluding=None):
         """True while a planner task or a Live `act` owns the single turn."""
-        return self.stopping or self.acting or (self.job is not None and not self.job.done())
+        job_busy = self.job is not None and not self.job.done() and self.job is not excluding
+        return self.stopping or self.acting or job_busy
+
+    def _resolve_qwen_text_spec(self, requested: str | None) -> str | None:
+        """Resolve an eligible Qwen Live spec for mic-off typed instructions."""
+        spec = requested if requested is not None else self.cfg.live_provider
+        if not spec:
+            return None
+        is_qwen_live = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        if not is_qwen_live:
+            return None
+        if raixis_auth.is_official_build() and spec != RAIXIS_SKYDIVE:
+            raise ValueError(raixis_auth.RAIXIS_ONLY_ERROR)
+        if requested is not None and not self.owner:
+            spec = egress.check("live provider", requested, self.cfg)
+        if spec == RAIXIS_SKYDIVE:
+            if not (
+                self.owner and raixis_auth.is_raixis_provider(self.cfg.provider) and is_ark_live_spec(self.cfg.provider)
+            ):
+                if requested is not None:
+                    raise ValueError("请在本机 StarDive 中登录锐识账号后再发送指令。")
+                return None
+        return spec
+
+    async def _close_qwen_text_agent(self) -> None:
+        agent, self._qwen_text_agent = self._qwen_text_agent, None
+        self._qwen_text_scope = None
+        if agent is not None:
+            await agent.stop_stream(self._live_writes)
+
+    async def start_qwen_text(self, text: str, spec: str, *, pointer=None, selection=None):
+        """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
+        from ..live.qwen_direct import QwenDirectLiveAgent
+        from ..skydive.adapters.qwen_realtime import hosted_error
+
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("empty task")
+        await self.wait_finishing_job()
+        self.idle()
+        self.validate_mode(self.mode)
+        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
+            await self._close_qwen_text_agent()
+        if self._qwen_text_agent is None:
+            self._qwen_text_agent = QwenDirectLiveAgent(
+                self,
+                spec,
+                speak=False,
+                stream_audio_live=False,
+            )
+            self._qwen_text_scope = scope
+        agent = self._qwen_text_agent
+
+        async def _run():
+            try:
+                await agent.run_text_once(cleaned, pointer=pointer, selection=selection)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                msg = hosted_error(exc).strip() if spec == RAIXIS_SKYDIVE else redact(str(exc))
+                if not msg:
+                    msg = "发送指令失败，请稍后重试。"
+                await self.emit("error", code="task", message=msg)
+                if not self._closed:
+                    await self.label("Listening")
+
+        self.job = asyncio.create_task(_run())
+        return self.job
 
     def idle(self):
         if self.turn_busy():
@@ -2903,6 +2988,7 @@ class Session:
         async with self._mode_change:
             if self.live is not None or self.guard_tripped():
                 return
+            await self._close_qwen_text_agent()
             self.live_starts += 1
             self._skydive_start = None
         cfg = self.cfg
@@ -3287,7 +3373,7 @@ class Session:
         if self.acting and self.acting_owner is owner:
             yield True
             return
-        if self.turn_busy():
+        if self.turn_busy(excluding=owner):
             yield False
             return
         self.acting, self.acting_owner = True, owner
@@ -3316,7 +3402,8 @@ class Session:
                     "drive_consent_required" if self.mode == "drive" and not self.consent else "mode_unavailable"
                 )
                 return ["denied: " + step.error]
-            if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
+            active_live = self.live or self._qwen_text_agent
+            if active_live is not None and scripted(active_live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
             if self.frames_held is not None:
                 # The last frame may be stale: nothing acts on it.
@@ -3415,6 +3502,8 @@ class Session:
                     # Live act/draw/delegate tools, not the one calling stop (the
                     # Live `task stop` tool runs this and must finish it).
                     tools = self.live.cancel_tools()
+                elif self._qwen_text_agent is not None:
+                    tools = self._qwen_text_agent.cancel_tools()
                 self.fresh_after = self.clock.now()
                 for job in (self.transcription, self.job):
                     if job and not job.done() and job != asyncio.current_task():
@@ -3510,6 +3599,7 @@ class Session:
             for writer in self._live_writes:
                 cleanup.push_async_callback(asyncio.shield, writer)
             cleanup.callback(self._stop_local_capture)
+            cleanup.push_async_callback(self._close_qwen_text_agent)
             cleanup.push_async_callback(self.live_stop, notify=False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client

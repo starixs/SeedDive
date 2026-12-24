@@ -63,4 +63,36 @@ struct QwenDirectEntryTests {
         settings.liveEnginePicker.selection = LiveProviders.qwenDirect
         #expect(state.automaticIslandVoice)
     }
+
+    @Test func typedCommandRoutesToQwenLiveOnlyWhenEligible() throws {
+        let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let official = AppState(store: store, edition: .official)
+        official.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "t@example.com", displayName: "Test", credits: 100,
+            realtimeAvailable: true, skydiveAvailable: true
+        ))
+        #expect(official.textLiveProvider == LiveProviders.raixisSkydive)
+
+        let open = AppState(store: store, edition: .openSource)
+        open.provider = Bailian.name
+        open.liveProvider = LiveProviders.qwenDirect
+        #expect(open.textLiveProvider == LiveProviders.qwenDirect)
+
+        open.liveProvider = LiveProviders.appDefault
+        #expect(open.textLiveProvider == nil)
+
+        open.liveProvider = LiveProviders.qwenDirect
+        open.forcedMode = .dryRun
+        #expect(open.textLiveProvider == nil)
+
+        var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisSkydive)
+        let data = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(InputTextAppend.self, from: data)
+        #expect(decoded.live_provider == LiveProviders.raixisSkydive)
+        payload = InputTextAppend(text: "重放", replay: true, liveProvider: LiveProviders.raixisSkydive)
+        #expect(payload.live_provider == nil)
+    }
 }

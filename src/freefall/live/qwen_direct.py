@@ -883,6 +883,94 @@ class QwenDirectLiveAgent:
             ):
                 await self.adapter.close()
 
+    def _cursor_from_pointer(self, pointer: tuple[int, int] | None = None) -> tuple[Any, Any, tuple[int, int]] | None:
+        frame = self.s.ring.newest() or self._latest_frame
+        if frame is None:
+            return None
+        point = pointer if pointer is not None else shared_cursor(self.s, frame)
+        if point is None:
+            return None
+        x, y = point
+        norm = logical_to_norm(x, y, frame.width, frame.height)
+        return (frame.meta.get("display"), frame.meta.get("region"), norm)
+
+    def submit_text(
+        self,
+        text: str,
+        *,
+        pointer: tuple[int, int] | None = None,
+        selection: Any = None,
+    ) -> None:
+        """Queue a typed user instruction on this live agent, superseding any active turn."""
+        cleaned = text.strip()
+        if not cleaned or self._closed:
+            return
+        authority = self._capture_authority()
+        cursor = self._cursor_from_pointer(pointer)
+        self._last_interrupt_ts = time.monotonic()
+        self._interrupt_reason = "text_input"
+        self._wake_when_settled = False
+        self._discard_queued_turns("superseded")
+        self._discard_pending_audio()
+        self._pcm16_buf.clear()
+        self._speech_authority = None
+        self.vad.reset()
+        self.onset_gate.reset()
+        tasks, self._speech_checks = self._speech_checks, []
+        check_ids, self._speech_check_ids = self._speech_check_ids, {}
+        for task in tasks:
+            self._skip_speech(check_ids.get(task), "superseded")
+            task.cancel()
+        self._barge_recording = False
+        self._speech_ready.set()
+        self._cancel_event.set()
+        if self._active_turn is not None and not self._active_turn.done():
+            self._active_turn.cancel()
+        self._queue.put_nowait(("text", (cleaned, cursor, selection, authority)))
+
+    async def run_text_once(
+        self,
+        text: str,
+        *,
+        pointer: tuple[int, int] | None = None,
+        selection: Any = None,
+    ) -> None:
+        """Run one typed turn without opening a microphone, then close the model socket."""
+        cleaned = text.strip()
+        if not cleaned or self._closed:
+            return
+        if self._write_worker is None:
+            self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        authority = self._capture_authority()
+        cursor = self._cursor_from_pointer(pointer)
+        self._cancel_event.clear()
+        self._busy = True
+        self._active_turn = asyncio.current_task()
+        self.turn = self._active_turn
+        try:
+            await self.adapter.open(self.context.system_prompt)
+            await self._run_utterance(
+                None,
+                cleaned,
+                prestreamed_audio=False,
+                speech_cursor=cursor,
+                authority=authority,
+                text_input=True,
+                selection=selection,
+            )
+        finally:
+            self._busy = False
+            self._active_turn = None
+            await self.adapter.close()
+
+    async def _emit_reply(self, text: str, *, text_input: bool) -> None:
+        if not text:
+            return
+        if text_input:
+            await self.s.emit("say", text=text)
+        else:
+            await self.s.emit("live.transcript", role="agent", text=text, final=True)
+
     async def _loop(self) -> None:
         interrupted_seq = None
         stop = False
@@ -911,6 +999,34 @@ class QwenDirectLiveAgent:
                 self._cancel_event.clear()
                 note = f"[SCREEN EVENT: {reason} changed_ratio={ratio:.2f}; inspect latest frame and act if needed.]"
                 self._active_turn = asyncio.create_task(self._run_utterance(None, note, prestreamed_audio=False))
+                self.turn = self._active_turn
+                try:
+                    await self._active_turn
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    self._busy = False
+                continue
+            if kind == "text":
+                text_cmd, cursor, selection, authority = payload
+                if self._active_turn is not None and not self._active_turn.done():
+                    self._cancel_event.set()
+                    self._active_turn.cancel()
+                    await asyncio.gather(self._active_turn, return_exceptions=True)
+                self._cancel_event.clear()
+                interrupted_at = None
+                self._busy = True
+                self._active_turn = asyncio.create_task(
+                    self._run_utterance(
+                        None,
+                        text_cmd,
+                        prestreamed_audio=False,
+                        speech_cursor=cursor,
+                        authority=authority,
+                        text_input=True,
+                        selection=selection,
+                    )
+                )
                 self.turn = self._active_turn
                 try:
                     await self._active_turn
@@ -1004,22 +1120,26 @@ class QwenDirectLiveAgent:
             return "cancelled"
         return self._authority_block_reason(authority)
 
-    async def _reject_blocked(self, reason: str, *, clear_ink: bool = False) -> None:
+    async def _reject_blocked(self, reason: str, *, clear_ink: bool = False, text_input: bool = False) -> None:
         self.stats["last_error"] = reason
         if self.replay:
             self.replay.detail("interruption", reason=reason)
         if isinstance(self.adapter, QwenRealtimeAdapter):
             await self.adapter.close(abort=True)
         messages = {
-            "frame_held": "屏幕共享已暂停，恢复后请再说一次。",
-            "sharing_disabled": "当前未选择共享应用，请先开启屏幕共享后再说一次。",
-            "scope_changed": "共享范围或权限已变化，请确认当前画面后再说一次。",
+            "frame_held": "屏幕共享已暂停，恢复后请再试一次。" if text_input else "屏幕共享已暂停，恢复后请再说一次。",
+            "sharing_disabled": "当前未选择共享应用，请先开启屏幕共享后再试一次。"
+            if text_input
+            else "当前未选择共享应用，请先开启屏幕共享后再说一次。",
+            "scope_changed": "共享范围或权限已变化，请确认当前画面后再试一次。"
+            if text_input
+            else "共享范围或权限已变化，请确认当前画面后再说一次。",
         }
         if clear_ink and reason in messages:
             # A scope can expire during generation or between two views.
             # The old model stream can no longer be trusted to retire its ink.
             await self.s.emit("ink.draw", shape="clear", params={})
-        await self.s.emit("live.transcript", role="agent", text=messages.get(reason, "未收到屏幕画面"), final=True)
+        await self._emit_reply(messages.get(reason, "未收到屏幕画面"), text_input=text_input)
 
     async def _get_latest_frame(
         self,
@@ -1164,6 +1284,8 @@ class QwenDirectLiveAgent:
         speech: int | None = None,
         authority: _TurnAuthority | None = None,
         local_transcript: str = "",
+        text_input: bool = False,
+        selection: Any = None,
     ) -> None:
         self._busy = True
         turn_authority = self._capture_authority() if authority is None else authority
@@ -1173,17 +1295,17 @@ class QwenDirectLiveAgent:
             await self._audio_tx_queue.join()
             if self._hosted_audio_error:
                 error, self._hosted_audio_error = self._hosted_audio_error, None
-                await self.s.emit("live.transcript", role="agent", text=error, final=True)
+                await self._emit_reply(error, text_input=text_input)
                 return
         self._starting_speech = None
         self.stats["turns"] += 1
         self._trace(
-            "utterance" if audio_pcm else "screen_wake",
+            "utterance" if audio_pcm else ("text_input" if text_input else "screen_wake"),
             audio_seq=audio_seq,
             **({"speech": speech} if speech is not None else {}),
         )
         self._clicked_field = None
-        if audio_pcm:
+        if audio_pcm or text_input:
             self._opened = None
             if not interrupted:
                 self._unknown_lines.clear()
@@ -1193,15 +1315,33 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
-        readonly_decided = bool(local_transcript and local_transcript.strip())
+        if text_input and selection is not None:
+            resolved = selection() if callable(selection) else selection
+            if resolved is None:
+                await self._emit_reply("共享画面已变，位置没有送出。请在同一画面重新指一次。", text_input=True)
+                if not self._closed:
+                    await self.s.label("Listening")
+                return
+            sel_frame, sel_points = resolved
+            coords = ", ".join(
+                f"{chr(65 + idx)}=({logical_to_norm(px, py, sel_frame.width, sel_frame.height)[0]}, "
+                f"{logical_to_norm(px, py, sel_frame.width, sel_frame.height)[1]})"
+                for idx, (px, py) in enumerate(sel_points)
+            )
+            pending_text = f"[用户标记位置: {coords}]\n{pending_text}".rstrip()
+        if text_input:
+            readonly_intent = is_readonly_intent(user_note)
+            readonly_decided = True
+        else:
+            readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
+            readonly_decided = bool(local_transcript and local_transcript.strip())
         if self.s.mode == "guide":
             pending_text = (
-                "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + user_note
+                "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
             ).rstrip()
         elif readonly_intent and self.s.mode != "dry-run":
-            pending_text = f"{_READONLY_HINT}\n{user_note}".rstrip()
-        if audio_pcm and self._unconfirmed:
+            pending_text = f"{_READONLY_HINT}\n{pending_text}".rstrip()
+        if (audio_pcm or text_input) and self._unconfirmed:
             # The warm socket still has the model's proposed lines, including
             # an unexecuted tail. Supply the actual outcome on the next question.
             pending_text = (
@@ -1219,11 +1359,15 @@ class QwenDirectLiveAgent:
             if unverified_typing:
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
-                await self.s.emit("live.transcript", role="agent", text=text, final=True)
+                await self._emit_reply(text, text_input=text_input)
 
         last_compactions = self.context.compactions
         outcome = "incomplete"
-        voice_goal = ""
+        voice_goal = user_note.strip() if text_input else ""
+        if voice_goal:
+            self.context.queue_goal(voice_goal, "active")
+            if isinstance(self.adapter, QwenRealtimeAdapter):
+                self.adapter._active_voice_goal = voice_goal
         progress = TaskProgress()
 
         try:
@@ -1239,7 +1383,7 @@ class QwenDirectLiveAgent:
                     if reason == "cancelled" or self._cancel_event.is_set() or self._closed:
                         break
                     outcome = "error"
-                    await self._reject_blocked(reason, clear_ink=index > 0)
+                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
                 review = progress.next_hint(raw_frame.jpeg)
@@ -1424,7 +1568,12 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         rcpt, control = await self._dispatch_dsl(
-                            ev.command, raw_frame, frame_ts, authority=turn_authority, readonly=readonly_intent
+                            ev.command,
+                            raw_frame,
+                            frame_ts,
+                            authority=turn_authority,
+                            readonly=readonly_intent,
+                            text_input=text_input,
                         )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -1459,7 +1608,7 @@ class QwenDirectLiveAgent:
                         elif control == "failed":
                             self._unconfirmed = f"{ev.command.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            await self.s.emit("live.transcript", role="agent", text="操作未确认，已停止。", final=True)
+                            await self._emit_reply("操作未确认，已停止。", text_input=text_input)
 
                 try:
                     if opening is not None:
@@ -1566,7 +1715,7 @@ class QwenDirectLiveAgent:
                             await self._handle_stream_event(cev, raw_frame)
                         if blocked_reason != "cancelled" and not self._cancel_event.is_set() and not self._closed:
                             outcome = "error"
-                            await self._reject_blocked(blocked_reason, clear_ink=True)
+                            await self._reject_blocked(blocked_reason, clear_ink=True, text_input=text_input)
                         break
                 except asyncio.CancelledError:
                     if self.replay:
@@ -1582,7 +1731,7 @@ class QwenDirectLiveAgent:
                     message = "操作中断，请检查当前画面。"
                     if self.spec == RAIXIS_SKYDIVE:
                         message += hosted_error(exc)
-                    await self.s.emit("live.transcript", role="agent", text=message, final=True)
+                    await self._emit_reply(message, text_input=text_input)
                     if self.adapter.arch == "realtime_ws":
                         await self.adapter.close()
                     break
@@ -1602,7 +1751,7 @@ class QwenDirectLiveAgent:
                         if blocked_by == "guide"
                         else "当前请求仅做说明或标注，未执行键鼠操作。"
                     )
-                    await self.s.emit("live.transcript", role="agent", text=notice, final=True)
+                    await self._emit_reply(notice, text_input=text_input)
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
@@ -1621,7 +1770,12 @@ class QwenDirectLiveAgent:
                         cached_tokens=tel.cached_tokens,
                         cancelled=tel.cancelled,
                     )
-                if step_pcm and control != "failed" and not tel.error and not tel.cancelled:
+                if (
+                    (step_pcm or (text_input and index == 0))
+                    and control != "failed"
+                    and not tel.error
+                    and not tel.cancelled
+                ):
                     self._unconfirmed = ""
                 self.stats["steps"] += 1
                 if tel.ttft_ms > 0:
@@ -1637,9 +1791,7 @@ class QwenDirectLiveAgent:
                 if tel.error:
                     self.stats["last_error"] = tel.error
                     if control != "failed":
-                        await self.s.emit(
-                            "live.transcript", role="agent", text="回复中断，请检查当前画面。", final=True
-                        )
+                        await self._emit_reply("回复中断，请检查当前画面。", text_input=text_input)
                     if isinstance(self.adapter, QwenRealtimeAdapter):
                         await self.adapter.close()
                 raw_text = "".join(raw_chunks)
@@ -1673,12 +1825,7 @@ class QwenDirectLiveAgent:
             else:
                 outcome = "max_steps"
                 if not self._cancel_event.is_set() and not self._closed:
-                    await self.s.emit(
-                        "live.transcript",
-                        role="agent",
-                        text=progress.limit_message(),
-                        final=True,
-                    )
+                    await self._emit_reply(progress.limit_message(), text_input=text_input)
 
         finally:
             status = "cancelled" if self._cancel_event.is_set() else outcome
@@ -1730,6 +1877,7 @@ class QwenDirectLiveAgent:
         *,
         authority: _TurnAuthority | None = None,
         readonly: bool = False,
+        text_input: bool = False,
     ) -> tuple[str, str]:
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
             return "skipped_stale_context", "cancelled"
@@ -1753,7 +1901,7 @@ class QwenDirectLiveAgent:
         if cmd.verb == "ask":
             txt = str(cmd.args.get("text", "")).strip()
             if txt:
-                await self.s.emit("live.transcript", role="agent", text=txt, final=True)
+                await self._emit_reply(txt, text_input=text_input)
             return "asked", "asked"
 
         if cmd.verb == "wait":

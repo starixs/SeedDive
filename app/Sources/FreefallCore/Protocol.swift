@@ -452,10 +452,13 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
+    /// Optional realtime engine spec for typed commands routed through Qwen Live.
+    public var live_provider: String? = nil
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, liveProvider: String? = nil) {
         self.text = text
         self.replay = replay
         self.spoken = spoken
+        self.live_provider = replay == true ? nil : liveProvider
     }
 }
 

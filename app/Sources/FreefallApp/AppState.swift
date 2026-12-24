@@ -908,6 +908,12 @@ final class AppState: ObservableObject {
         let standard = liveProvider == LiveProviders.qwenDirect ? LiveProviders.appDefault : liveProvider
         return LiveProviders.forApp(standard, edition: edition)
     }
+    /// Realtime engine spec used for typed commands when Qwen Live / Multi-step
+    /// mode is active. Excludes first-run demos, forced dry-runs, and replays.
+    var textLiveProvider: String? {
+        guard !firstLook, forcedMode == nil, usesSkydive else { return nil }
+        return selectedLiveProvider
+    }
     var usesRaixis: Bool { provider == RaixisAccount.providerName }
     var usesArk: Bool { provider == Doubao.name }
     var usesSeedModel: Bool { usesArk || usesRaixis }
@@ -1054,7 +1060,8 @@ final class AppState: ObservableObject {
         }
         barDetail = ""
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            _ = session.sendText(request.text, replay: request.replay)
+            _ = session.sendText(request.text, replay: request.replay,
+                                 liveProvider: request.replay ? nil : textLiveProvider)
             return
         }
         if usesSeedModel && !quietSessions && !firstLook {
@@ -2158,7 +2165,8 @@ final class AppState: ObservableObject {
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
                 let queued = self.pendingText
                 self.pendingText.removeAll()
-                queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+                queued.forEach { self.session?.sendText($0.text, replay: $0.replay,
+                                                        liveProvider: $0.replay ? nil : self.textLiveProvider) }
             }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
@@ -2218,7 +2226,8 @@ final class AppState: ObservableObject {
             self.resumeLiveStart()
             let requests = self.pendingText
             self.pendingText.removeAll()
-            requests.forEach { s.sendText($0.text, replay: $0.replay) }
+            requests.forEach { s.sendText($0.text, replay: $0.replay,
+                                          liveProvider: $0.replay ? nil : self.textLiveProvider) }
         }
         s.events.willMoveCapture = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -2563,12 +2572,18 @@ final class AppState: ObservableObject {
             showSettings(.privacy)
             return
         }
+        if !replay, textLiveProvider != nil, !consent.covers(recipients(includeLive: true)) {
+            needsDisclosure = true
+            showDisclosure()
+            return
+        }
         if usesSeedModel {
             barDetail = ""
             releaseCommandFocus()
         }
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            guard session.sendText(t, replay: replay, references: references) else {
+            guard session.sendText(t, replay: replay, references: references,
+                                   liveProvider: replay ? nil : textLiveProvider) else {
                 showProblem(Self.pointingExpired)
                 return
             }

@@ -1069,9 +1069,10 @@ public final class ClientSession {
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     @discardableResult
-    public func sendText(_ text: String, replay: Bool = false, references: GuidePoints? = nil) -> Bool {
+    public func sendText(_ text: String, replay: Bool = false, references: GuidePoints? = nil,
+                         liveProvider: String? = nil) -> Bool {
         if let references, replay || !guidePointsEnabled || references.seq != lastFrameSeq || framesHeld != nil { return false }
-        var request = InputTextAppend(text: text, replay: replay ? true : nil)
+        var request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
         request.guide_points = references
         resumeManualInput()
         send(EventType.inputTextAppend, request)
