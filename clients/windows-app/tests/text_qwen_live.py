@@ -18,7 +18,8 @@ MODEL = "qwen3.8-omni-flash-realtime"
 SPEC = "raixis-realtime:" + MODEL
 
 base_req = dict(
-    mode="dry-run",
+    mode="drive",
+    drive=True,
     scope="screen",
     target="pointer",
     pace=1,
@@ -72,7 +73,7 @@ def _run_task(req, account_data, *, service_events=None, client_stdout=None, cli
         return result, task, spawn, client
 
 
-# 1. Pure routing helper respects server capability and excludes background / non-raixis.
+# 1. Pure routing helper routes only drive/guide for verified Raixis Qwen Live accounts.
 assert (
     bridge.text_live_provider("raixis", "drive", bridge._profile({"credits": 10, "realtime_models": [MODEL]})) == SPEC
 )
@@ -80,7 +81,7 @@ assert (
     bridge.text_live_provider("raixis", "guide", bridge._profile({"credits": 10, "realtime_models": [MODEL]})) == SPEC
 )
 assert (
-    bridge.text_live_provider("raixis", "dry-run", bridge._profile({"credits": 10, "realtime_models": [MODEL]})) == SPEC
+    bridge.text_live_provider("raixis", "dry-run", bridge._profile({"credits": 10, "realtime_models": [MODEL]})) is None
 )
 assert (
     bridge.text_live_provider("raixis", "background", bridge._profile({"credits": 10, "realtime_models": [MODEL]}))
@@ -91,7 +92,8 @@ assert (
 )
 assert bridge.text_live_provider("ark", "drive", bridge._profile({"credits": 10, "realtime_models": [MODEL]})) is None
 
-# 2. Eligible Raixis Qwen Live typed task injects STARDIVE_TEXT_LIVE_PROVIDER with mic off.
+# 2. Eligible Raixis Qwen Live typed task injects STARDIVE_TEXT_LIVE_PROVIDER with mic off,
+#    while dry-run stays on the standard DryRunBackend planner without setting the env var.
 result, task, spawn, client = _run_task(
     dict(base_req),
     {"credits": 30, "realtime_available": True, "realtime_models": [MODEL]},
@@ -103,6 +105,21 @@ assert client_env["STARDIVE_TEXT_LIVE_PROVIDER"] == SPEC
 task.record.assert_any_call("text_qwen_live")
 assert result["text"] == "已点击发送"
 
+_, task_guide, spawn_guide, _ = _run_task(
+    dict(base_req, mode="guide", drive=False),
+    {"credits": 30, "realtime_available": True, "realtime_models": [MODEL]},
+)
+assert spawn_guide.call_args_list[1].kwargs["env"]["STARDIVE_TEXT_LIVE_PROVIDER"] == SPEC
+task_guide.record.assert_any_call("text_qwen_live")
+
+_, task_dry_run, spawn_dry_run, _ = _run_task(
+    dict(base_req, mode="dry-run", drive=False),
+    {"credits": 30, "realtime_available": True, "realtime_models": [MODEL]},
+)
+client_env_dry_run = spawn_dry_run.call_args_list[1].kwargs["env"]
+assert "STARDIVE_TEXT_LIVE_PROVIDER" not in client_env_dry_run
+assert not any(call.args == ("text_qwen_live",) for call in task_dry_run.record.call_args_list)
+
 # 3. Forged webview flag cannot force Qwen Live when server account lacks the model.
 _, task_no_qwen, spawn_no_qwen, _ = _run_task(
     dict(base_req, qwenRealtime=True, realtime_models=[MODEL]),
@@ -111,7 +128,9 @@ _, task_no_qwen, spawn_no_qwen, _ = _run_task(
 client_env_no_qwen = spawn_no_qwen.call_args_list[1].kwargs["env"]
 assert "STARDIVE_TEXT_LIVE_PROVIDER" not in client_env_no_qwen
 
-# 4. Known hosted Qwen Live Chinese errors survive bridge.problem() and Task.finish(code="task").
+# 4. Known hosted Qwen Live Chinese errors survive bridge.problem() and Task.finish()
+#    under real stardive-windows.exe terminal output (`SD terminal connection`) as well
+#    as `SD terminal task_stopped` when stopped/taken over.
 for hosted_msg in (
     "锐识登录已过期，请重新登录。",
     "锐识积分不足，请充值后恢复监听。",
@@ -129,11 +148,22 @@ try:
         service_events=[
             b'SDUI {"event":"problem","code":"task","text":"\xe9\x94\x90\xe8\xaf\x86\xe7\xa7\xaf\xe5\x88\x86\xe4\xb8\x8d\xe8\xb6\xb3\xef\xbc\x8c\xe8\xaf\xb7\xe5\x85\x85\xe5\x80\xbc\xe5\x90\x8e\xe6\x81\xa2\xe5\xa4\x8d\xe7\x9b\x91\xe5\x90\xac\xe3\x80\x82"}\n'
         ],
+        client_stdout=[b"SD verified\n", b"SD terminal connection\n"],
+        client_code=1,
+    )
+    raise AssertionError("expected Failure for task error on SD terminal connection")
+except bridge.Failure as exc:
+    assert str(exc) == "锐识积分不足，请充值后恢复监听。"
+
+try:
+    _run_task(
+        dict(base_req),
+        {"credits": 30, "realtime_available": True, "realtime_models": [MODEL]},
         client_stdout=[b"SD verified\n", b"SD terminal task_stopped\n"],
         client_code=1,
     )
-    raise AssertionError("expected Failure for task error")
+    raise AssertionError("expected Failure for SD terminal task_stopped")
 except bridge.Failure as exc:
-    assert "积分不足" in str(exc)
+    assert str(exc) == bridge.REASONS["task_stopped"]
 
 print("PASS Windows typed-text Qwen Live routing and error propagation")

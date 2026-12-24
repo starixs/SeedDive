@@ -307,8 +307,8 @@ def live_route(speech, profile):
 
 
 def text_live_provider(provider, mode, profile):
-    """Route non-background typed commands through hosted Qwen Live when the verified account supports it."""
-    if provider == "raixis" and mode != "background" and profile and profile.get("qwenRealtime") is True:
+    """Route drive/guide typed commands through hosted Qwen Live when the verified account supports it."""
+    if provider == "raixis" and mode in ("drive", "guide") and profile and profile.get("qwenRealtime") is True:
         return RAIXIS_QWEN_LIVE
     return None
 

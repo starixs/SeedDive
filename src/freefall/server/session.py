@@ -1876,7 +1876,7 @@ class Session:
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)
-                if not self._closed:
+                if not self._closed and not self.stopping:
                     await self.label("Listening")
 
         self.job = asyncio.create_task(_run())

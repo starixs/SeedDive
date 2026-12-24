@@ -250,6 +250,8 @@ def test_paused_typed_command_readonly_and_stop_cancellation(monkeypatch):
         await s2.stop()
         assert slow_adapter.is_open is False
         assert not [m for m in ws2.messages if m.get("type") == "computer.commands"]
+        labels = [m["data"]["label"] for m in ws2.messages if m.get("type") == "computer.label.updated"]
+        assert labels == ["Working", "Paused"]
         await s2.close()
 
     asyncio.run(_run())

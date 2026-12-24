@@ -601,7 +601,16 @@ impl<'a> RunEnd<'a> {
     /// The run's result when `event` ends it.
     fn see(&mut self, event: &BrainEvent) -> Option<Result<(), String>> {
         match event {
-            BrainEvent::Label(l) if matches!(l.label.as_str(), "Listening" | "Paused") => {
+            BrainEvent::Label(l) if l.label == "Paused" => {
+                let was_busy = std::mem::take(&mut self.busy);
+                if self.live_text && self.state.is_none() {
+                    return Some(Err("task stopped".into()));
+                }
+                if was_busy {
+                    return self.outcome();
+                }
+            }
+            BrainEvent::Label(l) if l.label == "Listening" => {
                 // Older peers can say idle before stopped:
                 // then the task's own update ends the run.
                 if std::mem::take(&mut self.busy) {
@@ -709,6 +718,9 @@ fn wait_for_task_with_live<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         if let Some(outcome) = event.as_ref().and_then(|e| end.see(e)) {
+            if live_text && c.interrupted() && outcome.is_ok() {
+                return Err("task stopped".into());
+            }
             return outcome;
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -1477,6 +1489,13 @@ mod tests {
         assert_eq!(run.see(&label("Working")), None);
         assert_eq!(run.see(&label("Listening")), Some(Ok(())));
 
+        let mut paused = RunEnd::for_live_text("click send", true);
+        assert_eq!(paused.see(&label("Working")), None);
+        assert_eq!(paused.see(&label("Paused")), Some(Err("task stopped".into())));
+
+        let mut early_paused = RunEnd::for_live_text("click send", true);
+        assert_eq!(early_paused.see(&label("Paused")), Some(Err("task stopped".into())));
+
         let err_data = json!({"code": "task", "message": "out of credits"});
         let err = BrainEvent::parse(&encode(ev::ERROR, Some("s"), 1.0, 2, &err_data)).unwrap();
         let mut failed = RunEnd::for_live_text("click send", true);
@@ -1485,7 +1504,53 @@ mod tests {
         let mut standard = RunEnd::new("click send");
         assert_eq!(standard.see(&label("Thinking")), None);
         assert_eq!(standard.see(&label("Listening")), None);
+        assert_eq!(standard.see(&label("Thinking")), None);
+        assert_eq!(standard.see(&label("Paused")), None);
         assert_eq!(standard.see(&err), None);
+    }
+
+    #[test]
+    fn live_text_takeover_turns_idle_completion_into_task_stopped() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let cmds = json!({"cmds": [{"cmd_id": "c1", "line": "wait 500"}]});
+        let working = json!({"label": "Working"});
+        let listening = json!({"label": "Listening"});
+        brain
+            .send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.0, 2, &working))
+            .unwrap();
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 3, &cmds))
+            .unwrap();
+        brain
+            .send_text(encode(ev::LABEL_UPDATED, Some("s_1"), 1.1, 4, &listening))
+            .unwrap();
+        c.set_user_monitor(Box::new(|| {
+            vec![UserEvent {
+                kind: UserEventKind::KeyDown { escape: false },
+                tag: 0,
+                t: 1.0,
+            }]
+        }));
+        let budget = Duration::from_secs(5);
+        let outcome = wait_for_task_with_live(&mut c, "click send", true, budget, || Duration::ZERO);
+        assert!(c.interrupted() && !c.stopped());
+        assert_eq!(outcome, Err("task stopped".into()));
     }
 
     #[test]

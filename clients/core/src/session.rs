@@ -236,6 +236,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    interrupted: bool,
     seed_live: bool,
     raixis_qwen_live: bool,
     private_click_owner: Option<String>,
@@ -278,6 +279,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            interrupted: false,
             seed_live: false,
             raixis_qwen_live: false,
             private_click_owner: None,
@@ -296,6 +298,10 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     pub(crate) fn capture_blocked(&self) -> bool {
@@ -448,6 +454,7 @@ impl<T: Transport> Client<T> {
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         self.private_click_owner = None;
         self.raixis_qwen_live = false;
+        self.interrupted = false;
         self.reset_private_state();
         let mut modes = vec![Mode::DryRun];
         if self.cfg.mode != Mode::DryRun {
@@ -1910,7 +1917,10 @@ impl<T: Transport> Client<T> {
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.interrupted = true;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 NackScope::Escape
