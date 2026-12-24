@@ -1,5 +1,5 @@
 //! Pure-native Windows zero-focus screen overlay using Win32 + DirectComposition
-//! + Direct3D 11 + Direct2D + DirectWrite, with 1:1 visual and behavioral parity
+//! with Direct3D 11, Direct2D and DirectWrite for 1:1 visual and behavioral parity
 //! to macOS `OverlayPanel` + `DrawLayer.swift`.
 //!
 //! - Zero WebView2 / browser / HTML / Canvas.
