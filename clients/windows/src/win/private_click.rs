@@ -23,7 +23,7 @@ const TAKEOVER_VKS: [i32; 17] = [
     0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, // side-specific Shift/Ctrl/Alt
 ];
 
-fn any_takeover_key_down() -> bool {
+pub(super) fn any_takeover_key_down() -> bool {
     // SAFETY: GetAsyncKeyState only reads live key state.
     TAKEOVER_VKS.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
 }
@@ -58,7 +58,7 @@ fn window_usable(root: HWND, target: TargetBinding) -> bool {
     true
 }
 
-fn receiver_valid(receiver: HWND, root: HWND, target: TargetBinding, point: POINT) -> bool {
+pub(super) fn receiver_valid(receiver: HWND, root: HWND, target: TargetBinding, point: POINT) -> bool {
     if receiver.0.is_null() {
         return false;
     }
@@ -73,7 +73,7 @@ fn receiver_valid(receiver: HWND, root: HWND, target: TargetBinding, point: POIN
 }
 
 // Neither the process name nor a transparent style alone establishes ownership.
-fn desktop_ink() -> Option<BoundInk> {
+pub(super) fn desktop_ink() -> Option<BoundInk> {
     let raw = std::env::var("STARDIVE_INK_WINDOW").ok()?;
     let (pid, hwnd) = raw.split_once(':')?;
     let pid = pid.parse().ok()?;
@@ -93,7 +93,7 @@ fn desktop_ink() -> Option<BoundInk> {
     })
 }
 
-fn read_live_snapshot(target: TargetBinding, ink: Option<BoundInk>) -> Option<PrivateWindowSnapshot> {
+pub(super) fn read_live_snapshot(target: TargetBinding, ink: Option<BoundInk>) -> Option<PrivateWindowSnapshot> {
     let epoch = monitor::motion_epoch()?;
     if any_takeover_key_down() {
         return None;

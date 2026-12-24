@@ -12,7 +12,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import raixis_auth
 from ..audio import local_speech
@@ -60,6 +60,9 @@ from ..types import Frame
 from .agent import offers_open
 from .base import resample_pcm16
 from .seed_context import shared_cursor, shared_frame_bounds
+
+if TYPE_CHECKING:
+    from ..server.windows_click import WindowsField
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
@@ -361,7 +364,7 @@ class QwenDirectLiveAgent:
         self._active_turn: asyncio.Task[None] | None = None
         self._opening: asyncio.Task[None] | None = None
         self._hosted_audio_error: str | None = None
-        self._clicked_field: str | None = None
+        self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
         self._speech_ready = asyncio.Event()
@@ -1813,6 +1816,7 @@ class QwenDirectLiveAgent:
 
         if not self.bypass_gate:
             from ..server.dispatch import LiveStep
+            from ..server.windows_click import PRIVATE_CLICK_WAIT_S, WindowsField
 
             step = LiveStep(raw_frame, mode, after_click=self._clicked_field if parsed.verb == "type" else None)
             if authority is not None or cmd.verb == "open" or self._opened:
@@ -1853,6 +1857,7 @@ class QwenDirectLiveAgent:
             if step.text_target or step.text_verified:
                 # A bound field may look identical even after AX readback. Still
                 # require a fresh frame before the model can issue another action.
+                deadline = asyncio.get_running_loop().time() + self.heartbeat_s
                 changed = await self.s.ring.wait_for(
                     lambda f: (
                         f.seq > raw_frame.seq
@@ -1861,6 +1866,26 @@ class QwenDirectLiveAgent:
                     ),
                     self.heartbeat_s,
                 )
+                # A frame captured during SetValue may still show the old
+                # draft. Prefer one post-readback view within this same wait.
+                # A synchronous repaint or a static field needs no new proof.
+                if (
+                    changed
+                    and step.readback_at is not None
+                    and isinstance(step.after_click, WindowsField)
+                    and not shows_after(changed, acknowledged_at, step.readback_at)
+                    and await step.after_click.only_caret_changes([raw_frame, changed])
+                ):
+                    later = await self.s.ring.wait_for(
+                        lambda f: (
+                            f.seq > changed.seq
+                            and f.meta.get("meta_received")
+                            and shows_after(f, acknowledged_at, step.readback_at)
+                        ),
+                        min(PRIVATE_CLICK_WAIT_S, max(0, deadline - asyncio.get_running_loop().time())),
+                    )
+                    if later is not None:
+                        changed = later
             else:
 
                 async def next_change(seq: int, deadline: float) -> Frame | None:

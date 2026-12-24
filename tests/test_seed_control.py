@@ -1238,6 +1238,8 @@ def test_identical_frames_can_bridge_ring_eviction_but_never_a_change_or_timeout
 
 
 def test_late_delivery_of_a_pre_click_capture_does_not_unlock_type(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with desktop(monkeypatch, "background") as d:
             d.ack = False
@@ -1257,8 +1259,40 @@ def test_late_delivery_of_a_pre_click_capture_does_not_unlock_type(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("extra_caps", [(), ("input.bound_type",), ("input.private_click", "input.bound_type")])
+def test_windows_seed_action_cannot_consume_a_bound_field_receipt(monkeypatch, extra_caps):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with desktop(
+            monkeypatch,
+            "background",
+            target_app="FixtureApp",
+            platform="windows",
+            capabilities=("ax.elements", *extra_caps),
+        ) as d:
+            d.s.capture_mode = "app"
+            await d.picture(2)
+            d.ack = False
+            d.call("input", view=2, lines=["click 30 40", 'type "synthetic-text"'])
+            await until(lambda: d.commands)
+            click = d.commands[0]["cmd_id"]
+            observed = {"via": "pid-events", "text_target": "bound", "text_caret": [30, 40, 1, 12]}
+            d.s.resolve(click, {"ok": True, "at": 0.4, "observed": observed})
+            await until(lambda: d.s.live._click)
+            d.ack = True
+            d.s.media(frame(3, "blue"))
+            await d.s.receive(control("media.frame.meta", seq=3, display=0, scale=1.0, captured=0.5))
+            assert not (await d.result("input"))["ok"]
+            assert [item["line"].split()[0] for item in d.commands] == ["click"]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("change", ["stable", "focus_lost", "takeover", "display", "unbound"])
 def test_same_call_type_requires_a_client_bound_click_and_new_view(monkeypatch, change):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with desktop(monkeypatch, "background") as d:
             d.ack = False

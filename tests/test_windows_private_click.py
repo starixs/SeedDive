@@ -403,6 +403,381 @@ def test_identical_jpegs_25_to_29_never_fall_back_on_missing_table_confirmation_
     asyncio.run(run())
 
 
+_BOUND = {"via": "pid-events", "text_target": "bound", "text_caret": [139, 80, 1, 29]}
+_EDITED = {"via": "ax-value", "ax_result": "insertion_verified"}
+
+
+async def _field_session(
+    monkeypatch, *, bound=_BOUND, edited=_EDITED, enabled=True, click_envelope=None, edit_times=None
+):
+    caps = ["ax.elements", "input.private_click"] + (["input.bound_type"] if enabled else [])
+    s, ws = await _make_session(monkeypatch, capabilities=caps)
+    ws.auto_ack = False
+    send = ws.send
+
+    async def respond(raw):
+        n = len(ws.commands)
+        await send(raw)
+        for item in ws.commands[n:]:
+            observed = bound if item["line"].startswith("click ") else edited
+            reply = dict(cmd_id=item["cmd_id"], ok=True, observed=observed, at=s.clock.t)
+            event = {"type": "computer.command.results", "data": {"results": [reply]}}
+            if item["line"].startswith("click ") and click_envelope is not None:
+                event.update(click_envelope)
+            else:
+                event["ts"] = s.clock.t
+            if "after_click" in item and edit_times is not None:
+                reply["at"], event["ts"] = edit_times
+            await s.receive(json.dumps(event))
+
+    monkeypatch.setattr(ws, "send", respond)
+    await _push_frame(s, 25, _frame_jpeg(), t=100.0)
+    return s, ws
+
+
+@pytest.mark.parametrize("captured", [100.06, 100.15])
+def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captured):
+    from freefall.skydive.dsl import parse_dsl_line
+
+    async def run():
+        s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.15})
+        initial = s.ring.newest()
+        run_step = s.live_act
+        early = asyncio.Event()
+
+        async def with_old_selection(*args, **kwargs):
+            result = await run_step(*args, **kwargs)
+            # Chrome's WGC frame arrived after the result, but still showed
+            # selected text while the client was waiting for a collapsed caret.
+            await _push_frame(s, 26, _blink(), t=100.2, meta={"captured": captured}, unchanged=True)
+            early.set()
+            return result
+
+        monkeypatch.setattr(s, "live_act", with_old_selection)
+        click = parse_dsl_line("click 235 265")
+        task = asyncio.create_task(s.live._dispatch_dsl(click, initial, 100.0))
+        await asyncio.wait_for(early.wait(), 1)
+        intermediate = s.ring.newest()
+        assert not task.done()
+        settled = await _push_frame(s, 27, _frame_jpeg(), t=100.3, unchanged=True)
+        assert (await task)[1] == "observe"
+        field = s.live._clicked_field
+        assert not field.valid(s, intermediate) and field.valid(s, settled)
+        edit = LiveStep(settled, "background", after_click=field)
+        await run_step(['type "draft"'], step=edit)
+        assert edit.text_verified and [c["seq"] for c in ws.commands] == [25, 27]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stamp", [None, 99.9, True, "100.2", 10**400, float("inf"), float("nan")])
+def test_bound_click_rejects_a_missing_or_invalid_result_clock(monkeypatch, stamp):
+    async def run():
+        s, ws = await _field_session(monkeypatch, click_envelope={} if stamp is None else {"ts": stamp})
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        assert click.sent and click.error == "focus_unverified" and click.text_target is None
+        assert len(ws.commands) == 1
+
+    asyncio.run(run())
+
+
+def test_bound_field_tracks_the_verified_click_frame_not_the_older_model_view(monkeypatch):
+    async def run():
+        s, ws = await _field_session(monkeypatch)
+        original = s.ring.newest()
+        for seq in range(26, 37):
+            await _push_frame(s, seq, _frame_jpeg(), t=100.0 + 0.3 * (seq - 25), unchanged=True)
+        click = LiveStep(original, "background")
+        await s.live_act(["click 150 95"], step=click)
+        assert click.sent and ws.commands[0]["private_click_seq"] == 36
+        assert click.text_target is not None
+        for seq in range(37, 43):
+            await _push_frame(s, seq, _frame_jpeg(), t=103.3 + 0.32 * (seq - 36), unchanged=True)
+        assert original not in s.ring.latest(16)
+        edit = LiveStep(s.ring.newest(), "background", after_click=click.text_target)
+        await s.live_act(['type "draft"'], step=edit)
+        assert edit.text_verified and ws.commands[1]["after_click"] == ws.commands[0]["cmd_id"]
+
+    asyncio.run(run())
+
+
+def _blink():
+    return _frame_jpeg(patch=((139, 80, 140, 109), (12, 12, 12)))
+
+
+@pytest.mark.parametrize("oversize", ["posted", "envelope"])
+def test_bound_edit_out_of_range_clocks(monkeypatch, oversize):
+    async def run():
+        invalid = 10**400
+        times = (invalid, 100.3) if oversize == "posted" else (100.2, invalid)
+        s, ws = await _field_session(monkeypatch, edit_times=times)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
+        edit = LiveStep(source, "background", after_click=click.text_target)
+        await s.live_act(['type "test"'], step=edit)
+        assert len(ws.commands) == 2 and edit.readback_at is None
+        if oversize == "posted":
+            assert edit.error == "effect_unknown" and not edit.text_verified
+        else:
+            assert edit.text_verified and edit.client_at == 100.2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["unchanged", "blink", "painted", "static", "after_readback"])
+def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state):
+    from freefall.skydive.dsl import parse_dsl_line
+
+    async def run():
+        s, ws = await _field_session(monkeypatch, edit_times=(100.2, 100.26))
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        s.live._clicked_field = click.text_target
+        source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
+        repaint = _frame_jpeg(patch=((139, 86, 175, 102), (28, 28, 28)))
+        first = {"blink": _blink(), "painted": repaint}.get(state, source.jpeg)
+        captured = 100.28 if state == "after_readback" else 100.2004
+        act, wait = s.live_act, s.ring.wait_for
+        observations, waits = [], []
+
+        async def with_intermediate(*args, **kwargs):
+            await act(*args, **kwargs)
+            assert kwargs["step"].client_at == 100.2
+            await _push_frame(s, 27, first, t=100.3, meta={"captured": captured}, unchanged=True)
+
+        async def next_frame(predicate, timeout):
+            waits.append(timeout)
+            if len(waits) == 2 and state != "static":
+                # Empty frame pool can first repeat the pre-readback image.
+                await _push_frame(s, 28, first, t=100.5, meta={"captured": captured}, unchanged=True)
+                await _push_frame(s, 29, repaint, t=100.6, unchanged=True)
+            return await wait(predicate, 0)
+
+        monkeypatch.setattr(s, "live_act", with_intermediate)
+        monkeypatch.setattr(s.ring, "wait_for", next_frame)
+        monkeypatch.setattr(s.live, "_trace", lambda kind, **d: observations.append(d.get("evidence_seq")))
+        edit = parse_dsl_line('type "test"')
+        assert await s.live._dispatch_dsl(edit, source, 100.2) == ("field_value_verified", "observe")
+        assert observations[-1] == (29 if state in ("unchanged", "blink") else 27)
+        assert len(waits) == (1 if state in ("painted", "after_readback") else 2)
+        assert 0 < waits[-1] <= s.live.heartbeat_s
+        assert len(ws.commands) == 2 and not s.live._unknown_lines
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("changes", [(), (True,), (False, True, False), (True, False, True)])
+def test_bound_type_pins_last_verified_frame_and_checks_edit_receipt(monkeypatch, changes):
+    from freefall.skydive.dsl import parse_dsl_line
+
+    async def run():
+        s, ws = await _field_session(monkeypatch)
+        act = s.live_act
+
+        async def with_repaint(*args, **kwargs):
+            result = await act(*args, **kwargs)
+            if kwargs["step"].sent:
+                await _push_frame(s, s.ring.seq + 1, _frame_jpeg(), t=s.clock.t + 0.2, unchanged=True)
+            return result
+
+        monkeypatch.setattr(s, "live_act", with_repaint)
+        click = parse_dsl_line("click 235 265")
+        assert (await s.live._dispatch_dsl(click, s.ring.newest(), 100.0))[1] == "observe"
+        source = s.ring.newest()
+        for blink in changes:
+            await _push_frame(
+                s, s.ring.seq + 1, _blink() if blink else _frame_jpeg(), t=s.clock.t + 0.34, unchanged=True
+            )
+        edit = parse_dsl_line('type "蓝天"')
+        assert await s.live._dispatch_dsl(edit, source, 100.2) == ("field_value_verified", "observe")
+        first, second = ws.commands
+        assert second == dict(
+            cmd_id=second["cmd_id"],
+            line='type "蓝天"',
+            seq=source.seq + len(changes),
+            frame_seq=source.seq + len(changes),
+            after_click=first["cmd_id"],
+            mode="background",
+        )
+        _validate_wire_command(second)
+        assert s.live._clicked_field is None and not s.live._unknown_lines
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"text_caret": [True, 80, 1, 29]},
+        {"text_caret": [139, 80, 5, 29]},
+        {"text_caret": [139, 80, 1, 0]},
+        {"text_caret": [639, 80, 2, 29]},
+        {"text_caret": [0, 359, 1, 2]},
+        {"text_caret": [139, 80, 1]},
+        {"text_caret": None},
+        {"via": "ax-press"},
+        {"value": "unexpected"},
+        {"text_target": "other"},
+        "unsupported",
+        "missing",
+    ],
+)
+def test_windows_field_claim_must_be_negotiated_and_well_formed(monkeypatch, override):
+    async def run():
+        obs = _BOUND | (override if isinstance(override, dict) else {})
+        if override == "missing":
+            del obs["text_caret"]
+        s, ws = await _field_session(monkeypatch, bound=obs, enabled=override != "unsupported")
+        step = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=step)
+        assert step.sent and len(ws.commands) == 1
+        assert step.text_target is None and step.acknowledged_at is None
+        assert step.error == "focus_unverified"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "elsewhere",
+        "digit",
+        "near",
+        "adjacent",
+        "reverted_time",
+        "short",
+        "missing",
+        "table",
+        "moved",
+        "stale",
+        "expired",
+        "hold",
+        "key",
+        "unnegotiated",
+        "same_source",
+        "different_command",
+        "stripped_id",
+    ],
+)
+def test_windows_field_does_not_authorize_other_changes_or_bare_typing(monkeypatch, cause):
+    async def run():
+        s, ws = await _field_session(monkeypatch)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        assert click.text_target
+        source = await _push_frame(
+            s, 26, _frame_jpeg(), t=100.2, unchanged=True, meta={"captured": 100.0} if cause == "stale" else None
+        )
+        if cause == "same_source":
+            source = click.source
+        if cause == "expired":
+            s.clock.t += 5.1
+        if cause == "key":
+            s.state["held"] = ["shift"]
+        if cause == "hold":
+            s.frames_held = "user_paused"
+        if cause == "unnegotiated":
+            s.capabilities.discard("input.bound_type")
+        if cause in ("elsewhere", "digit", "near", "short", "adjacent", "reverted_time", "missing", "table", "moved"):
+            patch = {
+                "elsewhere": (400, 85, 401, 108),
+                "digit": (138, 82, 144, 108),
+                "near": (145, 80, 146, 109),
+                "adjacent": (140, 80, 141, 109),
+                "short": (139, 100, 140, 103),
+            }.get(cause)
+            if cause != "missing":
+                await _push_frame(
+                    s,
+                    27,
+                    _frame_jpeg(patch=(patch, (0, 0, 0))) if patch else _blink(),
+                    t=100.5,
+                    unchanged=cause != "table",
+                    table="t2" if cause == "table" else "t1",
+                    meta={"region": [101, 100, 640, 360]}
+                    if cause == "moved"
+                    else ({"captured": 100.05} if cause == "reverted_time" else None),
+                )
+            # Even an identical final image must not hide an intervening change.
+            await _push_frame(s, 28, _frame_jpeg(), t=100.8, unchanged=True, table="t2" if cause == "table" else "t1")
+        key = ws.commands[0]["cmd_id"] if cause == "stripped_id" else click.text_target
+        edit = LiveStep(source, "background", after_click=key)
+        await s.live_act(["press tab" if cause == "different_command" else 'type "abc"'], step=edit)
+        assert not edit.sent and len(ws.commands) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("race", ["cancel", "next_frame", "switch_app", "valid"])
+def test_windows_field_rechecks_after_waiting_for_evidence(monkeypatch, race):
+    async def run():
+        s, ws = await _field_session(monkeypatch)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
+        await _push_frame(s, 27, _blink(), t=100.54, send_elements=False)
+        edit = LiveStep(source, "background", after_click=click.text_target)
+        wait = _watch_table_wait(monkeypatch, s, 27)
+        original = asyncio.to_thread
+        checked = False
+
+        async def during_decode(fn, *args, **kwargs):
+            nonlocal checked
+            result = await original(fn, *args, **kwargs)
+            if fn is windows_click._only_caret_changes:
+                checked = True
+                if race == "next_frame":
+                    await _push_frame(s, 28, _frame_jpeg(), t=100.8, unchanged=True)
+                elif race == "cancel":
+                    s.live._cancel_event.set()
+                elif race == "switch_app":
+                    s.target_app = "AnotherFixture"
+            return result
+
+        monkeypatch.setattr(asyncio, "to_thread", during_decode)
+        task = asyncio.create_task(s.live_act(['type "abc"'], step=edit))
+        await asyncio.wait_for(wait.wait(), timeout=1)
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "ax.elements",
+                    "data": {"table": "t1", "frame_seq": 27, "frame": [640, 360], "unchanged": True},
+                }
+            )
+        )
+        await task
+        assert checked and edit.sent == (race == "valid")
+        assert len(ws.commands) == (2 if race == "valid" else 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"via": "pid-events"},
+        {"via": "ax-value", "value": "abc"},
+        _EDITED | {"value": "abc"},
+        _EDITED | {"via": "ax-insert"},
+    ],
+)
+def test_windows_field_never_accepts_partial_or_legacy_proof(monkeypatch, reply):
+    async def run():
+        s, ws = await _field_session(monkeypatch, edited=reply)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
+        edit = LiveStep(source, "background", after_click=click.text_target)
+        await s.live_act(['type "abc"'], step=edit)
+        assert edit.sent and len(ws.commands) == 2
+        assert not edit.text_verified and edit.acknowledged_at is None
+        assert edit.error == "effect_unknown"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "case",
     [

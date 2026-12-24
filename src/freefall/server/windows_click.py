@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
 import re
 import sys
 from typing import TYPE_CHECKING
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from ..config import RAIXIS_SKYDIVE
 from ..live.seed_view import SeedView, same_scene
@@ -137,14 +138,14 @@ def _private_click_table(
     return table
 
 
-def _private_click_chain(session: Session, source: Frame, *, require_latest_table: bool):
+def _private_click_chain(session: Session, source: Frame, *, require_latest_table: bool, allow_single: bool = False):
     latest = session.ring.newest()
     if (
         latest is None
-        or latest is source
+        or (latest is source and not allow_single)
         or type(source.seq) is not int
         or type(latest.seq) is not int
-        or not (1 <= source.seq < latest.seq <= _UINT32)
+        or not (1 <= source.seq <= latest.seq <= _UINT32)
     ):
         return None
     now = session.clock.now()
@@ -376,6 +377,147 @@ async def verify_private_click(
     if rechecked is None or rechecked[1] is not latest or rechecked[2] is not table:
         return None
     return latest
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsField:
+    """Local click reference. Only the command id crosses back into the client."""
+
+    cmd_id: str
+    seq: int
+    ready_at: float
+    caret: tuple[int, int, int, int]
+
+    @classmethod
+    def from_click(
+        cls, session: Session, frame: Frame, item: dict, observed: dict, posted: float | None, ready_at: object
+    ) -> WindowsField | None:
+        rect = observed.get("text_caret")
+        if (
+            not windows_private_click_session(session)
+            or "input.bound_type" not in session.capabilities
+            or not is_plain_left_click_line(item["line"])
+            or posted is None
+            or posted <= 0
+            or type(ready_at) not in (int, float)
+            or not posted <= ready_at <= sys.float_info.max
+            or observed.keys() != {"via", "text_target", "text_caret"}
+            or observed["via"] != "pid-events"
+            or observed["text_target"] != "bound"
+            or not isinstance(rect, list)
+            or len(rect) != 4
+            or any(type(v) is not int for v in rect)
+        ):
+            return None
+        x, y, w, h = rect
+        if not (1 <= w <= 4 and 1 <= h <= 128 and 0 <= x <= frame.width - w and 0 <= y <= frame.height - h):
+            return None
+        return cls(item["cmd_id"], frame.seq, float(ready_at), (x, y, w, h))
+
+    def valid(self, session: Session, source: Frame) -> bool:
+        if not windows_private_click_session(session) or "input.bound_type" not in session.capabilities:
+            return False
+        captured = source.meta.get("captured")
+        if not (source.seq > self.seq and isinstance(captured, float) and captured > self.ready_at):
+            return False
+        frames = session.ring.latest(PRIVATE_CLICK_MAX_FRAMES)
+        click = next((f for f in frames if f.seq == self.seq), None)
+        if click is None or not _no_held_input(session):
+            return False
+        view = _private_click_source_view(session, click, session.clock.now())
+        return view is not None and view.same_surface(source)
+
+    async def only_caret_changes(self, chain: list[Frame]) -> bool:
+        try:
+            return await asyncio.to_thread(_only_caret_changes, chain, self.caret)
+        except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError):
+            return False
+
+
+def _only_caret_changes(chain: list[Frame], caret: tuple[int, int, int, int]) -> bool:
+    # A blink alternates between at most two images. Reject an intervening
+    # edit even when the most recent frame looks like the first one again.
+    # A reused WGC frame may have the same timestamp. A backwards jump
+    # or an unknown timestamp cannot establish continuity.
+    previous = 0.0
+    for frame in chain:
+        captured = frame.meta.get("captured")
+        if not isinstance(captured, float) or captured < previous:
+            return False
+        previous = captured
+    images = {f.jpeg for f in chain}
+    if len(images) == 1:
+        return True
+    if len(images) != 2:
+        return False
+    a, b = images
+    with Image.open(BytesIO(a), formats=["JPEG"]) as before, Image.open(BytesIO(b), formats=["JPEG"]) as after:
+        if before.size != after.size or before.size != (chain[0].width, chain[0].height):
+            return False
+        diff = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
+    box = diff.getbbox()
+    if box is None:
+        return True
+    x, y, w, h = caret
+    # Bound even low-amplitude JPEG ringing to the touched 16px chroma
+    # blocks and one interpolation pixel. Strong edges must fit the caret.
+    if not (
+        box[0] >= x // 16 * 16 - 1
+        and box[1] >= y // 16 * 16 - 1
+        and box[2] <= (x + w + 15) // 16 * 16 + 1
+        and box[3] <= (y + h + 15) // 16 * 16 + 1
+    ):
+        return False
+    strong = diff.crop(box).point(lambda v: 255 if v > 48 else 0)
+    edges = strong.getbbox()
+    if not edges:
+        return False
+    left, top, right, bottom = edges
+    dx, dy = x - box[0], y - box[1]
+    _, rows = strong.crop((dx, dy, dx + w, dy + h)).getprojection()
+    return (
+        dx - 1 <= left < right <= dx + w + 1
+        and dy - 1 <= top < bottom <= dy + h + 1
+        and 2 * sum(bool(n) for n in rows) >= h
+    )
+
+
+async def verify_bound_type(session: Session, step: LiveStep, cmd: Command, gate: WireGate | None) -> Frame | None:
+    field = step.after_click
+    if not isinstance(field, WindowsField) or gate is None or cmd.verb != "type":
+        return None
+    source = step.source
+    live, desktop, target_app = session.live, session.desktop, session.target_app
+
+    def ready() -> bool:
+        return (
+            session.live is live
+            and session.desktop is desktop
+            and session.target_app == target_app
+            and gate.ordinary_allow is cmd
+            and _no_held_input(session, gate)
+            and step.valid(session, typing=True)
+            and not step.sent
+        )
+
+    if not ready():
+        return None
+    latest = session.ring.newest()
+    if latest is None:
+        return None
+    if session.elements.latest is None or session.elements.latest.frame_seq < latest.seq:
+        if not await _wait_for_private_table(session, source, latest.seq, PRIVATE_CLICK_WAIT_S) or not ready():
+            return None
+    found = _private_click_chain(session, source, require_latest_table=True, allow_single=True)
+    if found is None:
+        return None
+    chain, latest, table = found
+    if not await field.only_caret_changes(chain):
+        return None
+    if not ready() or session.ring.newest() is not latest:
+        return None
+    final = _private_click_chain(session, source, require_latest_table=True, allow_single=True)
+    return latest if final is not None and final[2] is table else None
 
 
 def _unchanged(view, chain, x, y):

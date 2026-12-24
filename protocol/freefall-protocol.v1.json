@@ -24,7 +24,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -157,7 +157,7 @@
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
                    {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]},
-                   {"client": "stardive-windows", "platform": "windows", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.private_click"]},
+                   {"client": "stardive-windows", "platform": "windows", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.private_click", "input.bound_type"]},
                    {"client": "StarDive.app", "platform": "macos", "modes": ["dry-run"], "mode": "dry-run", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "dry-run", "capabilities": ["audio.fallback_id"]}]
     },
     "Display": {
@@ -277,6 +277,7 @@
       "examples": [
         {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "dry-run", "planned": ["mouse_move 640 360"]}}]},
         {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]},
+        {"results": [{"cmd_id": "c_4", "ok": true, "at": 3.4, "observed": {"via": "pid-events", "text_target": "bound", "text_caret": [130, 62, 2, 24]}}]},
         {"results": [{"cmd_id": "c_5", "ok": true, "at": 4.25, "observed": {"via": "ax-insert", "ax_result": "insertion_verified"}}]}
       ]
     },
@@ -290,7 +291,18 @@
         "error": {"type": "string"},
         "observed": {
           "type": "object",
-          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. For a macOS background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. A Windows client with input.bound_type can report a single-use focused field and its collapsed text_caret [x,y,width,height] in frame pixels. For a background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
+          "dependentSchemas": {
+            "text_caret": {
+              "required": ["via", "text_target"], "additionalProperties": false,
+              "properties": {
+                "via": {"const": "pid-events"}, "text_target": {"const": "bound"},
+                "text_caret": {"type": "array", "minItems": 4, "maxItems": 4,
+                  "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0},
+                                  {"type": "integer", "minimum": 1, "maximum": 4}, {"type": "integer", "minimum": 1, "maximum": 128}]}
+              }
+            }
+          },
           "if": {"required": ["ax_result"], "properties": {"ax_result": {"const": "insertion_verified"}}},
           "then": {
             "required": ["via"], "additionalProperties": false,
@@ -494,7 +506,7 @@
         "open_folder": {"description": "macOS. With ax.directory a dir_ token binds one scoped row (n=1) to the negotiated gesture or demonstration. Otherwise single-app Background or Drive only. Bind a two-click line to a verified directory row. With ax.directory.local, an authenticated user request can use a verified local directory in Finder. Background may open it without activation; Drive can activate the matched window and must verify focus before double-click. Otherwise retain the original gesture and checks. No replay.",
                         "type": "object", "required": ["table", "n"], "additionalProperties": false,
                         "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
-        "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
+        "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. With input.bound_type on Windows, require a view captured after the binding result envelope ts. Both seq and frame_seq must name the latest verified frame and still match the client's current frame. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
@@ -504,6 +516,7 @@
                    {"cmd_id": "c_7", "line": "press left", "frame_seq": 21, "mode": "background", "single_window": true},
                    {"cmd_id": "c_6", "line": "double 170 118", "frame_seq": 20, "mode": "background", "open_folder": {"table": "t2", "n": 4}},
                    {"cmd_id": "c_7", "line": "double 170 118", "frame_seq": 20, "mode": "drive", "open_folder": {"table": "t2", "n": 4}},
+                   {"cmd_id": "c_8", "line": "type \"test\"", "seq": 25, "frame_seq": 25, "mode": "background", "after_click": "c_4"},
                    {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"}]
     },
     "SafetyEvent": {

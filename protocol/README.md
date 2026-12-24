@@ -55,6 +55,27 @@ takeover immediately before input. A missing or invalid proof stops the
 click. Never retry it as an ordinary click. Older clients keep the full
 image check.
 
+Windows clients that also advertise `input.bound_type` can retain a
+one-use reference to a focused, writable, non-password edit field at
+the click point. The receipt includes `text_target: "bound"` and
+`text_caret`, the insertion point in pixels of the click frame. No field
+contents leave the device in the receipt. The click's `at` records OS
+dispatch. The first view of the bound field must be captured strictly
+after the result envelope's `ts`, once the client has confirmed focus
+and the collapsed selection. The next background `type`
+names the click command in `after_click`. The brain checks every frame
+from the model's view through the latest capture. Only a blink at that
+caret can differ. Both `seq` and `frame_seq` name the last frame checked.
+If the client has already captured another frame it refuses the write.
+A changed surface, a missing frame, a new input or user takeover also
+invalidates the proof.
+
+Before editing, the client rechecks the process instance, window,
+element, focus, selection and original value. It attempts one write
+through UI Automation and reports `ax_result: "insertion_verified"`
+only after reading the expected value back from the same field.
+Reject an invalid or expired reference without posting keystrokes.
+
 For a plain arrow key that requires a single window, the brain must first
 check for `input.single_window` in this session's capabilities. Only a Mac
 client capturing one app in Background mode advertises it. Set

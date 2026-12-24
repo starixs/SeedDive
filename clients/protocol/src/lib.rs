@@ -557,15 +557,29 @@ impl BrainEvent {
             ev::COMMANDS => {
                 let mut batch: Commands = data(&env)?;
                 for (i, cmd) in batch.cmds.iter_mut().enumerate() {
+                    let raw = env.data["cmds"][i].as_object();
                     if cmd.private_click_seq.is_some() {
                         // A guarded click must stand on its own. Don't let a batch default
                         // or fields dropped by serde (e.g. ax_only) change its meaning.
                         const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "private_click_seq"];
-                        if !env.data["cmds"][i].as_object().is_some_and(|m| {
+                        if !raw.is_some_and(|m| {
                             m.len() == FIELDS.len() && FIELDS.iter().all(|field| m.contains_key(*field))
                         }) {
                             // Keep the guard present so this command gets a refusal receipt.
                             cmd.private_click_seq = Some(Value::Null);
+                        }
+                    } else if cmd.after_click.is_some() || raw.is_some_and(|m| m.contains_key("after_click")) {
+                        const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "after_click"];
+                        if !raw.is_some_and(|m| {
+                            m.len() == FIELDS.len()
+                                && FIELDS.iter().all(|field| m.contains_key(*field))
+                                && m["after_click"].as_str().is_some_and(|s| !s.is_empty())
+                                && m["mode"].as_str() == Some("background")
+                                && m["seq"].is_u64()
+                                && m["frame_seq"].is_u64()
+                        }) {
+                            // Keep after_click present so explicit null or extra keys are refused.
+                            cmd.after_click = Some(String::new());
                         }
                     } else if let Some(seq) = batch.frame_seq {
                         cmd.frame_seq.get_or_insert(seq);
@@ -648,6 +662,40 @@ mod tests {
             let mut mixed = click.clone();
             mixed[key] = value;
             assert_eq!(batch(mixed), Some(Value::Null), "{key}");
+        }
+    }
+
+    #[test]
+    fn after_click_needs_its_six_fields_and_rejects_explicit_null() {
+        use serde_json::json;
+        let typed = json!({"cmd_id":"t", "line":"type \"hi\"", "mode":"background",
+            "seq":3, "frame_seq":3, "after_click":"c1"});
+        let parse_one = |cmd: Value| {
+            let packet = json!({"type":"computer.commands", "id":"e", "session":"s", "ts":1,
+                "data":{"frame_seq":3, "cmds":[cmd, {"cmd_id":"w","line":"wait 1"}]}});
+            let BrainEvent::Commands(mut commands) = BrainEvent::parse(&packet.to_string()).unwrap() else {
+                panic!("expected commands")
+            };
+            assert_eq!(commands.cmds[1].frame_seq, Some(3));
+            commands.cmds.remove(0)
+        };
+        assert_eq!(parse_one(typed.clone()).after_click.as_deref(), Some("c1"));
+        let mut missing = typed.clone();
+        missing.as_object_mut().unwrap().remove("frame_seq");
+        let parsed = parse_one(missing);
+        assert_eq!((parsed.after_click.as_deref(), parsed.frame_seq), (Some(""), None));
+        for (key, value) in [
+            ("after_click", Value::Null),
+            ("after_click", json!("")),
+            ("mode", json!("drive")),
+            ("seq", Value::Null),
+            ("ax_only", json!(true)),
+            ("image", json!({"png":""})),
+            ("target", Value::Null),
+        ] {
+            let mut mixed = typed.clone();
+            mixed[key] = value;
+            assert_eq!(parse_one(mixed).after_click.as_deref(), Some(""), "{key}");
         }
     }
 

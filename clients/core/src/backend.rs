@@ -77,7 +77,31 @@ pub enum ElementSource {
     Object(String, String, &'static [&'static str]),
 }
 
+/// A local one-shot reference. Implementations never return the draft or
+/// fall back to keystrokes, even when verification fails after a write.
+pub trait BoundText {
+    fn caret(&self) -> [u32; 4];
+    fn valid(&self) -> bool;
+    /// Return the instant of the actual write, before the synchronous readback.
+    fn insert(self: Box<Self>, text: &str) -> Result<Instant, String>;
+}
+
 pub trait Accessibility {
+    fn supports_bound_type(&self) -> bool {
+        false
+    }
+
+    /// Bind only the focused edit at the global click point. No edit at the
+    /// point is distinct from a known edit whose safety cannot be established.
+    fn bind_text(
+        &mut self,
+        _target: TargetBinding,
+        _mapping: crate::plan::Mapping,
+        _point: [f64; 2],
+    ) -> Result<Option<Box<dyn BoundText>>, String> {
+        Ok(None)
+    }
+
     /// Resolve a row against the most recent tree, including candidates
     /// beyond the numbered table. An ambiguous row is never actionable.
     fn element_source(&self, _element: &AxElement) -> ElementSource {

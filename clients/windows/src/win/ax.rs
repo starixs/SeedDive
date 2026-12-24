@@ -15,7 +15,8 @@
 
 use std::time::Instant;
 
-use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
+use freefall_client_core::backend::{Accessibility, AxAction, BoundText, Inspection};
+use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -272,6 +273,22 @@ impl WinAx {
     }
 }
 impl Accessibility for WinAx {
+    fn supports_bound_type(&self) -> bool {
+        self.background
+    }
+
+    fn bind_text(
+        &mut self,
+        target: TargetBinding,
+        mapping: Mapping,
+        point: [f64; 2],
+    ) -> Result<Option<Box<dyn BoundText>>, String> {
+        if !self.background {
+            return Err("stale_target".into());
+        }
+        super::bound_text::bind(&self.uia, target, mapping, point)
+    }
+
     fn inspect(
         &mut self,
         binding: Option<TargetBinding>,
@@ -630,7 +647,7 @@ fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{IUIAutomation2, Interface, WinAx, wait_for_field};
+    use super::{Accessibility, IUIAutomation2, Interface, WinAx, wait_for_field};
 
     #[test]
     fn read_until_ready_without_reposting() {
@@ -649,10 +666,28 @@ mod tests {
     fn background_disables_automatic_focus_before_pattern_actions() {
         let _apartment = crate::win::initialize_com().unwrap();
         let ax = WinAx::new(true).unwrap();
+        assert!(ax.supports_bound_type());
         let client = ax.uia.cast::<IUIAutomation2>().unwrap();
         // SAFETY: the COM apartment outlives both interfaces. No elements are queried.
         let automatic = unsafe { client.AutoSetFocus() }.unwrap();
         assert!(!automatic.as_bool());
+
+        let mut drive = WinAx::new(false).unwrap();
+        assert!(!drive.supports_bound_type());
+        assert_eq!(
+            drive
+                .bind_text(
+                    freefall_client_core::privacy::TargetBinding { pid: 1, start_time: 1 },
+                    freefall_client_core::plan::Mapping {
+                        region: [0.0, 0.0, 100.0, 100.0],
+                        frame: [100, 100],
+                    },
+                    [10.0, 10.0],
+                )
+                .err()
+                .as_deref(),
+            Some("stale_target")
+        );
     }
 }
 

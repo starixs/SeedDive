@@ -75,6 +75,27 @@ def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
         assert errors(msg)
 
 
+def test_windows_caret_receipt_is_bounded_and_cannot_carry_a_value():
+    observed = {"via": "pid-events", "text_target": "bound", "text_caret": [0, 0, 1, 29]}
+    result = {"cmd_id": "c_4", "ok": True, "at": 1.0, "observed": observed}
+    msg = envelope("computer.command.results", {"results": [result]})
+    assert not errors(msg)
+    for caret in (
+        [False, 0, 1, 29],
+        [-1, 0, 1, 29],
+        [0, 0, 5, 1],
+        [0, 0, 1, 0],
+        [0, 0, 1, 129],
+        [0, 0, 1],
+        [0, 0, 1, 1, 1],
+    ):
+        result["observed"] = observed | {"text_caret": caret}
+        assert errors(msg)
+    for invalid in ({"via": "ax-value"}, {"text_target": "other"}, {"value": "draft"}):
+        result["observed"] = observed | invalid
+        assert errors(msg)
+
+
 def test_schema_is_valid_and_examples_validate():
     Draft202012Validator.check_schema(SPEC)
     checked = 0

@@ -3,9 +3,9 @@
 import base64
 import asyncio
 import json
-import math
 import os
 import re
+import sys
 import time
 import unicodedata
 import uuid
@@ -52,6 +52,8 @@ from .action_approval import needs_approval, sensitive_control
 from .display_stream import AnswerView
 from .screen_directory import ScreenDirectory, names_for
 from .windows_click import (
+    WindowsField,
+    verify_bound_type,
     can_verify_private_click,
     is_single_left_click,
     private_click_candidate,
@@ -869,12 +871,13 @@ class LiveStep:
 
     source: Frame
     mode: str
-    after_click: str | None = None
-    text_target: str | None = None
+    after_click: str | WindowsField | None = None
+    text_target: str | WindowsField | None = None
     text_verified: bool = False
     sent: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
+    readback_at: float | None = None
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
 
@@ -893,7 +896,7 @@ class LiveStep:
                 bundle if isinstance(bundle, str) and bundle else None,
             )
 
-    def valid(self, session, *, windows_click=False, private_click=False):
+    def valid(self, session, *, windows_click=False, private_click=False, typing=False):
         if self.target_valid and not self.target_valid():
             return False
         if self.mode != session.mode or session.stopping or session.frame_hold(self.source) is not None:
@@ -902,6 +905,14 @@ class LiveStep:
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
         mismatch = _approval_mismatch(self.source, latest, session.clock.now())
+        if self.after_click is not None and session.platform == "windows":
+            return (
+                typing
+                and self.mode == "background"
+                and isinstance(self.after_click, WindowsField)
+                and mismatch in (None, "pixels")
+                and self.after_click.valid(session, self.source)
+            )
         if (
             private_click
             and mismatch in (None, "pixels")
@@ -1121,6 +1132,8 @@ class WireSink(Executor):
             # check below validates the approved view against the latest image.
             outdated = not check_approval and await self._stale_target(cmd, frame)
         if action and cmd.verb == "type" and action.after_click:
+            if resolve_platform(s.platform) != "macos":
+                return ExecResult(cmd, error="focus_unverified")
             item["after_click"] = action.after_click
         if action and "target" in item:
             verified = action.dispatch_frame(cmd, frame)
@@ -1349,6 +1362,7 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="stale_target")
         if step:
             # Re-check after any gate or user confirmation. Never rebase coordinates.
+            verified_type = None
             if verified_private is not None:
                 if (
                     step.sent
@@ -1357,11 +1371,27 @@ class WireSink(Executor):
                     or not private_click_candidate(s, step, cmd, frame, self.gate, item)
                 ):
                     return ExecResult(cmd, error="stale_target")
+            elif isinstance(step.after_click, WindowsField):
+                if (
+                    approved
+                    or action
+                    or frame is not step.source
+                    or item.keys() != {"cmd_id", "line", "seq", "frame_seq", "mode"}
+                ):
+                    return ExecResult(cmd, error="stale_target")
+                verified_type = await verify_bound_type(s, step, cmd, self.gate)
+                if verified_type is None:
+                    return ExecResult(cmd, error="stale_target")
+                if self.stopping() or (live and getattr(live, "holding_input", lambda: False)()):
+                    return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
             elif step.sent or not step.valid(s, windows_click=verify_live):
                 return ExecResult(cmd, error="stale_target")
             # Windows already checked the source and may have refreshed its mapping.
             # Other clients need the original sequence for their native checks.
-            if not _windows_desktop(s):
+            if verified_type is not None:
+                # The client must reject a capture that raced this pixel check.
+                item["seq"] = item["frame_seq"] = verified_type.seq
+            elif not _windows_desktop(s):
                 item["seq"] = item["frame_seq"] = step.source.seq
             if verified_private is not None:
                 item["private_click_seq"] = verified_private.seq
@@ -1369,7 +1399,9 @@ class WireSink(Executor):
             if step.after_click:
                 if cmd.verb != "type" or step.mode != "background":
                     return ExecResult(cmd, error="focus_unverified")
-                item["after_click"] = step.after_click
+                item["after_click"] = (
+                    step.after_click.cmd_id if isinstance(step.after_click, WindowsField) else step.after_click
+                )
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:
@@ -1431,9 +1463,7 @@ class WireSink(Executor):
             phase = "no_ack" if not reply else "ack" if reply.get("ok") is True else "failed"
             action.trace_command(phase, cmd, serial, reply=reply)
         at = (reply or {}).get("at")
-        client_t = (
-            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
-        )
+        client_t = float(at) if type(at) in (int, float) and -sys.float_info.max <= at <= sys.float_info.max else None
         if not reply or reply.get("ok") is not True:
             error = (reply or {}).get("error") or "no acknowledgement"
             if step and reply:
@@ -1558,6 +1588,33 @@ class WireSink(Executor):
                 cmd.verb == "click"
                 and s.mode == "background"
                 and isinstance(observed, dict)
+                and s.platform == "windows"
+                and ("text_caret" in observed or "text_target" in observed)
+            ):
+                step.text_target = WindowsField.from_click(
+                    s, verified_private or frame, item, observed, client_t, reply.get("_result_ts")
+                )
+                if step.text_target is None:
+                    step.error = "focus_unverified"
+                    return ExecResult(cmd, error=step.error)
+            elif isinstance(step.after_click, WindowsField):
+                if (
+                    client_t is None
+                    or client_t <= step.after_click.ready_at
+                    or observed != {"via": "ax-value", "ax_result": "insertion_verified"}
+                ):
+                    step.error = "effect_unknown"
+                    return ExecResult(cmd, error=step.error)
+                step.text_verified = True
+                # The envelope follows SetValue and its readback. Keep the OS
+                # posting time for proof; the later clock only guides repaint.
+                stamp = reply.get("_result_ts")
+                if type(stamp) in (int, float) and client_t < stamp <= sys.float_info.max:
+                    step.readback_at = float(stamp)
+            elif (
+                cmd.verb == "click"
+                and s.mode == "background"
+                and isinstance(observed, dict)
                 and observed.get("text_target") == "bound"
             ):
                 step.text_target = item["cmd_id"]
@@ -1565,7 +1622,7 @@ class WireSink(Executor):
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             step.acknowledged_at = s.clock.now()
-            step.client_at = client_t
+            step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
         if cmd.verb in MUTATING:
             acked = s.clock.now()
@@ -1603,7 +1660,13 @@ class WireSink(Executor):
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
         if action:
-            bound = s.mode == "background" and isinstance(observed, dict) and observed.get("text_target") == "bound"
+            # SeedAction does not validate the Windows field or its frame chain.
+            bound = (
+                s.mode == "background"
+                and isinstance(observed, dict)
+                and observed.get("text_target") == "bound"
+                and resolve_platform(s.platform) == "macos"
+            )
             bundle = observed.get("opened_bundle") if isinstance(observed, dict) else None
             action.acknowledged(
                 cmd,

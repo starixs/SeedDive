@@ -1368,6 +1368,10 @@ class Session:
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
+                        if self.private_click_negotiated and "input.bound_type" in self.capabilities:
+                            # A background click can settle after OS dispatch. Keep the
+                            # envelope clock separate from the actual posting time.
+                            r = r | {"_result_ts": event.get("ts")}
                         self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
@@ -3334,6 +3338,7 @@ class Session:
                         self,
                         windows_click=windows_step and lines[0].startswith("click "),
                         private_click=windows_step and is_plain_left_click_line(lines[0]),
+                        typing=windows_step and lines[0].startswith("type "),
                     )
                 ):
                     return ["denied: stale_view"]
