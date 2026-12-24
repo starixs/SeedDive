@@ -384,7 +384,7 @@ final class IslandSession: ObservableObject {
                 if input == .beginSpeech { state.session?.stopSpeaking() }
                 return
             }
-            guard !state.listening else { return }
+            guard state.usesPushToTalkShortcut, !state.listening else { return }
             clearPoints()
             heldToTalk = input == .beginSpeech
             let start = pointer()

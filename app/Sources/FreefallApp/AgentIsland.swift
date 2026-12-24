@@ -717,7 +717,7 @@ struct AgentIsland: View {
 
         var actionItems: [SeedMenuItem] = []
         if state.live {
-            actionItems.append(SeedMenuItem(id: "stop-live", title: tr("停止监听", "Stop Listening"), symbol: "mic.slash") {
+            actionItems.append(SeedMenuItem(id: "stop-live", title: tr("暂停聆听", "Pause listening"), symbol: "mic.slash") {
                 if state.live { session.toggleLive() }
             })
         }

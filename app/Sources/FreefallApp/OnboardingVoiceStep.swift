@@ -4,7 +4,7 @@ import SwiftUI
 
 extension OnboardingView {
     var showPointingExample: Bool {
-        primaryEnabled && grantedCount == 3 && state.shortcutNote == nil && state.provider != "Demo"
+        state.usesPushToTalkShortcut && primaryEnabled && grantedCount == 3 && state.shortcutNote == nil && state.provider != "Demo"
     }
 
     var pointingExample: some View {
@@ -30,6 +30,14 @@ extension OnboardingView {
 
     var talkHint: String {
         if let issue = state.shortcutNote { return issue }
+        if !state.usesPushToTalkShortcut {
+            if let key = state.workingOpenShortcut?.display {
+                return micGranted ? tr("按 \(key) 唤起小岛直接说话", "Press \(key) to summon the island and speak")
+                    : tr("开启麦克风后，按 \(key) 唤起小岛说话", "Allow microphone access, then press \(key) to speak")
+            }
+            return micGranted ? tr("唤起小岛直接说话", "Summon the island to speak")
+                : tr("开启麦克风后，唤起小岛即可直接说话", "Allow microphone access to speak from the island")
+        }
         let key = state.companion.talk.display
         return micGranted ? tr("按住 \(key) 说话", "Hold \(key) to talk")
             : tr("开启麦克风后，按住 \(key) 说话", "Allow microphone access to talk with \(key)")

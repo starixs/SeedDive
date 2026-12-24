@@ -382,20 +382,21 @@ struct OnboardingView: View {
         let icon, name, why, pane: String
     }
 
-    static var permissionInfo: [PermissionInfo] {
+    static func permissionInfo(pushToTalk: Bool) -> [PermissionInfo] {
         [
             PermissionInfo(icon: "hand.tap.fill", name: ControlPermission.displayName(),
                            why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
             PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
                            why: tr("查看共享画面", "See the shared screen"), pane: "Privacy_ScreenCapture"),
             PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
-                           why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
+                           why: pushToTalk ? tr("按住说话与连续语音", "Hold to talk and live voice")
+                                           : tr("实时语音聆听", "Hands-free live voice"), pane: "Privacy_Microphone"),
         ]
     }
 
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
-        let info = Self.permissionInfo
+        let info = Self.permissionInfo(pushToTalk: state.usesPushToTalkShortcut)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(tr("系统权限", "System permissions"))

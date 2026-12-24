@@ -43,19 +43,24 @@ extension SettingsView {
     }
 
     @ViewBuilder var shortcuts: some View {
+        let useTalk = state.usesPushToTalkShortcut
+        let openOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.stop] : [state.companion.stop]
+        let stopOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.open] : [state.companion.open]
         PreferenceGroup(tr("唤起与输入", "Start and talk"), icon: "mic") {
-            PreferenceRow(tr("按住说话", "Push to talk")) {
-                ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open], clearable: false) {
-                    if let shortcut = $0 { state.companion.talk = shortcut }
+            if useTalk {
+                PreferenceRow(tr("按住说话", "Push to talk")) {
+                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open], clearable: false) {
+                        if let shortcut = $0 { state.companion.talk = shortcut }
+                    }
                 }
             }
-            PreferenceRow(tr("打开指令框", "Open the command box")) {
-                ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop], clearable: true) {
+            PreferenceRow(useTalk ? tr("打开指令框", "Open the command box") : tr("唤起小岛", "Summon island")) {
+                ShortcutRecorder(current: state.companion.open, others: openOthers, clearable: true) {
                     state.companion.open = $0
                 }
             }
             if let note = state.openShortcutNote { PreferenceHint(note, color: P.danger) }
-            if state.companion.talk != .defaultTalk {
+            if useTalk && state.companion.talk != .defaultTalk {
                 Button(tr("恢复为 ⌃Space", "Restore ⌃Space")) { state.companion.talk = .defaultTalk }.buttonStyle(SeedActionLink())
             }
         }
@@ -64,7 +69,7 @@ extension SettingsView {
                 StopShortcutHint()
             }
             PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
-                ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open], clearable: true) {
+                ShortcutRecorder(current: state.companion.stop, others: stopOthers, clearable: true) {
                     state.companion.stop = $0
                 }
             }
@@ -547,16 +552,16 @@ private struct SkydiveReplayTools: View {
                                   "Screen paused. Select one display or app. The local microphone recording continues."), color: P.hold)
             } else {
                 PreferenceHint(state.live
-                    ? tr("停止监听后，本机仍会录下麦克风和共享画面。", "Stopping listening keeps recording your microphone and shared screen locally.")
-                    : tr("监听已关闭。本机仍在录制麦克风和共享画面。", "Listening is off. Your microphone and shared screen are still being recorded locally."))
+                    ? tr("暂停聆听后，本机仍会录下麦克风和共享画面。", "Pausing listening keeps recording your microphone and shared screen locally.")
+                    : tr("聆听已暂停。本机仍在录制麦克风和共享画面。", "Listening is paused. Your microphone and shared screen are still being recorded locally."))
             }
             HStack {
                 Button(tr("停止录制", "Stop recording")) { state.stopTestRecording() }
                     .tint(P.danger)
                 if state.live {
-                    Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+                    Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
                 } else if state.localSkydive {
-                    Button(tr("恢复监听", "Resume listening")) { state.setLive(true) }
+                    Button(tr("恢复聆听", "Resume listening")) { state.setLive(true) }
                         .disabled(state.testScope == nil)
                 }
             }
@@ -574,8 +579,8 @@ private struct SkydiveReplayTools: View {
             }
             if let replayError { PreferenceHint(replayError, color: P.danger) }
             if state.live {
-                PreferenceHint(tr("请先停止当前监听，再录制新会话。", "Stop listening before recording a new session."))
-                Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+                PreferenceHint(tr("请先暂停当前聆听，再录制新会话。", "Pause listening before recording a new session."))
+                Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
             } else {
                 start
             }

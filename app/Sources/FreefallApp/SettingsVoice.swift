@@ -25,8 +25,8 @@ extension SettingsView {
     var liveStreamNote: String {
         let stream = state.selectedLiveProvider
         let recipient = AppState.recipientLabel(Disclosure.recipient(spec: stream) ?? stream)
-        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「停止监听」或连按两次 Esc 关麦。",
-                  "Streams your voice and sends shared screen images to \(recipient). Choose Stop Listening or press Esc twice to mute.")
+        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「暂停聆听」或连按两次 Esc 关麦。",
+                  "Streams your voice and sends shared screen images to \(recipient). Choose Pause listening or press Esc twice to mute.")
     }
 
     /// Show the model from the actual voice selection, without the engine prefix.
@@ -330,9 +330,9 @@ private struct SkydiveControls: View {
         let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
         let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
         if state.live {
-            PreferenceRow(state.liveReady ? tr("正在监听", "Listening")
+            PreferenceRow(state.liveReady ? tr("正在聆听", "Listening")
                                             : tr("正在连接实时语音…", "Connecting to live voice…")) {
-                Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+                Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
             }
         } else if state.startingLocalService || state.status == .connecting {
             PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
@@ -377,8 +377,8 @@ private struct SkydiveControls: View {
             PreferenceHint(tr("当前仅允许本机转写。关闭下方的本机转写后，才能开启连续语音。",
                               "Local transcription is on. Turn it off below before starting live voice."), color: P.hold)
         } else if saved {
-            PreferenceSwitch(tr("唤起小岛时自动开启监听", "Start listening when summoned"),
-                             tr("连按两次 Esc 或点「停止监听」关麦。", "Press Esc twice or choose Stop listening to mute."),
+            PreferenceSwitch(tr("唤起小岛时自动开启聆听", "Start listening when summoned"),
+                             tr("连按两次 Esc 或点「暂停聆听」关麦。", "Press Esc twice or choose Pause listening to mute."),
                              Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
                                      set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))
                 .disabled(busy)

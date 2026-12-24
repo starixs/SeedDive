@@ -230,25 +230,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopHotkey = nil
         openHotkey = nil
         var taken: [String] = []
+        let useTalk = state.usesPushToTalkShortcut
         let talk = state.companion.talk
-        refreshIndicator()  // the tooltip names the chosen talk shortcut
-        let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
-                       down: { [weak self] in
-                           guard let self else { return }
-                           if state.onboarded { island.send(.beginSpeech) }
-                           else { show("onboarding") }
-                       },
-                       up: { [weak self] in self?.island.send(.endSpeech) })
-        if h.registered { hotkey = h } else { taken.append(talk.display) }
+        refreshIndicator()  // the tooltip names the chosen invoke/talk shortcut
+        if useTalk {
+            let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
+                           down: { [weak self] in
+                               guard let self else { return }
+                               if state.onboarded { island.send(.beginSpeech) }
+                               else { show("onboarding") }
+                           },
+                           up: { [weak self] in self?.island.send(.endSpeech) })
+            if h.registered { hotkey = h } else { taken.append(talk.display) }
+        }
         if let stop = state.companion.stop {
             let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
                            down: { [weak self] in self?.island.send(.stop) }, up: {})
             if s.registered { stopHotkey = s } else { taken.append(stop.display) }
         }
-        // The open shortcut: refused when it is the talk or stop shortcut, or
+        // The open shortcut: refused when it is the active talk or stop shortcut, or
         // one macOS holds itself; said so in Settings and onboarding.
         let c = state.companion
-        var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: c.talk, stop: c.stop,
+        let activeTalk: Shortcut? = useTalk ? c.talk : nil
+        var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: activeTalk, stop: c.stop,
                                                          systemHeld: c.open.map(systemHolds) ?? false)
         if let open = c.open, openProblem == nil {
             let o = Hotkey(id: 3, keyCode: UInt32(open.keyCode), modifiers: open.carbonModifiers,
@@ -260,12 +264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if o.registered {
                 openHotkey = o
             } else {
-                openProblem = CommandBox.openShortcutProblem(open: open, talk: c.talk, stop: c.stop,
+                openProblem = CommandBox.openShortcutProblem(open: open, talk: activeTalk, stop: c.stop,
                                                              systemHeld: false, registered: false)
             }
         }
         state.openShortcutNote = openProblem
-        let held = systemHolds(talk)
+        let held = useTalk && systemHolds(talk)
         state.shortcutNote = !taken.isEmpty
             ? tr("\(taken.joined(separator: "、")) 已被其他应用占用，请更换快捷键。",
                  "\(taken.joined(separator: " and ")) is already used by another app. Pick another shortcut.")
@@ -354,6 +358,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceHint = ListeningGuidance.menuBarPausedHint
         } else if state.automaticIslandVoice && !state.listening {
             voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
+        } else if !state.usesPushToTalkShortcut {
+            if let key = state.workingOpenShortcut {
+                voiceHint = tr("按 \(key.display) 唤起小岛。", "Press \(key.display) to summon the island.")
+            } else {
+                voiceHint = tr("点击菜单栏图标唤起小岛。", "Click the menu bar icon to summon the island.")
+            }
         } else {
             voiceHint = tr("按住 \(state.companion.talk.display) 说话。", "Hold \(state.companion.talk.display) to talk.")
         }
@@ -410,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             record.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
         }
         if state.live {
-            let pause = m.addItem(withTitle: tr("停止监听", "Stop Listening"), action: #selector(stopListening), keyEquivalent: "")
+            let pause = m.addItem(withTitle: tr("暂停聆听", "Pause listening"), action: #selector(stopListening), keyEquivalent: "")
             pause.target = self
             pause.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: nil)
         }

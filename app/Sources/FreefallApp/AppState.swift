@@ -509,7 +509,7 @@ final class AppState: ObservableObject {
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
     /// the picked voice. No microphone, no brain. The cloud voice sends only
     /// this line to OpenAI, and only with its key saved; otherwise it plays on this Mac.
-    static let testReplyText = tr("你好，我是 StarDive。按住说话快捷键，告诉我你要做什么。", "Hi, I'm StarDive. Hold the talk keys and tell me what to do.")
+    static let testReplyText = tr("你好，我是 StarDive。唤起小岛，告诉我你要做什么。", "Hi, I'm StarDive. Summon the island and tell me what to do.")
     var testVoice: SpeechEngine?
 
     func playTestReply(_ text: String = AppState.testReplyText) {
@@ -791,19 +791,30 @@ final class AppState: ObservableObject {
     }
     @Published var liveProvider: String {
         willSet { if liveProvider != newValue { endLiveForProviderChange() } }
-        didSet { defaults.set(liveProvider, forKey: "liveProvider") }
+        didSet {
+            defaults.set(liveProvider, forKey: "liveProvider")
+            if liveProvider != oldValue { shortcutsChanged?() }
+        }
     }
     // Ark used to ignore the saved realtime engine. Give it an explicit opt-in
     // so an old selection from another planner cannot change an existing mic.
     @Published var skydiveForArk: Bool {
         willSet { if skydiveForArk != newValue && usesArk { endLiveForProviderChange() } }
-        didSet { defaults.set(skydiveForArk, forKey: "skydiveForArk") }
+        didSet {
+            defaults.set(skydiveForArk, forKey: "skydiveForArk")
+            if skydiveForArk != oldValue { shortcutsChanged?() }
+        }
     }
     var canChooseSkydive: Bool { edition == .openSource && !usesRaixis && provider != "Demo" }
     var hostedSkydive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisSkydive }
     var usesSkydive: Bool {
         if usesRaixis { return hostedSkydive }
         return canChooseSkydive && (usesArk ? skydiveForArk : liveProvider == LiveProviders.qwenDirect)
+    }
+    /// Official edition and Qwen Multi-step mode rely on hands-free listening
+    /// and typing; retire the legacy push-to-talk global shortcut there.
+    var usesPushToTalkShortcut: Bool {
+        edition == .openSource && !usesSkydive
     }
 
     /// A realtime stream needs its own opt-in. Never inherit it from the clip provider.
@@ -2803,8 +2814,8 @@ final class AppState: ObservableObject {
 
     var liveAudioNote: String {
         if hostedSkydive {
-            return tr("唤起小岛后，锐识会向阿里云千问实时转发麦克风声音和共享画面。点「停止监听」或连按两次 Esc 关麦。停止任务后仍会监听。",
-                      "Summoning the island streams microphone audio and the shared view through Raixis to Alibaba Cloud Qwen. Choose Stop Listening or press Esc twice to mute. Stopping a task keeps listening on.")
+            return tr("唤起小岛后，锐识会向阿里云千问实时转发麦克风声音和共享画面。点「暂停聆听」或连按两次 Esc 关麦。停止任务后仍会保持聆听。",
+                      "Summoning the island streams microphone audio and the shared view through Raixis to Alibaba Cloud Qwen. Choose Pause listening or press Esc twice to mute. Stopping a task keeps listening on.")
         }
         if usesSeedRealtime { return seedRealtimeNote }
         return usesDoubaoLive
@@ -3148,11 +3159,11 @@ final class AppState: ObservableObject {
         return CompanionNotice.error(code: "live", message: reason).full
     }
 
-    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// Push to talk: hold ⌃Space (open-source non-Qwen-Live modes only).
     func startListening() {
         cancelLiveStart()
         session?.stopSpeaking()  // the talk shortcut silences StarDive at once
-        guard !listening, !live else { return }
+        guard usesPushToTalkShortcut, !listening, !live else { return }
         if let issue = seedPlannerIssue { notify(issue, state: .error); return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
