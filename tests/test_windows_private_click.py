@@ -470,18 +470,20 @@ def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captu
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("state", ["late", "title", "painted", "static", "held"])
+@pytest.mark.parametrize("state", ["late", "title", "titles", "titles_expired", "painted", "static", "held"])
 def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, state):
     from freefall.skydive.dsl import parse_dsl_line
 
     async def run():
         s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.05})
+        if state == "titles_expired":
+            s.live.heartbeat_s = 0
         source = s.ring.newest()
         # The client verifies a newer frame than the model image.
         badge = (13, 61, 105)
         verified = await _push_frame(s, 26, _frame_jpeg(badge=badge), t=100.02, unchanged=True)
         # A window title can repaint before the focused control itself.
-        prepaint = _frame_jpeg(badge=(111, 43, 51)) if state == "title" else verified.jpeg
+        prepaint = _frame_jpeg(badge=(111, 43, 51)) if state.startswith("title") else verified.jpeg
         focused = _frame_jpeg(badge=badge, patch=((90, 75, 230, 79), (8, 23, 43)))
         act, wait = s.live_act, s.ring.wait_for
         evidence, waits = [], []
@@ -501,6 +503,10 @@ def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, 
                 elif state in ("late", "title"):
                     await _push_frame(s, 28, prepaint, t=100.2, unchanged=True)
                     await _push_frame(s, 29, focused, t=100.4, unchanged=True)
+                elif state.startswith("titles"):
+                    await _push_frame(s, 28, _frame_jpeg(badge=(5, 117, 85)), t=100.3, unchanged=True)
+            elif len(waits) == 3 and state == "titles":
+                await _push_frame(s, 29, focused, t=100.7, unchanged=True)
             return await wait(predicate, 0)
 
         monkeypatch.setattr(s, "live_act", clicked)
@@ -512,12 +518,14 @@ def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, 
             assert result == ("effect_unknown", "failed") and s.live._clicked_field is None
             return
         assert result == ("dispatched_check_new_frame", "observe")
-        assert evidence[-1] == (29 if state in ("late", "title") else 27)
-        assert len(waits) == (1 if state == "painted" else 2)
-        if len(waits) > 1:
-            assert 0 < waits[-1] <= windows_click.PRIVATE_CLICK_WAIT_S
+        if state == "titles_expired":
+            assert waits == [0, 0] and evidence[-1] == 28
+            return
+        assert evidence[-1] == (29 if state in ("late", "title", "titles") else 27)
+        assert len(waits) == {"titles": 3, "painted": 1}.get(state, 2)
+        assert all(0 < timeout <= windows_click.PRIVATE_CLICK_WAIT_S for timeout in waits[1:])
         # The original stale view still cannot authorize a write.
-        if state in ("late", "title"):
+        if state in ("late", "title", "titles"):
             stale = s.ring.latest(3)[0]
             edit = LiveStep(stale, "background", after_click=s.live._clicked_field)
             await act(['type "draft"'], step=edit)
@@ -640,6 +648,7 @@ def test_bound_edit_out_of_range_clocks(monkeypatch, oversize):
         "blink_after_readback",
         "title_after_readback",
         "title_blink_after_readback",
+        "titles_after_readback",
     ],
 )
 def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state):
@@ -660,6 +669,7 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
             "painted_title": _frame_jpeg(badge=badge, patch=text),
             "painted_scene": _frame_jpeg(bg=(25, 25, 25)),
             "title": _frame_jpeg(badge=badge),
+            "titles": _frame_jpeg(badge=badge),
             "title_blink": _frame_jpeg(badge=badge, patch=((139, 80, 140, 109), (12, 12, 12))),
         }.get(state.removesuffix("_after_readback"), source.jpeg)
         captured = 100.263 if state.endswith("after_readback") else 100.2004
@@ -673,7 +683,12 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
 
         async def next_frame(predicate, timeout):
             waits.append(timeout)
-            if len(waits) == 2 and state != "static":
+            if state == "titles_after_readback":
+                if len(waits) == 2:
+                    await _push_frame(s, 28, _frame_jpeg(badge=(5, 117, 85)), t=100.4, unchanged=True)
+                elif len(waits) == 3:
+                    await _push_frame(s, 30, repaint, t=100.6, unchanged=True)
+            elif len(waits) == 2 and state != "static":
                 # WGC can repeat the old draft even after UIA has read back the new one.
                 await _push_frame(s, 28, first, t=100.4, meta={"captured": captured}, unchanged=True)
                 await _push_frame(s, 29, source.jpeg, t=100.5, meta={"captured": 100.28}, unchanged=True)
@@ -686,7 +701,8 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
         edit = parse_dsl_line('type "test"')
         assert await s.live._dispatch_dsl(edit, source, 100.2) == ("field_value_verified", "observe")
         assert observations[-1] == (27 if state.startswith("painted") or state == "static" else 30)
-        assert len(waits) == (1 if state.startswith("painted") else 2)
+        expected_waits = 1 if state.startswith("painted") else 2
+        assert len(waits) == (3 if state == "titles_after_readback" else expected_waits)
         assert 0 < waits[-1] <= s.live.heartbeat_s
         assert len(ws.commands) == 2 and not s.live._unknown_lines
 

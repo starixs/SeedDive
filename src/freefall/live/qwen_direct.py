@@ -1857,7 +1857,8 @@ class QwenDirectLiveAgent:
             if step.text_target or step.text_verified:
                 # A bound field may look identical even after AX readback. Still
                 # require a fresh frame before the model can issue another action.
-                deadline = asyncio.get_running_loop().time() + self.heartbeat_s
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self.heartbeat_s
                 changed = await self.s.ring.wait_for(
                     lambda f: (
                         f.seq > raw_frame.seq
@@ -1866,11 +1867,11 @@ class QwenDirectLiveAgent:
                     ),
                     self.heartbeat_s,
                 )
-                # A UIA acknowledgment can precede the focus outline. Compare
-                # with the actual click frame, even if the model saw an older one.
-                if changed is not None:
-                    field = step.text_target
-                    prefer_after = None
+                # Several unrelated paints can precede the focus outline or
+                # edited text. Recheck each distinct frame against the original
+                # field without restarting the action's observation deadline.
+                field = step.text_target
+                while changed is not None and self.s.frame_hold(raw_frame) is None:
                     if isinstance(field, WindowsField) and await field.focus_unchanged(self.s, changed):
                         prefer_after = field.ready_at
                     elif (
@@ -1881,19 +1882,23 @@ class QwenDirectLiveAgent:
                         # UIA can read the new value before the first repaint.
                         # Neither the old draft nor its blinking caret is a repaint.
                         prefer_after = step.readback_at
-                    if prefer_after is not None:
-                        later = await self.s.ring.wait_for(
-                            lambda f: (
-                                f.seq > changed.seq
-                                and f.meta.get("meta_received")
-                                and shows_after(f, acknowledged_at, prefer_after)
-                                and f.jpeg != changed.jpeg
-                                and (field is not None or f.jpeg != raw_frame.jpeg)
-                            ),
-                            min(PRIVATE_CLICK_WAIT_S, max(0, deadline - asyncio.get_running_loop().time())),
-                        )
-                        if later is not None:
-                            changed = later
+                    else:
+                        break
+                    later = await self.s.ring.wait_for(
+                        lambda f, previous=changed, after=prefer_after: (
+                            f.seq > previous.seq
+                            and f.meta.get("meta_received")
+                            and shows_after(f, acknowledged_at, after)
+                            and f.jpeg != previous.jpeg
+                            and (field is not None or f.jpeg != raw_frame.jpeg)
+                        ),
+                        min(PRIVATE_CLICK_WAIT_S, max(0, deadline - loop.time())),
+                    )
+                    if later is None:
+                        break
+                    changed = later
+                    if loop.time() >= deadline:
+                        break
             else:
 
                 async def next_change(seq: int, deadline: float) -> Frame | None:
