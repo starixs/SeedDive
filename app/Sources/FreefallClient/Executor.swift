@@ -819,6 +819,29 @@ public final class Executor {
         let press: (() -> AXError)?
     }
 
+    /// Pure resolution for `pixelHit`: presses a pressable control at the exact
+    /// hit or up to 2 levels above a passive `AXStaticText`/`AXImage` leaf whose
+    /// enclosing bounds contain `point`. Returns `nil` for plain text, containers,
+    /// or canvas so those fall through to exact coordinate events.
+    static func resolvePixelHitChain(
+        pid: pid_t,
+        point: CGPoint,
+        chain: [AXClickCandidate]
+    ) -> PixelHit? {
+        for (depth, node) in chain.prefix(3).enumerated() {
+            if node.pid != pid {
+                return depth == 0 ? PixelHit(pid: node.pid, frame: nil, enabled: false, press: nil) : nil
+            }
+            if AXNode.pressRoles.contains(node.role), node.canPress() {
+                let frame = node.frame()
+                if depth > 0, frame?.contains(point) != true { return nil }
+                return PixelHit(pid: node.pid, frame: frame, enabled: node.enabled(), press: node.press)
+            }
+            guard Self.passiveLeafRoles.contains(node.role) else { return nil }
+        }
+        return nil
+    }
+
     var pixelHit: (pid_t, CGPoint) -> PixelHit? = { pid, point in
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.1)
@@ -837,11 +860,38 @@ public final class Executor {
                 return executor.axType(text, app: app, planned: [], expected: hit, bound: true)
             }, press: nil)
         }
-        guard AXNode.pressRoles.contains(role),
-              hit.actions.contains(kAXPressAction) else { return nil }
-        return PixelHit(pid: owner, frame: attrs.frame, enabled: attrs.enabled) {
-            AXUIElementPerformAction(hit.element, kAXPressAction as CFString)
+        var chain: [AXClickCandidate] = [
+            AXClickCandidate(
+                pid: owner,
+                role: role,
+                frame: { attrs.frame },
+                enabled: { attrs.enabled },
+                canPress: { hit.actions.contains(kAXPressAction) },
+                summary: { [:] },
+                press: { AXUIElementPerformAction(hit.element, kAXPressAction as CFString) }
+            )
+        ]
+        if Executor.passiveLeafRoles.contains(role) {
+            var parent = hit.parent
+            for _ in 0..<2 {
+                guard let n = parent else { break }
+                AXUIElementSetMessagingTimeout(n.element, 0.1)
+                let pAttrs = n.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute])
+                guard let pRole = pAttrs.string(kAXRoleAttribute) else { break }
+                chain.append(AXClickCandidate(
+                    pid: n.pid,
+                    role: pRole,
+                    frame: { pAttrs.frame },
+                    enabled: { pAttrs.enabled },
+                    canPress: { n.actions.contains(kAXPressAction) },
+                    summary: { [:] },
+                    press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
+                ))
+                guard Executor.passiveLeafRoles.contains(pRole) else { break }
+                parent = n.parent
+            }
         }
+        return Executor.resolvePixelHitChain(pid: pid, point: point, chain: chain)
     }
 
     /// A live frame identifies an exact point. Never walk up to an ancestor

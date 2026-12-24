@@ -113,15 +113,42 @@ def compute_tile_dimensions(
     else:
         scale = 1.0
 
-    cols = max(1, round((src_w * scale) / tile_size))
-    rows = max(1, round((src_h * scale) / tile_size))
-    while cols * rows > budget_tokens:
-        if cols >= rows and cols > 1:
-            cols -= 1
-        elif rows > 1:
-            rows -= 1
-        else:
-            break
+    ideal_cols = (src_w * scale) / tile_size
+    ideal_rows = (src_h * scale) / tile_size
+    src_ar = src_w / src_h
+
+    # Search nearby 32x32 grid sizes within budget to minimize aspect-ratio
+    # distortion while keeping high effective pixel utilization (no letterboxing).
+    target_tiles = min(budget_tokens, max(1, int(round(ideal_cols * ideal_rows))))
+    min_tiles = max(1, int(math.floor(target_tiles * 0.88)))
+    c_lo = max(1, int(math.floor(ideal_cols)) - 3)
+    c_hi = max(1, int(math.ceil(ideal_cols)) + 2)
+    r_lo = max(1, int(math.floor(ideal_rows)) - 3)
+    r_hi = max(1, int(math.ceil(ideal_rows)) + 2)
+
+    best: tuple[float, int, int, int] | None = None
+    for c in range(c_lo, c_hi + 1):
+        for r in range(r_lo, r_hi + 1):
+            tiles = c * r
+            if tiles > budget_tokens or tiles < min_tiles:
+                continue
+            distort = abs((c / r) / src_ar - 1.0)
+            cand = (distort, -tiles, c, r)
+            if best is None or cand < best:
+                best = cand
+
+    if best is not None:
+        _, _, cols, rows = best
+    else:
+        cols = max(1, round(ideal_cols))
+        rows = max(1, round(ideal_rows))
+        while cols * rows > budget_tokens:
+            if cols >= rows and cols > 1:
+                cols -= 1
+            elif rows > 1:
+                rows -= 1
+            else:
+                break
 
     return cols * tile_size, rows * tile_size, cols * rows
 
@@ -144,8 +171,7 @@ def scale_frame(
             dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
             # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions.
             if (
-                cursor_norm is None
-                and im.format == "JPEG"
+                im.format == "JPEG"
                 and (dst_w, dst_h) == (src_w, src_h)
                 and len(image) <= 180_000
             ):
@@ -172,12 +198,8 @@ def scale_frame(
         resized = rgb
 
     out = BytesIO()
-    if cursor_norm is not None:
-        # Mark the model view only. The control and diff paths retain unmodified pixels.
-        x, y = round(cursor_norm[0] * dst_w / 1000), round(cursor_norm[1] * dst_h / 1000)
-        draw = ImageDraw.Draw(resized)
-        draw.ellipse((x - 15, y - 15, x + 15, y + 15), outline="black", width=4)
-        draw.ellipse((x - 14, y - 14, x + 14, y + 14), outline="cyan", width=2)
+    # Keep pixels clean: pointer position is conveyed via text `cursor=(x,y)`
+    # without painting a circle over small buttons or text.
     resized.save(out, format="JPEG", quality=quality, subsampling=0 if tier == "inspect" else 2)
     return ScaledFrame(
         jpeg=out.getvalue(),
@@ -283,6 +305,20 @@ class TileDiffDetector:
     def _change_ratio(self, before: bytes, after: bytes) -> float:
         changed = sum(abs(a - b) >= self.pixel_threshold for a, b in zip(before, after))
         return changed / max(1, len(after))
+
+    def frame_change_ratio(self, before: bytes, after: bytes) -> float:
+        """Compute global 32x32 RGB tile change ratio without mutating live state."""
+        size = (self.grid_cols, self.grid_rows)
+        with Image.open(BytesIO(before)) as a, Image.open(BytesIO(after)) as b:
+            ga = a.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
+            gb = b.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
+        thresh = max(8, self.pixel_threshold)
+        total = self.grid_cols * self.grid_rows
+        changed = sum(
+            max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh
+            for i in range(0, len(ga), 3)
+        )
+        return changed / max(1, total)
 
     def click_in_transition(self, before: bytes, after: bytes, x: int, y: int, threshold: float) -> bool:
         """Compare these two frames without advancing the live detector."""

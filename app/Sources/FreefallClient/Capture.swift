@@ -476,11 +476,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var lastRegionCheck: Double = 0
 
     /// `full`: the display the stream captures (default: the current one).
-    func configuration(for area: DisplayGeometry, full: DisplayGeometry? = nil, skydive: Bool? = nil) -> SCStreamConfiguration {
+    func configuration(for area: DisplayGeometry, full: DisplayGeometry? = nil, skydive: Bool? = nil, maxEdge: Int? = nil) -> SCStreamConfiguration {
         let full = full ?? fullDisplay
         let active = skydive ?? skydiveSampling
         let cfg = SCStreamConfiguration()
-        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: options.maxEdge)
+        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge ?? options.maxEdge)
         cfg.width = w
         cfg.height = h
         if area != full {
@@ -720,10 +720,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The geometry `pb` was captured with, or nil when the frame may belong
     /// to a configuration other than the current one.
-    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?) -> DisplayGeometry? {
+    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?, maxEdge: Int? = nil) -> DisplayGeometry? {
         if regionPending || movingTo != nil { return nil }
         if let t = displayTime, t < regionSince { return nil }
-        let (w, h) = Mapping.frameSize(widthPt: display.widthPt, heightPt: display.heightPt, scale: display.scale, maxEdge: options.maxEdge)
+        let (w, h) = Mapping.frameSize(widthPt: display.widthPt, heightPt: display.heightPt, scale: display.scale, maxEdge: maxEdge ?? options.maxEdge)
         guard CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h else { return nil }
         return display
     }
@@ -901,10 +901,24 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in done(sb?.imageBuffer) }
     }
 
+    private var pendingInspectMaxEdge: Int?
+
     private enum SnapshotKind {
         case quiet(afterHold: Bool)
         case trailing(bypassPace: Bool)
         case actionBoundary
+        case inspect(maxEdge: Int)
+    }
+
+    /// Capture one fresh frame at up to `maxEdge` pixels on its long edge
+    /// through the current content filter, mask and geometry checks.
+    func requestInspectSnapshot(maxEdge: Int) {
+        let clamped = min(max(maxEdge, options.maxEdge), 4096)
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.lastHold == nil else { return }
+            self.refreshRegionIfDue()
+            self.requestSnapshot(.inspect(maxEdge: clamped))
+        }
     }
 
     /// A quiet stream can go silent or keep delivering empty samples. Only a
@@ -916,25 +930,29 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func requestSnapshot(_ kind: SnapshotKind) {
         guard !stopped, !snapshotPending, !regionPending, movingTo == nil else {
-            if snapshotPending, !stopped, skydiveSampling, !regionPending, movingTo == nil {
+            if snapshotPending, !stopped, !regionPending, movingTo == nil {
                 switch kind {
-                case .trailing(let bypassPace):
+                case .inspect(let maxEdge):
+                    pendingInspectMaxEdge = max(pendingInspectMaxEdge ?? 0, maxEdge)
+                case .trailing(let bypassPace) where skydiveSampling:
                     if var intent = trailing {
                         intent.snapshotQueued = true
                         intent.bypassPace = intent.bypassPace || bypassPace
                         trailing = intent
                     }
-                case .actionBoundary:
+                case .actionBoundary where skydiveSampling:
                     actionSnapshotQueued = pacer.hasActionBoundary
-                case .quiet:
+                case .quiet, .trailing, .actionBoundary:
                     break
                 }
             }
             return
         }
         let asked = now()
+        let inspectMaxEdge: Int?
         switch kind {
         case .quiet(let afterHold):
+            inspectMaxEdge = nil
             if afterHold {
                 // The frame that cleared the hold was captured before the new
                 // grant. Request fresh pixels, without a loop on a flapping hold.
@@ -944,19 +962,26 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard trailing == nil, asked - lastSent >= options.heartbeat else { return }
             }
         case .trailing:
+            inspectMaxEdge = nil
             guard skydiveSampling, trailing != nil else { return }
         case .actionBoundary:
+            inspectMaxEdge = nil
             guard skydiveSampling, pacer.actionBoundarySatisfied(by: asked) else { return }
+        case .inspect(let maxEdge):
+            inspectMaxEdge = maxEdge
+            guard lastHold == nil else { return }
         }
         snapshotPending = true
         let generation = filterGeneration
         let sampleGen = completeGeneration
         let sentSeq = seq
         let token = pendingToken
-        snapshot(configuration(for: display)) { [weak self] pb in
+        snapshot(configuration(for: display, maxEdge: inspectMaxEdge)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
                 self.snapshotPending = false
+                let retryInspect = self.pendingInspectMaxEdge
+                self.pendingInspectMaxEdge = nil
                 let retryTrailing = self.trailing?.snapshotQueued == true
                 let retryBypass = self.trailing?.bypassPace == true
                 if retryTrailing {
@@ -965,12 +990,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let retryAction = self.actionSnapshotQueued
                 self.actionSnapshotQueued = false
                 defer {
-                    if !self.stopped, self.skydiveSampling,
-                       !self.snapshotPending, !self.regionPending, self.movingTo == nil {
-                        if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
-                            self.requestSnapshot(.actionBoundary)
-                        } else if retryTrailing, self.trailing != nil {
-                            self.requestSnapshot(.trailing(bypassPace: retryBypass))
+                    if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
+                        if let edge = retryInspect, self.lastHold == nil {
+                            self.requestSnapshot(.inspect(maxEdge: edge))
+                        } else if self.skydiveSampling {
+                            if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
+                                self.requestSnapshot(.actionBoundary)
+                            } else if retryTrailing, self.trailing != nil {
+                                self.requestSnapshot(.trailing(bypassPace: retryBypass))
+                            }
                         }
                     }
                 }
@@ -983,24 +1011,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard !self.stopped, self.filterGeneration == generation else { return }
                 // An older stream callback may arrive while a snapshot is in flight.
                 // Unknown timing can veto a late snapshot but cannot prove freshness.
-                if case .actionBoundary = kind {
+                switch kind {
+                case .inspect(let maxEdge):
+                    guard self.lastHold == nil else { return }
+                    self.process(pb, status: nil, displayTime: nil, captured: asked,
+                                 afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
+                case .actionBoundary:
                     guard self.skydiveSampling, self.pendingToken == token, self.lastHold == nil,
                           self.seq == sentSeq || self.deliveryFloor < asked,
                           self.pacer.actionBoundarySatisfied(by: asked) else { return }
-                } else {
-                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
-                }
-                // The pixels were taken after `asked`: that is the earliest they can date from.
-                switch kind {
+                    self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
                 case .quiet(let afterHold):
+                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
                     self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold, fromSnapshot: true)
                 case .trailing(let bypassPace):
+                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
                     guard self.skydiveSampling, self.pendingToken == token, self.trailing != nil else { return }
                     self.cancelPending()
                     self.process(pb, status: nil, displayTime: nil, captured: asked,
                                  afterHold: false, fromSnapshot: true, bypassPace: bypassPace)
-                case .actionBoundary:
-                    self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
                 }
             }
         }
@@ -1032,14 +1061,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
     func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?,
-                 afterHold: Bool = false, fromSnapshot: Bool = false, bypassPace: Bool = false) {
+                 afterHold: Bool = false, fromSnapshot: Bool = false, bypassPace: Bool = false,
+                 maxEdge: Int? = nil) {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
-        guard let area = geometry(of: pb, displayTime: displayTime) else { return }
-        if skydiveSampling, let captured, captured < deliveryFloor { return }
+        guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge) else { return }
+        if skydiveSampling, maxEdge == nil, let captured, captured < deliveryFloor { return }
         // A rejected or in-flight rate decrease can leave a 30 Hz stream
         // feeding ordinary capture. Cap work locally until the change lands.
-        if !skydiveSampling, !afterHold, rateUpdatePending || appliedSamplingFPS != samplingFPS(for: false),
+        if !skydiveSampling, maxEdge == nil, !afterHold, rateUpdatePending || appliedSamplingFPS != samplingFPS(for: false),
            now() - max(lastSent, lastEmitAttempt) < skydiveMinSendInterval { return }
         // Only complete frames carry new pixels; idle/blank/suspended do not.
         if let status, status != .complete {
@@ -1052,6 +1082,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         guard let grid = sampleGrid(pb, width: w, height: h) else { return }
         let changed = gate.diff(grid, width: w, height: h)
+        if maxEdge != nil {
+            cancelPending()
+            emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid)
+            return
+        }
         let currentTime = now()
         if !skydiveSampling {
             if afterHold || changed != nil || currentTime - lastSent >= options.heartbeat {

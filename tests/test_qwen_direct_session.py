@@ -872,3 +872,101 @@ def test_live_audio_commit_matches_vad_even_after_partial_append_or_takeover():
         assert socket.commits == [full] * 4
 
     asyncio.run(run())
+
+
+def test_qwen_direct_inspect_requests_high_res_frame_and_reaches_2048_budget():
+    import json
+
+    class _InspectAdapter(ModelSessionAdapter):
+        arch = "realtime_ws"
+        model = "qwen3.8-omni-flash-realtime"
+        name = "stub:inspect"
+
+        def __init__(self, replies: list[str]) -> None:
+            super().__init__()
+            self._replies = list(replies)
+            self.seen_frames: list[tuple[str, int, int, int]] = []
+
+        async def stream_turn(
+            self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None
+        ) -> AsyncIterator[str]:
+            if frame is not None:
+                self.seen_frames.append((frame.tier, frame.src_width, frame.src_height, frame.tiles))
+            txt = self._replies.pop(0) if self._replies else "done ok\n"
+            self.last_telemetry = TurnTelemetry(
+                model=self.model, arch=self.arch, audio_mode="text_only", ttft_ms=5.0, raw_text=txt
+            )
+            yield txt
+
+    class _InspectWS:
+        def __init__(self, holder: list[Session | None], *, send_hi_res: bool) -> None:
+            self.messages: list[dict] = []
+            self._holder = holder
+            self._send_hi_res = send_hi_res
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            if msg.get("type") == "frame.request" and self._send_hi_res:
+                s = self._holder[0]
+                assert s is not None
+                edge = msg["data"]["max_edge"]
+                w, h = edge, int(edge * 800 / 1280)
+                seq = s.ring.seq + 1
+                img = _jpeg(w, h, color=(200, 210, 220))
+                loop = asyncio.get_running_loop()
+                loop.call_soon(s.media, HEADER.pack(1, float(seq), seq) + img)
+                meta = json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{seq}",
+                        "session": s.id,
+                        "ts": float(seq),
+                        "data": {"seq": seq, "width": w, "height": h, "display": 1, "scale": 2},
+                    }
+                )
+                loop.call_soon(lambda: asyncio.create_task(s.receive(meta)))
+
+    async def _run(with_cap: bool):
+        holder: list[Session | None] = [None]
+        ws = _InspectWS(holder, send_hi_res=with_cap)
+        cfg = Config(stt="none", live_silence_ms=650)
+        s = Session(cfg, ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.consent = True
+        if with_cap:
+            s.capabilities.add("frame.inspect")
+        adapter = _InspectAdapter(["inspect\n", "done 看清了\n"])
+        agent = QwenDirectLiveAgent(s, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=3)
+        s.live = agent
+        await agent.start()
+
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1280, "height": 800, "display": 1, "scale": 2},
+                }
+            )
+        )
+        await agent._run_utterance(None, "点右上角小图标")
+        await agent.close()
+        return ws.messages, adapter.seen_frames
+
+    msgs, seen = asyncio.run(_run(with_cap=True))
+    reqs = [m for m in msgs if m.get("type") == "frame.request"]
+    assert len(reqs) == 1 and reqs[0]["data"] == {"max_edge": 2048}
+    assert seen[0][0] == "cruise" and seen[0][1:3] == (1280, 800) and seen[0][3] <= 768
+    assert seen[1][0] == "inspect" and seen[1][1:3] == (2048, 1280) and 1800 <= seen[1][3] <= 2048
+
+    # Older client without frame.inspect never receives frame.request
+    msgs_old, seen_old = asyncio.run(_run(with_cap=False))
+    assert not any(m.get("type") == "frame.request" for m in msgs_old)
+    assert seen_old[1][0] == "inspect" and seen_old[1][1:3] == (1280, 800)
+

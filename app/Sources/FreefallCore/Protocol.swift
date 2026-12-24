@@ -30,6 +30,7 @@ public enum EventType {
     public static let liveTranscript = "live.transcript"
     public static let liveActivity = "live.activity"
     public static let axQuery = "ax.query"
+    public static let frameRequest = "frame.request"
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
     public static let commands = "computer.commands"
@@ -300,6 +301,11 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var interrupted: Bool?
     public var cancel_actions: Bool?
     public var manual_input: Bool?
+}
+
+public struct FrameRequest: Codable, Equatable, Sendable {
+    public var max_edge: Int
+    public init(max_edge: Int) { self.max_edge = max_edge }
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {

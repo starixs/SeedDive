@@ -38,7 +38,7 @@ public enum OwnWindows {
     /// (Settings > Drawings: "Let the model see its drawings"). Read by the
     /// capture filter.
     private static var drawWindows: [UInt32] = []
-    private static var drawVisible = true
+    private static var drawVisible = false
 
     public static func setDrawWindows(_ ids: [UInt32], visible: Bool) {
         lock.lock()
