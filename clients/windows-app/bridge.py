@@ -1748,7 +1748,9 @@ def _verify_windows_installer(file_path, expected_version):
         "if((Get-Item -LiteralPath $env:STARDIVE_INSTALLER).VersionInfo.FileVersion -ne ($env:STARDIVE_VERSION + '.0')){exit 2};"
         "exit 0"
     )
-    ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_exe = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
     env = {
         **os.environ,
         "STARDIVE_INSTALLER": str(file_path),

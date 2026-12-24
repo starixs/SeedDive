@@ -954,7 +954,8 @@ impl Input for WinInput {
         self.posted_at = None;
         let verified = self.private_frames.verify(events, target, source, latest)?;
         let recheck = || verified.recheck();
-        let (via, posted_at) = background_with_guard(events, target, Some(verified.receiver_id()), None, Some(&recheck))?;
+        let (via, posted_at) =
+            background_with_guard(events, target, Some(verified.receiver_id()), None, Some(&recheck))?;
         self.posted_at = posted_at;
         Ok(via)
     }

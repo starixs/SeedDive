@@ -161,14 +161,34 @@ pub struct ChordStep {
 /// coordinates (wheel messages keep screen coordinates, as Windows does).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
-    Mouse { msg: u32, x: f64, y: f64, wparam: usize },
-    Wheel { msg: u32, x: f64, y: f64, delta: i16 },
-    Key { msg: u32, vk: u16 },
+    Mouse {
+        msg: u32,
+        x: f64,
+        y: f64,
+        wparam: usize,
+    },
+    Wheel {
+        msg: u32,
+        x: f64,
+        y: f64,
+        delta: i16,
+    },
+    Key {
+        msg: u32,
+        vk: u16,
+    },
     /// One self-contained modifier chord dispatched under a temporary,
     /// unconditionally restored target-thread keyboard state.
-    Chord { mods: Modifiers, steps: Vec<ChordStep> },
-    Char { unit: u16 },
-    Sleep { ms: u64 },
+    Chord {
+        mods: Modifiers,
+        steps: Vec<ChordStep>,
+    },
+    Char {
+        unit: u16,
+    },
+    Sleep {
+        ms: u64,
+    },
 }
 
 /// Generic RAII guard that snapshots a 256-byte keyboard state and
@@ -343,9 +363,7 @@ pub fn messages_with(events: &[PlannedEvent], layout: &dyn Fn(char) -> Option<i1
                         saw_modifier_down = true;
                     } else {
                         if mods.is_empty() {
-                            return Err(
-                                "bad_command: standalone modifier release needs drive mode on Windows".into(),
-                            );
+                            return Err("bad_command: standalone modifier release needs drive mode on Windows".into());
                         }
                         update_modifier(&mut mods, kind, false);
                         if mods.is_empty() {
@@ -719,7 +737,11 @@ mod tests {
             panic!("simulated failure mid-chord");
         }));
         assert!(panicked.is_err());
-        assert_eq!(*current.borrow(), initial, "RAII guard must restore exact state on panic");
+        assert_eq!(
+            *current.borrow(),
+            initial,
+            "RAII guard must restore exact state on panic"
+        );
     }
 
     #[test]

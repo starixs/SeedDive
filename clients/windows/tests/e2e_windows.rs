@@ -978,7 +978,10 @@ fn benchmark_frame_edge_placement_and_change_detection() {
     )
     .unwrap();
     let first = b_priv.capture.grab(1, &p_plan).unwrap();
-    let tree = b_priv.ax.tree(target, p_plan.region, [first.width, first.height]).unwrap();
+    let tree = b_priv
+        .ax
+        .tree(target, p_plan.region, [first.width, first.height])
+        .unwrap();
     let (table, _) = privacy::element_table(&tree, target, [first.width, first.height]);
     let field = table.iter().find(|e| e.role == "field").unwrap();
     // Drain any initial compositor settle frames, then mutate the UI via UIA and time has_pending_frame().
@@ -1002,8 +1005,7 @@ fn benchmark_frame_edge_placement_and_change_detection() {
     }
     eprintln!(
         "BENCH_CHANGE_GATE idle_pending={} detected_ms={:?} (vs old 1000ms heartbeat)",
-        idle_pending,
-        detected_ms
+        idle_pending, detected_ms
     );
     assert!(!idle_pending, "idle window should not report pending frame");
     assert!(detected_ms.is_some(), "WGC should detect UI paint within 1s");
