@@ -123,6 +123,9 @@ final class DisplayStream {
         // A superseded frame may contain the only change at a target.
         // Don't claim a partial damage rectangle across dropped samples.
         frame.changedRect = nil
+        frame.tileGrid = nil
+        frame.tileDiffRatio = nil
+        frame.tileRGBDiffRatio = nil
         nextID += 1
         frame.seq = nextID
         if kind == .active, activeImage != frame.jpeg {

@@ -240,6 +240,12 @@ pub struct FrameMeta {
     pub captured: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_floor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_rgb_diff_ratio: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

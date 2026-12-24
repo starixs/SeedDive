@@ -710,6 +710,9 @@ impl<T: Transport> Client<T> {
             windows: plan.windows,
             captured: Some(captured),
             mapping_floor: (self.seed_live && !private).then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
+            tile_grid: None,
+            tile_diff_ratio: None,
+            tile_rgb_diff_ratio: None,
         };
         if let Err(err) = self.send(ev::FRAME_META, &meta) {
             self.invalidate_private_frames();

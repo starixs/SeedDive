@@ -29,12 +29,17 @@ public struct CapturedFrame: Sendable {
     var preview: (jpeg: Data, width: Int, height: Int)?
     /// Local luma grid for target-patch freshness checks (never leaves the client).
     public var lumaGrid: FrameLumaGrid? = nil
+    /// Privacy-masked 32x32 RGB tile grid (base64 of 3072 bytes) computed on Metal.
+    public var tileGrid: String? = nil
+    public var tileDiffRatio: Double? = nil
+    public var tileRGBDiffRatio: Double? = nil
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
         FrameMeta(seq: seq, width: width, height: height, display: display.id, scale: display.scale, changedRect: changedRect,
                   region: cropped ? [display.x, display.y, display.widthPt, display.heightPt] : nil, windows: windows,
-                  captured: captured.map { min($0, ts) })
+                  captured: captured.map { min($0, ts) }, tileGrid: tileGrid,
+                  tileDiffRatio: tileDiffRatio, tileRGBDiffRatio: tileRGBDiffRatio)
     }
 }
 
@@ -65,6 +70,9 @@ public struct CaptureOptions: Sendable {
     /// targets for the model to point at. The window mask still applies.
     public var cropToTarget = true
     public var displayID: CGDirectDisplayID = CGMainDisplayID()
+    /// Compute and attach privacy-masked 32x32 Metal tile summaries on emitted frames.
+    /// Disabled on multi-display segmented streams to keep headers <= 2048 bytes.
+    public var emitTileGrid = true
     var makePreview = false
     var preflight: @Sendable () -> Bool = { ScreenCapturer.hasPermission }
     var discover: @Sendable () async throws -> SCShareableContent = {
@@ -124,6 +132,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     let queue = DispatchQueue(label: "com.starixs.StarDive.capture")
     var gate = FrameGate()
+    let tileDiffer = MetalTileDiffer()
     var pacer = FramePacer(minInterval: 0.25)
     var seq: UInt32 = 0
     var lastSent: Double = -1 {
@@ -635,6 +644,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.filterGeneration &+= 1
                 self.regionSince = applied
                 self.gate.reset()
+                self.tileDiffer.reset()
                 self.cancelPending(resetPacer: true)
                 self.movingTo = nil
                 self.moveFailReported = nil
@@ -684,6 +694,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.display = next
                     self.regionSince = applied
                     self.gate.reset()
+                    self.tileDiffer.reset()
                     self.cancelPending(resetPacer: true)
                     self.appliedSamplingFPS = configuredFPS
                 }
@@ -1193,25 +1204,35 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let jpegQuality = quality ?? options.jpegQuality
         let jpeg: Data?
         var windows: Int?
+        var tileDiff: TileDiffResult?
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
             guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
+            let rects = CaptureSource.maskRects(windows: appWindows(id.pid), mapping: Mapping(shotW: width, shotH: height, display: area))
+            guard !rects.isEmpty else { return }
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
-                                            width: width, height: height, area: area, quality: jpegQuality, context: ci)
-            else { return }
-            windows = out.windows
-            jpeg = out.jpeg
+            guard let out = Self.jpeg(Self.masked(image, rects: rects, height: height), quality: jpegQuality, context: ci) else { return }
+            windows = rects.count
+            jpeg = out
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
+            if options.emitTileGrid {
+                let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+                let allowed = TilePixelRect.allowedRects(rects: rects, width: width, height: height)
+                tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: allowed)
+            }
         } else {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
+            if options.emitTileGrid, jpeg != nil, !stopped {
+                let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+                tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: nil)
+            }
             if options.makePreview, let jpeg, !stopped {
                 let ratio = min(1, 480 / Double(max(width, height)))
                 let small = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
@@ -1221,13 +1242,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     preview = (data, cg.width, cg.height)
                 }
                 send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
-                     captured: captured, preview: preview, lumaGrid: lumaGrid)
+                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff)
                 return
             }
         }
         guard let jpeg, !stopped else { return }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured,
-             lumaGrid: lumaGrid)
+             lumaGrid: lumaGrid, tileDiff: tileDiff)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -1291,16 +1312,18 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
-              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil) {
+              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil) {
         seq &+= 1
         let ts = now()
         lastSent = ts
         if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
         deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
+        if let tileDiff { tileDiffer.commit(tileDiff) }
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
-                              lumaGrid: lumaGrid))
+                              lumaGrid: lumaGrid, tileGrid: tileDiff?.base64RGB,
+                              tileDiffRatio: tileDiff?.lumaChangeRatio, tileRGBDiffRatio: tileDiff?.rgbChangeRatio))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

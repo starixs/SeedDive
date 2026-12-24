@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .context import FailureRecord
 from .dsl import ActionCommand
-from .vision import TileDiffDetector
+from .vision import TILE_GRID_LUMA_BYTES, TileDiffDetector
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
@@ -29,6 +29,7 @@ class ClickZoneState:
     failed_hits: int = 0
     last_reason: str = ""
     anchor_jpeg: bytes | None = None
+    anchor_luma: bytes | None = None
     anchor_hash: str = ""
     prompted: bool = False
 
@@ -39,8 +40,23 @@ def _norm_to_px(x_norm: int, y_norm: int, width: int, height: int) -> tuple[int,
     return px, py
 
 
-def _frame_stalled(before: bytes | None, after: bytes | None) -> bool:
+def _frame_stalled(
+    before: bytes | None,
+    after: bytes | None,
+    *,
+    before_luma: bytes | None = None,
+    after_luma: bytes | None = None,
+) -> bool:
     """True when `after` shows no substantial screen progression compared to `before`."""
+    if (
+        before_luma is not None
+        and after_luma is not None
+        and len(before_luma) == TILE_GRID_LUMA_BYTES
+        and len(after_luma) == TILE_GRID_LUMA_BYTES
+    ):
+        if before_luma == after_luma:
+            return True
+        return TileDiffDetector()._change_ratio(before_luma, after_luma) < _SAME_SCREEN_RATIO_LIMIT
     if before is None or after is None:
         return True
     if before == after:
@@ -60,6 +76,7 @@ class TaskProgress:
     direction: tuple[int, int] | None = None
     last_delta: tuple[int, int] = (0, 0)
     wait_source: bytes | None = None
+    wait_source_luma: bytes | None = None
     needs_inspect: bool = False
     click_zones: list[ClickZoneState] = field(default_factory=list)
     _blocked_zone_hits: int = 0
@@ -72,6 +89,8 @@ class TaskProgress:
         frame_h: int = 1000,
         frame_jpeg: bytes | None = None,
         anchor_jpegs: dict[str, bytes] | None = None,
+        frame_luma: bytes | None = None,
+        anchor_lumas: dict[str, bytes] | None = None,
     ) -> None:
         """Seed active 16px avoid zones only when source geometry and screen still match."""
         import hashlib
@@ -84,15 +103,18 @@ class TaskProgress:
             if fail.frame_w > 0 and fail.frame_h > 0 and (fail.frame_w != frame_w or fail.frame_h != frame_h):
                 continue
             saved_anchor = (anchor_jpegs or {}).get(fail.frame_hash) if fail.frame_hash else None
+            saved_luma = (anchor_lumas or {}).get(fail.frame_hash) if fail.frame_hash else None
             if saved_anchor is not None and frame_jpeg is not None:
-                if not _frame_stalled(saved_anchor, frame_jpeg):
+                if not _frame_stalled(saved_anchor, frame_jpeg, before_luma=saved_luma, after_luma=frame_luma):
                     continue
                 anchor_jpeg = saved_anchor
+                anchor_luma = saved_luma
             elif fail.frame_hash and cur_hash and fail.frame_hash != cur_hash:
                 # Without the saved original JPEG, only trust exact frame-hash match to avoid false blocks.
                 continue
             else:
                 anchor_jpeg = frame_jpeg
+                anchor_luma = frame_luma
 
             if fail.x_px is not None and fail.y_px is not None and (fail.frame_w == 0 or fail.frame_w == frame_w):
                 x_px, y_px = fail.x_px, fail.y_px
@@ -116,6 +138,7 @@ class TaskProgress:
                         failed_hits=1,
                         last_reason=fail.reason,
                         anchor_jpeg=anchor_jpeg,
+                        anchor_luma=anchor_luma,
                         anchor_hash=fail.frame_hash or cur_hash,
                     )
                 )
@@ -132,8 +155,9 @@ class TaskProgress:
                 return zone
         return None
 
-    def observe(self, action: ActionCommand | None, jpeg: bytes) -> None:
+    def observe(self, action: ActionCommand | None, jpeg: bytes, *, frame_luma: bytes | None = None) -> None:
         self.wait_source = jpeg if action and action.verb == "wait" else None
+        self.wait_source_luma = frame_luma if self.wait_source is not None else None
         if self.wait_source is None:
             self.waits = 0
         if action is None or action.verb != "scroll":
@@ -156,6 +180,8 @@ class TaskProgress:
         receipt: str,
         failed: bool,
         after_jpeg: bytes | None = None,
+        frame_luma: bytes | None = None,
+        after_luma: bytes | None = None,
     ) -> ClickZoneState | None:
         """Track click/double_click/right_click outcomes inside a 16px pixel radius."""
         if action.verb not in _CLICK_VERBS:
@@ -167,13 +193,19 @@ class TaskProgress:
         x_px, y_px = _norm_to_px(x_norm, y_norm, frame_w, frame_h)
 
         # If a non-failed click genuinely moved the screen forward, drop stale dead zones.
-        if not failed and after_jpeg is not None and not _frame_stalled(frame_jpeg, after_jpeg):
+        if (
+            not failed
+            and after_jpeg is not None
+            and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
+        ):
             self.click_zones.clear()
             return None
 
         zone = self._find_zone(x_px, y_px, frame_w, frame_h)
         if zone is not None:
-            if zone.anchor_jpeg is not None and not _frame_stalled(zone.anchor_jpeg, frame_jpeg):
+            if zone.anchor_jpeg is not None and not _frame_stalled(
+                zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
+            ):
                 # Screen had already changed since the earlier failure: start a fresh zone.
                 self.click_zones.remove(zone)
                 zone = None
@@ -199,6 +231,7 @@ class TaskProgress:
             failed_hits=1 if failed else 0,
             last_reason=receipt,
             anchor_jpeg=frame_jpeg,
+            anchor_luma=frame_luma,
             anchor_hash=hashlib.sha256(frame_jpeg).hexdigest()[:16],
         )
         self.click_zones.append(new_zone)
@@ -213,6 +246,7 @@ class TaskProgress:
         frame_jpeg: bytes,
         frame_w: int,
         frame_h: int,
+        frame_luma: bytes | None = None,
     ) -> ClickZoneState | None:
         """Prevent a 3rd blind click into an unchanged 16px zone that already failed/stalled twice."""
         if action.verb not in _CLICK_VERBS or not self.click_zones:
@@ -223,7 +257,9 @@ class TaskProgress:
         zone = self._find_zone(x_px, y_px, frame_w, frame_h)
         if zone is None or zone.hits < 2:
             return None
-        if zone.anchor_jpeg is not None and not _frame_stalled(zone.anchor_jpeg, frame_jpeg):
+        if zone.anchor_jpeg is not None and not _frame_stalled(
+            zone.anchor_jpeg, frame_jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
+        ):
             self.click_zones.remove(zone)
             return None
         self._blocked_zone_hits += 1
@@ -245,12 +281,21 @@ class TaskProgress:
             detail = "，最后连续点击同一区域未见进展"
         return f"本轮已到步数上限{detail}，尚未确认任务完成。请告诉我接下来要做哪一步。"
 
-    def next_hint(self, jpeg: bytes) -> str:
+    def next_hint(self, jpeg: bytes, *, frame_luma: bytes | None = None) -> str:
         hints: list[str] = []
         before, self.wait_source = self.wait_source, None
+        before_luma, self.wait_source_luma = self.wait_source_luma, None
         if before is not None:
             changed = False
-            if before != jpeg:
+            if (
+                before_luma is not None
+                and frame_luma is not None
+                and len(before_luma) == TILE_GRID_LUMA_BYTES
+                and len(frame_luma) == TILE_GRID_LUMA_BYTES
+            ):
+                detector = TileDiffDetector()
+                changed = detector._change_ratio(before_luma, frame_luma) >= detector.changed_tile_ratio
+            elif before != jpeg:
                 # Do not disturb the live detector's pending wait or settling clock.
                 detector = TileDiffDetector()
                 detector.feed(before, 0)
@@ -269,7 +314,9 @@ class TaskProgress:
                 "内容移动不代表已经到底或翻页。核对页码和可见的导航控件，无法判断时请询问用户。"
             )
         for zone in list(self.click_zones):
-            if zone.anchor_jpeg is not None and not _frame_stalled(zone.anchor_jpeg, jpeg):
+            if zone.anchor_jpeg is not None and not _frame_stalled(
+                zone.anchor_jpeg, jpeg, before_luma=zone.anchor_luma, after_luma=frame_luma
+            ):
                 self.click_zones.remove(zone)
                 continue
             if zone.hits >= 2 and not zone.prompted:

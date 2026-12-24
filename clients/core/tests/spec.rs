@@ -123,6 +123,9 @@ fn client_payloads_fit_the_spec() {
             windows: Some(1),
             captured: Some(0.5),
             mapping_floor: Some(1),
+            tile_grid: Some("AAAA".into()),
+            tile_diff_ratio: Some(0.03125),
+            tile_rgb_diff_ratio: Some(0.046875),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });

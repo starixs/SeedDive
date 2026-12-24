@@ -1220,6 +1220,22 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        if "tile_grid" in d:
+                            from ..skydive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+
+                            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
+                            if raw_grid is not None:
+                                f.meta["tile_grid_rgb"] = raw_grid
+                                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
+                        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
+                            val = d.get(ratio_key)
+                            if (
+                                isinstance(val, (int, float))
+                                and not isinstance(val, bool)
+                                and math.isfinite(val)
+                                and 0.0 <= float(val) <= 1.0
+                            ):
+                                f.meta[ratio_key] = float(val)
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -1239,6 +1255,8 @@ class Session:
                             floor = d.get("mapping_floor")
                             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
+                        if hasattr(self.live, "record_frame_meta"):
+                            self.live.record_frame_meta(f)
                         if (
                             self.desktop
                             and self.platform == "windows"
