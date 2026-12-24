@@ -302,8 +302,18 @@ class SkydiveRuntime:
 
             raw_text = "".join(raw_chunks)
             tel = self.adapter.last_telemetry
+            if tel.input_tokens > 0:
+                self.context.observe_usage(tel.input_tokens)
             if self.adapter.arch == "realtime_ws" and (self._cancel_event.is_set() or tel.error):
-                await self.adapter.close()
+                if (
+                    tel.error
+                    and not tel.cancelled
+                    and not self._cancel_event.is_set()
+                    and hasattr(self.adapter, "retire_socket")
+                ):
+                    await self.adapter.retire_socket(preserve_goal=True)
+                else:
+                    await self.adapter.close()
             last_receipt_str = "; ".join(
                 f"{c.verb}->{r.status}" + (f"({r.detail})" if r.detail else "") for c, r in zip(commands, receipts)
             ) or (f"error:{tel.error}" if tel.error else "no_command")
