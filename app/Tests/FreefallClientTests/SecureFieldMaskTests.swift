@@ -351,4 +351,75 @@ import Testing
         }
         #expect(answered == .secure(Self.secureField))
     }
+
+    @Test func aLateSemaphoreSuccessPastDeadlineIsRejectedAndHoldsSameScopeForOneLimit() {
+        let clock = NSLock()
+        var now = DispatchTime.now()
+        let prober = Prober(now: { clock.withLock { now } })
+        let stopped: SecureFieldMask.Scope = .app(42)
+        var calls = 0
+
+        // Late `.success` past `limit`: even `.none` is rejected as `.unknown` and arms a `limit` hold.
+        let lateSafe = prober.run(limit: SecureFieldMask.focusWait, scope: stopped) {
+            calls += 1
+            clock.withLock { now = now + 0.229 }
+            return .none
+        }
+        #expect(lateSafe == .unknown && calls == 1)
+
+        // Same scope holds without re-entering; switching scope probes immediately; noAccess still rejects at once.
+        let (mask, _) = mask { scope in
+            prober.run(limit: SecureFieldMask.focusWait, scope: scope) { calls += 1; return .unknown }
+        }
+        for _ in 0..<10 { #expect(mask.verdict(stopped) == .hold(.focusedUnknown)) }
+        #expect(calls == 1)
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: .app(99)) { .secure(Self.secureField) } == .secure(Self.secureField))
+
+        let (noAccess, noAccessBox) = self.mask(focused: mask.focused)
+        noAccessBox.trusted = false
+        #expect(noAccess.verdict(stopped) == .hold(.noAccess) && calls == 1)
+
+        // Still held 1 ms before expiry, probes fresh and recovers right at `limit`.
+        clock.withLock { now = now + (SecureFieldMask.focusWait - 0.001) }
+        #expect(mask.verdict(stopped) == .hold(.focusedUnknown) && calls == 1)
+        clock.withLock { now = now + 0.001 }
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: stopped) { calls += 1; return .none } == .none)
+        #expect(calls == 2)
+    }
+
+    @Test func withinBudgetUnknownAndPassVerdictsAreNeverCached() {
+        let clock = NSLock()
+        var now = DispatchTime.now()
+        let prober = Prober(now: { clock.withLock { now } })
+        let scope: SecureFieldMask.Scope = .screen(front: 7)
+
+        // Pass verdicts and within-budget `.unknown` (85ms < 100ms) never arm a timeout hold.
+        var calls = 0
+        for expected in [SecureFieldMask.FocusedField.none, .secure(Self.secureField), .unknown, .none] {
+            let got = prober.run(limit: SecureFieldMask.focusWait, scope: scope) {
+                calls += 1
+                clock.withLock { now = now + 0.085 }
+                return expected
+            }
+            #expect(got == expected)
+        }
+        #expect(calls == 4)
+
+        // Exact deadline boundary (`elapsed == limit`) discards a late `.secure` and holds only the same scope.
+        var boundaryCalls = 0
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: scope) {
+            boundaryCalls += 1
+            clock.withLock { now = now + SecureFieldMask.focusWait }
+            return .secure(Self.secureField)
+        } == .unknown)
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: scope) { boundaryCalls += 1; return .none } == .unknown)
+        #expect(boundaryCalls == 1)
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: .screen(front: 8)) { .none } == .none)
+
+        clock.withLock { now = now + SecureFieldMask.focusWait }
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: scope) {
+            boundaryCalls += 1
+            return .secure(Self.secureField)
+        } == .secure(Self.secureField) && boundaryCalls == 2)
+    }
 }
