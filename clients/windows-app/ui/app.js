@@ -1529,11 +1529,14 @@ function island(){
     const call={close,gateway};
     let submitted=false;
     let reply="";
+    let mut_native = { active: false, unlisten: null };
     let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       connected=false;unlisten?.();unlisten=null;
+      mut_native.unlisten?.();mut_native.unlisten=null;
+      if(mut_native.active){mut_native.active=false;Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});}
       mic?.getTracks().forEach(t=>t.stop());mic=null;
       if(live!==call)return;
       clearChoices();
@@ -1552,7 +1555,10 @@ function island(){
       }else if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;
+        if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected)})).catch(()=>{});
         signal?.update();
+        if(connected)voiceSignal("listening");
+        else voiceSignal("loading");
         if(connected)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else {stopSpeech();reply="";flush();}
       }else if(m.kind==="review"&&!gateway&&connected){
@@ -1651,29 +1657,63 @@ function island(){
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
       if(!current())return;
-      mic=await navigator.mediaDevices.getUserMedia(micOptions(p));
-      if(!current())return;
-      signal=watchCapture(mic,()=>connected);
-      mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
-      processor=ctx.createScriptProcessor(1024,1,1);
-      processor.onaudioprocess=e=>{
-        if(!current()||!connected)return;
-        if(queued>=8){connected=false;panel("stop");return;}
-        const bytes=new Uint8Array(Int16Array.from(e.inputBuffer.getChannelData(0),
-          v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))).buffer);
-        const pcm=btoa(String.fromCharCode(...bytes));queued++;
-        tail=tail.then(()=>current()&&connected?invoke("live_pcm",{stream:id,pcm}):null)
-          .catch(()=>{if(current())panel("stop");}).finally(()=>queued--);
-      };
-      const inputNode=ctx.createMediaStreamSource(mic);
-      {
-        // Attenuate handling rumble and fan hum before the local speech detector.
-        // Keep the original PCM clock and leave the reply audio path untouched.
-        const highPass=ctx.createBiquadFilter();
-        highPass.type="highpass";highPass.frequency.value=100;highPass.Q.value=-3;
-        inputNode.connect(highPass).connect(processor);
+      // Stage 1 + 2: Prefer native Rust WASAPI (IAudioClient3 low-latency +
+      // hot-plug + WASAPI loopback local AEC) to bypass WebView ScriptProcessor
+      // and avoid Bluetooth HFP degradation / speaker self-interruption.
+      let deviceLabel=null;
+      if(p.micDevice&&navigator.mediaDevices?.enumerateDevices){
+        try{
+          const found=(await navigator.mediaDevices.enumerateDevices()).find(d=>d.kind==="audioinput"&&d.deviceId===p.micDevice);
+          if(found?.label)deviceLabel=found.label;
+        }catch{}
       }
-      processor.connect(ctx.destination);
+      const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
+        stream:id,
+        deviceId:p.micDevice||null,
+        deviceLabel,
+        echoCancel:true,
+      })).catch(()=>null);
+      if(!current()){
+        if(nativeInfo?.ok)Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});
+        return;
+      }
+      if(nativeInfo?.ok===true){
+        mut_native.active=true;
+        mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
+          if(!current()||ev?.stream!==id)return;
+          if(ev.kind==="level"&&connected){
+            voiceSignal(ev.rms>=0.015?"speaking":"listening");
+          }else if(ev.kind==="error"){
+            if(current())panel("stop");
+          }
+        });
+      }else if(nativeInfo?.error==="device_not_found"&&p.micDevice){
+        throw new DOMException("deviceId","OverconstrainedError");
+      }else{
+        mic=await navigator.mediaDevices.getUserMedia(micOptions(p));
+        if(!current())return;
+        signal=watchCapture(mic,()=>connected);
+        mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
+        processor=ctx.createScriptProcessor(1024,1,1);
+        processor.onaudioprocess=e=>{
+          if(!current()||!connected)return;
+          if(queued>=8){connected=false;panel("stop");return;}
+          const bytes=new Uint8Array(Int16Array.from(e.inputBuffer.getChannelData(0),
+            v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))).buffer);
+          const pcm=btoa(String.fromCharCode(...bytes));queued++;
+          tail=tail.then(()=>current()&&connected?invoke("live_pcm",{stream:id,pcm}):null)
+            .catch(()=>{if(current())panel("stop");}).finally(()=>queued--);
+        };
+        const inputNode=ctx.createMediaStreamSource(mic);
+        {
+          // Attenuate handling rumble and fan hum before the local speech detector.
+          // Keep the original PCM clock and leave the reply audio path untouched.
+          const highPass=ctx.createBiquadFilter();
+          highPass.type="highpass";highPass.frequency.value=100;highPass.Q.value=-3;
+          inputNode.connect(highPass).connect(processor);
+        }
+        processor.connect(ctx.destination);
+      }
       unlisten=await listen("live",receive);
       if(!current())return;
       submitted=true;
