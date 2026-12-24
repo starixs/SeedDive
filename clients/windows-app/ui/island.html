@@ -12,8 +12,14 @@
 <button id="caption" title="点击展开输入"><strong>随时听候</strong><small></small></button>
 <div id="editor" hidden><input id="prompt" maxlength="2000" placeholder="输入指令，回车执行" aria-label="指令" aria-describedby="destination" hidden>
 <small id="destination"></small></div>
+<div id="quickMenu" class="quickMenu" hidden>
+<div id="quickModes" class="quickModes"></div>
+<button id="quickHistory" type="button" title="任务记录">记录</button>
+<button id="quickSettings" type="button" title="打开设置">设置</button>
+<button id="quickClose" type="button" title="返回" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+</div>
 <div class="island-tools">
 <button id="mic" title="语音输入"></button><button id="keyboard" title="打开指令框"></button>
-<button id="more" title="设置">•••</button><button id="stop">■ 停止</button>
+<button id="more" title="快捷菜单">•••</button><button id="stop">■ 停止</button>
 </div>
 </div></body></html>

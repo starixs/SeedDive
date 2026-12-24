@@ -5,8 +5,8 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
-// Playback is local to the WebView. Never pass installed voice identifiers to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,...options},op) {return {...options,op};}
+// Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,...options},op) {return {...options,op};}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const providers = {ollama:"本机 Ollama",ark:"火山方舟北京区",deepseek:"DeepSeek",raixis:"星图锐识"};
 const directModels = {ark:"coze-2-2-turbo-261215",deepseek:"deepseek-flash"};
@@ -14,10 +14,13 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis"};
+  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",uiLanguage:"system",dailyUpdates:false};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
+  p.dailyUpdates=p.dailyUpdates===true;
+  p.confirmTimeout=Number.isFinite(Number(p.confirmTimeout))?Math.max(1,Math.min(10,Math.round(Number(p.confirmTimeout)))):5;
+  if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
   if(official)p.provider="raixis";
@@ -223,21 +226,24 @@ function settings(){
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
     "M3 10v4m4-9v14m5-17v20M17 6v12m4-8v4",
     "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3",
-    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5"];
-  const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[]];
+    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5",
+    "M12 6v6l4 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"];
+  const tabs=[["通用","快捷键"],["模型与服务","语音"],["隐私与共享","安全"],[],[]];
+  const groupStarts=[0,2,4,6,7];
+  const sectionToGroup=i=>i>=7?4:Math.floor(i/2);
   function page(i){
     stopPreview();
     stopEnrollment();
     if(!official)clearKey();
     showVoice(i===3&&!continuous(p));
     if(i===3)updateModel();
-    const group=Math.floor(i/2);
+    const group=sectionToGroup(i);
     nav.forEach((b,j)=>b.classList.toggle("active",j===group));
     document.querySelector("h1").textContent=labels[group];
     $("tabs").replaceChildren();
     tabs[group].forEach((t,j)=>{
       const b=document.createElement("button");
-      b.textContent=t; b.classList.toggle("active",j===i%2); b.onclick=()=>page(group*2+j);
+      b.textContent=t; b.classList.toggle("active",groupStarts[group]+j===i); b.onclick=()=>page(groupStarts[group]+j);
       $("tabs").append(b);
     });
     document.querySelectorAll("section").forEach((s,j)=>s.hidden=j!==i);
@@ -247,8 +253,9 @@ function settings(){
     if(i===2&&!official&&directModels[p.provider])keyAction("status");
     if(i===4){refresh();memoryAction("read");notesAction("read");}
     if(i===6){loadVersion();}
+    if(i===7){loadHistory();}
   }
-  nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(j*2);});
+  nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(groupStarts[j]);});
   document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
   let requestId=0, downloading=false;
   const modelNote=$("asrStatus"), install=$("asrInstall");
@@ -344,6 +351,11 @@ function settings(){
     $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
       drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",background:"在共享范围内操作，鼠标留给你。"}[p.mode];
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
+    [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
+    $("countdownValue").textContent=p.confirmTimeout+" 秒";
+    $("countdownMinus").disabled=p.confirmTimeout<=1;
+    $("countdownPlus").disabled=p.confirmTimeout>=10;
+    $("dailyUpdates").checked=!!p.dailyUpdates;
   }
   for (const [mode,label] of Object.entries(names)){
     const b=document.createElement("button");
@@ -434,6 +446,30 @@ function settings(){
     showVoice(!continuous(p));
     if(continuous(p)&&p.speaker==="saved")speakerAction("read");
     save(p);render();updateModel();
+  };
+  for (const b of $("uiLanguage").children){
+    b.onclick=()=>{
+      if(p.uiLanguage===b.dataset.lang)return;
+      p.uiLanguage=b.dataset.lang;
+      $("uiLanguageNote").hidden=false;
+      save(p);render();
+    };
+  }
+  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1){p.confirmTimeout--;save(p);render();}};
+  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10){p.confirmTimeout++;save(p);render();}};
+  $("sharingDetailsBtn").onclick=()=>{$("sharingDetails").hidden=!$("sharingDetails").hidden;};
+  $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
+  invoke("launch_at_login",{action:"get"}).then(on=>{if(typeof on==="boolean")$("launchAtLogin").checked=on;}).catch(()=>{});
+  $("launchAtLogin").onchange=async()=>{
+    const target=$("launchAtLogin").checked;
+    $("launchNote").textContent="";
+    try{
+      const actual=await invoke("launch_at_login",{action:"set",enabled:target});
+      if(typeof actual==="boolean")$("launchAtLogin").checked=actual;
+    }catch(e){
+      $("launchAtLogin").checked=!target;
+      $("launchNote").textContent=String(e||"无法更改登录启动设置。");
+    }
   };
   for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
@@ -625,10 +661,24 @@ function settings(){
       $("login").hidden=a.signed;
       $("logout").hidden=!a.signed;
       $("accountNote").textContent=a.debt>0?"当前欠费 "+a.debt+" 积分，请充值后继续使用。":a.signed&&a.credits<=0?"积分不足，请充值后继续使用。":"";
+      if(official&&!a.signed){
+        $("accountBanner").hidden=false;
+        $("accountBannerText").textContent=a.expired?"锐识账号登录已过期，请重新登录":"未登录锐识账号";
+        $("accountBannerAction").textContent="立即登录";
+        $("accountBannerAction").onclick=()=>{page(2);accountAction("login");};
+      }else if(official&&(a.debt>0||a.credits<=0)){
+        $("accountBanner").hidden=false;
+        $("accountBannerText").textContent=a.debt>0?a.name+" · 欠费 "+a.debt+" 积分":a.name+" · 积分余额不足";
+        $("accountBannerAction").textContent="立即充值";
+        $("accountBannerAction").onclick=()=>request("recharge").catch(e=>{$("accountNote").textContent=String(e);});
+      }else{
+        $("accountBanner").hidden=true;
+      }
     }catch(e){
       if(op==="whoami"){
         $("accountBadge").textContent="未同步";
         $("accountEmail").hidden=$("recharge").hidden=true;
+        $("accountBanner").hidden=true;
         hostedVoice=false;render();
         $("profile").textContent="账号状态暂时无法确认";
         $("login").hidden=$("logout").hidden=false;
@@ -702,7 +752,7 @@ function settings(){
       else if(directModels[p.provider])keyAction("status");
     };
   }
-  let updateBusy=false;
+  let updateBusy=false, pendingInstaller=null, downloadedInstaller=null;
   async function loadVersion(){
     try{
       const info=await request("version_info");
@@ -711,11 +761,23 @@ function settings(){
       }
     }catch{}
   }
+  listen("update-progress",({payload})=>{
+    if(!updateBusy||!payload)return;
+    const pct=Math.max(0,Math.min(100,Number(payload.percent)||0));
+    $("updateProgressWrap").hidden=false;
+    $("updateProgress").value=pct;
+    const gotMb=payload.got?(payload.got/1048576).toFixed(1):"0.0";
+    const totalMb=payload.total?(payload.total/1048576).toFixed(1):"?";
+    $("updateProgressText").textContent=pct+"% ("+gotMb+" / "+totalMb+" MB)";
+    $("updateNote").textContent="正在下载并校验安装包 "+pendingInstaller?.version+"（支持断点续传）…";
+  });
   $("checkUpdate").onclick=async()=>{
     if(updateBusy)return;
     updateBusy=true;
+    pendingInstaller=null;
+    downloadedInstaller=null;
     $("checkUpdate").disabled=true;
-    $("applyUpdate").hidden=true;
+    $("applyUpdate").hidden=$("downloadUpdate").hidden=$("installUpdate").hidden=$("updateProgressWrap").hidden=true;
     $("updateNote").textContent="正在检查更新…";
     try{
       const r=await request("update_check");
@@ -725,8 +787,12 @@ function settings(){
         $("applyUpdate").hidden=false;
         $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
       }else if(r.status==="available"){
+        const mb=r.size?(r.size/1048576).toFixed(1):"";
+        pendingInstaller={version:r.version,size:r.size};
+        $("downloadUpdate").textContent="下载安装包 "+r.version+(mb?"（约 "+mb+" MB）":"");
+        $("downloadUpdate").hidden=false;
         $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级）。"+
-          (official?"请前往官方发布页下载新版安装包。":"如需继续使用自备密钥或本机模型，请更新源码后重新构建。官网安装包需要登录锐识账号。");
+          (official?"支持在客户端内断点续传下载，安装前验证数字签名。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
       }else if(r.status==="up_to_date"){
         $("updateNote").textContent="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
       }else{
@@ -760,9 +826,170 @@ function settings(){
       $("checkUpdate").disabled=$("applyUpdate").disabled=false;
     }
   };
+  $("downloadUpdate").onclick=async()=>{
+    if(updateBusy||!pendingInstaller)return;
+    updateBusy=true;
+    $("checkUpdate").disabled=$("downloadUpdate").disabled=true;
+    $("installUpdate").hidden=true;
+    $("updateProgressWrap").hidden=false;
+    $("updateProgress").value=0;
+    $("updateProgressText").textContent="0%";
+    $("updateNote").textContent="正在下载并验证安装包 "+pendingInstaller.version+"…";
+    try{
+      const r=await request("update_download",{version:pendingInstaller.version});
+      downloadedInstaller=r.version;
+      $("updateProgress").value=100;
+      $("updateProgressText").textContent="100%";
+      $("downloadUpdate").hidden=true;
+      $("installUpdate").hidden=false;
+      $("updateNote").textContent="StarDive "+r.version+" 已下载并通过签名与 SHA-256 校验。点击「退出并安装」将退出助手并打开安装向导。";
+    }catch(e){
+      $("updateProgressWrap").hidden=true;
+      $("updateNote").textContent=String(e);
+    }finally{
+      updateBusy=false;
+      $("checkUpdate").disabled=$("downloadUpdate").disabled=false;
+    }
+  };
+  $("installUpdate").onclick=async()=>{
+    if(updateBusy||!downloadedInstaller)return;
+    if(localStorage.getItem("state")==="处理中"){
+      $("updateNote").textContent="请先停止当前任务或通话后再安装更新。";
+      return;
+    }
+    updateBusy=true;
+    $("installUpdate").disabled=true;
+    $("updateNote").textContent="正在复验签名并启动安装向导…";
+    try{
+      await invoke("install_update",{version:downloadedInstaller});
+    }catch(e){
+      $("updateNote").textContent=String(e);
+      updateBusy=false;
+      $("installUpdate").disabled=false;
+    }
+  };
+  $("linkProject").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive"}).catch(()=>{});
+  $("linkLicense").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
+  $("diagDetailsBtn").onclick=()=>{$("diagDetails").hidden=!$("diagDetails").hidden;};
+  $("copyDiagnostic").onclick=async()=>{
+    $("diagNote").textContent="正在生成诊断报告…";
+    try{
+      const r=await request("diagnostic_report",{mode:p.mode,provider:p.provider,scope:p.scope,speech:p.speech,confirmRisky:p.confirmRisky});
+      if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(r.report);
+      $("diagNote").textContent="已复制诊断报告（不含密钥、正文和截图）。";
+    }catch(e){$("diagNote").textContent=String(e);}
+  };
+  let historyItems=[], historySelected=null;
+  function historyGroup(ts){
+    const d=new Date(ts), now=new Date();
+    const start=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
+    if(d.getTime()>=start)return "今天";
+    if(d.getTime()>=start-86400000)return "昨天";
+    return "更早";
+  }
+  function renderHistory(){
+    const q=$("historySearch").value.trim().toLowerCase();
+    const visible=q?historyItems.filter(it=>[it.title,it.result,it.scope].some(v=>String(v||"").toLowerCase().includes(q))):historyItems;
+    const done=visible.filter(it=>it.status==="done").length;
+    $("historyStats").textContent=visible.length?"共 "+visible.length+" 条记录（已完成 "+done+" 条）":"暂无匹配的任务记录";
+    const list=$("historyList");
+    list.replaceChildren();
+    if(!visible.length){
+      $("historyDetail").innerHTML='<p class="mutedNote">还没有任务记录。按 Ctrl + Shift + Space 唤起小岛开始任务。</p>';
+      return;
+    }
+    if(!visible.some(it=>it.id===historySelected))historySelected=visible[0].id;
+    let lastGroup="";
+    for(const item of visible){
+      const g=historyGroup(item.startedAt||Date.now());
+      if(g!==lastGroup){
+        const gh=document.createElement("div");gh.className="historyGroup";gh.textContent=g;list.append(gh);lastGroup=g;
+      }
+      const btn=document.createElement("button");
+      btn.type="button";btn.className="historyItem"+(item.id===historySelected?" active":"");
+      const st={done:"已完成",needs_input:"等你回答",stopped:"已停止",error:"未完成"}[item.status]||item.status;
+      const t=new Date(item.startedAt||Date.now()).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+      const strong=document.createElement("strong");strong.textContent=item.title;
+      const meta=document.createElement("span");meta.textContent=t+" · "+st+" · "+(names[item.mode]||item.mode);
+      btn.append(strong,meta);
+      btn.onclick=()=>{historySelected=item.id;renderHistory();};
+      list.append(btn);
+    }
+    const sel=visible.find(it=>it.id===historySelected)||visible[0];
+    const st={done:"已完成",needs_input:"等你回答",stopped:"已停止",error:"未完成"}[sel.status]||sel.status;
+    const dur=sel.durationMs?(sel.durationMs/1000).toFixed(1)+"s":"—";
+    const detail=$("historyDetail");
+    detail.replaceChildren();
+    const head=document.createElement("div");head.className="historyDetailHead";
+    const b1=document.createElement("span");b1.className="badge";b1.textContent=st;
+    const b2=document.createElement("span");b2.className="badge muted";b2.textContent=names[sel.mode]||sel.mode;
+    const tm=document.createElement("span");tm.className="mono";tm.textContent=new Date(sel.startedAt||Date.now()).toLocaleString()+" · 耗时 "+dur;
+    head.append(b1,b2,tm);
+    const title=document.createElement("strong");title.textContent=sel.title;
+    const resBox=document.createElement("div");resBox.className="historyResult";resBox.textContent=sel.result||"（无文本回复）";
+    const foot=document.createElement("div");foot.className="inlineActions";
+    const copyBtn=document.createElement("button");copyBtn.type="button";copyBtn.className="regular";copyBtn.textContent="复制结果";
+    copyBtn.onclick=async()=>{
+      try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(sel.result||sel.title);copyBtn.textContent="已复制";setTimeout(()=>{copyBtn.textContent="复制结果";},1500);}catch{}
+    };
+    const scopeTag=document.createElement("span");scopeTag.className="mutedNote";scopeTag.textContent="范围："+(sel.scope||"—")+" · 服务："+(providers[sel.provider]||sel.provider||"—");
+    foot.append(copyBtn,scopeTag);
+    detail.append(head,title,resBox,foot);
+  }
+  async function loadHistory(){
+    $("historyCancel").hidden=true;
+    $("historyClear").textContent="清空";
+    try{
+      const r=await request("history",{action:"list"});
+      historyItems=Array.isArray(r?.items)?r.items:[];
+    }catch{historyItems=[];}
+    renderHistory();
+  }
+  $("historySearch").oninput=renderHistory;
+  $("historyRefresh").onclick=loadHistory;
+  $("historyCancel").onclick=()=>{$("historyCancel").hidden=true;$("historyClear").textContent="清空";};
+  $("historyClear").onclick=async()=>{
+    if($("historyCancel").hidden){$("historyCancel").hidden=false;$("historyClear").textContent="确认清空全部";return;}
+    try{await request("history",{action:"clear"});historyItems=[];historySelected=null;}catch{}
+    $("historyCancel").hidden=true;$("historyClear").textContent="清空";
+    renderHistory();
+  };
+  let obStep=1;
+  function renderOnboarding(){
+    $("obStepTag").textContent="第 "+obStep+" 步 / 共 2 步";
+    $("obBack").hidden=obStep===1;
+    $("obNext").textContent=obStep===1?"继续":"完成设置";
+    const body=$("obBody");
+    body.replaceChildren();
+    if(obStep===1){
+      const h=document.createElement("p");
+      h.textContent=official?"第 1 步：确认星图锐识账号状态。登录后即可按积分使用桌面操作和语音服务。":"第 1 步：选择并核对当前模型服务（支持本机 Ollama、自备密钥或星图锐识账号）。";
+      const cur=document.createElement("p");
+      cur.textContent="当前配置："+(providers[p.provider]||"尚未选择")+" · 语音："+$("speechSummary").textContent.replace("　〉","");
+      const jump=document.createElement("button");jump.type="button";jump.className="regular";jump.textContent="前往「模型与语音」修改";
+      jump.onclick=()=>{$("onboardingModal").hidden=true;page(2);};
+      body.append(h,cur,jump);
+    }else{
+      const h=document.createElement("p");
+      h.textContent="第 2 步：核对共享范围与紧急停止方式。";
+      const s=document.createElement("p");
+      s.textContent="当前共享范围："+(p.label||"尚未选择")+" · 操作模式："+(names[p.mode]||p.mode);
+      const tip=document.createElement("p");
+      tip.textContent="安全提示：任务执行时 Windows 会显示黄色捕获边框；连按两次 Esc 可随时停止任务并关麦。";
+      const jump=document.createElement("button");jump.type="button";jump.className="regular";jump.textContent="前往「隐私与安全」修改范围";
+      jump.onclick=()=>{$("onboardingModal").hidden=true;page(4);};
+      body.append(h,s,tip,jump);
+    }
+  }
+  $("openOnboarding").onclick=()=>{obStep=1;renderOnboarding();$("onboardingModal").hidden=false;};
+  $("obClose").onclick=()=>{$("onboardingModal").hidden=true;};
+  $("obBack").onclick=()=>{obStep=1;renderOnboarding();};
+  $("obNext").onclick=()=>{if(obStep===1){obStep=2;renderOnboarding();}else{$("onboardingModal").hidden=true;}};
   $("open").onclick=()=>{panel("hide");panel("input");};
-  $("quit").onclick=()=>panel("quit");
+  $("quit").onclick=$("sideQuit").onclick=()=>panel("quit");
   listen("voice-settings",()=>page(3));
+  listen("open-history",()=>page(7));
+  listen("open-update",()=>{page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
   listen("cancel",()=>{$("service").textContent="已停止";});
   addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
@@ -1118,8 +1345,37 @@ function island(){
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
-  $("more").onclick=()=>panel("settings");
-  caption.onclick=openInput;
+  let quickOpen=false;
+  function setQuickMenu(open){
+    const menu=$("quickMenu"), modesBox=$("quickModes");
+    if(!menu||!modesBox?.replaceChildren){if(open)panel("settings");return;}
+    quickOpen=Boolean(open);
+    menu.hidden=!quickOpen;
+    pill.classList?.toggle("quick-open",quickOpen);
+    if(quickOpen){
+      edit(false);
+      caption.hidden=true;
+      const cur=prefs();
+      modesBox.replaceChildren();
+      for(const [m,label] of Object.entries(names)){
+        const btn=document.createElement("button");
+        btn.type="button";btn.textContent=label;
+        if(cur.mode===m)btn.className="active";
+        btn.onclick=()=>{
+          if(m==="drive"&&!cur.drive){setQuickMenu(false);panel("settings");return;}
+          cur.mode=m;save(cur);setQuickMenu(false);ready();
+        };
+        modesBox.append(btn);
+      }
+    }else{
+      if(!editing)caption.hidden=false;
+    }
+  }
+  $("more").onclick=()=>{if(busy||recording)panel("settings");else setQuickMenu(!quickOpen);};
+  if($("quickClose"))$("quickClose").onclick=()=>setQuickMenu(false);
+  if($("quickSettings"))$("quickSettings").onclick=()=>{setQuickMenu(false);panel("settings");};
+  if($("quickHistory"))$("quickHistory").onclick=()=>{setQuickMenu(false);panel("history");};
+  caption.onclick=()=>{if(quickOpen)setQuickMenu(false);openInput();};
   $("keyboard").onclick=e=>input.hidden?openInput():send(e);
   input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape")edit(false);};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");

@@ -265,7 +265,15 @@ fn target_key(target: &ResolvedTarget) -> String {
     }
 }
 
-fn unique_target(targets: Vec<ResolvedTarget>) -> Option<ResolvedTarget> {
+/// Outcome of a strict dynamic catalog lookup (`lookup_catalog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogLookup {
+    Found(ResolvedTarget),
+    Ambiguous,
+    NotFound,
+}
+
+fn unique_lookup(targets: Vec<ResolvedTarget>) -> CatalogLookup {
     let mut unique: Vec<(String, ResolvedTarget)> = Vec::new();
     for t in targets {
         let k = target_key(&t);
@@ -273,31 +281,34 @@ fn unique_target(targets: Vec<ResolvedTarget>) -> Option<ResolvedTarget> {
             unique.push((k, t));
         }
     }
-    if unique.len() == 1 {
-        Some(unique.remove(0).1)
-    } else {
-        None
+    match unique.len() {
+        0 => CatalogLookup::NotFound,
+        1 => CatalogLookup::Found(unique.remove(0).1),
+        _ => CatalogLookup::Ambiguous,
     }
 }
 
 /// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
-/// default browser (`http\UserChoice`), strictly following Mac `ApplicationNames.swift`:
+/// default browser (`http\UserChoice`), distinguishing `Ambiguous` from `NotFound`
+/// while strictly following Mac `ApplicationNames.swift`:
 /// - Exact case-insensitive match only, zero hardcoded third-party aliases.
 /// - `Identity` (default browser / AUMID / `.exe` filename or stem) strictly beats
 ///   `Localized` (`shell:AppsFolder` display name).
-/// - A tie (>= 2 distinct apps at the deciding tier) returns `None` (never guesses).
-pub fn resolve_catalog(
+/// - A tie (>= 2 distinct apps at the deciding tier) returns `CatalogLookup::Ambiguous`.
+pub fn lookup_catalog(
     query: &str,
     catalog: &[CatalogEntry],
     default_browser: Option<&DefaultBrowser>,
-) -> Option<ResolvedTarget> {
+) -> CatalogLookup {
     let q = normalize_exact(query);
     if q.is_empty() {
-        return None;
+        return CatalogLookup::NotFound;
     }
     // 1. System default browser query -> strictly Registry http\UserChoice.
     if is_default_browser_query(query) {
-        let browser = default_browser?;
+        let Some(browser) = default_browser else {
+            return CatalogLookup::NotFound;
+        };
         let matches: Vec<ResolvedTarget> = catalog
             .iter()
             .filter(|e| {
@@ -311,9 +322,13 @@ pub fn resolve_catalog(
             .filter_map(entry_target)
             .collect();
         if !matches.is_empty() {
-            return unique_target(matches);
+            return unique_lookup(matches);
         }
-        return is_local_exe(&browser.exe_path).then(|| ResolvedTarget::Desktop(browser.exe_path.clone()));
+        return if is_local_exe(&browser.exe_path) {
+            CatalogLookup::Found(ResolvedTarget::Desktop(browser.exe_path.clone()))
+        } else {
+            CatalogLookup::NotFound
+        };
     }
 
     // 2. Partition all exact matches into Identity vs Localized tiers.
@@ -343,9 +358,26 @@ pub fn resolve_catalog(
 
     if !identity_hits.is_empty() {
         // Identity tier decides; never fall through to Localized on a tie.
-        return unique_target(identity_hits);
+        return unique_lookup(identity_hits);
     }
-    unique_target(localized_hits)
+    unique_lookup(localized_hits)
+}
+
+/// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
+/// default browser (`http\UserChoice`), strictly following Mac `ApplicationNames.swift`:
+/// - Exact case-insensitive match only, zero hardcoded third-party aliases.
+/// - `Identity` (default browser / AUMID / `.exe` filename or stem) strictly beats
+///   `Localized` (`shell:AppsFolder` display name).
+/// - A tie (>= 2 distinct apps at the deciding tier) returns `None` (never guesses).
+pub fn resolve_catalog(
+    query: &str,
+    catalog: &[CatalogEntry],
+    default_browser: Option<&DefaultBrowser>,
+) -> Option<ResolvedTarget> {
+    match lookup_catalog(query, catalog, default_browser) {
+        CatalogLookup::Found(target) => Some(target),
+        CatalogLookup::Ambiguous | CatalogLookup::NotFound => None,
+    }
 }
 
 #[cfg(test)]

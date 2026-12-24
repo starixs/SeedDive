@@ -53,6 +53,13 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Non-blocking check for whether the OS capture stream has a newer frame
+    /// ready since the last `grab`. Backends that support change-gated capture
+    /// (Windows WGC) override this so the runner can push updates at up to 4 FPS
+    /// while keeping a 1-second heartbeat when the screen is idle.
+    fn has_pending_frame(&mut self) -> bool {
+        false
+    }
     /// Conservative capture instant of the pixels returned by the most recent
     /// single-window `grab`. Defaults to `Unsupported` for backends that do not
     /// track per-frame capture times.
@@ -156,6 +163,16 @@ pub trait Input {
     fn observe_private_frame(&mut self, _target: TargetBinding, _region: [f64; 4], _seq: u32) {}
 
     fn reset_private_frames(&mut self) {}
+
+    /// Keep a live field binding on its native window, even when an app also
+    /// offers a browser input channel. An unsupported backend must not retry.
+    fn post_native_background(
+        &mut self,
+        _events: &[PlannedEvent],
+        _target: TargetBinding,
+    ) -> Result<&'static str, String> {
+        Err("focus_unverified".into())
+    }
 
     /// Verify the original receiver through the latest shared frame and post once.
     fn guarded_click(

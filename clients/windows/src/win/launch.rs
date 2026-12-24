@@ -1,35 +1,20 @@
 //! Drive-only application activation. Resolve a display name against AppsFolder.
 //! Never execute a model-supplied path, command line, URL or shortcut.
-use super::{input, monitor, probe};
+use super::{catalog, input, monitor, probe};
+use crate::catalog as app_catalog;
 use freefall_client_core::timing::mark;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, PROPERTYKEY};
-use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::UI::Shell::{
-    AO_NONE, ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems, IShellItem,
-    IShellItem2, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
-};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetWindowLongPtrW, SW_SHOW, WS_CAPTION, WS_SYSMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
 };
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
-
-const APP_ID: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
-    pid: 5,
-};
-const TARGET: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
-    pid: 2,
-};
-const ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0x436f2667_14e2_4feb_b30a_146c53b5b674),
-    pid: 100,
-};
+use windows::core::{HSTRING, PCWSTR};
 
 #[derive(Clone, Debug, PartialEq)]
 enum App {
@@ -46,94 +31,28 @@ fn valid_name(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 
+#[cfg(test)]
 fn local_exe(path: &str) -> bool {
-    let p = path.as_bytes();
-    p.len() > 6
-        && p[0].is_ascii_alphabetic()
-        && p[1..3] == *b":\\"
-        && !path[3..].contains([':', '"', '/', '%'])
-        && path.to_ascii_lowercase().ends_with(".exe")
-        && !path.split('\\').any(|part| part == "..")
+    app_catalog::is_local_exe(path)
 }
 
-// Windows 10/11 Start Menu shortcuts for mainstream browsers and desktop apps
-// often include harmless launch-origin telemetry flags while still launching
-// cleanly when invoked directly with no arguments. Reject all other flags.
+#[cfg(test)]
 fn benign_shortcut_args(args: &str) -> bool {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed.split_whitespace().all(|token| {
-        matches!(
-            token.to_ascii_lowercase().as_str(),
-            "--source-shortcut-location=start-menu"
-                | "--source-shortcut-location=desktop"
-                | "--source-shortcut-location=taskbar"
-                | "--launch-from=startmenu"
-                | "--launch-from=start-menu"
-                | "--launch-from=desktop"
-                | "--launch-from=taskbar"
-                | "/from=startmenu"
-                | "/from=desktop"
-                | "/from=taskbar"
-        )
-    })
-}
-
-unsafe fn shell_text(value: windows::core::Result<PWSTR>) -> Option<String> {
-    let ptr = value.ok()?;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: IShellItem strings are null-terminated and owned by the caller.
-    let text = unsafe { ptr.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
-    text
+    catalog::benign_shortcut_args(args)
 }
 
 fn find(name: &str) -> Result<App, String> {
     if !valid_name(name) {
         return Err("unsupported_app".into());
     }
-    let mut result = None;
-    // SAFETY: the client initialized COM. This enumerates only the system AppsFolder.
-    unsafe {
-        let root: IShellItem =
-            SHCreateItemFromParsingName(w!("shell:AppsFolder"), None).map_err(|_| "unsupported_app")?;
-        let items: IEnumShellItems = root
-            .BindToHandler(None, &BHID_EnumItems)
-            .map_err(|_| "unsupported_app")?;
-        loop {
-            let mut slot = [None];
-            items.Next(&mut slot, None).map_err(|_| "unsupported_app")?;
-            let Some(item) = slot[0].take() else { break };
-            let Some(label) = shell_text(item.GetDisplayName(SIGDN_NORMALDISPLAY)) else {
-                continue;
-            };
-            if !label.eq_ignore_ascii_case(name) {
-                continue;
-            }
-            let info: IShellItem2 = item.cast().map_err(|_| "unsupported_app")?;
-            let id = shell_text(info.GetString(&APP_ID)).unwrap_or_default();
-            let app = if id.contains('!') && id.chars().all(|c| c.is_ascii_alphanumeric() || ".!_-".contains(c)) {
-                App::Packaged(id)
-            } else {
-                let path = shell_text(info.GetString(&TARGET)).ok_or("unsupported_app")?;
-                if !local_exe(&path)
-                    || shell_text(info.GetString(&ARGUMENTS)).is_some_and(|s| !benign_shortcut_args(&s))
-                {
-                    return Err("unsupported_app".into());
-                }
-                App::Desktop(path)
-            };
-            if result.as_ref().is_some_and(|a| a != &app) {
-                return Err("ambiguous_app".into());
-            }
-            result = Some(app);
-        }
+    let entries = catalog::apps_folder_cached();
+    let browser = catalog::default_browser_cached();
+    match app_catalog::lookup_catalog(name, &entries, browser.as_ref()) {
+        app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Desktop(path)) => Ok(App::Desktop(path)),
+        app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Packaged(id)) => Ok(App::Packaged(id)),
+        app_catalog::CatalogLookup::Ambiguous => Err("ambiguous_app".into()),
+        app_catalog::CatalogLookup::NotFound => Err("open_not_found".into()),
     }
-    result.ok_or_else(|| "open_not_found".into())
 }
 
 fn check(epoch: (u64, u64)) -> Result<(), String> {

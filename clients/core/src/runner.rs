@@ -545,7 +545,7 @@ impl PaintChecks {
     }
 
     fn due(&mut self, now: Duration) -> bool {
-        if !self.next.is_some_and(|at| now >= at) {
+        if self.next.is_none_or(|at| now < at) {
             return false;
         }
         self.next = self.follow_up.then_some(now + Duration::from_millis(280));
@@ -631,6 +631,11 @@ impl<'a> RunEnd<'a> {
     }
 }
 
+/// Change-gated capture cap (4 FPS, aligned with macOS `CaptureOptions.maxFPS`).
+const CHANGE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
+/// Idle heartbeat when the screen has not changed (aligned with macOS `heartbeat`).
+const HEARTBEAT_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Answer the brain until the request `text` ends ([`RunEnd`]). `Ok` when its
 /// task is done or the user pressed Esc twice (their own stop, reported as a
 /// line); an error when the brain stopped or refused it or `budget` ran out.
@@ -687,7 +692,10 @@ fn wait_for_task<T: Transport>(
         {
             paint.posted(now);
         }
-        if paint.due(now) || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if paint.due(now)
+            || now.saturating_sub(last_frame) >= HEARTBEAT_FRAME_INTERVAL
+            || (now.saturating_sub(last_frame) >= CHANGE_FRAME_INTERVAL && c.has_pending_frame())
+        {
             c.capture_once()
                 .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
             if c.stopped() {
@@ -1341,6 +1349,43 @@ mod tests {
         assert!(paint.due(ms(1180)));
         paint.posted(ms(1190));
         assert!(paint.due(ms(1270)));
+    }
+
+    #[test]
+    fn change_gated_capture_pushes_at_250ms_and_stays_quiet_when_idle() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (client_t, mut brain_t) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let cfg = ClientConfig::new("stardive-windows/0.2");
+        let mut c = Client::new(cfg, client_t, backends);
+        let created = json!({"session": "s_1", "brain": "test/0.1"});
+        brain_t
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        assert_eq!(*h.grabs.borrow(), 1);
+
+        // Pending frame at 250ms triggers an immediate capture; at 500ms with no
+        // pending frame nothing is captured; at 1250ms (1s heartbeat) it refreshes.
+        let ms = Duration::from_millis;
+        let budget = ms(1500);
+        let pending = h.pending.clone();
+        let mut ticks = [ms(0), ms(250), ms(250), ms(500), ms(500), ms(1250), ms(1250), ms(1500)].into_iter();
+        let mut step = 0usize;
+        let _ = wait_for_task(&mut c, "test", budget, || {
+            let t = ticks.next().unwrap_or(budget);
+            step += 1;
+            if step == 2 {
+                *pending.borrow_mut() = true;
+            }
+            t
+        });
+        // Initial grab (1) + 250ms changed grab (1) + 1250ms 1s-heartbeat grab (1) = 3.
+        assert_eq!(*h.grabs.borrow(), 3);
     }
 
     #[test]

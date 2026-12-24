@@ -262,11 +262,60 @@ fn query_qpc() -> Option<(i64, i64)> {
     Some((counter, frequency))
 }
 
-fn frame_captured_at(frame: &Direct3D11CaptureFrame) -> Option<Instant> {
-    let rel_100ns = frame.SystemRelativeTime().ok()?.Duration;
+struct PendingRecheck {
+    hwnd: isize,
+    rel_100ns: i64,
+    upper_bound: Instant,
+}
+
+fn frame_captured_at(
+    frame: &Direct3D11CaptureFrame,
+    upper_bound: Instant,
+) -> (Option<Instant>, Option<PendingRecheck>) {
+    let Some(rel_100ns) = frame.SystemRelativeTime().ok().map(|t| t.Duration) else {
+        return (None, None);
+    };
     let now = Instant::now();
-    let (qpc_now, qpc_freq) = query_qpc()?;
-    frame::wgc_capture_instant(now, qpc_now, qpc_freq, rel_100ns)
+    let Some((qpc_now, qpc_freq)) = query_qpc() else {
+        return (None, None);
+    };
+    if let Some(at) = frame::wgc_capture_instant(now, qpc_now, qpc_freq, rel_100ns) {
+        (Some(at), None)
+    } else if frame::wgc_is_leading(qpc_now, qpc_freq, rel_100ns) {
+        (
+            None,
+            Some(PendingRecheck {
+                hwnd: 0,
+                rel_100ns,
+                upper_bound: upper_bound.min(now),
+            }),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+fn commit_rechecked_capture(
+    last: Option<&mut CachedFrame>,
+    pending: PendingRecheck,
+    now: Instant,
+    qpc: Option<(i64, i64)>,
+) -> FrameCaptureTime {
+    let Some(last) = last else {
+        return FrameCaptureTime::Unavailable;
+    };
+    if last.captured_at.is_some() {
+        return FrameCaptureTime::Unavailable;
+    }
+    let Some((qpc_now, qpc_freq)) = qpc else {
+        return FrameCaptureTime::Unavailable;
+    };
+    let Some(at) = frame::wgc_recheck_capture_instant(pending.upper_bound, now, qpc_now, qpc_freq, pending.rel_100ns)
+    else {
+        return FrameCaptureTime::Unavailable;
+    };
+    last.captured_at = Some(at);
+    FrameCaptureTime::Known(at)
 }
 
 #[derive(Clone)]
@@ -282,6 +331,8 @@ struct Stream {
     session: GraphicsCaptureSession,
     size: SizeInt32,
     last: Option<CachedFrame>,
+    /// True when WGC delivered a newer frame since the last `latest()` read.
+    dirty: bool,
 }
 
 impl Stream {
@@ -295,19 +346,73 @@ impl Stream {
             session,
             size,
             last: None,
+            dirty: false,
         })
+    }
+
+    /// Non-blocking check for whether WGC queued a newer frame since the last
+    /// `latest()` call. If so, reads it into `self.last` and marks `dirty`.
+    fn poll_pending(&mut self, d3d: &D3d) -> bool {
+        if self.dirty {
+            return true;
+        }
+        let Ok(Some(f)) = drain_frames(
+            || self.pool.TryGetNextFrame(),
+            |frame| {
+                let _ = frame.Close();
+            },
+        ) else {
+            return false;
+        };
+        let Ok(content) = f.ContentSize() else {
+            let _ = f.Close();
+            return false;
+        };
+        if !frame::has_pixels(content.Width, content.Height) {
+            let _ = f.Close();
+            self.last = None;
+            return false;
+        }
+        let (captured_at, _) = frame_captured_at(&f, Instant::now());
+        let read = (|| -> Result<Bgra, String> {
+            let surface = f.Surface().map_err(err("surface"))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+            // SAFETY: the surface wraps a D3D11 texture on our device.
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+            d3d.read(&texture, content)
+        })();
+        let _ = f.Close();
+        if (content.Width != self.size.Width || content.Height != self.size.Height)
+            && self.pool.Recreate(&d3d.winrt, FORMAT, 2, content).is_ok()
+        {
+            self.size = content;
+        }
+        if let Ok(img) = read {
+            let changed = self.last.as_ref().map(|c| &c.image) != Some(&img);
+            self.last = Some(CachedFrame {
+                image: img,
+                captured_at,
+            });
+            if changed {
+                self.dirty = true;
+            }
+            return self.dirty;
+        }
+        self.last = None;
+        false
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
     /// previous one along with its original capture instant.
-    fn latest(&mut self, d3d: &D3d) -> Result<&CachedFrame, String> {
+    fn latest(&mut self, d3d: &D3d, upper_bound: Instant) -> Result<(&CachedFrame, Option<PendingRecheck>), String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
             } else {
                 Duration::ZERO
             };
+        let mut pending = None;
         loop {
             let newest = drain_frames(
                 || self.pool.TryGetNextFrame(),
@@ -315,12 +420,16 @@ impl Stream {
                     let _ = frame.Close();
                 },
             )
-            .inspect_err(|_| self.last = None)
+            .inspect_err(|_| {
+                self.last = None;
+                self.dirty = false;
+            })
             .map_err(err("next frame"))?;
             if let Some(f) = newest {
                 // A failed read consumes the update. An empty poll afterwards
                 // must not present the previous pixels as current.
                 self.last = None;
+                self.dirty = false;
                 let content = f.ContentSize().map_err(err("content size"))?;
                 if !frame::has_pixels(content.Width, content.Height) {
                     // An explicit empty frame is different from an empty pool:
@@ -328,7 +437,7 @@ impl Stream {
                     let _ = f.Close();
                     return Err("capture: target minimized or resizing".into());
                 } else {
-                    let captured_at = frame_captured_at(&f);
+                    let (captured_at, frame_pending) = frame_captured_at(&f, upper_bound);
                     let surface = f.Surface().map_err(err("surface"))?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
                     // SAFETY: the surface wraps a D3D11 texture on our device.
@@ -346,6 +455,7 @@ impl Stream {
                         image: img?,
                         captured_at,
                     });
+                    pending = frame_pending;
                 }
             }
             if self.last.is_some() || Instant::now() >= deadline {
@@ -353,8 +463,10 @@ impl Stream {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.dirty = false;
         self.last
             .as_ref()
+            .map(|frame| (frame, pending))
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 }
@@ -504,7 +616,7 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+    fn monitor_stream(&mut self, display: u32, upper_bound: Instant) -> Result<(&Bgra, [i32; 4]), String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -517,14 +629,19 @@ impl WinCapture {
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        let img = &self.streams.get_mut(&key).unwrap().latest(d3d)?.image;
+        let img = &self.streams.get_mut(&key).unwrap().latest(d3d, upper_bound)?.0.image;
         if !same_extent(m.rect, img.width, img.height) {
             return Err("capture: monitor frame and desktop bounds disagree".into());
         }
         Ok((img, m.rect))
     }
 
-    fn window_frame(&mut self, hwnd: isize, live: &[isize]) -> Result<&CachedFrame, String> {
+    fn window_frame(
+        &mut self,
+        hwnd: isize,
+        live: &[isize],
+        upper_bound: Instant,
+    ) -> Result<(&CachedFrame, Option<PendingRecheck>), String> {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
         if !self.streams.contains_key(&hwnd) {
@@ -538,7 +655,7 @@ impl WinCapture {
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        self.streams.get_mut(&hwnd).unwrap().latest(d3d, upper_bound)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -609,11 +726,28 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        let grab_started = Instant::now();
         self.last_single_window_captured_at = FrameCaptureTime::Unavailable;
-        let (frame, captured_at) = self.grab_planned(display, plan)?;
+        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, grab_started)?;
         check_display(display, &self.monitors, &monitors())?;
+        if let Some(pending) = pending {
+            let last = self.streams.get_mut(&pending.hwnd).and_then(|s| s.last.as_mut());
+            let now = Instant::now();
+            captured_at = commit_rechecked_capture(last, pending, now, query_qpc());
+        }
         self.last_single_window_captured_at = captured_at;
         Ok(frame)
+    }
+
+    fn has_pending_frame(&mut self) -> bool {
+        let d3d = &self.d3d;
+        let mut changed = false;
+        for stream in self.streams.values_mut() {
+            if stream.poll_pending(d3d) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn last_single_window_captured_at(&self) -> FrameCaptureTime {
@@ -622,12 +756,17 @@ impl Capture for WinCapture {
 }
 
 impl WinCapture {
-    fn grab_planned(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
+    fn grab_planned(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+        grab_started: Instant,
+    ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display)?;
+            let (img, rect) = self.monitor_stream(display, grab_started)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return Ok((self.encode(img, None)?, FrameCaptureTime::Unsupported));
+            return Ok((self.encode(img, None)?, FrameCaptureTime::Unsupported, None));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -654,8 +793,10 @@ impl WinCapture {
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(CachedFrame, [f64; 4], [f64; 4])> = Vec::new();
+        let mut pending = None;
         for (hwnd, rect, part) in wanted {
-            let cached = self.window_frame(hwnd, &live)?.clone();
+            let (cached, frame_pending) = self.window_frame(hwnd, &live, grab_started)?;
+            let cached = cached.clone();
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
@@ -664,6 +805,9 @@ impl WinCapture {
                 self.streams.remove(&hwnd);
                 continue;
             }
+            if let Some(frame_pending) = frame_pending {
+                pending = Some(PendingRecheck { hwnd, ..frame_pending });
+            }
             images.push((cached, rect, part));
         }
         if images.is_empty() {
@@ -671,6 +815,9 @@ impl WinCapture {
         }
         let single_window_time =
             frame::single_window_capture_time(plan.windows, images.iter().map(|(f, _, _)| f.captured_at));
+        let pending = (single_window_time == FrameCaptureTime::Unavailable && images.len() == 1)
+            .then_some(pending)
+            .flatten();
         let layers: Vec<Layer> = images
             .iter()
             .map(|(cached, rect, part)| Layer {
@@ -680,7 +827,7 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((self.encode(img, Some(target))?, single_window_time))
+        Ok((self.encode(img, Some(target))?, single_window_time, pending))
     }
 }
 
@@ -716,6 +863,54 @@ mod tests {
         assert!(check_display(1, &[monitor], &[]).is_err());
         assert!(check_display(2, &[moved, monitor], &[moved]).is_err());
         assert!(check_display(1, &[monitor, moved], &[monitor]).is_ok());
+    }
+
+    #[test]
+    fn recheck_commits_once_only_when_cache_is_unresolved_and_qpc_reached() {
+        let freq = 10_000_000i64;
+        let bound = Instant::now();
+        let recheck_now = bound + Duration::from_millis(10);
+        let rel = 500 * freq + 37_270;
+        let pending = || PendingRecheck {
+            hwnd: 1,
+            rel_100ns: rel,
+            upper_bound: bound,
+        };
+
+        let mut cached = CachedFrame {
+            image: Bgra::black(1, 1),
+            captured_at: None,
+        };
+        for qpc in [Some((rel - 1, freq)), None] {
+            assert_eq!(
+                commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, qpc),
+                FrameCaptureTime::Unavailable
+            );
+            assert_eq!(cached.captured_at, None);
+        }
+        assert_eq!(
+            commit_rechecked_capture(None, pending(), recheck_now, Some((rel, freq))),
+            FrameCaptureTime::Unavailable
+        );
+
+        assert_eq!(
+            commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, Some((rel, freq))),
+            FrameCaptureTime::Known(bound)
+        );
+        assert_eq!(cached.captured_at, Some(bound));
+        assert_eq!(
+            commit_rechecked_capture(
+                Some(&mut cached),
+                PendingRecheck {
+                    upper_bound: recheck_now,
+                    ..pending()
+                },
+                recheck_now,
+                Some((rel, freq)),
+            ),
+            FrameCaptureTime::Unavailable
+        );
+        assert_eq!(cached.captured_at, Some(bound));
     }
 }
 

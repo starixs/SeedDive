@@ -551,9 +551,13 @@ pub(super) fn background_press(
     let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
     // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
     unsafe {
-        let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+        let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        else {
             return Ok(None);
         };
+        if let Ok(options) = client.cast::<IUIAutomation2>() {
+            let _ = options.SetAutoSetFocus(false);
+        }
         let Ok(mut el) = client.ElementFromPoint(point) else {
             return Ok(None);
         };

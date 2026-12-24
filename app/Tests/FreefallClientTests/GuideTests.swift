@@ -8,21 +8,44 @@ import Testing
 /// Records what it was asked to say; never makes a sound.
 final class FakeSpeech: SpeechEngine {
     let name = "fake"
-    var spoken: [String] = []
-    var stops = 0
-    func speak(_ text: String) { spoken.append(text) }
-    func stop() { stops += 1 }
+    private let lock = NSLock()
+    private var _spoken: [String] = []
+    private var _stops = 0
+    var beforeSpeak: (() -> Void)?
+    var spoken: [String] { lock.lock(); defer { lock.unlock() }; return _spoken }
+    var stops: Int { lock.lock(); defer { lock.unlock() }; return _stops }
+    func speak(_ text: String) {
+        beforeSpeak?()
+        lock.lock(); _spoken.append(text); lock.unlock()
+    }
+    func stop() { lock.lock(); _stops += 1; lock.unlock() }
 }
 
 /// Records streamed PCM chunks; never makes a sound.
 final class FakeSink: PCMSink {
+    enum Event: Equatable { case play(Data), flush }
     private let lock = NSLock()
     private var _chunks: [Data] = []
     private var _flushes = 0
+    private var _events: [Event] = []
+    var beforePlay: ((Int) -> Void)?
+    var afterPlay: ((Int) -> Void)?
     var chunks: [Data] { lock.lock(); defer { lock.unlock() }; return _chunks }
     var flushes: Int { lock.lock(); defer { lock.unlock() }; return _flushes }
-    func play(_ pcm: Data) { lock.lock(); _chunks.append(pcm); lock.unlock() }
-    func flush() { lock.lock(); _flushes += 1; lock.unlock() }
+    var events: [Event] { lock.lock(); defer { lock.unlock() }; return _events }
+    func play(_ pcm: Data) {
+        lock.lock()
+        let index = _chunks.count
+        lock.unlock()
+        beforePlay?(index)
+        lock.lock()
+        _chunks.append(pcm)
+        _events.append(.play(pcm))
+        let count = _chunks.count
+        lock.unlock()
+        afterPlay?(count)
+    }
+    func flush() { lock.lock(); _flushes += 1; _events.append(.flush); lock.unlock() }
 }
 
 /// Everything offline: no capture, no microphone, no sound, no posted events.
@@ -666,7 +689,7 @@ final class FakeSink: PCMSink {
     /// A fetch that yields `chunks` one by one, waiting `gap` between them.
     static func slowFetch(_ chunks: [Data], gap: UInt64 = 40_000_000, requests: Box<[URLRequest]>) -> OpenAISpeech.Fetch {
         { req in
-            requests.value.append(req)
+            requests.mutate { $0.append(req) }
             return AsyncThrowingStream { c in
                 let t = Task {
                     for ch in chunks {
@@ -681,7 +704,16 @@ final class FakeSink: PCMSink {
         }
     }
 
-    final class Box<T> { var value: T; init(_ v: T) { value = v } }
+    final class Box<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value: T
+        init(_ v: T) { _value = v }
+        var value: T {
+            get { lock.lock(); defer { lock.unlock() }; return _value }
+            set { lock.lock(); _value = newValue; lock.unlock() }
+        }
+        func mutate(_ body: (inout T) -> Void) { lock.lock(); defer { lock.unlock() }; body(&_value) }
+    }
 
     func waitUntil(_ cond: () -> Bool, timeout: Double = 2) async {
         let end = Date().addingTimeInterval(timeout)
@@ -694,7 +726,7 @@ final class FakeSink: PCMSink {
         let chunk = Data(repeating: 1, count: 4_800)
         let (stream, source) = AsyncThrowingStream<Data, Error>.makeStream()
         let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink, fetch: { req in
-            reqs.value.append(req)
+            reqs.mutate { $0.append(req) }
             return stream
         })
         tts.speak("Search is at the top.")
@@ -744,12 +776,220 @@ final class FakeSink: PCMSink {
         let tts = OpenAISpeech(key: "sk-secret-999", sink: FakeSink(), fallback: fallback, fetch: { _ in
             AsyncThrowingStream { $0.finish(throwing: OpenAISpeech.FetchError.status(401)) }
         })
-        tts.onError = { errors.value.append($0) }
+        tts.onError = { msg in errors.mutate { $0.append(msg) } }
         tts.speak("hello")
         await waitUntil { !fallback.spoken.isEmpty }
         #expect(fallback.spoken == ["hello"])
         #expect(errors.value.first?.contains("HTTP 401") == true)
         #expect(!errors.value.joined().contains("sk-secret"))
+    }
+
+    @Test func stopSynchronizesInFlightFirstChunkAndBlocksRestOfLargeYield() async {
+        let sink = FakeSink()
+        let reqs = Box<[URLRequest]>([])
+        let chunk = Data(repeating: 3, count: OpenAISpeech.chunkBytes)
+        let enteredPlay = Box(false), stopDone = Box(false), firstStreamEnded = Box(false)
+        let releasePlay = DispatchSemaphore(value: 0)
+        let secondChunk = Data(repeating: 9, count: OpenAISpeech.chunkBytes)
+        let tail = Data([5, 6])
+
+        sink.beforePlay = { index in
+            guard index == 0 else { return }
+            enteredPlay.value = true
+            _ = releasePlay.wait(timeout: .now() + .seconds(2))
+        }
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { req in
+            let call = reqs.value.count
+            reqs.mutate { $0.append(req) }
+            return AsyncThrowingStream { c in
+                if call == 0 {
+                    c.onTermination = { _ in firstStreamEnded.value = true }
+                    var big = Data()
+                    for _ in 0..<4 { big.append(chunk) }
+                    big.append(contentsOf: [1, 2, 3, 4])
+                    c.yield(big)
+                } else {
+                    c.yield(secondChunk)
+                    c.yield(tail)
+                    c.finish()
+                }
+            }
+        })
+
+        tts.speak("first large line")
+        tts.speak("queued second line")
+        await waitUntil { enteredPlay.value }
+        #expect(enteredPlay.value)
+
+        nonisolated(unsafe) let stopTarget = tts
+        DispatchQueue.global().async {
+            stopTarget.stop()
+            stopDone.value = true
+        }
+        await waitUntil { !tts.current(0) }
+        releasePlay.signal()
+
+        await waitUntil { stopDone.value }
+        #expect(stopDone.value)
+        let playedAtStop = sink.chunks.count
+        await waitUntil { firstStreamEnded.value }
+        #expect(firstStreamEnded.value)
+        #expect(sink.chunks.count == playedAtStop && playedAtStop == 1)
+        #expect(sink.events == [.play(chunk), .flush])
+        #expect(reqs.value.count == 1)
+
+        tts.speak("fresh line")
+        await waitUntil { sink.chunks.count >= 3 }
+        #expect(reqs.value.count == 2)
+        #expect(sink.events == [.play(chunk), .flush, .play(secondChunk), .play(tail)])
+        tts.stop()
+    }
+
+    @Test func stopSynchronizesInFlightTailChunkAndDropsQueuedLine() async {
+        let sink = FakeSink()
+        let reqs = Box<[URLRequest]>([])
+        let enteredTail = Box(false), stopDone = Box(false)
+        let releaseTail = DispatchSemaphore(value: 0)
+
+        sink.beforePlay = { index in
+            guard index == 0 else { return }
+            enteredTail.value = true
+            _ = releaseTail.wait(timeout: .now() + .seconds(2))
+        }
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { req in
+            reqs.mutate { $0.append(req) }
+            return AsyncThrowingStream { c in
+                c.yield(Data([1, 2, 3, 4, 5]))
+                c.finish()
+            }
+        })
+
+        tts.speak("short tail line")
+        tts.speak("queued after tail")
+        await waitUntil { enteredTail.value }
+        #expect(enteredTail.value)
+
+        nonisolated(unsafe) let stopTarget = tts
+        DispatchQueue.global().async {
+            stopTarget.stop()
+            stopDone.value = true
+        }
+        await waitUntil { !tts.current(0) }
+        releaseTail.signal()
+
+        await waitUntil { stopDone.value }
+        #expect(stopDone.value)
+        #expect(sink.chunks.count == 1)
+        #expect(sink.events == [.play(Data([1, 2, 3, 4])), .flush])
+        #expect(reqs.value.count == 1)
+    }
+
+    @Test func speakDuringStopStartsOnlyAfterInFlightFallbackIsFlushed() async {
+        let fallback = FakeSpeech(), sink = FakeSink()
+        let entered = Box(false), stopped = Box(false)
+        let release = DispatchSemaphore(value: 0)
+        fallback.beforeSpeak = {
+            entered.value = true
+            _ = release.wait(timeout: .now() + .seconds(2))
+        }
+        let fresh = Data([7, 8])
+        let tts = OpenAISpeech(key: "k", sink: sink, fallback: fallback, fetch: { _ in
+            AsyncThrowingStream { c in
+                if !entered.value {
+                    c.finish(throwing: OpenAISpeech.FetchError.status(503))
+                } else {
+                    #expect(fallback.stops == 1 && sink.flushes == 1)
+                    c.yield(fresh)
+                    c.finish()
+                }
+            }
+        })
+        tts.speak("fallback in flight")
+        await waitUntil { entered.value }
+        #expect(entered.value)
+        nonisolated(unsafe) let target = tts
+        DispatchQueue.global().async {
+            target.stop()
+            stopped.value = true
+        }
+        await waitUntil { !tts.current(0) }
+        #expect(!stopped.value && fallback.stops == 0)
+        tts.speak("new line during stop")
+        release.signal()
+        await waitUntil { stopped.value && !sink.chunks.isEmpty }
+        #expect(stopped.value && fallback.spoken == ["fallback in flight"])
+        #expect(sink.events == [.flush, .play(fresh)])
+    }
+
+    @Test func reentrantStopInsideSinkPlayDoesNotDeadlockAndHaltsRemainingChunks() async {
+        let sink = FakeSink()
+        let reqs = Box<[URLRequest]>([])
+        let chunk = Data(repeating: 7, count: OpenAISpeech.chunkBytes)
+        let restartChunk = Data(repeating: 8, count: OpenAISpeech.chunkBytes)
+        let firstStreamEnded = Box(false)
+
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { req in
+            let call = reqs.value.count
+            reqs.mutate { $0.append(req) }
+            return AsyncThrowingStream { c in
+                if call == 0 {
+                    c.onTermination = { _ in firstStreamEnded.value = true }
+                    var big = Data()
+                    for _ in 0..<3 { big.append(chunk) }
+                    big.append(contentsOf: [1, 2, 3, 4])
+                    c.yield(big)
+                } else {
+                    c.yield(restartChunk)
+                    c.finish()
+                }
+            }
+        })
+        sink.afterPlay = { count in if count == 1 { tts.stop() } }
+
+        tts.speak("reentrant stop line")
+        tts.speak("must not fetch")
+        await waitUntil { firstStreamEnded.value }
+        #expect(firstStreamEnded.value)
+        #expect(sink.chunks.count == 1)
+        #expect(sink.events == [.play(chunk), .flush])
+        #expect(reqs.value.count == 1)
+
+        tts.speak("after reentrant stop")
+        await waitUntil { sink.chunks.count >= 2 }
+        #expect(reqs.value.count == 2)
+        #expect(sink.events == [.play(chunk), .flush, .play(restartChunk)])
+        tts.stop()
+    }
+
+    @Test func reentrantStopInsideOnErrorDoesNotDeadlockAndSkipsFallback() async {
+        let sink = FakeSink()
+        let fallback = FakeSpeech()
+        let reqs = Box<[URLRequest]>([])
+        let errorSeen = Box(false)
+        let okChunk = Data(repeating: 4, count: OpenAISpeech.chunkBytes)
+
+        let tts = OpenAISpeech(key: "k", sink: sink, fallback: fallback, fetch: { req in
+            let call = reqs.value.count
+            reqs.mutate { $0.append(req) }
+            return AsyncThrowingStream { c in
+                if call == 0 {
+                    c.finish(throwing: OpenAISpeech.FetchError.status(503))
+                } else {
+                    c.yield(okChunk)
+                    c.finish()
+                }
+            }
+        })
+        tts.onError = { _ in tts.stop(); errorSeen.value = true }
+
+        tts.speak("failing line")
+        await waitUntil { errorSeen.value }
+        #expect(errorSeen.value && fallback.spoken.isEmpty && fallback.stops == 1)
+
+        tts.speak("recovered")
+        await waitUntil { sink.chunks.count >= 1 }
+        #expect(sink.chunks == [okChunk] && fallback.spoken.isEmpty)
+        tts.stop()
     }
 }
 

@@ -1551,6 +1551,7 @@ class WireSink(Executor):
                 {
                     "hid-events": "sendinput",
                     "pid-events": "postmessage",
+                    "cdp": "cdp",
                     "ax-press": "uia",
                     "ax-focus": "uia",
                     "ax-value": "uia",
@@ -2137,6 +2138,10 @@ class SessionBrain(Brain):
                 timing.extra["skipped"] = True
                 timeline_mark("goal_skipped", verb=cmd.verb)
                 self._blocked_goal = True
+                # Before any activation ran, stop streaming wrong verbs (box/click/wait)
+                # immediately instead of burning seconds generating the rest of a rejected batch.
+                if not self._activation_sent and hasattr(self, "interrupt"):
+                    self.interrupt("activation requires open")
                 return
         elif getattr(self, "_workflow_open", None) and not self._releasing and not self._lets_go(cmd):
             # Subsequent lines were planned on the previous application.
@@ -2733,7 +2738,12 @@ class SessionBrain(Brain):
                 self._goal_retry = True
                 self._blocked_goal = False
                 timeline_mark("goal_pending")
-                self.feedback.append("Nothing ran. Request the exact foreground target only.")
+                if self.executor.locate_open:
+                    self.feedback.append("Nothing ran. Click the visible icon or entry for the requested target.")
+                else:
+                    self.feedback.append(
+                        f"Nothing ran. Emit only open {quote(self._activation)} (do not use box, click, or wait)."
+                    )
                 return False
             outcome = "incomplete"
         else:

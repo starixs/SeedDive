@@ -1358,6 +1358,31 @@ fn client_state_never_names_another_app() {
 }
 
 #[test]
+fn capture_auto_reports_frontmost_changes_and_deduplicates_in_private_mode() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let other = TargetBinding { pid: 7, start_time: 7 };
+    *h.frontmost.borrow_mut() = Some(Some(APP));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+    // Unchanged frontmost: no duplicate client.state.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert!(brain.idle());
+    // Another app moves to front: frontmost_app transitions to null (never leaks its name).
+    *h.frontmost.borrow_mut() = Some(Some(other));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
+}
+
+#[test]
 fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
     let ids = |v: Value| -> Vec<Value> {

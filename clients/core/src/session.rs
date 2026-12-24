@@ -227,6 +227,7 @@ pub struct Client<T: Transport> {
     tables: VecDeque<SentTable>,
     table_serial: u32,
     last_open_id: Option<String>,
+    last_frontmost_wire: Option<Option<String>>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -271,6 +272,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             table_serial: 0,
             last_open_id: None,
+            last_frontmost_wire: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
@@ -298,6 +300,26 @@ impl<T: Transport> Client<T> {
 
     pub(crate) fn capture_blocked(&self) -> bool {
         self.guard.tripped().is_some()
+    }
+
+    pub fn has_pending_frame(&mut self) -> bool {
+        self.b.capture.has_pending_frame()
+    }
+
+    fn sync_frontmost(&mut self) -> Result<(), String> {
+        if self.binding().is_none() {
+            return Ok(());
+        }
+        let Some(frontmost) = self.b.probe.frontmost() else {
+            return Ok(());
+        };
+        let wire = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
+        if self.last_frontmost_wire.as_ref() == Some(&wire) {
+            return Ok(());
+        }
+        self.last_frontmost_wire = Some(wire);
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, frontmost)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -691,6 +713,10 @@ impl<T: Transport> Client<T> {
                 self.invalidate_private_frames();
                 return Err(err);
             }
+            if let Err(err) = self.sync_frontmost() {
+                self.invalidate_private_frames();
+                return Err(err);
+            }
             if let Some((obs_target, obs_display, keep, region, obs_seq)) = observed_private {
                 let mapping = Mapping { region, frame: size };
                 if !self.stopped
@@ -1034,7 +1060,12 @@ impl<T: Transport> Client<T> {
                 self.queue.pop_front();
             }
         }
-        self.send_results()
+        let had_finished = !self.finished.is_empty();
+        self.send_results()?;
+        if had_finished && !self.sharing_stopped()? {
+            self.sync_frontmost()?;
+        }
+        Ok(())
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1574,7 +1605,13 @@ impl<T: Transport> Client<T> {
             return Ok(json!({"via":via}));
         }
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
-        let outcome = self.b.input.post(&events, self.cfg.mode, target);
+        let outcome = if self.bound_type_active() {
+            self.b
+                .input
+                .post_native_background(&events, target.ok_or("stale_target")?)
+        } else {
+            self.b.input.post(&events, self.cfg.mode, target)
+        };
         let receipt = self
             .finish_post(c, &events, outcome)
             .inspect(|_| self.note_posted_buttons(&events))?;
@@ -2273,6 +2310,14 @@ mod tests {
         }
         fn reset_private_frames(&mut self) {
             self.1.borrow_mut().resets += 1;
+        }
+        fn post_native_background(
+            &mut self,
+            events: &[plan::PlannedEvent],
+            target: TargetBinding,
+        ) -> Result<&'static str, String> {
+            self.1.borrow_mut().order.push("native-window".into());
+            self.post(events, Mode::Background, Some(target))
         }
         fn guarded_click(
             &mut self,
@@ -3250,6 +3295,26 @@ mod tests {
         );
         drain(&mut peer);
         (c, peer, h, s, handle)
+    }
+
+    #[test]
+    fn bound_live_input_keeps_current_frame_clicks_on_the_native_window() {
+        let (mut c, mut peer, h, s) = bound_type_client();
+        s.borrow_mut().order.clear();
+        let result = send_cmd(&mut c, &mut peer, json!([plain_click("live", 1)]));
+        assert_eq!(result[0]["ok"], true);
+        assert_eq!(s.borrow().order, ["native-window"]);
+        assert_eq!(s.borrow().bind_calls.len(), 1);
+        assert_eq!(h.posted.borrow().len(), 3);
+
+        c.stop_seed_live().unwrap();
+        drain(&mut peer);
+        s.borrow_mut().order.clear();
+        s.borrow_mut().post_via_override = Some("cdp");
+        let other = send_cmd(&mut c, &mut peer, json!([plain_click("ordinary", 1)]));
+        assert_eq!(other[0]["observed"]["via"], "cdp");
+        assert!(s.borrow().order.is_empty());
+        assert_eq!(s.borrow().bind_calls.len(), 1);
     }
 
     #[test]

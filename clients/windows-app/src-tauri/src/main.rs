@@ -29,6 +29,7 @@ fn context_scope(req: &Value) -> Value {
 
 static MOTION: AtomicU64 = AtomicU64::new(0);
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
+static UPDATE_DOWNLOAD: Mutex<()> = Mutex::new(());
 
 // Compiled with the shell. A webview or a runtime environment cannot select the edition.
 #[tauri::command]
@@ -119,6 +120,14 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         "voice-settings" => {
             show(&app, "main");
             let _ = app.emit_to("main", "voice-settings", ());
+        }
+        "history" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-history", ());
+        }
+        "check-update" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-update", ());
         }
         "input" => {
             show(&app, "island");
@@ -248,6 +257,11 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     } else {
         None
     };
+    let _update_dl = if op == "update_download" {
+        Some(UPDATE_DOWNLOAD.try_lock().map_err(|_| "已有更新安装包正在下载")?)
+    } else {
+        None
+    };
     if !matches!(
         op,
         "screens"
@@ -267,6 +281,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "version_info"
             | "update_check"
             | "update_apply"
+            | "update_download"
+            | "history"
+            | "diagnostic_report"
     ) && (!key_op || official_build())
     {
         return Err("未知操作".into());
@@ -279,11 +296,19 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         && !(op == "voice_profile" && req["action"] == "status")
         && !matches!(
             op,
-            "screens" | "apps" | "whoami" | "asr_model" | "version_info" | "update_check"
+            "screens"
+                | "apps"
+                | "whoami"
+                | "asr_model"
+                | "version_info"
+                | "update_check"
+                | "update_download"
+                | "history"
+                | "diagnostic_report"
         );
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
-    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply");
+    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply" | "update_download");
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let journal_id = if matches!(op, "live" | "task" | "voice") {
         req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
@@ -359,6 +384,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             }
             Some("asr_progress") if op == "asr_model" => {
                 let _ = app.emit_to("main", "asr-progress", &msg);
+            }
+            Some("update_progress") if op == "update_download" => {
+                let _ = app.emit_to("main", "update-progress", &msg);
             }
             Some("live") if op == "live" => {
                 let _ = app.emit_to("island", "live", &msg);
@@ -487,6 +515,139 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 }
 
 #[tauri::command]
+fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_NAME: &str = "StarDiveIslandTest007";
+    let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
+    let expected = format!("\"{}\"", exe.display());
+    if action == "set" {
+        let on = enabled.unwrap_or(false);
+        let status = if on {
+            Command::new("reg.exe")
+                .args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &expected, "/f"])
+                .creation_flags(0x08000000)
+                .status()
+                .map_err(|_| "无法更新登录启动设置")?
+        } else {
+            let _ = Command::new("reg.exe")
+                .args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"])
+                .creation_flags(0x08000000)
+                .status();
+            return Ok(false);
+        };
+        if !status.success() {
+            return Err("无法写入登录启动设置".into());
+        }
+        return Ok(true);
+    }
+    let out = Command::new("reg.exe")
+        .args(["query", RUN_KEY, "/v", RUN_NAME])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|_| "无法读取登录启动设置")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(stdout.to_ascii_lowercase().contains(&exe.display().to_string().to_ascii_lowercase()))
+}
+
+#[tauri::command]
+fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    let allowed = matches!(
+        url.as_str(),
+        "https://github.com/starixs/StarDive"
+            | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
+            | "https://www.starixs.com/downloads/stardive"
+            | "https://www.starixs.com/news/stardive"
+    );
+    if !allowed {
+        return Err("拒绝打开未授权链接".into());
+    }
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|_| "无法打开浏览器")?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("无效的版本号".into());
+    }
+    {
+        let runtime = app.state::<Running>();
+        let lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
+        if lock.is_some() {
+            return Err("请先停止当前任务或通话后再安装更新".into());
+        }
+    }
+    let ver = version.clone();
+    let installer = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
+            .join("StarDiveIslandTest007")
+            .join("Service")
+            .join(".stardive")
+            .join("updates")
+            .join(&ver);
+        let exe = dir.join("StarDive-windows-x64.exe");
+        let receipt_path = dir.join("verified.json");
+        if !exe.is_file() || !receipt_path.is_file() {
+            return Err("未找到已验证的安装包，请重新下载".into());
+        }
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(&receipt_path).map_err(|_| "更新校验记录已损坏")?)
+            .map_err(|_| "更新校验记录已损坏")?;
+        let expected_sha = receipt["sha256"].as_str().ok_or("缺少校验摘要")?;
+        if receipt["version"].as_str() != Some(ver.as_str()) {
+            return Err("安装包版本与记录不一致".into());
+        }
+        let script = "$ErrorActionPreference='Stop';\
+            $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:STARDIVE_INSTALLER).Hash.ToLowerInvariant();\
+            if($h -cne $env:STARDIVE_SHA256){exit 1};\
+            $s=Get-AuthenticodeSignature -LiteralPath $env:STARDIVE_INSTALLER;\
+            if($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or \
+               $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Beijing Starixs Technology Co., Ltd'){exit 2};\
+            if((Get-Item -LiteralPath $env:STARDIVE_INSTALLER).VersionInfo.FileVersion -ne ($env:STARDIVE_VERSION + '.0')){exit 3};\
+            exit 0";
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let status = Command::new(ps)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+            .env("STARDIVE_INSTALLER", &exe)
+            .env("STARDIVE_SHA256", expected_sha)
+            .env("STARDIVE_VERSION", &ver)
+            .creation_flags(0x08000000)
+            .status()
+            .map_err(|_| "无法验证安装包签名")?;
+        if !status.success() {
+            return Err("安装包签名或完整性复验失败，已取消安装".into());
+        }
+        Ok(exe)
+    })
+    .await
+    .map_err(|_| "验证安装包时发生异常")??;
+    Command::new(&installer)
+        .current_dir(installer.parent().ok_or("无法定位更新目录")?)
+        .spawn()
+        .map_err(|_| "无法启动安装向导")?;
+    stop(&app);
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
     if window.label() == "ink"
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
@@ -511,6 +672,9 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "version_info"
                     | "update_check"
                     | "update_apply"
+                    | "update_download"
+                    | "history"
+                    | "diagnostic_report"
             )
         ) && window.label() != "main")
     {
@@ -548,6 +712,9 @@ fn main() {
             ink_trace,
             confirmation_default,
             official_build,
+            launch_at_login,
+            open_external,
+            install_update,
             live_pcm,
             voice_played
         ])
@@ -563,12 +730,12 @@ fn main() {
                 ))?;
             }
             use tauri::menu::{Menu, MenuItem};
-            let items = ["打开指令框", "设置", "停止", "退出"]
+            let items = ["打开指令框", "任务记录", "检查更新", "设置", "停止", "退出"]
                 .into_iter()
-                .zip(["input", "settings", "stop", "quit"])
+                .zip(["input", "history", "check-update", "settings", "stop", "quit"])
                 .map(|(label, id)| MenuItem::with_id(app, id, label, true, None::<&str>))
                 .collect::<tauri::Result<Vec<_>>>()?;
-            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3]])?;
+            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3], &items[4], &items[5]])?;
             tauri::tray::TrayIconBuilder::new()
                 .tooltip("StarDive")
                 .menu(&menu)

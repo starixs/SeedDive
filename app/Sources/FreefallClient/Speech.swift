@@ -126,9 +126,11 @@ public final class OpenAISpeech: SpeechEngine {
     public var onError: ((String) -> Void)?
 
     private let lock = NSLock()
+    private let outputLock = NSRecursiveLock()
     private var queue: [String] = []
     private var worker: Task<Void, Never>?
     private var generation = 0
+    private var activeStops = 0
 
     public init(key: String, voice: String = "alloy", rate: Double = 0.5, sink: PCMSink = VoicePlayer(),
                 fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
@@ -158,9 +160,7 @@ public final class OpenAISpeech: SpeechEngine {
         guard !t.isEmpty else { return }
         lock.lock()
         queue.append(String(t.prefix(4_000)))
-        let start = worker == nil
-        let gen = generation
-        if start { worker = Task { [weak self] in await self?.drain(gen) } }
+        startWorkerIfNeededLocked()
         lock.unlock()
     }
 
@@ -168,11 +168,29 @@ public final class OpenAISpeech: SpeechEngine {
         lock.lock()
         generation += 1
         queue.removeAll()
-        worker?.cancel()
+        let oldWorker = worker
         worker = nil
+        activeStops += 1
         lock.unlock()
+
+        // Cancellation can synchronously run the stream's termination handler.
+        oldWorker?.cancel()
+        defer {
+            lock.lock()
+            activeStops -= 1
+            startWorkerIfNeededLocked()
+            lock.unlock()
+        }
+        outputLock.lock()
+        defer { outputLock.unlock() }
         sink.flush()
         fallback?.stop()
+    }
+
+    private func startWorkerIfNeededLocked() {
+        guard activeStops == 0, worker == nil, !queue.isEmpty else { return }
+        let gen = generation
+        worker = Task { [weak self] in await self?.drain(gen) }
     }
 
     func next(_ gen: Int) -> String? {
@@ -191,6 +209,14 @@ public final class OpenAISpeech: SpeechEngine {
         return gen == generation && !Task.isCancelled
     }
 
+    private func deliver(_ gen: Int, _ action: () -> Void) -> Bool {
+        outputLock.lock()
+        defer { outputLock.unlock() }
+        guard current(gen) else { return false }
+        action()
+        return true
+    }
+
     /// One line at a time; each line's audio is scheduled while it streams,
     /// so the player starts on the first chunk and lines stay in order.
     func drain(_ gen: Int) async {
@@ -202,18 +228,24 @@ public final class OpenAISpeech: SpeechEngine {
                     guard current(gen) else { return }
                     pending.append(bytes)
                     while pending.count >= Self.chunkBytes {
-                        sink.play(pending.prefix(Self.chunkBytes))
+                        let chunk = pending.prefix(Self.chunkBytes)
                         pending.removeFirst(Self.chunkBytes)
+                        guard deliver(gen, { sink.play(chunk) }) else { return }
                         played = true
                     }
                 }
-                guard current(gen) else { return }
                 let even = pending.count - pending.count % 2
-                if even > 0 { sink.play(pending.prefix(even)); played = true }
+                if even > 0 {
+                    let tail = pending.prefix(even)
+                    guard deliver(gen, { sink.play(tail) }) else { return }
+                    played = true
+                }
             } catch {
-                guard current(gen) else { return }
-                onError?("cloud voice failed: \(Self.describe(error)); using the on-device voice")
-                if !played { fallback?.speak(text) }
+                let message = "cloud voice failed: \(Self.describe(error)); using the on-device voice"
+                guard deliver(gen, { onError?(message) }) else { return }
+                if !played {
+                    guard deliver(gen, { fallback?.speak(text) }) else { return }
+                }
             }
         }
     }

@@ -237,6 +237,84 @@ pub struct TargetMatch {
     pub iconic: bool,
 }
 
+/// Local, sub-millisecond classification of a bound target's window placement
+/// on the desktop (computed purely from `EnumWindows` Z-order + foreground HWND).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPlacement {
+    /// Target has an on-screen window that currently holds foreground focus.
+    Foreground,
+    /// Target has an on-screen window in the background with no overlapping window above it.
+    BackgroundVisible,
+    /// Target has an on-screen window in the background partially or fully covered by another process.
+    BackgroundOccluded,
+    /// Target has a visible top-level window minimized to the taskbar (`IsIconic`).
+    Minimized,
+    /// Target only has cloaked windows (another virtual desktop or suspended Store app).
+    Cloaked,
+    /// Process is alive, but has no visible/minimized/cloaked top-level window (e.g. tray-hidden).
+    Hidden,
+    /// Target process is no longer running (or its PID was reused).
+    NotRunning,
+}
+
+fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Classify a bound target's placement from `EnumWindows` (topmost first) and
+/// `GetForegroundWindow`, without touching any model or UIA tree.
+pub fn classify_placement(
+    raws: &[RawWindow],
+    target: TargetBinding,
+    foreground_hwnd: isize,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> WindowPlacement {
+    if start_time(target.pid) != Some(target.start_time) {
+        return WindowPlacement::NotRunning;
+    }
+    let mut above_other: Vec<[i32; 4]> = Vec::new();
+    let mut best_background: Option<WindowPlacement> = None;
+    let mut saw_minimized = false;
+    let mut saw_cloaked = false;
+
+    for w in raws {
+        let (pid, core_hwnd) = owner(w);
+        let is_mine = pid == target.pid && start_time(pid) == Some(target.start_time);
+        if is_mine {
+            if w.on_screen() {
+                if foreground_hwnd != 0 && (w.hwnd == foreground_hwnd || core_hwnd == foreground_hwnd) {
+                    return WindowPlacement::Foreground;
+                }
+                let occluded = above_other.iter().any(|r| rects_overlap(*r, w.bounds));
+                let state = if occluded {
+                    WindowPlacement::BackgroundOccluded
+                } else {
+                    WindowPlacement::BackgroundVisible
+                };
+                if best_background.is_none() || state == WindowPlacement::BackgroundVisible {
+                    best_background = Some(state);
+                }
+            } else if w.iconic && w.visible && !w.cloaked {
+                saw_minimized = true;
+            } else if w.cloaked {
+                saw_cloaked = true;
+            }
+        } else if w.on_screen() && !w.tool && !is_shell_window(&w.class) {
+            above_other.push(w.bounds);
+        }
+    }
+
+    if let Some(bg) = best_background {
+        bg
+    } else if saw_minimized {
+        WindowPlacement::Minimized
+    } else if saw_cloaked {
+        WindowPlacement::Cloaked
+    } else {
+        WindowPlacement::Hidden
+    }
+}
+
 /// Visible windows (not cloaked, not minimized) with their owning app
 /// instance; windows whose process start time cannot be read are left out
 /// (they can never match a binding). Order kept: topmost first.
@@ -1976,5 +2054,91 @@ mod private_click_tests {
         }
         assert!(!monitor_matches_spec((0, [0, 0, 1920, 1080]), None));
         assert!(!monitor_matches_spec((12345, [0, 0, 0, 1080]), None));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn raw(hwnd: isize, pid: u32, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classifies_all_local_window_states_from_z_order_and_foreground() {
+        let target = TargetBinding {
+            pid: 10,
+            start_time: 100,
+        };
+        let start = |pid: u32| Some(pid as u64 * 10);
+        let other = raw(1, 20, [0, 0, 500, 500]);
+        let mine = raw(2, 10, [100, 100, 600, 600]);
+        let aside = raw(3, 10, [600, 0, 1000, 500]);
+
+        // Foreground
+        assert_eq!(
+            classify_placement(&[mine.clone(), other.clone()], target, 2, &start),
+            WindowPlacement::Foreground
+        );
+        // Background occluded (other overlaps mine in Z-order)
+        assert_eq!(
+            classify_placement(&[other.clone(), mine.clone()], target, 1, &start),
+            WindowPlacement::BackgroundOccluded
+        );
+        // Background visible (no overlap with higher window)
+        assert_eq!(
+            classify_placement(&[other.clone(), aside.clone()], target, 1, &start),
+            WindowPlacement::BackgroundVisible
+        );
+        // Minimized in taskbar
+        let mut min = mine.clone();
+        min.iconic = true;
+        assert_eq!(
+            classify_placement(&[other.clone(), min], target, 1, &start),
+            WindowPlacement::Minimized
+        );
+        // Cloaked (other virtual desktop / suspended UWP)
+        let mut cloaked = mine.clone();
+        cloaked.cloaked = true;
+        assert_eq!(
+            classify_placement(&[other.clone(), cloaked], target, 1, &start),
+            WindowPlacement::Cloaked
+        );
+        // Tray-hidden (process alive, no visible window)
+        let mut hidden = mine.clone();
+        hidden.visible = false;
+        assert_eq!(
+            classify_placement(&[other.clone(), hidden], target, 1, &start),
+            WindowPlacement::Hidden
+        );
+        assert_eq!(
+            classify_placement(std::slice::from_ref(&other), target, 1, &start),
+            WindowPlacement::Hidden
+        );
+        // Not running / PID reused
+        let reused = TargetBinding {
+            pid: 10,
+            start_time: 999,
+        };
+        assert_eq!(
+            classify_placement(std::slice::from_ref(&mine), reused, 2, &start),
+            WindowPlacement::NotRunning
+        );
+        // Store app CoreWindow foreground matches too
+        let mut frame = raw(50, 500, [0, 0, 400, 300]);
+        frame.class = FRAME_HOST_CLASS.into();
+        frame.frame_host = true;
+        frame.hosted = vec![(CORE_WINDOW_CLASS.into(), 10, 51)];
+        assert_eq!(
+            classify_placement(&[frame], target, 51, &start),
+            WindowPlacement::Foreground
+        );
     }
 }
