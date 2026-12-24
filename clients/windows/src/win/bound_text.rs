@@ -1,8 +1,8 @@
 //! Single-use native proof for background bound typing on Windows.
 //! Pure validation and caret-mapping rules live at the top for offline tests;
 //! the `#[cfg(windows)]` module reuses `private_click` window proofs, checks
-//! UIA focus/selection/non-password ancestry, reads the real narrow caret from
-//! MSAA `OBJID_CARET` on the verified root HWND, and writes at most once via
+//! UIA focus/selection/non-password ancestry, reads the narrow caret on the
+//! verified window or its collapsed selection, and writes at most once via
 //! `ValuePattern.SetValue` without retaining or logging plaintext.
 
 use std::collections::hash_map::DefaultHasher;
@@ -113,7 +113,7 @@ pub(crate) fn validate_insert_text(current_bytes: usize, text: &str) -> Result<(
     Ok(())
 }
 
-/// Validate and map an MSAA screen caret `[left, top, width, height]` into
+/// Validate and map a screen caret `[left, top, width, height]` into
 /// `(frame_rect [x, y, 1..=4, 1..=128], screen_bounds [l, t, r, b])`.
 pub(crate) fn map_caret(
     screen_caret: [f64; 4],
@@ -194,10 +194,15 @@ mod os {
     use freefall_client_core::plan::Mapping;
     use freefall_client_core::privacy::TargetBinding;
     use windows::Win32::Foundation::{HWND, POINT, RECT};
-    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound,
+        SafeArrayGetUBound, SafeArrayGetVartype,
+    };
+    use windows::Win32::System::Variant::{VARIANT, VT_R8};
     use windows::Win32::UI::Accessibility::{
         AccessibleObjectFromWindow, IAccessible, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-        IUIAutomationTextPattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+        IUIAutomationTextPattern, IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
         TextPatternRangeEndpoint_Start, UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId,
         UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
     };
@@ -258,9 +263,71 @@ mod os {
         Ok((snap, rx))
     }
 
-    /// Read the real narrow caret from MSAA `OBJID_CARET` on the verified unique
-    /// top-level target HWND only; never scans other windows or uses UIA's box.
-    fn read_msaa_caret(root: HWND) -> Option<[f64; 4]> {
+    /// Take ownership of the UIA range result. Accept exactly one narrow
+    /// rectangle, never an enclosing edit box or a union of multiple rows.
+    unsafe fn take_selection_rect(array: *mut SAFEARRAY) -> Option<[f64; 4]> {
+        if array.is_null() {
+            return None;
+        }
+        // SAFETY: the caller transfers a UIA SAFEARRAY. Read four doubles
+        // only after checking the array shape, variant type and element size.
+        let rect = (|| unsafe {
+            if SafeArrayGetDim(array) != 1
+                || SafeArrayGetVartype(array).ok()? != VT_R8
+                || SafeArrayGetElemsize(array) as usize != size_of::<f64>()
+                || SafeArrayGetLBound(array, 1).ok()? != 0
+                || SafeArrayGetUBound(array, 1).ok()? != 3
+            {
+                return None;
+            }
+            let mut rect = [0.0_f64; 4];
+            for (i, v) in rect.iter_mut().enumerate() {
+                SafeArrayGetElement(array, &(i as i32), std::ptr::from_mut(v).cast()).ok()?;
+            }
+            let [_, _, width, height] = rect;
+            (rect.iter().all(|x| x.is_finite()) && (1.0..=4.0).contains(&width) && (1.0..=128.0).contains(&height))
+                .then_some(rect)
+        })();
+        // SAFETY: this is the single release, including on malformed results.
+        unsafe { SafeArrayDestroy(array) }.ok()?;
+        rect
+    }
+
+    #[test]
+    fn selection_requires_one_real_caret_rectangle() {
+        use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+        use windows::Win32::System::Variant::VT_I4;
+        fn parse(entries: &[f64]) -> Option<[f64; 4]> {
+            // SAFETY: build an owned double vector and transfer it once.
+            unsafe {
+                let ptr = SafeArrayCreateVector(VT_R8, 0, entries.len() as u32);
+                assert!(!ptr.is_null());
+                for (i, v) in entries.iter().enumerate() {
+                    SafeArrayPutElement(ptr, &(i as i32), std::ptr::from_ref(v).cast()).unwrap();
+                }
+                take_selection_rect(ptr)
+            }
+        }
+        let caret = [188.0, 973.0, 1.0, 29.0];
+        assert_eq!(parse(&caret), Some(caret));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&caret.repeat(2)), None);
+        for bad in [
+            [142.0, 973.0, 1024.0, 67.0],
+            [188.0, 973.0, 0.0, 29.0],
+            [188.0, 973.0, 1.0, 129.0],
+            [f64::NAN, 973.0, 1.0, 29.0],
+        ] {
+            assert_eq!(parse(&bad), None);
+        }
+        // SAFETY: the parser owns these arrays, including rejected variants.
+        unsafe {
+            assert_eq!(take_selection_rect(SafeArrayCreateVector(VT_I4, 0, 4)), None);
+            assert_eq!(take_selection_rect(SafeArrayCreateVector(VT_R8, 1, 4)), None);
+        }
+    }
+
+    fn read_caret(root: HWND, selection: Option<&IUIAutomationTextRange>) -> Option<[f64; 4]> {
         if root.0.is_null() {
             return None;
         }
@@ -281,6 +348,12 @@ mod os {
                 &VARIANT::from(CHILDID_SELF as i32),
             )
             .ok()?;
+            // After SetValue an IME can leave a successful but all-zero
+            // OBJID_CARET. Only then consult the verified end of a nonempty
+            // edit. A failed query or incompatible MSAA location stays final.
+            if (left, top, width, height) == (0, 0, 0, 0) {
+                return take_selection_rect(selection?.GetBoundingRectangles().ok()?);
+            }
             (width >= 0 && height > 0).then_some([left as f64, top as f64, width as f64, height as f64])
         }
     }
@@ -365,6 +438,7 @@ mod os {
         value_digest: ValueFingerprint,
         value: String,
         verified: bool,
+        selection: Option<IUIAutomationTextRange>,
     }
 
     fn writable_value_pattern(edit: &IUIAutomationElement) -> Result<IUIAutomationValuePattern, &'static str> {
@@ -406,6 +480,7 @@ mod os {
                 value_digest,
                 value,
                 verified: false,
+                selection: None,
             };
             result.verified = if check_selection {
                 let selections = text.GetSelection().map_err(|_| UNVERIFIED)?;
@@ -427,14 +502,18 @@ mod os {
                 left.MoveEndpointByRange(end, &sel, start).map_err(|_| UNVERIFIED)?;
                 right.MoveEndpointByRange(start, &sel, end).map_err(|_| UNVERIFIED)?;
                 let at_start = sel.CompareEndpoints(start, &doc, start).map_err(|_| UNVERIFIED)? == 0;
-                at_value_end(
+                let verified = at_value_end(
                     &result.value,
                     &body,
                     &decode(left.GetText(limit))?,
                     &decode(right.GetText(limit))?,
                     at_start,
                     childless,
-                )
+                );
+                if verified && !result.value.is_empty() {
+                    result.selection = Some(sel);
+                }
+                verified
             } else {
                 childless && body == result.value
             };
@@ -532,7 +611,7 @@ mod os {
             if focused {
                 let text = read_edit_text(&edit, true).map_err(str::to_string)?;
                 if text.verified
-                    && let Some(raw_caret) = read_msaa_caret(probe::hwnd(snap.hwnd))
+                    && let Some(raw_caret) = read_caret(probe::hwnd(snap.hwnd), text.selection.as_ref())
                     && let Some((caret, caret_screen)) =
                         map_caret(raw_caret, edit_bounds, mapping.region, mapping.frame)
                 {
@@ -624,7 +703,8 @@ mod os {
                     if text.value_digest != self.value_digest {
                         return Err("stale_target");
                     }
-                    let raw_caret = read_msaa_caret(probe::hwnd(snap.hwnd)).ok_or("focus_unverified")?;
+                    let raw_caret =
+                        read_caret(probe::hwnd(snap.hwnd), text.selection.as_ref()).ok_or("focus_unverified")?;
                     let (mapped, _) = map_caret(raw_caret, bounds, self.mapping.region, self.mapping.frame)
                         .ok_or("focus_unverified")?;
                     if mapped != self.caret {
