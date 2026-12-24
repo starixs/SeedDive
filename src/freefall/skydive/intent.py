@@ -63,6 +63,17 @@ _WRITE_INTENT = re.compile(
     re.I,
 )
 
+# A standalone comment on how something looks or sounds is not permission to act.
+# Keep the subject narrow. In 那就用看起来比较亮的, 那 starts an instruction.
+_OBSERVATION = re.compile(
+    r"(?:（[^（）]{1,24}）)?[嗯哦啊哎，,、…\s]*"
+    r"(?:(?:它|[这那][里边个张段行条页首块句幅栏列项]?"
+    r"(?:图片|截图|画面|屏幕|页面|窗口|文字|字体|标题|内容|数字|数据|价格|报价|"
+    r"表格|列表|按钮|图标|颜色|配色|背景|声音|音频|音乐|视频|选项|[图字歌])?)[，, ]*)?"
+    r"(?:看着|[看听](?:起来|上去))"
+    r"(?:有(?:一)?点儿?|有些|比较|挺|不?太|很)[\u4e00-\u9fff]{1,2}[了的啊呀哦呢吧。！？…!?.\s]*"
+)
+
 # Anchor summaries to the visible scene. A generic request to summarize a document may need navigation.
 _SCENE = r"(?:屏幕|画面|页面|当前窗口)"
 _READONLY_INTENT = re.compile(
@@ -96,4 +107,6 @@ def is_readonly_intent(text: str | None) -> bool:
     remaining, excluded = _NEGATED_OR_HOWTO.subn(" ", cleaned)
     if _WRITE_INTENT.search(remaining):
         return False
-    return bool(excluded or _NO_TOUCH.search(cleaned) or _READONLY_INTENT.search(cleaned))
+    return bool(
+        excluded or _NO_TOUCH.search(cleaned) or _OBSERVATION.fullmatch(cleaned) or _READONLY_INTENT.search(cleaned)
+    )
