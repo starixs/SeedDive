@@ -431,7 +431,10 @@ final class AppState: ObservableObject {
         }
         return name
     }
-    var shownRecipients: [String] { recipients(includeLive: live || wantsLive || reviewingReplay || (needsDisclosure && automaticIslandVoice)) }
+    var shownRecipients: [String] {
+        recipients(includeLive: live || wantsLive || reviewingReplay
+            || (needsDisclosure && (automaticIslandVoice || textLiveProvider != nil)))
+    }
     /// Accepted, and the acceptance covers everyone who would receive data now.
     /// No frame is sent before this (connect() waits for it).
     var disclosureAccepted: Bool { consent.covers(shownRecipients) }

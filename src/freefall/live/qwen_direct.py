@@ -428,7 +428,7 @@ class QwenDirectLiveAgent:
             raise
         if self.flywheel is not None:
             self.flywheel.start()
-        if self._write_worker is None:
+        if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         if self.stream_audio_live and self._audio_tx_worker is None:
             self._audio_tx_worker = asyncio.create_task(self._drain_live_audio(), name="qwen-direct-audio-tx")
@@ -908,6 +908,7 @@ class QwenDirectLiveAgent:
         authority = self._capture_authority()
         cursor = self._cursor_from_pointer(pointer)
         self._last_interrupt_ts = time.monotonic()
+        self._interrupt_seq += 1
         self._interrupt_reason = "text_input"
         self._wake_when_settled = False
         self._discard_queued_turns("superseded")
@@ -939,7 +940,7 @@ class QwenDirectLiveAgent:
         cleaned = text.strip()
         if not cleaned or self._closed:
             return
-        if self._write_worker is None:
+        if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         authority = self._capture_authority()
         cursor = self._cursor_from_pointer(pointer)
@@ -1014,7 +1015,7 @@ class QwenDirectLiveAgent:
                     self._active_turn.cancel()
                     await asyncio.gather(self._active_turn, return_exceptions=True)
                 self._cancel_event.clear()
-                interrupted_at = None
+                interrupted_seq = None
                 self._busy = True
                 self._active_turn = asyncio.create_task(
                     self._run_utterance(

@@ -97,5 +97,6 @@ import Testing
         #expect(try keys(el).isSubset(of: known("AXElement")))
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: [:])).isSubset(of: known("CommandResult")))
         #expect(try keys(InputNack(scope: .escape, cmdIDs: [], released: [])).isSubset(of: known("InputNack")))
+        #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
     }
 }

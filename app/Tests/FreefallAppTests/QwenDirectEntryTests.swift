@@ -77,6 +77,16 @@ struct QwenDirectEntryTests {
         #expect(official.textLiveProvider == LiveProviders.raixisSkydive)
 
         let open = AppState(store: store, edition: .openSource)
+        open.provider = "Local"
+        open.liveProvider = LiveProviders.qwenDirect
+        open.realtimeOnWake = nil
+        #expect(open.textLiveProvider == LiveProviders.qwenDirect)
+        #expect(!open.automaticIslandVoice)
+        // Typing in Qwen Multi-step mode with wake-on-invoke off still surfaces Alibaba Cloud in disclosure.
+        open.needsDisclosure = true
+        #expect(open.shownRecipients.contains("Alibaba Cloud"))
+        open.needsDisclosure = false
+
         open.provider = Bailian.name
         open.liveProvider = LiveProviders.qwenDirect
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)

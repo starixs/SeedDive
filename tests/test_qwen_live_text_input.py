@@ -337,3 +337,39 @@ def test_typed_command_exceptions_and_official_boundary(monkeypatch):
         await s3.close()
 
     asyncio.run(_run())
+
+
+def test_submit_text_advances_interrupt_seq_and_clears_stale_barge_in(monkeypatch):
+    async def _run():
+        s, ws = _make_session(monkeypatch)
+        adapter = _StubAdapter(["done 文字指令完成\n", "done 语音指令完成\n"])
+        agent = QwenDirectLiveAgent(
+            s, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, speak=False, stream_audio_live=False
+        )
+        s.live = agent
+        await agent.start()
+        try:
+            # Simulate a voice barge-in queued right before a typed instruction arrives.
+            agent._interrupt_for_voice(stop=False)
+            seq_after_voice = agent._interrupt_seq
+            agent.submit_text("帮我总结一下")
+            assert agent._interrupt_seq > seq_after_voice
+            for _ in range(80):
+                if len(adapter.turn_texts) >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(adapter.turn_texts) == 1
+
+            # A subsequent normal voice utterance must not inherit the stale barge-in note.
+            agent._queue.put_nowait(("utterance", (b"\x01\x02" * 160, False, None, None, None, None, "你好")))
+            for _ in range(80):
+                if len(adapter.turn_texts) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(adapter.turn_texts) == 2
+            assert "[VOICE BARGE-IN:" not in adapter.turn_texts[1]
+        finally:
+            await agent.stop_stream()
+            await s.close()
+
+    asyncio.run(_run())
