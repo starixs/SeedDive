@@ -118,6 +118,9 @@ pub struct InputTextAppend {
     /// not transcribe: handled as speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<bool>,
+    /// Optional realtime engine spec for typed commands routed through Qwen Live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
