@@ -522,11 +522,14 @@ async def verify_bound_type(session: Session, step: LiveStep, cmd: Command, gate
     latest = session.ring.newest()
     if latest is None:
         return None
-    if session.elements.latest is None or session.elements.latest.frame_seq < latest.seq:
-        if not await _wait_for_private_table(session, source, latest.seq, PRIVATE_CLICK_WAIT_S) or not ready():
+    # The client accepts a bound edit only on its current frame. If a
+    # capture is imminent, check that frame before sending the one-shot edit.
+    target_seq = latest.seq + 1 if _rollover_risk(session, source, latest) else latest.seq
+    if session.elements.latest is None or session.elements.latest.frame_seq < target_seq:
+        if not await _wait_for_private_table(session, source, target_seq, PRIVATE_CLICK_WAIT_S) or not ready():
             return None
     found = _private_click_chain(session, source, require_latest_table=True, allow_single=True)
-    if found is None:
+    if found is None or found[1].seq < target_seq:
         return None
     chain, latest, table = found
     if not await field.only_caret_changes(chain):

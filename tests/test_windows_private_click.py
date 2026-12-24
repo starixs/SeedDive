@@ -766,6 +766,45 @@ def test_windows_field_does_not_authorize_other_changes_or_bare_typing(monkeypat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change", ["blink", "elsewhere", "table", "cancel", "timeout"])
+def test_bound_type_at_rollover_checks_the_next_frame_before_sending(monkeypatch, change):
+    # On a real client the last table was complete, but its frame was 337 ms
+    # old. The next capture crossed the wire 22 ms after the type command.
+    async def run():
+        s, ws = await _field_session(monkeypatch)
+        click = LiveStep(s.ring.newest(), "background")
+        await s.live_act(["click 150 95"], step=click)
+        source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
+        await _push_frame(s, 27, _blink(), t=100.6, unchanged=True)
+        s.clock.t = 100.937
+        edit = LiveStep(source, "background", after_click=click.text_target)
+        waits = []
+
+        async def next_table(session, frame, seq, timeout):
+            assert session is s and frame is source and seq == 28
+            assert 0 < timeout <= windows_click.PRIVATE_CLICK_WAIT_S
+            waits.append(seq)
+            assert not edit.sent and len(ws.commands) == 1
+            if change == "timeout":
+                return False
+            if change == "cancel":
+                s.live._cancel_event.set()
+            jpeg = _frame_jpeg(badge=(10, 30, 90)) if change == "elsewhere" else _frame_jpeg()
+            await _push_frame(s, 28, jpeg, t=100.959, unchanged=change != "table")
+            return True
+
+        monkeypatch.setattr(windows_click, "_wait_for_private_table", next_table)
+        await s.live_act(['type "abc"'], step=edit)
+        assert waits == [28]
+        if change == "blink":
+            assert edit.text_verified and len(ws.commands) == 2
+            assert ws.commands[-1]["seq"] == ws.commands[-1]["frame_seq"] == 28
+        else:
+            assert not edit.sent and len(ws.commands) == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("race", ["cancel", "next_frame", "switch_app", "valid"])
 def test_windows_field_rechecks_after_waiting_for_evidence(monkeypatch, race):
     async def run():
