@@ -586,6 +586,18 @@ def _unchanged(view, chain, x, y):
     return view.unchanged(frames, [(x, y)]) and all(same_scene(origin, f.jpeg) for f in frames)
 
 
+_TASKBAR_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+
+
+def foreground_key(value):
+    """Opaque window/process identity from `foreground()`, tolerant of test stubs."""
+    if value is None:
+        return None
+    if isinstance(value, tuple) and len(value) >= 2:
+        return value[:2]
+    return value
+
+
 @lru_cache(maxsize=1)
 def _user32():
     import ctypes as c
@@ -594,9 +606,30 @@ def _user32():
     # Private prototypes. Avoid changing any other module's shared ctypes.windll.
     user = c.WinDLL("user32")
     user.GetForegroundWindow.restype = w.HWND
+    user.GetShellWindow.restype = w.HWND
     user.WindowFromPhysicalPoint.restype = w.HWND
     user.GetAncestor.restype = w.HWND
     return user
+
+
+def _is_shell_taskbar(user, root) -> bool:
+    """True only when `root` is a taskbar top-level window owned by the live Explorer shell."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    buf = c.create_unicode_buffer(64)
+    n = user.GetClassNameW(w.HWND(root), buf, len(buf))
+    if n <= 0 or buf.value[:n] not in _TASKBAR_CLASSES:
+        return False
+    shell = user.GetShellWindow()
+    if not shell:
+        return False
+    shell_pid, root_pid = w.DWORD(), w.DWORD()
+    if not user.GetWindowThreadProcessId(w.HWND(shell), c.byref(shell_pid)):
+        return False
+    if not user.GetWindowThreadProcessId(w.HWND(root), c.byref(root_pid)):
+        return False
+    return root_pid.value != 0 and root_pid.value == shell_pid.value
 
 
 def foreground(point=None):
@@ -612,7 +645,10 @@ def foreground(point=None):
         return None
     if point is not None:
         hit = user.WindowFromPhysicalPoint(w.POINT(*point))
-        if not hit or user.GetAncestor(w.HWND(hit), 2) != h:  # GA_ROOT
+        if not hit:
+            return None
+        root = user.GetAncestor(w.HWND(hit), 2)  # GA_ROOT
+        if root != h and not _is_shell_taskbar(user, root):
             return None
     pid, rect = w.DWORD(), w.RECT()
     if not user.GetWindowThreadProcessId(w.HWND(h), c.byref(pid)) or not user.GetWindowRect(w.HWND(h), c.byref(rect)):

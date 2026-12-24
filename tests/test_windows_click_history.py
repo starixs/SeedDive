@@ -143,3 +143,79 @@ def test_session_enables_click_history_for_hosted_realtime_only(monkeypatch):
     assert run_frame_meta(ark) is not None
     assert run_frame_meta(hosted_seed) is not None
     assert run_frame_meta(direct_seed) is None
+
+
+def test_foreground_point_allows_verified_shell_taskbar_and_blocks_popups(monkeypatch):
+    import ctypes
+    import sys
+
+    class FakeUser32:
+        def __init__(self, *, hit_root, root_class, root_pid, shell_pid=500):
+            self.hit_root = hit_root
+            self.root_class = root_class
+            self.root_pid = root_pid
+            self.shell_pid = shell_pid
+
+        def GetForegroundWindow(self):
+            return 100
+
+        def GetShellWindow(self):
+            return 900
+
+        def WindowFromPhysicalPoint(self, pt):
+            return self.hit_root
+
+        def GetAncestor(self, hwnd, flags):
+            return self.hit_root
+
+        def GetClassNameW(self, hwnd, buf, n):
+            buf.value = self.root_class
+            return len(self.root_class)
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            pid = 1000 if hwnd.value == 100 else (self.shell_pid if hwnd.value == 900 else self.root_pid)
+            ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_ulong))[0] = pid
+            return 1
+
+        def GetWindowRect(self, hwnd, rect_ptr):
+            return 1
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert windows_click.foreground_key((100, 1000, 0, 0, 10, 10)) == (100, 1000)
+    assert windows_click.foreground_key(1) == 1
+    assert windows_click.foreground_key(None) is None
+
+    # Clicking foreground window itself succeeds.
+    monkeypatch.setattr(
+        windows_click,
+        "_user32",
+        lambda: FakeUser32(hit_root=100, root_class="Chrome_WidgetWin_1", root_pid=1000),
+    )
+    fg = windows_click.foreground((50, 50))
+    assert fg is not None and fg[:2] == (100, 1000)
+
+    # Clicking real Explorer shell taskbar while foreground stays unchanged succeeds.
+    for cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        monkeypatch.setattr(
+            windows_click,
+            "_user32",
+            lambda cls=cls: FakeUser32(hit_root=200, root_class=cls, root_pid=500, shell_pid=500),
+        )
+        fg = windows_click.foreground((50, 1060))
+        assert fg is not None and fg[:2] == (100, 1000)
+
+    # Spoofed Shell_TrayWnd owned by a non-shell process must be rejected.
+    monkeypatch.setattr(
+        windows_click,
+        "_user32",
+        lambda: FakeUser32(hit_root=200, root_class="Shell_TrayWnd", root_pid=777, shell_pid=500),
+    )
+    assert windows_click.foreground((50, 1060)) is None
+
+    # Unrelated popup window over foreground app must be rejected.
+    monkeypatch.setattr(
+        windows_click,
+        "_user32",
+        lambda: FakeUser32(hit_root=300, root_class="PopupToastClass", root_pid=888, shell_pid=500),
+    )
+    assert windows_click.foreground((50, 50)) is None

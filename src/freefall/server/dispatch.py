@@ -888,6 +888,7 @@ class LiveStep:
     command_observer: Callable[..., None] | None = None
     target_valid: Callable[[], bool] | None = None
     opened: tuple[str | None, str | None] | None = None
+    open_cmd_id: str | None = None
 
     def record_command(self, item, reply):
         if self.command_observer:
@@ -899,6 +900,9 @@ class LiveStep:
                 name if isinstance(name, str) and name else None,
                 bundle if isinstance(bundle, str) and bundle else None,
             )
+            if observed.get("via") == "windows-app":
+                cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
+                self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
     def valid(self, session, *, windows_click=False, private_click=False, typing=False):
         if self.target_valid and not self.target_valid():

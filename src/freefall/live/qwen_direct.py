@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
@@ -65,7 +66,7 @@ from ..skydive.vision import (
     scale_frame,
 )
 from ..types import Frame
-from .agent import offers_open
+from .agent import offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_cursor, shared_frame_bounds
 
@@ -354,6 +355,7 @@ class QwenDirectLiveAgent:
         should_encrypt = encrypt_memory or (str(resolved_db) != ":memory:")
         store = ColdMemoryStore(resolved_db, encrypt=should_encrypt, reuse_frames=True)
         self._opened: tuple[str, str | None] | None = None
+        self._opened_windows_fg: Any = None
         self._open_mode = session.mode if self._can_open() else None
         if system_prompt is None:
             system_prompt = DEFAULT_SYSTEM_PROMPT.replace(
@@ -849,6 +851,7 @@ class QwenDirectLiveAgent:
         self._unconfirmed = ""
         self._unknown_lines.clear()
         self._opened = None
+        self._opened_windows_fg = None
         self._clicked_field = None
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._clear_voice_goal()
@@ -1397,6 +1400,7 @@ class QwenDirectLiveAgent:
         self._clicked_field = None
         if audio_pcm or text_input:
             self._opened = None
+            self._opened_windows_fg = None
             if not interrupted:
                 self._unknown_lines.clear()
         await self.s.label("Working")
@@ -1953,11 +1957,62 @@ class QwenDirectLiveAgent:
         if not self._opened or self.s.mode == "background":
             # Background keeps focus elsewhere. The client binds the opened app.
             return True
+        if self._opened_windows_fg is not None:
+            from ..server import windows_click
+
+            return windows_click.foreground_key(windows_click.foreground()) == self._opened_windows_fg
         name, bundle = self._opened
         if bundle:
             return self.s.state.get("frontmost_bundle") == bundle
         front = self.s.state.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
+
+    async def _verify_windows_open(
+        self,
+        open_cmd_id: str,
+        raw_frame: Frame,
+        acknowledged_at: float,
+        client_at: float | None,
+        changed: Frame | None,
+    ) -> tuple[bool, Any, Frame | None]:
+        """Confirm Windows native `open` landed in front without leaking app names on wire."""
+        from ..server import windows_click
+
+        confirmed_by_client = False
+        if "ax.query" in getattr(self.s, "capabilities", ()):
+            for attempt in range(2):
+                remaining = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                timeout = min(0.8, remaining)
+                if timeout <= 0:
+                    return False, None, changed
+                query_id = "ax_" + uuid.uuid4().hex
+                try:
+                    reply = await self.s.request(
+                        query_id, "ax.query", timeout, query_id=query_id, open_cmd_id=open_cmd_id
+                    )
+                except Exception:
+                    return False, None, changed
+                state = (reply or {}).get("open_state")
+                if state == "foreground":
+                    confirmed_by_client = True
+                    break
+                if state in ("hidden", "minimized", "background") and attempt == 0:
+                    await asyncio.sleep(min(0.05, remaining))
+                    continue
+                return False, None, changed
+        fg_key = windows_click.foreground_key(windows_click.foreground())
+        if fg_key is None:
+            return False, None, changed
+        if changed is None and confirmed_by_client:
+            latest = self.s.ring.newest()
+            if (
+                latest is not None
+                and latest.seq > raw_frame.seq
+                and shows_after(latest, acknowledged_at, client_at)
+                and (client_at is None or latest.meta.get("meta_received"))
+            ):
+                changed = latest
+        return True, fg_key, changed
 
     async def _dispatch_dsl(
         self,
@@ -2104,6 +2159,12 @@ class QwenDirectLiveAgent:
             if acknowledged_at is None:
                 if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
                     return reason, "authority_blocked"
+                if parsed.verb == "open" and step.error in ("open_not_found", "open_needs_location"):
+                    # Client explicitly confirmed no app was launched and no input was posted.
+                    # Keep `key` in `_unknown_lines` so the same open is never retried, and let
+                    # the model observe the refusal and fall back (e.g. open a browser).
+                    self._unconfirmed = ""
+                    return step.error, "observe"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
@@ -2112,6 +2173,7 @@ class QwenDirectLiveAgent:
                     return "effect_unknown", "failed"
                 name, bundle = step.opened
                 self._opened = (name or parsed.args["text"], bundle)
+                self._opened_windows_fg = None
             if step.text_target or step.text_verified:
                 # A bound field may look identical even after AX readback. Still
                 # require a fresh frame before the model can issue another action.
@@ -2206,8 +2268,15 @@ class QwenDirectLiveAgent:
                     if latest is None or latest.jpeg != raw_frame.jpeg:
                         break
                     changed = await next_change(latest.seq, acknowledged_at + self.heartbeat_s)
+            if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
+                ok, fg_key, changed = await self._verify_windows_open(
+                    step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
+                )
+                if not ok:
+                    return "effect_unknown", "failed"
+                self._opened_windows_fg = fg_key
             # The Mac reports frontmost identity independently of the JPEG.
-            if changed and parsed.verb == "open" and not self._target_valid():
+            elif changed and parsed.verb == "open" and not self._target_valid():
                 first_seq = changed.seq
                 changed = await self.s.ring.wait_for(
                     lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
