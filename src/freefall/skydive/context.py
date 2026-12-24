@@ -350,7 +350,8 @@ class TurnRecord:
 class ColdMemoryStore:
     """Local 4-table SQLite cold store matching the Skydive memory schema.
 
-    Optionally encrypts VFS `files` and `history_blobs` payloads at rest using
+    Optionally encrypts sensitive payloads at rest (`tasks.title`, `tasks.meta_json`,
+    VFS `files.content`, `history_items.summary`, and `history_blobs.data`) using
     authenticated local encryption (`SDENC1`).
     """
 
@@ -452,6 +453,8 @@ class ColdMemoryStore:
         now = time.time()
         safe_title = sanitize_memory_text(title)
         safe_meta = _sanitize_meta(meta or {})
+        stored_title = self._seal_text(safe_title)
+        stored_meta = self._seal_text(json.dumps(safe_meta, ensure_ascii=False))
         with self._lock:
             self.db.execute(
                 """
@@ -464,7 +467,7 @@ class ColdMemoryStore:
                     updated_at=excluded.updated_at,
                     meta_json=excluded.meta_json
                 """,
-                (task_id, safe_title, status, now, json.dumps(safe_meta, ensure_ascii=False)),
+                (task_id, stored_title, status, now, stored_meta),
             )
             self.db.commit()
 
@@ -478,11 +481,11 @@ class ColdMemoryStore:
         return [
             {
                 "task_id": r[0].removeprefix(prefix),
-                "title": r[1],
+                "title": self._open_text(r[1]),
                 "status": r[2],
                 "revision": r[3],
                 "updated_at": r[4],
-                "meta": json.loads(r[5]),
+                "meta": json.loads(self._open_text(r[5])),
             }
             for r in rows
         ]
@@ -614,7 +617,7 @@ class ColdMemoryStore:
                     )
             if turn.audio_wav:
                 audio_blob_id = self._insert_blob(f"{prefix}audio:{turn.step_id}", "audio", "audio/wav", turn.audio_wav)
-            summary = f"U: {safe_user[:200]} | A: {safe_assistant[:200]}"
+            summary = self._seal_text(f"U: {safe_user[:200]} | A: {safe_assistant[:200]}")
             # Allocate below all existing keys in the INSERT itself, so concurrent
             # connections cannot claim the same row. Legacy steps start at one.
             cursor = self.db.execute(
@@ -635,6 +638,29 @@ class ColdMemoryStore:
                     refs.popitem(last=False)
             assert cursor.lastrowid is not None
             return cursor.lastrowid
+
+    def list_history(self, *, prefix: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT step_id, ts, role, summary, frame_blob_id, audio_blob_id, receipt "
+                "FROM history_items ORDER BY ts ASC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if prefix and not ((r[4] or "").startswith(prefix) or (r[5] or "").startswith(prefix)):
+                continue
+            out.append(
+                {
+                    "step_id": r[0],
+                    "ts": r[1],
+                    "role": r[2],
+                    "summary": self._open_text(r[3]),
+                    "frame_blob_id": r[4],
+                    "audio_blob_id": r[5],
+                    "receipt": r[6],
+                }
+            )
+        return out
 
     def load_step_frame(self, step_id: int) -> ScaledFrame | None:
         with self._lock:
@@ -957,11 +983,12 @@ class ContextManager:
         self.compactions += 1
         return msgs, est
 
-    def _compact_header(self, summary: str) -> str:
-        if summary:
-            self.store.append_note(self._prefix + "vfs/compacted.md", summary)
-        tasks = self.store.list_tasks(prefix=self._prefix)
-        files = self.store.list_files(prefix=self._prefix)
+    def _format_snapshot(
+        self,
+        *,
+        tasks: list[str],
+        files: list[tuple[str, str]],
+    ) -> str:
         header_parts = ["[MEMORY SNAPSHOT]"]
         if self._header_goal is not None:
             g_step, g_text, g_wav = self._header_goal
@@ -970,11 +997,18 @@ class ContextManager:
             elif g_wav is not None and self._default_include_audio:
                 header_parts.append(f"Active voice goal (step {g_step}): [audio attached]")
         if tasks:
-            tasks_line = "; ".join(f"{x['task_id']}:{x['status']}:{x['title']}" for x in tasks)
-            header_parts.append("Tasks: " + tasks_line[-1200:])
-        for path, content in files.items():
-            header_parts.append(f"VFS {path}:\n{content[-1200:]}")
+            header_parts.append("Tasks: " + "; ".join(tasks)[-1200:])
+        for path, content in files:
+            if content:
+                header_parts.append(f"VFS {path}:\n{content[-1200:]}")
         return "\n".join(header_parts)
+
+    def _compact_header(self, summary: str) -> str:
+        if summary:
+            self.store.append_note(self._prefix + "vfs/compacted.md", summary)
+        tasks = [f"{x['task_id']}:{x['status']}:{x['title']}" for x in self.store.list_tasks(prefix=self._prefix)]
+        files = list(self.store.list_files(prefix=self._prefix).items())
+        return self._format_snapshot(tasks=tasks, files=files)
 
     def prepare_messages(
         self,

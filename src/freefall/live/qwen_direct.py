@@ -214,24 +214,23 @@ class _LiveContext(ContextManager):
 
     def _compact_header(self, summary: str) -> str:
         # A fresh session prefix has no earlier rows. Mirror just the tails
-        # needed for rollover, including writes still waiting for SQLite.
+        # needed for rollover, including writes still waiting for SQLite, while
+        # sharing ContextManager._format_snapshot so Active goal is never dropped.
         if summary:
             safe_summary = sanitize_memory_text(summary)
             self._summary = f"{self._summary}\n{safe_summary}".strip()[-1200:]
             self.writes.put_nowait(
                 (self._rev, None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
             )
-        parts = ["[MEMORY SNAPSHOT]"]
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
-        if tasks:
-            parts.append("Tasks: " + "; ".join(tasks))
+        vfs_files: list[tuple[str, str]] = []
         if self._summary:
-            parts.append("VFS vfs/compacted.md:\n" + self._summary)
+            vfs_files.append(("vfs/compacted.md", self._summary))
         if self._live_notes:
-            parts.append("VFS vfs/notes.md:\n" + self._live_notes.lstrip("\n"))
-        return "\n".join(parts)
+            vfs_files.append(("vfs/notes.md", self._live_notes.lstrip("\n")))
+        return self._format_snapshot(tasks=tasks, files=vfs_files)
 
     def _hot_frame(self, step_id: int) -> ScaledFrame | None:
         if step_id in self._pending and step_id < self.step_count:
@@ -275,7 +274,16 @@ class _LiveContext(ContextManager):
 
 
 class QwenDirectLiveAgent:
-    """First-class StarDive Live agent backed by `qwen3.8-omni-flash-realtime`."""
+    """First-class StarDive Live agent backed by `qwen3.8-omni-flash-realtime`.
+
+    Architectural boundary:
+    - Live WebSocket sessions (`session.py`) mount `QwenDirectLiveAgent` for the
+      Qwen/Skydive path while leaving Doubao `SeedRealtimeAgent` untouched.
+    - All core runtime primitives (`ContextManager`/`ColdMemoryStore` 4-table
+      SQLite WAL, `DSLStreamParser`, `FlywheelRecorder`, `TileDiffDetector`,
+      `SpectralSileroVAD`, `QwenRealtimeAdapter`) are shared directly from
+      `freefall.skydive`; `SkydiveRuntime` remains the standalone/eval runner.
+    """
 
     rate = 24_000  # StarDive clients stream 24 kHz mono PCM16
 

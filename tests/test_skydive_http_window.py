@@ -597,3 +597,68 @@ def test_runtime_13_step_http_episode_compaction_and_load_history(tmp_path):
             store.close()
 
     asyncio.run(run())
+
+
+def test_cold_memory_store_encrypts_all_sensitive_four_table_columns(tmp_path):
+    """When encrypt=True, tasks/files/history_items.summary/history_blobs must not leak plaintext."""
+    from freefall.skydive.context import TurnRecord
+
+    key = b"s" * 32
+    db_file = tmp_path / "encrypted_four_tables.sqlite"
+    store = ColdMemoryStore(db_file, encrypt=True, encryption_key=key)
+    try:
+        store.upsert_task("t-1", "机密合同审批 9981", status="active", meta={"owner": "secret-alice"})
+        store.write_file("vfs/notes.md", "机密笔记 7742")
+        turn = TurnRecord(
+            step_id=1,
+            ts=1.0,
+            user_text="请核对机密金额 8848",
+            frame=_frame(1),
+            assistant_text="click 500 500",
+            receipt="ok",
+        )
+        store.archive_turn(turn)
+
+        raw_task = store.db.execute("SELECT title, meta_json FROM tasks WHERE task_id='t-1'").fetchone()
+        raw_file = store.db.execute("SELECT content FROM files WHERE path='vfs/notes.md'").fetchone()[0]
+        raw_hist = store.db.execute("SELECT summary, receipt FROM history_items WHERE step_id=1").fetchone()
+        assert raw_task[0].startswith("ENC:") and "9981" not in raw_task[0]
+        assert raw_task[1].startswith("ENC:") and "secret-alice" not in raw_task[1]
+        assert raw_file.startswith("ENC:") and "7742" not in raw_file
+        assert raw_hist[0].startswith("ENC:") and "8848" not in raw_hist[0]
+        assert raw_hist[1] == "ok"
+
+        tasks = store.list_tasks()
+        assert tasks[0]["title"] == "机密合同审批 9981"
+        assert tasks[0]["meta"] == {"owner": "secret-alice"}
+        assert store.read_file("vfs/notes.md") == "机密笔记 7742"
+        hist = store.list_history()
+        assert len(hist) == 1 and "8848" in hist[0]["summary"] and hist[0]["receipt"] == "ok"
+
+        # Legacy unencrypted rows remain readable under an encrypted store.
+        store.db.execute(
+            "INSERT INTO tasks (task_id, title, status, revision, updated_at, meta_json) "
+            "VALUES ('legacy-1', 'plain task', 'done', 1, 2.0, '{\"legacy\": true}')"
+        )
+        store.db.commit()
+        by_id = {t["task_id"]: t for t in store.list_tasks()}
+        assert by_id["legacy-1"]["title"] == "plain task" and by_id["legacy-1"]["meta"] == {"legacy": True}
+    finally:
+        store.close()
+
+
+def test_live_context_compaction_preserves_active_goal_like_context_manager():
+    """_LiveContext must retain Active goal (self._header_goal) across compaction, matching ContextManager."""
+    policy = CompactionPolicy(max_hot_images=2, max_turns_before_compact=3, max_est_tokens=64_000)
+    live_ctx = _LiveContext(policy=policy, store=ColdMemoryStore(":memory:"))
+    try:
+        t1 = live_ctx.start_turn(user_text="帮我把发票金额核对完并导出 PDF", frame=_frame(1))
+        live_ctx.queue_turn(t1, "click 200 300", "ok")
+        for step in (2, 3, 4):
+            t = live_ctx.start_turn(user_text="", frame=_frame(step))
+            live_ctx.queue_turn(t, f"click {200 + step * 10} 300", "ok")
+        assert live_ctx.compactions >= 1
+        assert "Active goal (step 1): 帮我把发票金额核对完并导出 PDF" in live_ctx._window_header
+    finally:
+        live_ctx.store.close()
+
