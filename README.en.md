@@ -45,7 +45,7 @@ Got stuck during setup? Clarifying that step makes a great first pull request. Y
 | macOS 14 or later, Apple silicon | [Download for Mac (DMG)](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | Sign in with a Raixis account. Usage is billed in credits. Allow screen recording, Accessibility and microphone access as needed. |
 | Windows 10 or 11, x64 | [Windows desktop app (EXE)](https://www.starixs.com/downloads/stardive/en) | The [desktop build from main](clients/windows-app/README.md) supports Raixis. Check the version before downloading. The older 0.0.6 installer lacks Raixis sign-in. |
 
-On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.21 for Mac, press Esc twice within one second to stop the task and end voice transmission.
+On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.22 for Mac, press Esc twice within one second to stop the task and end voice transmission.
 
 Share one app without sensitive content. In Guide, ask **“搜索框在哪儿？指给我看。”** (“Where’s the search box? Point it out.”) Switch to Dry run and ask it to type “apple” and search. Both modes can send real screen data to the model. Neither clicks or types.
 
@@ -123,7 +123,7 @@ Open [2048 Classic](https://classic.play2048.co/) in a single browser window. Di
 
 ## Upgrading and attribution
 
-The main branch contains StarDive 0.0.21. To keep using your own keys or local models, rebuild from source when updating.
+The main branch contains StarDive 0.0.22. To keep using your own keys or local models, rebuild from source when updating.
 
 StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain service are `com.starixs.StarDive`. Configure permissions and credentials for this app. Prior SeedDive or Freefall keys, history and approvals are left in their original locations. Close any service using the same port. The shared input lock prevents two versions from controlling the desktop concurrently.
 
