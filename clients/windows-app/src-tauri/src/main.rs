@@ -30,7 +30,13 @@ struct Running(Mutex<Option<ChildStdin>>);
 struct Context(Mutex<Option<(Value, Value)>>);
 
 fn context_scope(req: &Value) -> Value {
-    json!([req["provider"], req["scope"], req["target"]])
+    json!([
+        req["provider"],
+        req["model"],
+        req["baseUrl"],
+        req["scope"],
+        req["target"]
+    ])
 }
 
 static MOTION: AtomicU64 = AtomicU64::new(0);
@@ -46,7 +52,10 @@ fn official_build() -> bool {
 fn key_operation(op: &str) -> bool {
     matches!(
         op.split_once('_'),
-        Some(("ark" | "deepseek", "status" | "save" | "verify" | "remove"))
+        Some((
+            "ark" | "deepseek" | "bailian" | "openai" | "anthropic" | "gemini" | "openrouter" | "openai-compatible",
+            "status" | "save" | "verify" | "remove"
+        ))
     )
 }
 

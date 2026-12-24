@@ -54,12 +54,42 @@ public enum Disclosure {
         }
     }
 
-    /// The planner's recipient as people read it: "OpenAI", or for a router
-    /// that passes the request on, "OpenRouter (Google model)".
-    public static func plannerName(provider: String, model: String?) -> String? {
-        guard let company = company(vendor: BrainLaunch.provider(named: provider).vendor) else { return nil }
-        guard let model, let routed = modelCompany(model), routed != company else { return company }
-        return "\(company) (\(routed) model)"
+    /// Default API host for a cloud vendor, used to detect custom gateways.
+    public static func defaultHost(vendor: String) -> String? {
+        switch vendor.lowercased() {
+        case "openai", "openai-responses": return "api.openai.com"
+        case "anthropic", "claude": return "api.anthropic.com"
+        case "gemini", "google": return "generativelanguage.googleapis.com"
+        case "openrouter": return "openrouter.ai"
+        case "ark": return "ark.cn-beijing.volces.com"
+        case "bailian": return "maas.qianwenaiapi.com"
+        case "deepseek": return "api.deepseek.com"
+        default: return nil
+        }
+    }
+
+    static func customGatewayHost(vendor: String, baseURL: String?) -> String? {
+        guard let standard = defaultHost(vendor: vendor),
+              let raw = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let host = URL(string: raw)?.host?.lowercased(), !host.isEmpty else { return nil }
+        return host == standard ? nil : host
+    }
+
+    /// The planner's recipient as people read it: "OpenAI", "OpenRouter (Google model)",
+    /// or with a custom cloud gateway, "OpenAI (gateway.example.com)".
+    public static func plannerName(provider: String, model: String?, baseURL: String? = nil) -> String? {
+        let vendor = BrainLaunch.provider(named: provider).vendor
+        guard let company = company(vendor: vendor) else { return nil }
+        let base: String
+        if let model, let routed = modelCompany(model), routed != company {
+            base = "\(company) (\(routed) model)"
+        } else {
+            base = company
+        }
+        if let gateway = customGatewayHost(vendor: vendor, baseURL: baseURL) {
+            return "\(base) (\(gateway))"
+        }
+        return base
     }
 
     /// Brain specs that send nothing anywhere: the offline safety checks, the
@@ -70,7 +100,7 @@ public enum Disclosure {
     ]
     /// Servers the user runs: named only when their address is not loopback.
     private static let selfHosted: [String: String] = [
-        "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM", "nemotron": "Nemotron", "openai-compatible": "model",
+        "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM", "nemotron": "Nemotron", "openai-compatible": "OpenAI-compatible",
     ]
 
     /// Stands in for the speech-to-text of an older brain that reports its
@@ -95,8 +125,17 @@ public enum Disclosure {
         if vendor == "jev" || vendor == "typesafe", rest.lowercased().hasPrefix("openrouter:") { return "OpenRouter" }
         if let label = selfHosted[vendor] { return remoteServer(baseURL: baseURL(vendor), label: label) }
         guard let company = company(vendor: vendor) else { return vendor }
-        if let routed = modelCompany(rest), routed != company { return "\(company) (\(routed) model)" }
-        return company
+        let base: String
+        if let routed = modelCompany(rest), routed != company {
+            base = "\(company) (\(routed) model)"
+        } else {
+            base = company
+        }
+        if defaultHost(vendor: vendor) != nil,
+           let gateway = customGatewayHost(vendor: vendor, baseURL: baseURL(vendor)) {
+            return "\(base) (\(gateway))"
+        }
+        return base
     }
 
     /// Who receives data while StarDive runs: the planner's company (with the
@@ -121,8 +160,11 @@ public enum Disclosure {
                                   brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
-        add(plannerName(provider: provider, model: model))
-        if BrainLaunch.provider(named: provider).vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
+        let vendor = BrainLaunch.provider(named: provider).vendor
+        let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
+        add(plannerName(provider: provider, model: model, baseURL: plannerBaseURL))
+        if vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
+        if vendor == OpenAICompatible.vendor { add(remoteServer(baseURL: baseURL(OpenAICompatible.vendor), label: "OpenAI-compatible")) }
         if !voiceLocal { add(recipient(spec: liveProvider, baseURL: baseURL)) }
         add(deciderCompany(decider))
         if openAIKey { add("OpenAI") }
@@ -252,9 +294,13 @@ public enum Disclosure {
     /// Who receives per-app notes: the planner only (they go into its prompt),
     /// named as in `recipients`; for the Local model, its server when that is
     /// not on this Mac. nil: they stay on this Mac.
-    public static func notesRecipient(provider: String, model: String?, localBaseURL: String?) -> String? {
-        if BrainLaunch.provider(named: provider).vendor == "ollama" { return localServer(baseURL: localBaseURL) }
-        return plannerName(provider: provider, model: model)
+    public static func notesRecipient(provider: String, model: String?, localBaseURL: String?,
+                                      baseURL: (String) -> String? = { _ in nil }) -> String? {
+        let vendor = BrainLaunch.provider(named: provider).vendor
+        if vendor == "ollama" { return localServer(baseURL: localBaseURL) }
+        if vendor == OpenAICompatible.vendor { return remoteServer(baseURL: baseURL(OpenAICompatible.vendor), label: "OpenAI-compatible") }
+        let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
+        return plannerName(provider: provider, model: model, baseURL: plannerBaseURL)
     }
 
     /// Per-app notes (Settings > Privacy), in "What leaves your Mac" and the notes section.

@@ -1,6 +1,6 @@
 # StarDive Windows 桌面版（主分支）
 
-从 `main` 自行构建的 Tauri 桌面版默认使用本机 Ollama，也可以自备火山方舟或 DeepSeek 的 API Key。仅选择锐识服务时需要登录锐识账号。官方安装包使用锐识账号和积分。[构建与验证](#本地构建与验证) · [使用步骤](#使用)
+从 `main` 自行构建的 Tauri 桌面版默认进入「自有密钥 / 本地模型 / 自定义」入口，支持本机或远程 Ollama、自定义 OpenAI 兼容服务（任意 Base URL + 可选 API Key）以及火山方舟、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter 的自有 API Key 与可选自定义 Base URL。星图锐识账号为可选项，仅选择锐识服务时需要登录。官方安装包仅使用锐识账号和积分。[构建与验证](#本地构建与验证) · [使用步骤](#使用)
 
 在[官方下载页](https://www.starixs.com/downloads/stardive)查看 EXE 版本。[旧版 0.0.6](../../windows-ui/README.md) 不支持锐识账号。MSI 用户请看[命令行版说明](../windows/README.md)。
 
@@ -49,9 +49,10 @@ Pyannote 模型到用户目录的 `.stardive/voice-filter-v1`，校验值在 `sr
 
 在「模型与语音 → 模型与服务」选择任务模型。自编译版与官方版分别保存模型选择和共享范围，切换版本时请重新核对。
 
-- **本机 Ollama**　启动本机服务，在设置中填写已安装且支持看图的模型名称，例如 `qwen3-vl:4b-instruct`。客户端连接 `localhost:11434`。请使用在本机运行的模型。
-- **自备 API Key**　选择火山方舟北京区（`coze-2-2-turbo-261215`）或 DeepSeek（`deepseek-flash`），保存所选服务的密钥。密钥由 Windows DPAPI 分别加密。手动验证时经确认后只查询模型列表。执行任务时，指令、所选画面和控件信息会直接发送给所选服务，费用由该服务收取。
-- **星图锐识**　登录锐识账号，使用网关的 `doubao-seed-2-2-turbo`，可能消耗锐识积分。官方版仅提供此入口，不读取或删除已保存的第三方密钥。
+- **本机 Ollama / 本地兼容服务**　启动 Ollama、LM Studio、llama-server 或 vLLM，在设置中填写已安装且支持看图的模型名称，例如 `qwen3-vl:4b-instruct`。服务地址留空默认连接 `http://localhost:11434/v1`，也支持自定义本地或 HTTPS 远程地址。
+- **自定义（OpenAI 兼容）**　填写任意 OpenAI 兼容 `/v1` 接口地址（中转站、自建网关、vLLM、OneAPI 等）和模型 ID；API Key 为可选，无鉴权服务可直接留空验证和使用。
+- **自备 API Key**　支持火山方舟北京区、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter，可自定义模型 ID 与可选自定义接口地址（Base URL）。密钥由 Windows DPAPI 分别加密。手动验证时经确认后只查询模型列表。执行任务时，指令、所选画面和控件信息会直接发送给所选服务，费用由该服务收取。
+- **星图锐识（可选）**　开源版中的可选接入方式，登录锐识账号使用网关的 `doubao-seed-2-2-turbo`，可能消耗锐识积分。官方版仅提供此入口，不读取或删除已保存的第三方密钥。
 
 本机 Ollama 和自备密钥支持文字任务和本机单次语音转写。连续语音和锐识云端转写需要选择星图锐识并登录。
 语音设置中的麦克风选择应用于下一次录音、声纹录入和通话。指定设备不可用时请重新选择，不会自动换到其他设备。设备标识只在本机 WebView 中使用。

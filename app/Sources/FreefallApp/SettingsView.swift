@@ -277,14 +277,16 @@ struct SettingsView: View {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
         if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
         if state.provider == Bailian.name { return tr("千问", "Qwen (China)") }
+        if state.provider == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
-        if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
+        if item.vendor == "raixis" { return tr("星图锐识（可选）", "Raixis (optional)") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
+        if item.name == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -564,6 +566,7 @@ struct SettingsView: View {
 
     private func keyAccountLabel(_ account: String) -> String {
         if account == Bailian.key { return tr("千问", "Qwen (China)") }
+        if account == OpenAICompatible.key { return tr("自定义 OpenAI 兼容（可选）", "Custom OpenAI-compatible (optional)") }
         return account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
     }
 
@@ -578,7 +581,7 @@ struct SettingsView: View {
             return
         }
         if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
             selectProvider(keyed.name)
             return
         }
@@ -597,8 +600,8 @@ struct SettingsView: View {
                     SetupSegments(
                         label: tr("接入方式", "Connection"),
                         options: [
-                            (true, tr("锐识账号", "Raixis account")),
                             (false, tr("自有密钥 / 本地模型", "API key / Local model")),
+                            (true, tr("锐识账号（可选）", "Raixis account (optional)")),
                         ],
                         selection: Binding(
                             get: { state.usesRaixis },
@@ -611,7 +614,7 @@ struct SettingsView: View {
                             }
                         )
                     )
-                    .frame(width: 296)
+                    .frame(width: 332)
                     .disabled(state.testRun != nil)
                     .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
                           : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
@@ -623,7 +626,6 @@ struct SettingsView: View {
                     RaixisSignInCard(state: state)
                 }
             } else {
-                let currentNeedsKey = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount != nil
                 PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
                                                       : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
@@ -696,6 +698,23 @@ struct SettingsView: View {
                                 }
                             }
                         }
+                    } else if state.provider == OpenAICompatible.name {
+                        PreferenceRow(tr("服务地址", "Base URL")) {
+                            CustomBaseURLControl(state: state, provider: state.provider, width: 324) {
+                                state.brainSettingsChanged()
+                                if !preview {
+                                    Task { @MainActor in await state.discoverCompatibleModels() }
+                                }
+                            }
+                        }
+                        PreferenceHint(tr("支持任意 OpenAI 兼容 /v1 接口（中转站、自建网关、vLLM、OneAPI 等）。API 密钥为可选。",
+                                          "Works with any OpenAI-compatible /v1 endpoint (gateway, proxy, vLLM, etc.). API key is optional."))
+                    } else if KeyCheck.defaultBaseURL(provider: state.provider) != nil {
+                        PreferenceRow(tr("接口地址（可选）", "Base URL (optional)")) {
+                            CustomBaseURLControl(state: state, provider: state.provider, width: 324) {
+                                state.brainSettingsChanged()
+                            }
+                        }
                     }
                     PreferenceRow(tr("桌面模型 · 常规任务", "Desktop model · Regular tasks")) {
                         ModelSelectorControl(
@@ -716,8 +735,9 @@ struct SettingsView: View {
                         ModelPicksNote(provider: state.provider, model: state.model)
                     }
                 }
-                if currentNeedsKey {
-                    PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
+                let activeSpec = BrainLaunch.provider(named: state.provider, edition: state.edition)
+                if activeSpec.keyAccount != nil {
+                    PreferenceGroup(activeSpec.keyOptional ? tr("API 密钥（可选）", "API key (optional)") : tr("API 密钥", "API keys"), icon: "key") {
                         apiKeysContent
                     }
                 } else {
@@ -792,6 +812,14 @@ struct SettingsView: View {
                 Button(tr("更换密钥", "Replace")) {
                     keyDraft.beginReplacement()
                     keyCheckPhase = .idle
+                }
+                if keyAccount == OpenAICompatible.key {
+                    Button(tr("移除", "Remove")) {
+                        KeychainStore.delete(account: keyAccount)
+                        state.keyRemoved(account: keyAccount)
+                        keyDraft = KeychainDraft()
+                        keyCheckPhase = .idle
+                    }
                 }
             }
         } else {

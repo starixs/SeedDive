@@ -349,9 +349,13 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(state.provider == "OpenRouter")
 
     let openLabels = await spoken(.agent, state).map(\.label)
-    #expect(openLabels.contains(tr("接入方式，锐识账号", "Connection: Raixis account")))
-    #expect(openLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
+    let customLabel = tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")
+    let raixisLabel = tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)")
+    #expect(openLabels.contains(customLabel))
+    #expect(openLabels.contains(raixisLabel))
+    #expect(openLabels.firstIndex(of: customLabel)! < openLabels.firstIndex(of: raixisLabel)!)
     #expect(openLabels.contains(tr("其他模型", "Configure manually")))
+    #expect(RaixisAccount.visibleProviders(edition: .openSource).last?.name == RaixisAccount.providerName)
 }
 
 @MainActor

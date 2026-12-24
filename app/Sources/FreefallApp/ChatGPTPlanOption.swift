@@ -69,6 +69,12 @@ extension AppState {
         brainSettingsChanged()
     }
 
+    /// A saved key was removed from the Keychain (e.g. switching an OpenAI-compatible endpoint to keyless).
+    func keyRemoved(account: String) {
+        AppState.keyPresence.clear()
+        brainSettingsChanged()
+    }
+
     /// Look for the Codex CLI and ask it whether it is signed in. Runs only
     /// `codex login status`; its output becomes a category and is dropped.
     /// Codex's own credential files are never opened.

@@ -13,11 +13,12 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
 from freefall.windows_timing import Timeline
-from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
+from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
 from freefall.windows_pipe import lines
 
@@ -29,13 +30,58 @@ CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
 DEEPSEEK_RECIPIENT = "hosted services the brain sends screen, text or audio to: DeepSeek (planner)"
+OPENAI_RECIPIENT = "hosted services the brain sends screen, text or audio to: OpenAI (planner)"
+ANTHROPIC_RECIPIENT = "hosted services the brain sends screen, text or audio to: Anthropic (planner)"
+GEMINI_RECIPIENT = "hosted services the brain sends screen, text or audio to: Google (planner)"
+OPENROUTER_RECIPIENT = "hosted services the brain sends screen, text or audio to: OpenRouter (planner)"
+BAILIAN_RECIPIENT = "hosted services the brain sends screen, text or audio to: Alibaba Cloud (planner)"
 LOCAL_RECIPIENT = "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
 DEEPSEEK_FLASH = "deepseek:deepseek-flash"
+BAILIAN_DEFAULT_BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 DIRECT = {
     "ark": ("火山方舟北京区", ARK_SEED, "ARK_API_KEY"),
     "deepseek": ("DeepSeek", DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
+    "bailian": ("千问", "bailian:qwen3-vl-plus", "DASHSCOPE_API_KEY"),
+    "openai": ("OpenAI", "openai:gpt-6-luna", "OPENAI_API_KEY"),
+    "anthropic": ("Anthropic", "anthropic:claude-haiku-5-5", "ANTHROPIC_API_KEY"),
+    "gemini": ("Gemini", "gemini:gemini-3.1-flash-lite", "GEMINI_API_KEY"),
+    "openrouter": ("OpenRouter", "openrouter:anthropic/claude-haiku-5.5", "OPENROUTER_API_KEY"),
+    "openai-compatible": ("自定义（OpenAI 兼容）", "openai-compatible:", "OPENAI_COMPATIBLE_API_KEY"),
 }
-RECIPIENTS = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT, "ollama": LOCAL_RECIPIENT}
+KEY_OPTIONAL_PROVIDERS = frozenset({"openai-compatible"})
+KEY_OPS = frozenset({f"{p}_{act}" for p in DIRECT for act in ("status", "save", "remove", "verify")}) | frozenset(
+    {"seed_status", "seed_save", "seed_remove"}
+)
+WATCH_KEY_OPS = frozenset({f"{p}_{act}" for p in DIRECT for act in ("remove", "verify")}) | frozenset({"seed_remove"})
+RECIPIENTS = {
+    "ark": ARK_RECIPIENT,
+    "raixis": RECIPIENT,
+    "deepseek": DEEPSEEK_RECIPIENT,
+    "openai": OPENAI_RECIPIENT,
+    "anthropic": ANTHROPIC_RECIPIENT,
+    "gemini": GEMINI_RECIPIENT,
+    "openrouter": OPENROUTER_RECIPIENT,
+    "bailian": BAILIAN_RECIPIENT,
+    "ollama": LOCAL_RECIPIENT,
+}
+_ROUTED_COMPANIES = {
+    "google": "Google",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "meta-llama": "Meta",
+    "meta": "Meta",
+    "mistralai": "Mistral",
+    "mistral": "Mistral",
+    "qwen": "Alibaba Cloud",
+    "x-ai": "xAI",
+    "xai": "xAI",
+    "deepseek": "DeepSeek",
+    "moonshotai": "Moonshot AI",
+    "z-ai": "Zhipu AI",
+    "amazon": "Amazon",
+    "microsoft": "Microsoft",
+    "cohere": "Cohere",
+}
 MODES = {"dry-run": "预演", "guide": "指导", "background": "后台操作", "drive": "前台控制"}
 send_lock = threading.Lock()
 
@@ -289,33 +335,134 @@ def check_key_format(value):
     return key
 
 
-def check_catalog(provider, key):
+def check_model_id(provider, raw_model):
+    if provider == "ollama":
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
+        if (
+            not isinstance(raw_model, str)
+            or not 1 <= len(model) <= 128
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
+            or model.lower().endswith(("-cloud", ":cloud"))
+        ):
+            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        return model
+    if provider not in DIRECT:
+        raise Failure("请重新选择模型服务。")
+    default_model = DIRECT[provider][1].split(":", 1)[1]
+    if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+        if not default_model:
+            raise Failure(f"请填写{DIRECT[provider][0]}的模型 ID，例如 gpt-4o-mini。")
+        return default_model
+    if not isinstance(raw_model, str):
+        raise Failure("模型 ID 格式无效。")
+    model = raw_model.strip()
+    if not 1 <= len(model) <= 128 or not re.fullmatch(r"[A-Za-z0-9._:@/+-]{1,128}", model):
+        raise Failure("模型 ID 仅支持字母、数字及 . _ : @ / + -，且不能包含空格或换行。")
+    return model
+
+
+def check_custom_base_url(provider, raw_url):
+    if raw_url is None or (isinstance(raw_url, str) and not raw_url.strip()):
+        if provider == "openai-compatible":
+            raise Failure("请填写自定义（OpenAI 兼容）服务的接口地址（Base URL）。")
+        return None
+    if not isinstance(raw_url, str):
+        raise Failure("接口地址格式无效。")
+    url = raw_url.strip()
+    if len(url) > 2048 or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise Failure("接口地址包含无效字符或长度超限。")
+    try:
+        check_base_url(provider, url)
+    except ValueError:
+        raise Failure("接口地址无效：请使用 https://（本机地址可用 http://），且不要包含用户名或密码。") from None
+    if provider in ("openai-compatible", "ollama") and "?" in url:
+        return url
+    return url.rstrip("/")
+
+
+def _catalog_base_url(provider, custom_base_url=None):
+    base = custom_base_url
+    if not base:
+        if provider == "bailian":
+            base = BAILIAN_DEFAULT_BASE_URL
+        else:
+            base = DEFAULT_BASE_URLS.get(provider, "")
+    base = base.strip().rstrip("/")
+    if base.lower().endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    return base
+
+
+def _catalog_headers(provider, key):
+    if not key:
+        return {"Accept": "application/json"}
+    if provider == "anthropic":
+        return {"x-api-key": key, "anthropic-version": "2023-06-01", "Accept": "application/json"}
+    if provider == "gemini":
+        return {"x-goog-api-key": key, "Accept": "application/json"}
+    return {"Authorization": "Bearer " + key, "Accept": "application/json"}
+
+
+def _parse_catalog_ids(provider, payload):
+    if not isinstance(payload, dict):
+        raise ValueError
+    if provider == "gemini" and isinstance(payload.get("models"), list):
+        ids = set()
+        for item in payload["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError
+            ids.add(item["name"].removeprefix("models/").strip())
+        return ids
+    rows = payload.get("data")
+    if rows is None and isinstance(payload.get("Result"), dict):
+        rows = payload["Result"].get("Items")
+    if not isinstance(rows, list):
+        raise ValueError
+    ids = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ValueError
+        raw_id = item.get("id") if isinstance(item.get("id"), str) else item.get("Id")
+        if not isinstance(raw_id, str):
+            raise ValueError
+        ids.add(raw_id.strip())
+    return ids
+
+
+def check_catalog(provider, key, *, model=None, base_url=None):
     """One explicit metadata request. Never expose raw headers, body or errors."""
     import httpx
 
-    label, spec, _ = DIRECT[provider]
-    key = check_key_format(key)
+    label, default_spec, _ = DIRECT[provider]
+    if key is not None and key != "":
+        key = check_key_format(key)
+    elif provider not in KEY_OPTIONAL_PROVIDERS:
+        raise Failure(f"请先保存 {label} API Key。")
+    else:
+        key = None
+    custom_url = check_custom_base_url(provider, base_url)
+    target_base = _catalog_base_url(provider, custom_url)
+    if not target_base:
+        raise Failure(f"请先填写 {label} 的接口地址。")
+    target_model = (model or "").strip() or default_spec.split(":", 1)[1]
+    is_loopback = _is_loopback(urlsplit(target_base).hostname)
     try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
-            resp = client.get(DEFAULT_BASE_URLS[provider] + "/models", headers={"Authorization": "Bearer " + key})
+        with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
+            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""
             try:
-                if resp.json()["error"]["code"] == "AuthenticationError":
-                    code = "AuthenticationError"
-            except (ValueError, KeyError, TypeError):
+                err = resp.json().get("error")
+                if isinstance(err, dict) and isinstance(err.get("code"), str):
+                    code = err["code"]
+            except (ValueError, KeyError, TypeError, AttributeError):
                 pass
             return dict(status=status, code=code)
-        models = resp.json()["data"]
-        if not isinstance(models, list) or not all(
-            isinstance(m, dict) and isinstance(m.get("id"), str) for m in models
-        ):
-            raise ValueError
-        ids = {m["id"] for m in models}
-        return dict(status=200, visible=spec.split(":", 1)[1] in ids)
+        ids = _parse_catalog_ids(provider, resp.json())
+        return dict(status=200, visible=(target_model in ids) if target_model else bool(ids), count=len(ids))
     except httpx.HTTPError:
-        raise Failure(f"{label} 模型列表请求未完成，请检查网络连接。") from None
+        raise Failure(f"{label} 模型列表请求未完成，请检查网络连接和接口地址。") from None
     except (ValueError, KeyError, TypeError):
         raise Failure(f"{label} 模型列表格式异常，暂时无法确认模型权限。") from None
 
@@ -326,13 +473,18 @@ def key_settings(req):
     if op == "status":
         return dict(saved=bool(saved_key(provider)))
     if op == "verify":
+        custom_url = check_custom_base_url(provider, req.get("baseUrl"))
         key = saved_key(provider)
-        if not key:
+        if not key and provider not in KEY_OPTIONAL_PROVIDERS:
             raise Failure(f"请先保存 {label} API Key。")
-        check_key_format(key)
-        if not confirm("验证密钥", f"使用已保存的密钥向 {label} 查询一次模型列表？不发画面或指令，不调用推理。"):
+        if key:
+            check_key_format(key)
+        host = urlsplit(custom_url).hostname if custom_url else ""
+        dest = f"{label}（{host}）" if host else label
+        auth_note = "使用已保存的密钥" if key else "不携带密钥"
+        if not confirm("验证连接", f"{auth_note}向 {dest} 查询一次模型列表？不发画面或指令，不调用推理。"):
             raise Failure("已取消验证。")
-        return dict(saved=True, **check_catalog(provider, key))
+        return dict(saved=bool(key), **check_catalog(provider, key, model=req.get("model"), base_url=custom_url))
     path = key_path(provider)
     try:
         if op == "remove":
@@ -355,34 +507,48 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
+def task_base_url(provider, req):
+    if provider == "raixis" or is_official_build():
+        return None
+    return check_custom_base_url(provider, req.get("baseUrl"))
+
+
 def task_service(provider, req):
-    """Select the disclosed task destination. No key or endpoint comes from the task request."""
+    """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
         return RAIXIS_SEED, "星图锐识", "可能消耗锐识积分", {}
     if is_official_build():
         raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
     if provider == "ollama":
-        model = req.get("ollamaModel")
-        if (
-            not isinstance(model, str)
-            or not 1 <= len(model) <= 128
-            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
-            or model.lower().endswith(("-cloud", ":cloud"))
-        ):
-            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        raw_model = req.get("model") if req.get("model") not in (None, "") else req.get("ollamaModel")
+        model = check_model_id("ollama", raw_model)
+        base_url = check_custom_base_url("ollama", req.get("baseUrl"))
+        host = urlsplit(base_url).hostname if base_url else None
+        if host and not _is_loopback(host):
+            return f"ollama:{model}", f"Ollama（{host}）", f"由 {host} 上的 Ollama 服务处理", {}
         return f"ollama:{model}", "本机 Ollama", "由本机 Ollama 服务处理", {}
     if isinstance(provider, str) and provider in DIRECT:
-        label, spec, key_env = DIRECT[provider]
+        label, _, key_env = DIRECT[provider]
+        model = check_model_id(provider, req.get("model"))
+        base_url = check_custom_base_url(provider, req.get("baseUrl"))
         key = saved_key(provider)
-        if not key:
+        if not key and provider not in KEY_OPTIONAL_PROVIDERS:
             raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
-        return spec, label, f"由{label}账号计费", {key_env: check_key_format(key)}
+        keys_env = {key_env: check_key_format(key)} if key else {}
+        host = urlsplit(base_url).hostname if base_url else None
+        display_label = f"{label}（{host}）" if host else label
+        cost = (
+            f"由 {host} 上的自定义兼容服务处理"
+            if provider == "openai-compatible" and host
+            else f"由{display_label}计费"
+        )
+        return f"{provider}:{model}", display_label, cost, keys_env
     raise Failure("请重新选择模型服务。")
 
 
 def problem(message, provider="raixis"):
     if provider == "ollama":
-        return "请检查本机 Ollama 服务是否已启动，所选模型是否已安装并支持看图。"
+        return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。"
     for notice in (
         "锐识实时语音请求无效",
         "锐识登录已过期，请重新登录",
@@ -396,20 +562,32 @@ def problem(message, provider="raixis"):
         if notice in message:
             return notice
     if provider == "deepseek":
-        match = re.search(r"\bHTTP (\d{3}) from api\.deepseek\.com\b", message)
+        match = re.search(r"\bHTTP (\d{3})\b", message)
         status = match[1] if match else ""
         return {
-            "401": "DeepSeek 鉴权失败（401），请在「账号与语音」验证密钥。",
+            "401": "DeepSeek 鉴权失败（401），请在「模型与语音」验证密钥。",
             "402": "DeepSeek 余额不足（402），请检查账号余额。",
             "403": "DeepSeek 拒绝访问（403），请检查账号权限。",
+            "404": "DeepSeek 模型或接口不存在（404），请检查模型 ID 和接口地址。",
             "429": "DeepSeek 请求受限（429），请稍后重试。",
-        }.get(status, "DeepSeek 请求未完成，请检查网络和模型权限。")
+        }.get(status, "DeepSeek 请求未完成，请检查网络、接口地址和模型权限。")
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
         if re.search(r"\bArk HTTP (403|404)\b", message):
-            return "请检查方舟北京区模型是否可用，以及账号的模型权限。"
-        return "方舟请求未完成，请检查网络和模型服务。"
+            return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
+        return "方舟请求未完成，请检查网络、接口地址和模型服务。"
+    if provider in DIRECT:
+        label = DIRECT[provider][0]
+        match = re.search(r"\bHTTP (\d{3})\b", message)
+        status = match[1] if match else ""
+        return {
+            "401": f"{label} 鉴权失败（401），请在「模型与语音」核对 API Key。",
+            "402": f"{label} 余额不足（402），请检查账号额度。",
+            "403": f"{label} 拒绝访问（403），请检查账号或模型权限。",
+            "404": f"{label} 模型或接口不存在（404），请检查模型 ID 和接口地址。",
+            "429": f"{label} 请求受限（429），请稍后重试。",
+        }.get(status, f"{label} 请求未完成，请检查网络、接口地址、模型 ID 和权限。")
     if "upstream HTTP 401" in message:
         trace = re.search(r"Raixis HTTP 502 \(upstream HTTP 401\) trace=([0-9a-fA-F]{32})\Z", message)
         detail = f"请向服务方提供追踪号 {trace[1]}" if trace else "请联系服务方检查上游授权。"
@@ -551,10 +729,58 @@ def scope(req):
     raise Failure("请重新选择共享范围。")
 
 
-def verified(probe, provider="raixis"):
-    expected = RECIPIENTS.get(provider)
+_COMPANY_NAMES = {
+    "ark": "Volcengine Ark (Doubao)",
+    "raixis": "Raixis",
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "gemini": "Google",
+    "openrouter": "OpenRouter",
+    "bailian": "Alibaba Cloud",
+}
+
+
+def _url_host(url):
+    if not isinstance(url, str) or not url.strip():
+        return None
+    rest = url.strip().split("://", 1)[-1]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    authority = authority.rsplit("@", 1)[-1]
+    if authority.startswith("["):
+        return authority[1:].split("]", 1)[0] or None
+    return authority.split(":", 1)[0] or None
+
+
+def expected_recipient(provider="raixis", *, spec=None, base_url=None):
+    if provider == "ollama":
+        host = _url_host(base_url)
+        if host and not _is_loopback(host):
+            return f"hosted services the brain sends screen, text or audio to: the Ollama server at {host} (planner)"
+        return LOCAL_RECIPIENT
+    if provider == "openai-compatible":
+        host = _url_host(base_url)
+        if not host:
+            return None
+        if _is_loopback(host):
+            return LOCAL_RECIPIENT
+        return f"hosted services the brain sends screen, text or audio to: the OpenAI-compatible server at {host} (planner)"
+    company = _COMPANY_NAMES.get(provider)
+    if not company:
+        return None
+    model = spec.split(":", 1)[1].strip() if isinstance(spec, str) and ":" in spec else ""
+    if "/" in model:
+        routed = _ROUTED_COMPANIES.get(model.split("/", 1)[0].lower())
+        if routed and routed != company:
+            return f"hosted services the brain sends screen, text or audio to: {company} ({routed} model) (planner)"
+    return f"hosted services the brain sends screen, text or audio to: {company} (planner)"
+
+
+def verified(probe, provider="raixis", *, spec=None, base_url=None):
+    expected = expected_recipient(provider, spec=spec, base_url=base_url)
     return (
-        "brain verified: it is the brain this launch started" in probe.splitlines()
+        expected is not None
+        and "brain verified: it is the brain this launch started" in probe.splitlines()
         and "connected, no screen sent" in probe
         and [line for line in probe.splitlines() if line.startswith("hosted services")] == [expected]
     )
@@ -1294,8 +1520,18 @@ class Task:
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        env.pop("FREEFALL_APP_BASE_URLS", None)
+        base_url = task_base_url(self.provider, req)
         if self.provider == "ollama":
-            env["FREEFALL_OLLAMA_BASE_URL"] = DEFAULT_BASE_URLS["ollama"]
+            env["FREEFALL_OLLAMA_BASE_URL"] = base_url or DEFAULT_BASE_URLS["ollama"]
+            if base_url:
+                env["FREEFALL_APP_BASE_URLS"] = "ollama"
+        elif not is_official_build() and self.provider != "raixis":
+            if self.provider == "bailian" and not base_url:
+                env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen"
+            if base_url:
+                env[f"FREEFALL_{self.provider.upper().replace('-', '_')}_BASE_URL"] = base_url
+                env["FREEFALL_APP_BASE_URLS"] = self.provider
         if self.live_id and self.provider == "raixis":
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
@@ -1359,7 +1595,9 @@ class Task:
                 except OSError:
                     time.sleep(0.12)
             probe = sp.run([CLIENT, "--brain", url], timeout=12, env=env, **options)
-            if probe.returncode or not verified(probe.stdout.decode("utf8", "replace"), self.provider):
+            if probe.returncode or not verified(
+                probe.stdout.decode("utf8", "replace"), self.provider, spec=spec, base_url=base_url
+            ):
                 raise Failure("本机服务身份或接收方不符，已取消共享。")
             if not island:
                 # Legacy non-island callers have no visible destination indicator.
@@ -1519,19 +1757,7 @@ def run(req, extra=b""):
             raise Failure(str(exc)) from None
         except Exception:
             raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
-    if op in (
-        "seed_status",
-        "seed_save",
-        "seed_remove",
-        "ark_status",
-        "ark_save",
-        "ark_remove",
-        "ark_verify",
-        "deepseek_status",
-        "deepseek_save",
-        "deepseek_remove",
-        "deepseek_verify",
-    ):
+    if op in KEY_OPS:
         if is_official_build() or op.startswith("seed_"):
             raise Failure("当前版本不支持此 API 密钥。")
         return key_settings(req)
@@ -1937,15 +2163,7 @@ if __name__ == "__main__":
             # Cloud speech can spend another minute waiting for consent.
             limit = 110 if request.get("speech") == "raixis" else 45
             threading.Thread(target=watch_voice, args=(limit, extra), daemon=True).start()
-        elif request.get("op") in (
-            "asr_model",
-            "logout",
-            "seed_remove",
-            "ark_remove",
-            "ark_verify",
-            "deepseek_remove",
-            "deepseek_verify",
-        ):
+        elif request.get("op") in ({"asr_model", "logout"} | WATCH_KEY_OPS):
             threading.Thread(target=watch_shutdown, daemon=True).start()
         if request.get("op") in ("task", "voice", "live"):
             route = request.get("speech")

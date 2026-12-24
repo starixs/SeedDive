@@ -12,7 +12,9 @@ enum KeyCheckPhase: Equatable {
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
-        ("OpenRouter", "OpenRouter"), ("Doubao", tr("火山方舟", "Volcengine Ark")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"), ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
+        ("OpenRouter", "OpenRouter"), ("Doubao", tr("火山方舟", "Volcengine Ark")), (Bailian.name, tr("千问","Qianwen")), ("DeepSeek", "DeepSeek"),
+        (OpenAICompatible.name, tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)")),
+        ("Local", tr("本地模型 (Ollama)", "Local (Ollama)")),
     ]
 
     var availableManualProviders: [(value: String, title: String)] {
@@ -22,6 +24,7 @@ extension OnboardingView {
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider, edition: state.edition) }
     var hasKey: Bool {
         if state.usesRaixis { return state.raixisStatus.isSignedIn }
+        if chosen.keyOptional { return true }
         return chosen.keyAccount.map { state.keyIsSaved($0) } ?? true
     }
 
@@ -40,7 +43,8 @@ extension OnboardingView {
         let model = provider == state.provider ? state.model : ModelChoice.preselectedModel(provider: provider, edition: state.edition)
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.includesOpenAIKey(for: provider),
-                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal)
+                                      localBaseURL: state.localBaseURL, voiceLocal: state.voiceStaysLocal,
+                                      baseURL: { state.brainBaseURL(vendor: $0) })
         return r.isEmpty ? tr("仅在本机处理","Data stays on this Mac") : tr("接收方为\(r.map(AppState.recipientLabel).joined(separator: "、"))","Data goes to \(Disclosure.list(r))")
     }
 
@@ -64,7 +68,7 @@ extension OnboardingView {
             return
         }
         if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
             pick(keyed.name)
             return
         }
@@ -110,20 +114,20 @@ extension OnboardingView {
             } else {
                 HStack(spacing: 12) {
                     peerChoiceCard(
-                        title: tr("锐识账号", "Raixis account"),
-                        line: tr("登录即用 · 按积分计费", "Sign in · Pay by credits"),
-                        selected: state.usesRaixis,
-                        label: tr("接入方式，锐识账号", "Connection: Raixis account"),
-                        hint: tr("使用锐识账号登录，按积分计费，免配 API 密钥", "Sign in with your Raixis account using credits, no API key needed")
-                    ) { pick(RaixisAccount.providerName) }
-
-                    peerChoiceCard(
                         title: tr("自有密钥 / 本地模型", "API key / Local model"),
-                        line: tr("自备 API 密钥或本地 Ollama", "Own API key or local Ollama"),
+                        line: tr("自备密钥、本地 Ollama 或自定义兼容源", "Own API key, local Ollama, or custom compatible endpoint"),
                         selected: !state.usesRaixis,
                         label: tr("接入方式，自有密钥或本地模型", "Connection: API key or local model"),
-                        hint: tr("使用自有 API 密钥、本机订阅账号或本地模型", "Use your own API key, local account, or on-device model")
+                        hint: tr("使用自有 API 密钥、自定义兼容地址、本机订阅账号或本地模型", "Use your own API key, custom endpoint, local account, or on-device model")
                     ) { pickOpenSource() }
+
+                    peerChoiceCard(
+                        title: tr("锐识账号（可选）", "Raixis account (optional)"),
+                        line: tr("可选 · 登录即用，按积分计费", "Optional · Sign in with credits"),
+                        selected: state.usesRaixis,
+                        label: tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)"),
+                        hint: tr("可选使用锐识账号登录，按积分计费，免配 API 密钥", "Optionally sign in with your Raixis account using credits, no API key needed")
+                    ) { pick(RaixisAccount.providerName) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -164,6 +168,7 @@ extension OnboardingView {
                                 SeedInsetDivider()
                                 VStack(alignment: .leading, spacing: 12) {
                                     keyRow
+                                    customBaseURLRow
                                     modelRow
                                     ArkKeyHelp()
                                 }
@@ -346,7 +351,13 @@ extension OnboardingView {
                     if selected != nil {
                         if state.provider == "Local" {
                             localBaseURLRow
-                        } else { keyRow }
+                        } else if state.provider == OpenAICompatible.name {
+                            customBaseURLRow
+                            keyRow
+                        } else {
+                            keyRow
+                            customBaseURLRow
+                        }
                         modelRow
                     }
                     if state.edition.supportsChatGPTPlan, !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
@@ -360,9 +371,10 @@ extension OnboardingView {
     }
 
     @ViewBuilder var keyRow: some View {
-        if chosen.keyAccount != nil {
+        if let account = chosen.keyAccount {
+            let isSaved = state.keyIsSaved(account)
             HStack(spacing: 8) {
-                if hasKey && !keyDraft.replacing {
+                if isSaved && !keyDraft.replacing {
                     let discovery = state.discoveryState(for: chosen.name)
                     let statusText: String = {
                         if case .verified(_, _) = discovery.phase, !discovery.models.isEmpty {
@@ -385,12 +397,23 @@ extension OnboardingView {
                     }
                     Button(tr("更换", "Replace")) { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(SetupTextButton(accent: true))
                         .obControl(tr("更换密钥", "Replace key"), hint: tr("粘贴新的 \(chosen.name) 密钥", "Paste a new \(chosen.name) key"))
+                    if chosen.keyOptional && !isStatic {
+                        Button(tr("清除", "Clear")) {
+                            KeychainStore.delete(account: account)
+                            state.keyRemoved(account: account)
+                            keyCheck = .idle
+                        }
+                        .buttonStyle(SetupTextButton(accent: false))
+                    }
                 } else {
+                    let placeholderText = chosen.keyOptional
+                        ? tr("API 密钥（可选，无鉴权服务可留空）", "API key (optional)")
+                        : tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key")
                     Group {
                         if isStatic {
-                            SetupField(text: tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key"), placeholder: true)
+                            SetupField(text: placeholderText, placeholder: true)
                         } else {
-                            SecureField(tr("粘贴 \(state.usesArk ? "方舟" : chosen.name) API 密钥", "Paste your \(chosen.name) key"), text: $keyDraft.value)
+                            SecureField(placeholderText, text: $keyDraft.value)
                                 .modifier(SeedField()).font(.body)
                                 .disabled(keyCheck == .checking)
                                 .onSubmit(checkAndSaveKey)
@@ -444,6 +467,23 @@ extension OnboardingView {
                 Text("Get one at \(chosen.keyHint).")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
+        }
+    }
+
+    var customBaseURLRow: some View {
+        let required = chosen.name == OpenAICompatible.name
+        return HStack(alignment: .top, spacing: 12) {
+            Text(required ? tr("服务地址", "Base URL") : tr("接口地址（可选）", "Base URL (opt.)"))
+                .font(T.callout.weight(.medium)).foregroundStyle(P.ink2)
+                .frame(width: 92, alignment: .leading)
+                .padding(.top, 8)
+            CustomBaseURLControl(state: state, provider: chosen.name) {
+                state.applyBrainSettings()
+                if !isStatic && chosen.name == OpenAICompatible.name {
+                    Task { @MainActor in await state.discoverCompatibleModels() }
+                }
+            }
+            .frame(maxWidth: .infinity)
         }
     }
 

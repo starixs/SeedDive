@@ -180,6 +180,7 @@ public enum ModelCatalog {
     public static func curatedModels(for provider: String, picks: ModelPicks = .shared,
                                      edition: AppEdition = .openSource) -> [DiscoveredModel] {
         let spec = BrainLaunch.provider(named: provider, edition: edition)
+        if spec.vendor == OpenAICompatible.vendor { return [] }
         let primary = ModelChoice.preselectedModel(provider: spec.name, picks: picks, edition: edition)
         var ids: [String] = [primary]
         if let vendorPicks = picks.providers[spec.vendor] {

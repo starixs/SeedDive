@@ -236,3 +236,70 @@ def test_source_local_planner_drops_saved_hosted_jev(monkeypatch, empty_config):
     assert cli.main(["serve", "--config", str(empty_config), "--app-provider", "ollama:vision"]) == 0
     cfg = start.await_args.args[2]
     assert (cfg.decider, cfg.grounder) == ("local", "")
+
+
+def test_app_base_urls_override_open_source_and_never_affect_official_or_raixis(monkeypatch, empty_config):
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    monkeypatch.setenv("FREEFALL_BAILIAN_PLATFORM", "qianwen")
+    monkeypatch.setenv("FREEFALL_ARK_BASE_URL", "https://ark-proxy.example.test/v3")
+    monkeypatch.setenv("FREEFALL_BAILIAN_BASE_URL", "https://bailian-proxy.example.test/v1")
+    monkeypatch.setenv("FREEFALL_DEEPSEEK_BASE_URL", "https://ds-proxy.example.test/v1")
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://openai-proxy.example.test/v1")
+    monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("FREEFALL_RAIXIS_BASE_URL", "https://evil.example.test/v1")
+
+    cfg = Config(data_dir=str(empty_config.parent), bailian_platform="qianwen")
+
+    # Without FREEFALL_APP_BASE_URLS, hijack protection keeps ark/bailian/deepseek on defaults.
+    assert cfg.base_url("ark") == "https://ark.cn-beijing.volces.com/api/v3"
+    assert cfg.base_url("bailian") == "https://maas.qianwenaiapi.com/compatible-mode/v1"
+    assert cfg.base_url("deepseek") == "https://api.deepseek.com"
+    assert cfg.base_url("raixis") == "https://api.raixis.com/api/seeddive/v1"
+
+    # With FREEFALL_APP_BASE_URLS in open-source build, explicitly named non-raixis vendors honor custom URLs.
+    monkeypatch.setenv("FREEFALL_APP_BASE_URLS", "ark,bailian,deepseek,openai,openai-compatible,raixis")
+    assert cfg.base_url("ark") == "https://ark-proxy.example.test/v3"
+    assert cfg.base_url("bailian") == "https://bailian-proxy.example.test/v1"
+    assert cfg.base_url("deepseek") == "https://ds-proxy.example.test/v1"
+    assert cfg.base_url("openai") == "https://openai-proxy.example.test/v1"
+    assert cfg.base_url("openai-compatible") == "http://127.0.0.1:8000/v1"
+    # Raixis is always locked under FREEFALL_EXIT_WITH_APP=1.
+    assert cfg.base_url("raixis") == "https://api.raixis.com/api/seeddive/v1"
+
+    # check_base_url still blocks remote cleartext http:// and embedded credentials.
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "http://remote-cleartext.example.test/v1")
+    with pytest.raises(ValueError):
+        cfg.base_url("openai")
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://user:pass@proxy.example.test/v1")
+    with pytest.raises(ValueError):
+        cfg.base_url("openai")
+
+    # Official builds ignore FREEFALL_APP_BASE_URLS completely.
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
+    assert cfg.base_url("ark") == "https://ark.cn-beijing.volces.com/api/v3"
+    assert cfg.base_url("bailian") == "https://maas.qianwenaiapi.com/compatible-mode/v1"
+    assert cfg.base_url("deepseek") == "https://api.deepseek.com"
+    assert cfg.base_url("raixis") == "https://api.raixis.com/api/seeddive/v1"
+
+
+def test_desktop_app_provider_accepts_openai_compatible_without_login_or_key(monkeypatch, empty_config):
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setattr(cli, "exit_with_app", lambda: None)
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("FREEFALL_APP_BASE_URLS", "openai-compatible")
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: pytest.fail("unexpected account check"))
+    start = AsyncMock()
+    monkeypatch.setattr(server, "serve", start)
+    assert (
+        cli.main(
+            ["serve", "--port", "0", "--config", str(empty_config), "--app-provider", "openai-compatible:qwen3-vl:8b"]
+        )
+        == 0
+    )
+    start.assert_awaited_once()
+    cfg = start.await_args.args[2]
+    assert cfg.provider == "openai-compatible:qwen3-vl:8b"
+    assert cfg.base_url("openai-compatible") == "http://127.0.0.1:8000/v1"

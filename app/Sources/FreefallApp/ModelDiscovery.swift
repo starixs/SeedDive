@@ -174,6 +174,43 @@ extension AppState {
         }
     }
 
+    /// Probes the configured custom OpenAI-compatible server with or without a saved key.
+    @MainActor
+    func discoverCompatibleModels() async {
+        let providerName = OpenAICompatible.name
+        guard let base = brainBaseURL(vendor: OpenAICompatible.vendor), !base.isEmpty else {
+            modelDiscovery[providerName] = ModelDiscoveryState(phase: .idle, models: [])
+            return
+        }
+        let token = UUID()
+        modelDiscoveryGeneration[providerName] = token
+        var existing = discoveryState(for: providerName)
+        existing.phase = .checking
+        modelDiscovery[providerName] = existing
+
+        let savedKey = readSavedKey(OpenAICompatible.key)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = provider == providerName ? model : ""
+        let result = await KeyCheck.inspectCompatible(
+            baseURL: base,
+            key: (savedKey?.isEmpty == false) ? savedKey : nil,
+            allowCleartext: allowsCleartextBaseURL,
+            currentModel: current,
+            send: performHTTPCheck
+        )
+        guard modelDiscoveryGeneration[providerName] == token else { return }
+
+        if result.reachable {
+            _ = applyDiscoveredModels(
+                result.models,
+                recommended: model == current ? result.recommendedModel : nil,
+                for: providerName,
+                verdict: result.verdict
+            )
+        } else {
+            modelDiscovery[providerName] = ModelDiscoveryState(phase: .failed(result.verdict), models: [])
+        }
+    }
+
     @MainActor
     private func applyDiscoveredModels(
         _ models: [DiscoveredModel],
@@ -250,39 +287,64 @@ struct ModelSelectorControl: View {
 
     private var canProbe: Bool {
         if provider == "Local" { return true }
+        if provider == OpenAICompatible.name {
+            return state.configuredCustomBaseURL(forVendor: OpenAICompatible.vendor) != nil
+        }
         guard let account = BrainLaunch.provider(named: provider, edition: state.edition).keyAccount else { return false }
         return state.keyIsSaved(account)
+    }
+
+    private var directCustomOnly: Bool {
+        provider == OpenAICompatible.name && baseOptions.isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                SeedSelect(
-                    accessibilityLabel,
-                    selection: Binding(
-                        get: { currentValue },
-                        set: { chosen in
-                            if chosen == ModelCatalog.customSentinel {
-                                customDraft = state.model
-                                editingCustom = true
-                            } else {
-                                editingCustom = false
-                                selectModel(chosen)
-                            }
+                if directCustomOnly {
+                    Group {
+                        if isStatic {
+                            SetupField(text: state.model.isEmpty ? tr("输入模型 ID（如 gpt-4o-mini / qwen3-vl）", "Enter model ID") : state.model,
+                                       placeholder: state.model.isEmpty, mono: true)
+                        } else {
+                            TextField(tr("输入模型 ID（如 gpt-4o-mini / qwen3-vl）", "Enter model ID"), text: $state.model)
+                                .font(T.mono)
+                                .modifier(SeedField())
+                                .onSubmit { onApply() }
                         }
-                    ),
-                    options: selectOptions,
-                    placeholder: tr("选择模型", "Choose a model"),
-                    fallbackTitle: state.model.isEmpty ? nil : state.model
-                )
-                .modifier(OptionalFrameWidth(width: width))
-                .obControl(accessibilityLabel, hint: accessibilityHint, value: currentValue)
+                    }
+                    .modifier(OptionalFrameWidth(width: width))
+                    .obControl(accessibilityLabel, hint: accessibilityHint, value: state.model)
+                } else {
+                    SeedSelect(
+                        accessibilityLabel,
+                        selection: Binding(
+                            get: { currentValue },
+                            set: { chosen in
+                                if chosen == ModelCatalog.customSentinel {
+                                    customDraft = state.model
+                                    editingCustom = true
+                                } else {
+                                    editingCustom = false
+                                    selectModel(chosen)
+                                }
+                            }
+                        ),
+                        options: selectOptions,
+                        placeholder: tr("选择模型", "Choose a model"),
+                        fallbackTitle: state.model.isEmpty ? nil : state.model
+                    )
+                    .modifier(OptionalFrameWidth(width: width))
+                    .obControl(accessibilityLabel, hint: accessibilityHint, value: currentValue)
+                }
 
                 if !isStatic && canProbe {
                     Button {
                         Task { @MainActor in
                             if provider == "Local" {
                                 await state.discoverLocalModels()
+                            } else if provider == OpenAICompatible.name {
+                                await state.discoverCompatibleModels()
                             } else {
                                 _ = await state.discoverModelsForSavedKey(provider: provider)
                             }
@@ -298,6 +360,8 @@ struct ModelSelectorControl: View {
                     .disabled(discovery.isChecking)
                     .help(provider == "Local"
                           ? tr("检测本机已加载的模型并自动预选", "Detect local models and preselect one")
+                          : provider == OpenAICompatible.name
+                          ? tr("向自定义兼容地址查询可用模型列表", "Query /models on the custom endpoint")
                           : tr("检验当前密钥并刷新可用模型列表", "Check your key and refresh available models"))
                     .obControl(tr("刷新可用模型", "Refresh available models"),
                                hint: tr("向服务商查询当前密钥可用的模型并自动预选。", "Query available models and preselect the best match."))
@@ -516,5 +580,92 @@ private struct OptionalFrameWidth: ViewModifier {
         } else {
             content.frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// Optional (for built-in cloud vendors) or required (for OpenAI Compatible) Base URL input.
+struct CustomBaseURLControl: View {
+    @ObservedObject var state: AppState
+    let provider: String
+    var width: CGFloat? = nil
+    var onApply: () -> Void
+
+    @Environment(\.onboardingStatic) private var isStatic
+    @ViewState private var draft = ""
+
+    private var isRequired: Bool { provider == OpenAICompatible.name }
+    private var stored: String { state.customBaseURL(for: provider) }
+    private var placeholder: String {
+        if isRequired { return "https://api.example.com/v1" }
+        return KeyCheck.defaultBaseURL(provider: provider) ?? "https://api.example.com/v1"
+    }
+    private var issue: String? { state.customBaseURLIssue(for: provider) }
+    private var hasUnsavedChange: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) != stored
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Group {
+                    if isStatic {
+                        SetupField(text: stored.isEmpty ? placeholder : stored, placeholder: stored.isEmpty, mono: true)
+                    } else {
+                        TextField(placeholder, text: $draft)
+                            .font(T.mono)
+                            .modifier(SeedField())
+                            .onSubmit { commit() }
+                    }
+                }
+                .modifier(OptionalFrameWidth(width: width))
+                .obControl(
+                    isRequired ? tr("自定义兼容接口地址", "Custom OpenAI-compatible base URL")
+                               : tr("自定义接口地址（可选）", "Custom base URL (optional)"),
+                    hint: isRequired
+                        ? tr("填写 OpenAI 兼容服务的 Base URL（如 https://host/v1 或本机 http://127.0.0.1:8000/v1）。",
+                             "Enter an OpenAI-compatible base URL (https://host/v1 or local http://127.0.0.1:8000/v1).")
+                        : tr("留空使用官方默认地址，或填写兼容中转网关的 Base URL。",
+                             "Leave blank for the official API, or enter a custom gateway base URL."),
+                    value: stored.isEmpty ? placeholder : stored
+                )
+
+                if !isStatic {
+                    Button(tr("应用", "Apply")) { commit() }
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(!hasUnsavedChange)
+                    if !isRequired && !stored.isEmpty {
+                        Button(tr("恢复默认", "Reset")) {
+                            draft = ""
+                            commit()
+                        }
+                        .buttonStyle(SetupTextButton(accent: false))
+                    }
+                }
+            }
+            if let issue {
+                Label(issue, systemImage: "exclamationmark.triangle.fill")
+                    .font(T.callout)
+                    .foregroundStyle(P.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { sync() }
+        .onChange(of: provider) { _, _ in sync() }
+        .onChange(of: stored) { _, next in
+            if draft.trimmingCharacters(in: .whitespacesAndNewlines) != next {
+                draft = next
+            }
+        }
+    }
+
+    private func sync() {
+        draft = stored
+    }
+
+    private func commit() {
+        let next = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = next
+        state.setCustomBaseURL(next, for: provider)
+        onApply()
     }
 }

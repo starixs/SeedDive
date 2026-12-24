@@ -260,6 +260,16 @@ final class AppState: ObservableObject {
     @Published var localModelBaseURL: String {
         didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
     }
+    /// Per-vendor custom base URL overrides configured in the open-source UI
+    /// (keyed by brain vendor, e.g. "openai", "ark", "bailian", "deepseek", "openai-compatible").
+    /// Official builds always ignore this dictionary.
+    @Published var customBaseURLs: [String: String] {
+        didSet {
+            if edition == .openSource {
+                defaults.set(customBaseURLs, forKey: "customBaseURLs")
+            }
+        }
+    }
     /// The provider came from `ModelChoice.firstWorking`, not from the user,
     /// so a better one found later (a Codex sign-in, a pulled Ollama model)
     /// may replace it. Any choice the user makes clears it.
@@ -403,6 +413,22 @@ final class AppState: ObservableObject {
         if name == Disclosure.seedRealtimeRecipient { return "豆包语音（Seed-Realtime）" }
         if name == "Volcengine Ark (Doubao)" { return "火山方舟（豆包）" }
         if name == "Alibaba Cloud" { return "阿里云（千问）" }
+        if name.hasPrefix("Volcengine Ark (Doubao) ("), name.hasSuffix(")") {
+            let host = name.dropFirst("Volcengine Ark (Doubao) (".count).dropLast()
+            return "火山方舟（\(host)）"
+        }
+        if name.hasPrefix("Alibaba Cloud ("), name.hasSuffix(")") {
+            let host = name.dropFirst("Alibaba Cloud (".count).dropLast()
+            return "阿里云千问（\(host)）"
+        }
+        if name.hasPrefix("the OpenAI-compatible server at ") {
+            let host = name.dropFirst("the OpenAI-compatible server at ".count)
+            return "自定义兼容服务（\(host)）"
+        }
+        if name.hasPrefix("the Ollama server at ") {
+            let host = name.dropFirst("the Ollama server at ".count)
+            return "Ollama 服务（\(host)）"
+        }
         return name
     }
     var shownRecipients: [String] { recipients(includeLive: live || wantsLive || reviewingReplay || (needsDisclosure && automaticIslandVoice)) }
@@ -1253,6 +1279,9 @@ final class AppState: ObservableObject {
         brainURL = edition == .official ? StarDive.defaultBrainURL
             : (d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL)
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
+        customBaseURLs = edition == .openSource
+            ? ((d.dictionary(forKey: "customBaseURLs") as? [String: String]) ?? [:])
+            : [:]
         let initialProvider: String
         if edition == .official {
             // Both apps can share a preferences domain. Keep the source build's
@@ -1400,7 +1429,7 @@ final class AppState: ObservableObject {
     /// are an independent opt-in and run in the app, outside the service.
     func includesOpenAIKey(for name: String) -> Bool {
         guard edition.supportsOpenAI, ![Doubao.name, Bailian.name, RaixisAccount.providerName].contains(name) else { return false }
-        if name == "Local" && !(voiceOn && voiceEngine == .openai) { return false }
+        if (name == "Local" || name == OpenAICompatible.name) && !(voiceOn && voiceEngine == .openai) { return false }
         return keyIsSaved("OPENAI_API_KEY")
     }
 
@@ -1412,6 +1441,62 @@ final class AppState: ObservableObject {
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
                               baseURL: { self.brainBaseURL(vendor: $0) })
+    }
+
+    /// Raw custom base URL stored in UI settings for `providerName` (open-source edition only).
+    func customBaseURL(for providerName: String) -> String {
+        guard edition == .openSource else { return "" }
+        let vendor = BrainLaunch.provider(named: providerName, edition: edition).vendor
+        guard vendor != "raixis", vendor != "fake", vendor != "chatgpt" else { return "" }
+        if vendor == "ollama" { return localModelBaseURL }
+        return customBaseURLs[vendor] ?? ""
+    }
+
+    /// Updates the stored custom base URL for `providerName` (open-source edition only).
+    func setCustomBaseURL(_ raw: String, for providerName: String) {
+        guard edition == .openSource else { return }
+        let vendor = BrainLaunch.provider(named: providerName, edition: edition).vendor
+        guard vendor != "raixis", vendor != "fake", vendor != "chatgpt" else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if vendor == "ollama" {
+            localModelBaseURL = trimmed
+            return
+        }
+        var next = customBaseURLs
+        if trimmed.isEmpty {
+            next.removeValue(forKey: vendor)
+        } else {
+            next[vendor] = trimmed
+        }
+        if next != customBaseURLs {
+            customBaseURLs = next
+        }
+    }
+
+    /// Whether cleartext http:// custom endpoints are explicitly permitted by the environment.
+    var allowsCleartextBaseURL: Bool {
+        ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
+    }
+
+    /// Validated custom base URL configured in UI for `vendor` (open-source only), or nil.
+    func configuredCustomBaseURL(forVendor vendor: String) -> String? {
+        guard edition == .openSource, vendor != "raixis", vendor != "fake", vendor != "chatgpt" else { return nil }
+        if vendor == "ollama" { return configuredLocalModelBaseURL }
+        let trimmed = (customBaseURLs[vendor] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, KeyCheck.brainAllows(baseURL: trimmed, allowCleartext: allowsCleartextBaseURL) else { return nil }
+        return trimmed
+    }
+
+    /// Human-readable validation issue for a non-empty invalid custom base URL entered in UI.
+    func customBaseURLIssue(for providerName: String) -> String? {
+        guard edition == .openSource else { return nil }
+        let vendor = BrainLaunch.provider(named: providerName, edition: edition).vendor
+        guard vendor != "raixis", vendor != "fake", vendor != "chatgpt", vendor != "ollama" else { return nil }
+        let trimmed = (customBaseURLs[vendor] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if KeyCheck.brainAllows(baseURL: trimmed, allowCleartext: allowsCleartextBaseURL) { return nil }
+        return tr("地址须以 https:// 开头（本机回环地址可用 http://），且不能包含用户名或密码。",
+                  "Use https:// (http:// is only allowed for localhost/127.0.0.1), with no embedded credentials.")
     }
 
     /// Normalized custom local model base URL from UI settings, or nil when blank/invalid.
@@ -1428,8 +1513,21 @@ final class AppState: ObservableObject {
         var env: [String: String] = [:]
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
-        if provider == "Local", let url = configuredLocalModelBaseURL {
-            env["FREEFALL_OLLAMA_BASE_URL"] = url
+        if edition == .openSource {
+            var appVendors: [String] = []
+            if provider == "Local", let url = configuredLocalModelBaseURL {
+                env["FREEFALL_OLLAMA_BASE_URL"] = url
+                appVendors.append("ollama")
+            } else {
+                let vendor = BrainLaunch.provider(named: provider, edition: edition).vendor
+                if let url = configuredCustomBaseURL(forVendor: vendor) {
+                    env[BrainLaunch.baseURLEnvName(forVendor: vendor)] = url
+                    appVendors.append(vendor)
+                }
+            }
+            if !appVendors.isEmpty {
+                env[BrainLaunch.appBaseURLsEnv] = appVendors.sorted().joined(separator: ",")
+            }
         }
         return env
     }
@@ -1469,13 +1567,18 @@ final class AppState: ObservableObject {
     /// its config file); nil for the company's own API. The onboarding key
     /// check sends the key there, as the brain will.
     func brainBaseURL(vendor: String) -> String? {
-        if vendor == "ark" || vendor == "bailian" || vendor == "raixis" { return nil }
+        if vendor == "raixis" { return nil }
+        if edition == .openSource, let configured = configuredCustomBaseURL(forVendor: vendor) {
+            return configured
+        }
+        if vendor == "ark" || vendor == "bailian" { return nil }
         return Disclosure.baseURL(vendor: vendor, env: ProcessInfo.processInfo.environment, configText: brainConfigText)
     }
 
     /// Who receives per-app notes (the planner only), named like the disclosure.
     var notesRecipient: String? {
-        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL,
+                                  baseURL: { self.brainBaseURL(vendor: $0) })
     }
 
     var disclosureText: String {
@@ -1693,8 +1796,8 @@ final class AppState: ObservableObject {
     func recordStatus(_ permissions: InputReadiness.Permissions? = nil) {
         // Until the worker returns, keep the last truthful snapshot.
         guard !startingLocalService else { return }
-        let account = BrainLaunch.provider(named: provider, edition: edition).keyAccount
-        let key = account.map { keyIsSaved($0) ? "saved" : "missing" } ?? "not-needed"
+        let p = BrainLaunch.provider(named: provider, edition: edition)
+        let key = p.keyAccount.map { keyIsSaved($0) ? "saved" : (p.keyOptional ? "not-needed" : "missing") } ?? "not-needed"
         recordReadiness(InputReadiness.Status(checkedAt: Date(), appPath: Bundle.main.bundlePath,
                                               permissions: permissions ?? currentPermissions(), provider: provider,
                                               modelKey: key, talkShortcutProblem: shortcutNote))
@@ -1704,6 +1807,7 @@ final class AppState: ObservableObject {
     var missingKey: String? {
         if selfTestDemo { return nil }
         let p = BrainLaunch.provider(named: provider, edition: edition)
+        if p.keyOptional { return nil }
         guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return tr("请先在「设置 → 模型与语音」配置 \(p.name) 密钥。", "\(p.name) needs a key. Paste it in Settings > Models.")
     }

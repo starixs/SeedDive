@@ -47,24 +47,37 @@
 <section hidden>
 <h3>模型与服务</h3>
 <template id="sourceModels">
-<div class="segments" id="providers" aria-label="选择模型服务">
-<button data-provider="ollama">本机 Ollama</button><button data-provider="ark">火山方舟</button>
-<button data-provider="deepseek">DeepSeek</button><button data-provider="raixis">星图锐识</button></div>
+<div class="segments" id="connectionMode" aria-label="选择接入方式">
+<button data-connection="custom">自有密钥 / 本地模型 / 自定义</button><button data-connection="raixis" data-provider="raixis">星图锐识（可选）</button></div>
+<div id="customProviderArea">
+<div class="segments providerGrid" id="providers" aria-label="选择模型服务">
+<button data-provider="ollama">本机 Ollama</button><button data-provider="openai-compatible">自定义（OpenAI 兼容）</button>
+<button data-provider="ark">火山方舟</button><button data-provider="deepseek">DeepSeek</button>
+<button data-provider="bailian">千问</button><button data-provider="openai">OpenAI</button>
+<button data-provider="anthropic">Anthropic</button><button data-provider="gemini">Gemini</button>
+<button data-provider="openrouter">OpenRouter</button></div>
 <p id="chooseProvider" role="status" hidden>已保存的模型服务不可用，请重新选择。</p>
 <div id="ollamaPanel" hidden>
-<label for="ollamaModel">本机视觉模型<span>localhost:11434</span></label>
+<label for="ollamaModel">本机视觉模型<span>Ollama / 本地兼容服务</span></label>
 <input id="ollamaModel" type="text" maxlength="128" spellcheck="false" autocomplete="off" placeholder="qwen3-vl:4b-instruct">
-<p>启动 Ollama，填写已安装的视觉模型名称。指令、画面和控件信息交给本机 Ollama 服务处理，无需密钥或锐识账号。</p>
+<label for="ollamaBaseUrl">服务地址（可选）<span>留空默认 localhost:11434</span></label>
+<input id="ollamaBaseUrl" type="text" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434/v1">
+<p>启动 Ollama、LM Studio、llama-server 或 vLLM，填写已安装的视觉模型名称。留空地址默认使用本机 Ollama，无需密钥或锐识账号。</p>
 </div>
 <div id="directPanel" hidden>
+<label id="modelTitle" for="providerModel">桌面模型 ID<span id="modelHint"></span></label>
+<input id="providerModel" type="text" maxlength="128" spellcheck="false" autocomplete="off">
+<label id="baseUrlTitle" for="providerBaseUrl">自定义接口地址（可选）<span id="baseUrlHint"></span></label>
+<input id="providerBaseUrl" type="text" maxlength="2048" spellcheck="false" autocomplete="off">
 <label id="keyTitle" for="providerKey"></label>
 <input id="providerKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
-<div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证密钥</button><button id="keyRemove" disabled>移除密钥</button></div>
+<div class="actions"><button id="keySave" disabled>保存密钥</button><button id="keyVerify" disabled>验证连接</button><button id="keyRemove" disabled>移除密钥</button></div>
 <p id="keyNote" role="status"></p>
 <p id="directInfo"></p>
 <p>密钥在当前 Windows 用户下加密保存。验证时经你确认后只查询模型列表，不发送画面和指令。</p>
 </div>
-<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识并登录。</p>
+<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识（可选）并登录。</p>
+</div>
 </template>
 <div id="raixisPanel" class="accountCard">
 <div class="accountHeader"><img src="mark.png" alt=""><strong>星图锐识账号</strong><span id="accountBadge">正在同步</span></div>

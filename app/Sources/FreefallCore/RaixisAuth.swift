@@ -207,11 +207,11 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI: Raixis only in official builds.
+    /// Providers shown in the app UI: Raixis only in official builds; optional and listed last in source builds.
     public static func visibleProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
         let raixis = BrainLaunch.provider(named: providerName, edition: edition)
         if isRaixisOnly(edition: edition) { return [raixis] }
-        return [raixis] + BrainLaunch.providers(for: edition).filter { $0.name != providerName }
+        return BrainLaunch.providers(for: edition).filter { $0.name != providerName } + [raixis]
     }
 
     /// Open-source providers (empty in Raixis-only official builds).

@@ -31,17 +31,42 @@ function island(prefs,defaultAsk=false,reply,official=true,media={}){
 }
 const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
-for(const provider of ["ollama","deepseek","ark","unavailable"]){
-  const {ids,tasks}=island({...p,provider});
+for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","unavailable"]){
+  const {ids,tasks}=island({...p,provider,providerModels:{[provider]:"custom-m"},providerBaseUrls:{[provider]:"https://proxy.example.test/v1"}});
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,1);
   assert.equal(tasks[0].provider,"raixis");
+  assert.equal(tasks[0].model,undefined);
+  assert.equal(tasks[0].baseUrl,undefined);
   assert.equal(tasks[0].text,"仅测试");
 }
-for(const provider of ["ollama","ark","deepseek","raixis","unavailable"]){
-  const {ids,tasks}=island({...p,provider,speech:"raixis-live"},true,null,false);
+const expectedDestinations={
+  ollama:/本机 Ollama/,
+  "openai-compatible":/自定义（OpenAI 兼容）/,
+  ark:/火山方舟/,
+  deepseek:/DeepSeek/,
+  bailian:/千问/,
+  openai:/OpenAI/,
+  anthropic:/Anthropic/,
+  gemini:/Gemini/,
+  openrouter:/OpenRouter/,
+  raixis:/锐识/
+};
+for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","raixis","unavailable"]){
+  const customModel=provider==="raixis"?"":`custom-${provider}`;
+  const customBaseUrl=provider==="raixis"?"":"https://proxy.example.test/v1";
+  const {ids,tasks}=island(
+    {
+      ...p,
+      provider,
+      speech:"raixis-live",
+      providerModels:customModel?{[provider]:customModel}:{},
+      providerBaseUrls:customBaseUrl?{[provider]:customBaseUrl}:{}
+    },
+    true,null,false
+  );
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
   ids.prompt.onkeydown(enter);
@@ -49,7 +74,39 @@ for(const provider of ["ollama","ark","deepseek","raixis","unavailable"]){
   assert.equal(tasks.length,1);
   assert.equal(tasks[0].provider,provider);
   assert.equal(tasks[0].speech,provider==="raixis"?"raixis-live":"local");
-  assert.match(ids.destination.textContent,{ollama:/本机 Ollama/,ark:/火山方舟/,deepseek:/DeepSeek/,raixis:/锐识/}[provider]);
+  assert.equal(tasks[0].model,provider==="raixis"?undefined:customModel);
+  assert.equal(tasks[0].baseUrl,provider==="raixis"?undefined:customBaseUrl);
+  assert.match(ids.destination.textContent,expectedDestinations[provider]);
+}
+// Changing custom model or baseUrl while editor is open invalidates submission.
+{
+  let stored={...p,provider:"openai-compatible",providerModels:{"openai-compatible":"m1"},providerBaseUrls:{"openai-compatible":"http://127.0.0.1:8000/v1"}};
+  const events={}, ids={}, tasks=[];
+  const getElementById=id=>id==="settings"?null:(ids[id]??={
+    value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
+    dataset:{},setAttribute(){},classList:{add(){},remove(){}}
+  });
+  vm.runInNewContext(src,{
+    crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+    window:{__TAURI__:{
+      core:{invoke(name,payload){
+        if(name==="official_build")return {then(fn){fn(false);}};
+        if(name==="journal_ui")return Promise.resolve(true);
+        if(name==="island_focus")return Promise.resolve();
+        if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(true);}};
+        if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
+      }},
+      event:{listen(name,fn){events[name]=fn;}}
+    }},
+    document:{getElementById},addEventListener(name,fn){events[name]=fn;},
+    localStorage:{getItem:key=>key==="prefs-oss"?JSON.stringify(stored):null,setItem(){}}
+  });
+  ids.keyboard.onclick();
+  ids.prompt.value="变更后不应发送";
+  stored={...stored,providerBaseUrls:{"openai-compatible":"https://other.example.test/v1"}};
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,0,"changing baseUrl while editing must cancel send");
+  assert.equal(ids.caption.firstElementChild.textContent,"设置已变化");
 }
 for(const path of ["keyboard","caption","shortcut"]){
   const {events,ids,tasks,focusCalls}=island(p);

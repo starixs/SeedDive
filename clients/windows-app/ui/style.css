@@ -27,7 +27,10 @@
 #settings h3{margin-top:24px;padding-bottom:10px}
 #settings section>h3:first-child{margin-top:4px}
 #settings #routeState{color:var(--accent)}
+#settings #connectionMode{margin-bottom:10px}
 #settings #providers{margin-bottom:12px}
+#settings .providerGrid{flex-wrap:wrap}
+#settings .providerGrid button{flex:0 1 auto;min-width:104px}
 #settings a:focus-visible,#settings button:focus-visible{outline-offset:-2px}
 #settings input[type=checkbox]{appearance:none;width:34px;height:20px;border-radius:12px;background:#a3abb0;position:relative;cursor:pointer;margin:0;flex-shrink:0}
 #settings input[type=checkbox]:checked{background:var(--accent)}
@@ -36,7 +39,7 @@
 @media (forced-colors:active){#settings input[type=checkbox]{appearance:auto}#settings input[type=checkbox]::after{display:none}}
 #editor{flex:1;min-width:0}#editor #prompt{width:100%;box-sizing:border-box;padding:7px 10px}#editor small{margin:2px 0 0 5px;line-height:16px;font-size:11px}
 :root{font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;color:#1b242a;--accent:#006983;--line:#e6e3df;--wash:#dff6fb}
-#providerKey,#ollamaModel{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
+#providerKey,#ollamaModel,#ollamaBaseUrl,#providerModel,#providerBaseUrl{width:100%;padding:10px 12px;border:1px solid #ced6d8;background:white;border-radius:7px;margin:4px 0 12px}
 #keyNote{color:var(--accent)}
 *{box-sizing:border-box}body,h1,h2,h3,p{margin:0}button,input,select{font:inherit;color:inherit}button{background:none;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:8px 11px;font-weight:550}button:hover{background:#e9eeef}button:disabled{opacity:.5;cursor:auto}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #0d92b0;outline-offset:-2px}
 [hidden]{display:none!important}#settings{display:flex;height:100vh;background:#fcfbf9;overflow:hidden}aside{width:212px;background:#f2f1ed;border-right:1px solid var(--line);display:flex;flex-direction:column;padding:30px 12px 18px}h2{display:flex;align-items:center;gap:9px;font-size:19px;padding:5px 12px 18px}img{width:23px;border-radius:6px}nav{display:grid;gap:4px}nav button,footer{text-align:left;color:#49585e}nav button{display:flex;align-items:center;gap:10px;height:39px;font-size:13px}svg{width:17px;height:17px;stroke:currentColor;stroke-width:1.6;fill:none;stroke-linecap:round;stroke-linejoin:round}

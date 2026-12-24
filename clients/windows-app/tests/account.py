@@ -24,22 +24,71 @@ class AccountTests(unittest.TestCase):
     @patch.object(bridge, "saved_key", side_effect=AssertionError("unexpected key lookup"))
     def test_official_rejects_overrides_before_key_access(self, _):
         with patch.dict(os.environ, STARDIVE_EDITION="official"):
-            for provider in ("ollama", "ark", "deepseek", "invalid"):
+            for provider in (
+                "ollama",
+                "ark",
+                "deepseek",
+                "bailian",
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "openai-compatible",
+                "invalid",
+            ):
                 with self.assertRaisesRegex(bridge.Failure, "锐识账号"):
                     bridge.task_service(provider, {"edition": "opensource", "ollamaModel": "sample"})
-            for op in ("ark_status", "deepseek_save", "ark_verify", "deepseek_remove"):
+            for op in (
+                "ark_status",
+                "deepseek_save",
+                "ark_verify",
+                "deepseek_remove",
+                "bailian_status",
+                "openai_save",
+                "anthropic_verify",
+                "gemini_remove",
+                "openrouter_status",
+                "openai-compatible_verify",
+            ):
                 with self.assertRaisesRegex(bridge.Failure, "不支持"):
                     bridge.run(dict(op=op, edition="opensource"))
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_no_implicit_fallback(self, _):
         with patch.object(bridge, "saved_key", return_value=None):
-            for provider in ("ark", "deepseek", "invalid", None):
+            for provider in (
+                "ark",
+                "deepseek",
+                "bailian",
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "invalid",
+                None,
+            ):
                 with self.assertRaises(bridge.Failure):
                     bridge.task_service(provider, {"key": "synthetic"})
+            # openai-compatible allows missing key, but requires both model ID and Base URL.
+            with self.assertRaisesRegex(bridge.Failure, "模型 ID"):
+                bridge.task_service("openai-compatible", {"baseUrl": "http://127.0.0.1:8000/v1"})
+            with self.assertRaisesRegex(bridge.Failure, "接口地址"):
+                bridge.task_service("openai-compatible", {"model": "qwen3-vl"})
         for model in ("", "https://not-a-model.invalid", "abc:cloud", "abc:4b-cloud", "one\ntwo", [], None):
             with self.assertRaisesRegex(bridge.Failure, "Ollama"):
                 bridge.task_service("ollama", {"ollamaModel": model})
+        for bad_model in ("bad model", "line1\nline2", "x" * 129, 123):
+            with self.assertRaisesRegex(bridge.Failure, "模型 ID"):
+                bridge.check_model_id("openai", bad_model)
+        for bad_url in (
+            "http://remote.example.test/v1",
+            "https://user:pass@proxy.example.test/v1",
+            "ftp://example.test/v1",
+            "https://example.test/v1\nfoo",
+            "https://example.test/v1 bad",
+        ):
+            with self.assertRaisesRegex(bridge.Failure, "接口地址"):
+                bridge.check_custom_base_url("openai", bad_url)
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_model_and_key_reach_only_the_selected_service(self, _):
@@ -101,6 +150,210 @@ class AccountTests(unittest.TestCase):
                     saved.assert_not_called()
                     self.assertEqual(start.kwargs["env"]["FREEFALL_OLLAMA_BASE_URL"], "http://localhost:11434/v1")
                 client.stdin.write.assert_called_once_with(b"dry-run\tSample\n")
+
+    @patch.object(bridge, "is_official_build", return_value=False)
+    def test_open_source_all_providers_custom_model_and_base_url(self, _):
+        probe_head = "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
+        cases = [
+            (
+                "ollama",
+                {"model": "qwen3-vl:8b", "baseUrl": "https://ollama.example.test/v1"},
+                "ollama:qwen3-vl:8b",
+                None,
+                "FREEFALL_OLLAMA_BASE_URL",
+                "https://ollama.example.test/v1",
+                "hosted services the brain sends screen, text or audio to: the Ollama server at ollama.example.test (planner)",
+            ),
+            (
+                "openai-compatible",
+                {"model": "my-vlm", "baseUrl": "http://127.0.0.1:8000/v1"},
+                "openai-compatible:my-vlm",
+                None,
+                "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
+                "http://127.0.0.1:8000/v1",
+                bridge.LOCAL_RECIPIENT,
+            ),
+            (
+                "openai-compatible",
+                {"model": "my-vlm", "baseUrl": "https://Gateway.Example.test/v1"},
+                "openai-compatible:my-vlm",
+                "OPENAI_COMPATIBLE_API_KEY",
+                "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
+                "https://Gateway.Example.test/v1",
+                "hosted services the brain sends screen, text or audio to: the OpenAI-compatible server at Gateway.Example.test (planner)",
+            ),
+            (
+                "bailian",
+                {"model": "qwen3-vl-max"},
+                "bailian:qwen3-vl-max",
+                "DASHSCOPE_API_KEY",
+                None,
+                None,
+                bridge.BAILIAN_RECIPIENT,
+            ),
+            (
+                "openai",
+                {"model": "gpt-4o-mini", "baseUrl": "https://proxy.example.test/v1"},
+                "openai:gpt-4o-mini",
+                "OPENAI_API_KEY",
+                "FREEFALL_OPENAI_BASE_URL",
+                "https://proxy.example.test/v1",
+                bridge.OPENAI_RECIPIENT,
+            ),
+            (
+                "anthropic",
+                {"model": "claude-sonnet-5", "baseUrl": "https://claude-proxy.example.test/v1"},
+                "anthropic:claude-sonnet-5",
+                "ANTHROPIC_API_KEY",
+                "FREEFALL_ANTHROPIC_BASE_URL",
+                "https://claude-proxy.example.test/v1",
+                bridge.ANTHROPIC_RECIPIENT,
+            ),
+            (
+                "gemini",
+                {"model": "gemini-2.5-pro"},
+                "gemini:gemini-2.5-pro",
+                "GEMINI_API_KEY",
+                None,
+                None,
+                bridge.GEMINI_RECIPIENT,
+            ),
+            (
+                "openrouter",
+                {"model": "anthropic/claude-haiku-5.5"},
+                "openrouter:anthropic/claude-haiku-5.5",
+                "OPENROUTER_API_KEY",
+                None,
+                None,
+                "hosted services the brain sends screen, text or audio to: OpenRouter (Anthropic model) (planner)",
+            ),
+        ]
+        for provider, extra_req, spec, key_env, url_env, expected_url, expected_line in cases:
+            with self.subTest(provider=provider, extra_req=extra_req):
+                result = SimpleNamespace(returncode=0, stdout=(probe_head + expected_line).encode())
+                service, client = Mock(), Mock()
+                service.poll.return_value = None
+                client.poll.return_value = client.wait.return_value = 0
+                client.stdout = [b"SD verified\n", b"SD terminal done\n"]
+                with (
+                    tempfile.TemporaryDirectory() as home,
+                    patch.dict(
+                        os.environ,
+                        HOME=home,
+                        USERPROFILE=home,
+                        STARDIVE_ISLAND_INPUT="1",
+                        STARDIVE_DESKTOP_UI="1",
+                        FREEFALL_APP_BASE_URLS="stale-inherited",
+                        clear=True,
+                    ),
+                    patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
+                    patch.object(bridge, "saved_key", return_value="synthetic" if key_env else None),
+                    patch.object(
+                        bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]
+                    ),
+                    patch.object(bridge.threading, "Thread"),
+                    patch.object(bridge.threading, "Timer"),
+                    patch.object(bridge.socket, "socket") as sock,
+                    patch.object(bridge.socket, "create_connection"),
+                    patch.object(bridge.sp, "run", return_value=result) as probe_call,
+                    patch.object(bridge.sp, "Popen", side_effect=[service, client]) as spawn,
+                    patch.object(bridge, "emit"),
+                ):
+                    sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
+                    bridge.run(
+                        dict(
+                            op="task",
+                            scope="screen",
+                            target="pointer",
+                            text="Sample",
+                            mode="dry-run",
+                            tolerance="standard",
+                            pace=1,
+                            provider=provider,
+                            **extra_req,
+                        )
+                    )
+                    start, capture = spawn.call_args_list
+                    self.assertEqual(start.args[0][-4:], ["--stt", "off", "--provider", spec])
+                    self.assertNotIn("synthetic", str((start.args, capture, probe_call.call_args)))
+                    start_env = start.kwargs["env"]
+                    if key_env:
+                        self.assertEqual(start_env[key_env], "synthetic")
+                    if url_env:
+                        self.assertEqual(start_env[url_env], expected_url)
+                        self.assertEqual(start_env["FREEFALL_APP_BASE_URLS"], provider)
+                    else:
+                        self.assertNotIn("FREEFALL_APP_BASE_URLS", start_env)
+                    if provider == "bailian" and not url_env:
+                        self.assertEqual(start_env["FREEFALL_BAILIAN_PLATFORM"], "qianwen")
+
+    def test_expected_recipient_matches_routed_and_self_hosted_rules(self):
+        self.assertEqual(
+            bridge.expected_recipient("openrouter", spec="openrouter:google/gemini-3.1-flash-lite"),
+            "hosted services the brain sends screen, text or audio to: OpenRouter (Google model) (planner)",
+        )
+        self.assertEqual(
+            bridge.expected_recipient("openai", spec="openai:qwen/qwen3-vl"),
+            "hosted services the brain sends screen, text or audio to: OpenAI (Alibaba Cloud model) (planner)",
+        )
+        self.assertEqual(
+            bridge.expected_recipient("openai-compatible", base_url="http://[::1]:8000/v1"),
+            bridge.LOCAL_RECIPIENT,
+        )
+        self.assertEqual(
+            bridge.expected_recipient("openai-compatible", base_url="https://MyProxy.Example.test:8443/v1"),
+            "hosted services the brain sends screen, text or audio to: the OpenAI-compatible server at MyProxy.Example.test (planner)",
+        )
+        self.assertIsNone(bridge.expected_recipient("openai-compatible", base_url=None))
+
+    def test_check_catalog_headers_custom_base_url_and_parsers(self):
+        import httpx
+
+        seen = []
+
+        def fake_client(**kwargs):
+            client = Mock()
+            client.__enter__ = Mock(return_value=client)
+            client.__exit__ = Mock(return_value=False)
+
+            def get(url, headers=None):
+                seen.append((url, headers, kwargs.get("trust_env")))
+                if "generativelanguage" in url:
+                    return SimpleNamespace(
+                        status_code=200, json=lambda: {"models": [{"name": "models/gemini-2.5-pro"}]}
+                    )
+                return SimpleNamespace(status_code=200, json=lambda: {"data": [{"id": "custom-vl"}]})
+
+            client.get.side_effect = get
+            return client
+
+        with patch.object(httpx, "Client", side_effect=fake_client):
+            res_anthropic = bridge.check_catalog(
+                "anthropic",
+                "sk-ant-sample",
+                model="custom-vl",
+                base_url="https://proxy.example.test/v1/",
+            )
+            self.assertEqual(res_anthropic, dict(status=200, visible=True, count=1))
+            res_gemini = bridge.check_catalog("gemini", "g-sample", model="gemini-2.5-pro")
+            self.assertEqual(res_gemini, dict(status=200, visible=True, count=1))
+            res_compat = bridge.check_catalog(
+                "openai-compatible",
+                None,
+                model="custom-vl",
+                base_url="http://127.0.0.1:8000/v1/chat/completions",
+            )
+            self.assertEqual(res_compat, dict(status=200, visible=True, count=1))
+
+        self.assertEqual(seen[0][0], "https://proxy.example.test/v1/models")
+        self.assertEqual(seen[0][1]["x-api-key"], "sk-ant-sample")
+        self.assertEqual(seen[0][1]["anthropic-version"], "2023-06-01")
+        self.assertTrue(seen[0][2])
+        self.assertEqual(seen[1][0], "https://generativelanguage.googleapis.com/v1beta/models")
+        self.assertEqual(seen[1][1]["x-goog-api-key"], "g-sample")
+        self.assertEqual(seen[2][0], "http://127.0.0.1:8000/v1/models")
+        self.assertNotIn("Authorization", seen[2][1])
+        self.assertFalse(seen[2][2])
 
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())

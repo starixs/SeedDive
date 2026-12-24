@@ -122,7 +122,12 @@ struct OnboardingView: View {
     }
 
     var modelReady: Bool {
-        keyCheck != .checking && !keyDraft.canSave && hasKey
+        let compatibleReady = state.provider != OpenAICompatible.name
+            || (state.configuredCustomBaseURL(forVendor: OpenAICompatible.vendor) != nil
+                && !state.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        return keyCheck != .checking && !keyDraft.canSave && hasKey
+            && compatibleReady
+            && state.customBaseURLIssue(for: state.provider) == nil
             && (!state.edition.supportsChatGPTPlan || !state.useChatGPTPlan || state.chatgptSignIn.usable)
     }
 

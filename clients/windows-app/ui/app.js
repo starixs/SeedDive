@@ -8,13 +8,63 @@ const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
 function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,...options},op) {return {...options,op};}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
-const providers = {ollama:"本机 Ollama",ark:"火山方舟北京区",deepseek:"DeepSeek",raixis:"星图锐识"};
-const directModels = {ark:"coze-2-2-turbo-261215",deepseek:"deepseek-flash"};
+const providers = {
+  ollama:"本机 Ollama",
+  "openai-compatible":"自定义（OpenAI 兼容）",
+  ark:"火山方舟北京区",
+  deepseek:"DeepSeek",
+  bailian:"千问",
+  openai:"OpenAI",
+  anthropic:"Anthropic",
+  gemini:"Gemini",
+  openrouter:"OpenRouter",
+  raixis:"星图锐识（可选）"
+};
+const directModels = {
+  ark:"coze-2-2-turbo-261215",
+  deepseek:"deepseek-flash",
+  bailian:"qwen3-vl-plus",
+  openai:"gpt-6-luna",
+  anthropic:"claude-haiku-5-5",
+  gemini:"gemini-3.1-flash-lite",
+  openrouter:"anthropic/claude-haiku-5.5",
+  "openai-compatible":""
+};
+const defaultBaseUrls = {
+  ollama:"http://localhost:11434/v1",
+  ark:"https://ark.cn-beijing.volces.com/api/v3",
+  deepseek:"https://api.deepseek.com",
+  bailian:"https://maas.qianwenaiapi.com/compatible-mode/v1",
+  openai:"https://api.openai.com/v1",
+  anthropic:"https://api.anthropic.com/v1",
+  gemini:"https://generativelanguage.googleapis.com/v1beta",
+  openrouter:"https://openrouter.ai/api/v1",
+  "openai-compatible":""
+};
+const isDirect=provider=>Object.hasOwn(directModels,provider);
+const keyOptional=provider=>provider==="openai-compatible";
+function effectiveModel(p){
+  if(p.provider==="ollama")return (p.providerModels?.ollama||p.ollamaModel||"").trim();
+  if(isDirect(p.provider))return (p.providerModels?.[p.provider]||"").trim()||directModels[p.provider];
+  return "";
+}
+function effectiveBaseUrl(p){
+  if(official||p.provider==="raixis")return "";
+  return (p.providerBaseUrls?.[p.provider]||"").trim();
+}
+function cleanStringMap(value){
+  if(!value||typeof value!=="object"||Array.isArray(value))return {};
+  const out={};
+  for(const [k,v] of Object.entries(value)){
+    if(Object.hasOwn(providers,k)&&typeof v==="string"&&v.trim())out[k]=v.trim();
+  }
+  return out;
+}
 let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",uiLanguage:"system",dailyUpdates:false};
+  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
@@ -23,8 +73,17 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
-  if(official)p.provider="raixis";
-  else if(typeof p.provider!=="string"||!Object.hasOwn(providers,p.provider))p.provider="";
+  p.providerModels=cleanStringMap(p.providerModels);
+  p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
+  if(typeof p.ollamaModel==="string"&&p.ollamaModel.trim()&&!p.providerModels.ollama){
+    p.providerModels.ollama=p.ollamaModel.trim();
+  }
+  if(p.providerModels.ollama)p.ollamaModel=p.providerModels.ollama;
+  if(official){
+    p.provider="raixis";
+    p.providerModels={};
+    p.providerBaseUrls={};
+  }else if(typeof p.provider!=="string"||!Object.hasOwn(providers,p.provider))p.provider="";
   if(p.provider!=="raixis"){
     if(p.speech!=="whisper-local")p.speech="local";
   }else if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech)){
@@ -250,7 +309,7 @@ function settings(){
     document.querySelector("article").scrollTop=0;
     resetMemory();
     resetNotes();
-    if(i===2&&!official&&directModels[p.provider])keyAction("status");
+    if(i===2&&!official&&isDirect(p.provider))keyAction("status");
     if(i===4){refresh();memoryAction("read");notesAction("read");}
     if(i===6){loadVersion();}
     if(i===7){loadHistory();}
@@ -293,24 +352,50 @@ function settings(){
   };
   let hostedVoice=false,qwenRealtime=false;
   function render(){
-    $("modelSummary").textContent=(providers[p.provider]||"请选择模型服务")+"　〉";
+    const summaryLabel=p.provider==="raixis"?"星图锐识":(providers[p.provider]||"请选择模型服务");
+    $("modelSummary").textContent=summaryLabel+"　〉";
     $("memoryPanel").hidden=$("memorySummary").hidden=!["raixis","ark"].includes(p.provider);
     if(!official){
+      const usingRaixis=p.provider==="raixis";
+      for(const button of $("connectionMode").children){
+        const active=(button.dataset.connection==="raixis")===usingRaixis;
+        button.classList.toggle("active",active);
+        button.setAttribute("aria-pressed",String(active));
+      }
+      $("customProviderArea").hidden=usingRaixis;
       for(const button of $("providers").children){
         const active=button.dataset.provider===p.provider;
         button.classList.toggle("active",active);
         button.setAttribute("aria-pressed",String(active));
       }
       $("chooseProvider").hidden=!!p.provider;
-      $("raixisPanel").hidden=p.provider!=="raixis";
+      $("raixisPanel").hidden=!usingRaixis;
       $("ollamaPanel").hidden=p.provider!=="ollama";
-      $("directPanel").hidden=!directModels[p.provider];
-      $("directSpeech").hidden=p.provider==="raixis"||!p.provider;
-      $("speech").querySelector('[value="raixis"]').disabled=p.provider!=="raixis";
-      if(directModels[p.provider]){
+      $("directPanel").hidden=!isDirect(p.provider);
+      $("directSpeech").hidden=usingRaixis||!p.provider;
+      $("speech").querySelector('[value="raixis"]').disabled=!usingRaixis;
+      if(p.provider==="ollama"){
+        $("ollamaModel").value=p.providerModels.ollama||p.ollamaModel||"";
+        $("ollamaBaseUrl").value=p.providerBaseUrls.ollama||"";
+      }
+      if(isDirect(p.provider)){
         const name=providers[p.provider];
-        $("keyTitle").textContent=name+" API Key";
-        $("directInfo").textContent="任务、画面和控件信息直接发给 "+name+" 的 "+directModels[p.provider]+" 模型，由该服务计费。";
+        const optionalKey=keyOptional(p.provider);
+        const defModel=directModels[p.provider];
+        const curModel=effectiveModel(p);
+        const curBaseUrl=effectiveBaseUrl(p);
+        $("modelTitle").firstChild.textContent=optionalKey?"桌面模型 ID（必填）":"桌面模型 ID";
+        $("modelHint").textContent=defModel?"留空默认 "+defModel:"例如 gpt-4o-mini / qwen3-vl";
+        $("providerModel").value=p.providerModels[p.provider]||"";
+        $("providerModel").placeholder=defModel||"输入模型 ID，例如 gpt-4o-mini";
+        $("baseUrlTitle").firstChild.textContent=optionalKey?"接口地址 Base URL（必填）":"自定义接口地址（可选）";
+        $("baseUrlHint").textContent=optionalKey?"需以 https:// 开头（本机可用 http://）":"留空使用官方默认地址";
+        $("providerBaseUrl").value=p.providerBaseUrls[p.provider]||"";
+        $("providerBaseUrl").placeholder=defaultBaseUrls[p.provider]||"https://api.example.com/v1";
+        $("keyTitle").textContent=optionalKey?name+" API Key（可选）":name+" API Key";
+        const dest=curBaseUrl?name+"（自定义地址）":name;
+        $("directInfo").textContent="任务、画面和控件信息直接发给 "+dest+(curModel?" 的 "+curModel+" 模型":"")+(optionalKey?"，按所填服务规则处理。":"，由该服务计费。");
+        $("providerKey").oninput();
       }
     }
     voice.disabled=rate.disabled=preview.disabled=!p.read;
@@ -697,42 +782,58 @@ function settings(){
   $("cancelLogin").onclick=()=>panel("cancel-login");
   addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
-  let keyBusy=false, keySaved=false;
+  let keyBusy=false, keySaved=false, lastCustomProvider="ollama";
   function clearKey(){
     $("providerKey").value="";
     $("providerKey").oninput();
   }
   async function keyAction(op){
     const provider=p.provider, field=$("providerKey");
-    if(keyBusy||!directModels[provider])return;
+    if(keyBusy||!isDirect(provider))return;
+    if(op==="verify"){
+      const m=$("providerModel").value.trim(), u=$("providerBaseUrl").value.trim();
+      if(m)p.providerModels[provider]=m; else delete p.providerModels[provider];
+      if(u)p.providerBaseUrls[provider]=u; else delete p.providerBaseUrls[provider];
+      save(p);
+    }
     keyBusy=true;
-    const data=op==="save"?{key:field.value.trim()}:{};
+    const data=op==="save"
+      ?{key:field.value.trim()}
+      :op==="verify"
+      ?{model:effectiveModel(p),baseUrl:effectiveBaseUrl(p)}
+      :{};
     clearKey();
     field.disabled=true;
-    for(const b of $("providers").children)b.disabled=true;
+    for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=true;
     $("keyNote").textContent=op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…";
     try{
       const result=await request(provider+"_"+op,data);
       keySaved=result.saved;
       $("keyNote").textContent=result.status===200
-        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":"密钥有效，列表中未找到当前模型。请核对模型权限。")
-        :result.status?"模型列表查询失败（HTTP "+result.status+"），请检查密钥和账号权限。"
-        :keySaved?"已在本机加密保存。":"尚未保存密钥。";
+        ?(result.visible?"密钥有效，模型列表中可见当前模型。尚未验证推理权限。":"连接可用，列表中未找到当前模型。请核对模型 ID 与权限。")
+        :result.status?"模型列表查询失败（HTTP "+result.status+"），请检查密钥、接口地址和账号权限。"
+        :keySaved?"已在本机加密保存。":(keyOptional(provider)?"未保存密钥（该服务支持留空无密钥访问）。":"尚未保存密钥。");
     }catch(e){$("keyNote").textContent=String(e);}
     finally{
       keyBusy=false;field.disabled=false;field.oninput();
-      field.placeholder=keySaved?"输入新密钥可替换原密钥":"粘贴你的 "+providers[provider]+" API Key";
-      for(const b of $("providers").children)b.disabled=false;
+      field.placeholder=keySaved
+        ?"输入新密钥可替换原密钥"
+        :(keyOptional(provider)?"可选：输入 API Key，无鉴权服务可留空":"粘贴你的 "+providers[provider]+" API Key");
+      for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=false;
     }
   }
   if(!official){
+    if(p.provider&&p.provider!=="raixis")lastCustomProvider=p.provider;
     const template=$("sourceModels");
     template.replaceWith(template.content.cloneNode(true));
     const box=$("providerKey");
     box.oninput=()=>{
       const draft=!!box.value.trim();
+      const typedBaseUrl=$("providerBaseUrl").value.trim();
+      const canVerifyWithoutKey=keyOptional(p.provider)&&!!typedBaseUrl;
       $("keySave").disabled=keyBusy||!draft;
-      $("keyVerify").disabled=$("keyRemove").disabled=keyBusy||!keySaved||draft;
+      $("keyVerify").disabled=keyBusy||draft||(!keySaved&&!canVerifyWithoutKey);
+      $("keyRemove").disabled=keyBusy||!keySaved||draft;
     };
     listen("cancel-recording",clearKey);
     addEventListener("pagehide",clearKey);
@@ -740,17 +841,34 @@ function settings(){
     $("keySave").onclick=()=>keyAction("save");
     $("keyVerify").onclick=()=>keyAction("verify");
     $("keyRemove").onclick=()=>keyAction("remove");
-    $("ollamaModel").value=p.ollamaModel;
-    $("ollamaModel").onchange=()=>{p.ollamaModel=$("ollamaModel").value.trim();save(p);};
-    for(const b of $("providers").children)b.onclick=()=>{
-      if(keyBusy||p.provider===b.dataset.provider)return;
+    const syncCustomField=(key,value,mapName)=>{
+      const trimmed=value.trim();
+      if(trimmed)p[mapName][key]=trimmed;
+      else delete p[mapName][key];
+      if(mapName==="providerModels"&&key==="ollama")p.ollamaModel=trimmed;
+      save(p);render();
+    };
+    $("ollamaModel").value=p.providerModels.ollama||p.ollamaModel||"";
+    $("ollamaModel").onchange=()=>syncCustomField("ollama",$("ollamaModel").value,"providerModels");
+    $("ollamaBaseUrl").value=p.providerBaseUrls.ollama||"";
+    $("ollamaBaseUrl").onchange=()=>syncCustomField("ollama",$("ollamaBaseUrl").value,"providerBaseUrls");
+    $("providerModel").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerModel").value,"providerModels");};
+    $("providerBaseUrl").oninput=()=>box.oninput();
+    $("providerBaseUrl").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerBaseUrl").value,"providerBaseUrls");};
+    function chooseProvider(next){
+      if(keyBusy||!Object.hasOwn(providers,next)||p.provider===next)return;
+      if(next!=="raixis")lastCustomProvider=next;
       keySaved=false;box.placeholder="";clearKey();
-      p.provider=b.dataset.provider;
+      p.provider=next;
       if(p.provider!=="raixis"&&p.speech!=="whisper-local")p.speech="local";
       save(p);render();
       if(p.provider==="raixis")accountAction("whoami");
-      else if(directModels[p.provider])keyAction("status");
+      else if(isDirect(p.provider))keyAction("status");
+    }
+    for(const b of $("connectionMode").children)b.onclick=()=>{
+      chooseProvider(b.dataset.connection==="raixis"?"raixis":lastCustomProvider);
     };
+    for(const b of $("providers").children)b.onclick=()=>chooseProvider(b.dataset.provider);
   }
   let updateBusy=false, pendingInstaller=null, downloadedInstaller=null;
   async function loadVersion(){
@@ -963,7 +1081,7 @@ function settings(){
     body.replaceChildren();
     if(obStep===1){
       const h=document.createElement("p");
-      h.textContent=official?"第 1 步：确认星图锐识账号状态。登录后即可按积分使用桌面操作和语音服务。":"第 1 步：选择并核对当前模型服务（支持本机 Ollama、自备密钥或星图锐识账号）。";
+      h.textContent=official?"第 1 步：确认星图锐识账号状态。登录后即可按积分使用桌面操作和语音服务。":"第 1 步：选择并核对当前模型服务（支持本机 Ollama、自有 API 密钥、自定义 OpenAI 兼容地址，或可选登录星图锐识账号）。";
       const cur=document.createElement("p");
       cur.textContent="当前配置："+(providers[p.provider]||"尚未选择")+" · 语音："+$("speechSummary").textContent.replace("　〉","");
       const jump=document.createElement("button");jump.type="button";jump.className="regular";jump.textContent="前往「模型与语音」修改";
@@ -1296,7 +1414,8 @@ function island(){
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
-    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])){
+    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])
+      || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
     if(!p.provider||!p.target){edit(false);say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");panel("settings");return;}
@@ -1305,7 +1424,9 @@ function island(){
     state(true);edit(false);say("正在准备",p.label);panel("clear");
     try{
       startLog("submitted",draftId);draftId="";
-      const answer=await request("task",{...p,text,journalId});
+      const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
+      const taskReq={...p,text,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
+      const answer=await request("task",taskReq);
       if(gen!==generation)return;
       input.value="";say(answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
       readReply(answer.text,prefs(),error=>{

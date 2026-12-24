@@ -50,11 +50,13 @@ import Testing
         #expect(RaixisAccount.openSourceProviders(edition: .official).isEmpty)
 
         let visible = RaixisAccount.visibleProviders(edition: .openSource)
-        #expect(visible.first?.name == RaixisAccount.providerName)
+        #expect(visible.first?.name != RaixisAccount.providerName)
+        #expect(visible.last?.name == RaixisAccount.providerName)
         let names = Set(visible.map(\.name))
         #expect(names.contains("Doubao"))
         #expect(names.contains("OpenRouter"))
         #expect(names.contains("OpenAI"))
+        #expect(names.contains(OpenAICompatible.name))
         #expect(names.contains(ChatGPTPlan.providerName))
         #expect(names.contains("Local"))
         #expect(names.contains("Demo"))
@@ -64,6 +66,7 @@ import Testing
         #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
         #expect(openSource.count == BrainLaunch.providers.count - 1)
         #expect(openSource.contains { $0.name == "OpenAI" })
+        #expect(openSource.contains { $0.name == OpenAICompatible.name })
         #expect(openSource.contains { $0.name == ChatGPTPlan.providerName })
         #expect(openSource.contains { $0.name == "Doubao" })
     }

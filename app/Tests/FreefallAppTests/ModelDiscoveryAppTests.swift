@@ -97,6 +97,67 @@ import Testing
         #expect(state.discoveryState(for: "Local").phase == .localReady(preselected: "qwen3-vl:8b"))
     }
 
+    @Test func compatibleModelDiscoveryWorksWithoutAndWithKey() async {
+        let state = onboardingState()
+        state.provider = OpenAICompatible.name
+        state.model = ""
+        state.setCustomBaseURL("http://127.0.0.1:8000/v1", for: OpenAICompatible.name)
+        state.applyBrainSettings = {}
+        state.readSavedKey = { _ in nil }
+        state.performHTTPCheck = { req in
+            #expect(req.url?.absoluteString == "http://127.0.0.1:8000/v1/models")
+            #expect(req.value(forHTTPHeaderField: "Authorization") == nil)
+            let body = Data(#"{"data":[{"id":"llama3:8b"},{"id":"qwen3-vl:8b"}]}"#.utf8)
+            return .init(status: 200, body: body)
+        }
+
+        await state.discoverCompatibleModels()
+        #expect(state.model == "qwen3-vl:8b")
+        #expect(state.discoveryState(for: OpenAICompatible.name).phase == .verified(verdict: .valid, preselected: "qwen3-vl:8b"))
+
+        // With a saved key on a remote HTTPS endpoint, Authorization header is sent.
+        state.setCustomBaseURL("https://proxy.example.test/v1", for: OpenAICompatible.name)
+        state.model = ""
+        state.readSavedKey = { $0 == OpenAICompatible.key ? "sk-compat-sample" : nil }
+        state.performHTTPCheck = { req in
+            #expect(req.url?.absoluteString == "https://proxy.example.test/v1/models")
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer sk-compat-sample")
+            let body = Data(#"{"data":[{"id":"gpt-4o-mini"}]}"#.utf8)
+            return .init(status: 200, body: body)
+        }
+
+        await state.discoverCompatibleModels()
+        #expect(state.model == "gpt-4o-mini")
+        #expect(state.discoveryState(for: OpenAICompatible.name).phase == .verified(verdict: .valid, preselected: "gpt-4o-mini"))
+    }
+
+    @Test func onboardingModelReadyValidatesOpenAICompatibleAndCustomBaseURL() {
+        let state = onboardingState()
+        state.provider = OpenAICompatible.name
+        state.model = ""
+        state.setCustomBaseURL("", for: OpenAICompatible.name)
+        #expect(!OnboardingView(state: state).modelReady, "requires base URL and model ID")
+
+        state.setCustomBaseURL("http://127.0.0.1:8000/v1", for: OpenAICompatible.name)
+        #expect(!OnboardingView(state: state).modelReady, "still requires model ID")
+
+        state.model = "qwen3-vl:8b"
+        #expect(OnboardingView(state: state).modelReady, "ready without API key once base URL and model ID are set")
+
+        // Invalid remote cleartext base URL blocks onboarding continuation.
+        state.setCustomBaseURL("http://remote.example.test/v1", for: OpenAICompatible.name)
+        #expect(!OnboardingView(state: state).modelReady)
+
+        // Built-in cloud provider also rejects an invalid custom base URL.
+        state.provider = "OpenAI"
+        state.model = "gpt-6-luna"
+        state.keyIsSaved = { $0 == "OPENAI_API_KEY" }
+        state.setCustomBaseURL("http://remote.example.test/v1", for: "OpenAI")
+        #expect(!OnboardingView(state: state).modelReady)
+        state.setCustomBaseURL("https://proxy.example.test/v1", for: "OpenAI")
+        #expect(OnboardingView(state: state).modelReady)
+    }
+
     @Test func settingsModelsAndAboutPanesRenderSelectionControlsWithoutCrash() {
         _ = NSApplication.shared
         let state = onboardingState()
@@ -110,6 +171,25 @@ import Testing
             let renderer = ImageRenderer(content: view)
             renderer.scale = 0.5
             #expect(renderer.cgImage != nil, "Failed to render \(pane.rawValue)")
+        }
+
+        // Also render OpenAI Compatible and built-in cloud provider with custom Base URL.
+        state.settingsPane = .models
+        for (providerName, modelID, url) in [
+            (OpenAICompatible.name, "qwen3-vl:8b", "https://gateway.example.test/v1"),
+            ("OpenAI", "gpt-6-luna", "https://proxy.example.test/v1"),
+        ] {
+            state.provider = providerName
+            state.model = modelID
+            state.setCustomBaseURL(url, for: providerName)
+            let settingsRenderer = ImageRenderer(content: SettingsView(state: state).environment(\.onboardingStatic, true))
+            settingsRenderer.scale = 0.5
+            #expect(settingsRenderer.cgImage != nil, "Failed to render Settings for \(providerName)")
+            let onboardingRenderer = ImageRenderer(
+                content: OnboardingView(state: state, manualOpen: true).environment(\.onboardingStatic, true)
+            )
+            onboardingRenderer.scale = 0.5
+            #expect(onboardingRenderer.cgImage != nil, "Failed to render Onboarding for \(providerName)")
         }
     }
 }

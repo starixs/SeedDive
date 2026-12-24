@@ -97,8 +97,26 @@ public enum KeyCheck {
         case "Qwen (China)": return Route(vendor: "bailian", base: "https://maas.qianwenaiapi.com/compatible-mode/v1", path: "/models", headers: bearer)
         case "Doubao": return Route(vendor: "ark", base: "https://ark.cn-beijing.volces.com/api/v3", path: "/models", headers: bearer)
         case "DeepSeek": return Route(vendor: "deepseek", base: "https://api.deepseek.com", path: "/models", headers: bearer)
+        case OpenAICompatible.name: return Route(vendor: OpenAICompatible.vendor, base: "", path: "/models", headers: bearer)
         default: return nil
         }
+    }
+
+    /// The provider's built-in API base URL, or nil for custom endpoints without a fixed host.
+    public static func defaultBaseURL(provider: String) -> String? {
+        if provider == "Local" { return "http://127.0.0.1:11434/v1" }
+        guard let base = route(provider)?.base, !base.isEmpty else { return nil }
+        return base
+    }
+
+    private static func normalizedCheckBase(_ raw: String?) -> String {
+        var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        if trimmed.lowercased().hasSuffix("/chat/completions") {
+            trimmed = String(trimmed.dropLast("/chat/completions".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        return trimmed
     }
 
     /// Maps a Keychain account name (e.g. `OPENAI_API_KEY`) back to the provider
@@ -141,8 +159,15 @@ public enum KeyCheck {
                             allowCleartext: Bool = false) -> Plan {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty, let r = route(provider) else { return .none }
-        let custom = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let custom = normalizedCheckBase(baseURL)
+        if r.base.isEmpty {
+            guard !custom.isEmpty, brainAllows(baseURL: custom, allowCleartext: allowCleartext),
+                  let url = URL(string: custom + r.path) else { return .saveUnchecked }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            req.httpMethod = "GET"
+            for (h, v) in r.headers(k) { req.setValue(v, forHTTPHeaderField: h) }
+            return .send(req, custom: true)
+        }
         let isCustom = !custom.isEmpty && custom != r.base
         if isCustom && !brainAllows(baseURL: custom, allowCleartext: allowCleartext) { return .saveUnchecked }
         guard let url = URL(string: (isCustom ? custom : r.base) + r.path) else { return .saveUnchecked }
@@ -278,5 +303,53 @@ public enum KeyCheck {
             edition: .openSource
         )
         return (true, models, recommended)
+    }
+
+    /// Builds a read-only GET `<base>/models` request for a custom OpenAI-compatible
+    /// endpoint. The API key is optional; disallowed base URLs return nil.
+    public static func compatibleModelsRequest(
+        baseURL: String,
+        key: String? = nil,
+        allowCleartext: Bool = false
+    ) -> URLRequest? {
+        let base = normalizedCheckBase(baseURL)
+        guard !base.isEmpty, brainAllows(baseURL: base, allowCleartext: allowCleartext),
+              let url = URL(string: base + "/models") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let trimmedKey = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedKey.isEmpty {
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    /// Probes a custom OpenAI-compatible endpoint with an optional Bearer key.
+    public static func inspectCompatible(
+        baseURL: String,
+        key: String? = nil,
+        allowCleartext: Bool = false,
+        currentModel: String = "",
+        picks: ModelPicks = .shared,
+        send: (URLRequest) async -> HTTPResult
+    ) async -> (reachable: Bool, verdict: Verdict, models: [DiscoveredModel], recommendedModel: String?) {
+        guard let req = compatibleModelsRequest(baseURL: baseURL, key: key, allowCleartext: allowCleartext) else {
+            return (false, .notVerified, [], nil)
+        }
+        let res = await send(req)
+        let v = verdict(status: res.status, custom: true)
+        guard let status = res.status, (200..<300).contains(status) else {
+            return (false, v, [], nil)
+        }
+        let models = ModelCatalog.parseModels(provider: OpenAICompatible.name, data: res.body)
+        let recommended = models.isEmpty ? nil : ModelCatalog.choosePreselectedModel(
+            provider: OpenAICompatible.name,
+            discovered: models,
+            currentModel: currentModel,
+            picks: picks,
+            edition: .openSource
+        )
+        return (true, v, models, recommended)
     }
 }

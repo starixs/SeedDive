@@ -33,7 +33,7 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="confirmation_default")return true;
       if(!req)return;
       calls.push(req.op);
-      if(/^(ark|deepseek)_(status|save|verify|remove)$/.test(req.op)){
+      if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
         const [provider,op]=req.op.split("_");
         const store=window.keysSaved??={};
         if(op==="save"){
@@ -41,6 +41,7 @@ const assets=path.resolve(__dirname,"../ui");
           store[provider]=true;
         }
         if(op==="remove")store[provider]=false;
+        if(op==="verify"&&provider==="openai-compatible"&&!req.baseUrl)throw Error("missing baseUrl");
         return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
@@ -102,7 +103,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#providerKey").count(),0);
   assert.equal(await page.locator("#seedKey").count(),0);
-  assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key|豆包|Doubao/i);
+  assert.doesNotMatch(await page.innerText("body"),/DeepSeek|火山方舟|API Key|豆包|Doubao|OpenAI|Anthropic|Gemini|OpenRouter/i);
   await snap("gateway");
   assert.equal(await page.isVisible("#login"),false);
   assert.equal(await page.isVisible("#logout"),true);
@@ -307,25 +308,44 @@ const assets=path.resolve(__dirname,"../ui");
   await page.evaluate(()=>localStorage.edition="opensource");
   await page.reload();
   await page.click('[data-jump="2"]');
+  const modeLabels=await page.locator("#connectionMode button").allTextContents();
+  assert.match(modeLabels[0],/自有密钥/);
+  assert.match(modeLabels[1],/锐识.*可选/);
   assert.equal(await page.isVisible("#raixisPanel"),false);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   assert.equal(await page.inputValue("#ollamaModel"),"qwen3-vl:4b-instruct");
   await page.fill("#ollamaModel","my-local-vision:latest");
   await page.press("#ollamaModel","Tab");
+  await page.fill("#ollamaBaseUrl","http://127.0.0.1:18080/v1");
+  await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');
   assert.equal(await page.isVisible("#memoryPanel"),false);
   await page.click('[data-page="1"]');
-  for(const provider of ["ark","deepseek"]){
+  // OpenAI-compatible supports keyless verification once Base URL is configured.
+  await page.click('[data-provider="openai-compatible"]');
+  assert.equal(await page.isDisabled("#keyVerify"),true);
+  await page.fill("#providerModel","qwen3-vl:8b");
+  await page.press("#providerModel","Tab");
+  await page.fill("#providerBaseUrl","http://127.0.0.1:8000/v1");
+  await page.press("#providerBaseUrl","Tab");
+  assert.equal(await page.isDisabled("#keyVerify"),false);
+  await page.click("#keyVerify");
+  assert.match(await page.innerText("#keyNote"),/密钥有效/);
+  for(const provider of ["ark","deepseek","bailian","openai","anthropic","gemini","openrouter"]){
     await page.click('[data-provider="'+provider+'"]');
     assert.equal(await page.isDisabled("#keyVerify"),true);
+    await page.fill("#providerModel","custom-"+provider);
+    await page.press("#providerModel","Tab");
+    await page.fill("#providerBaseUrl","https://proxy.example.test/"+provider+"/v1");
+    await page.press("#providerBaseUrl","Tab");
     await page.fill("#providerKey","synthetic");
     await page.click("#keySave");
     assert.equal(await page.inputValue("#providerKey"),"");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
     await page.click("#keyVerify");
     assert.match(await page.innerText("#keyNote"),/密钥有效/);
-    await snap("source-"+provider);
+    if(provider==="ark"||provider==="deepseek")await snap("source-"+provider);
     await page.click("#keyRemove");
     assert.equal(await page.isDisabled("#keyVerify"),true);
     await page.fill("#providerKey","unsaved");
@@ -335,13 +355,17 @@ const assets=path.resolve(__dirname,"../ui");
     assert.equal(await page.inputValue("#speech"),"local");
     await page.click("#tabs button:first-child");
   }
+  assert.equal(await page.evaluate(()=>document.querySelector("article").scrollWidth<=document.querySelector("article").clientWidth),true);
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.match(await page.innerText("#keyTitle"),/DeepSeek/);
+  assert.match(await page.innerText("#keyTitle"),/OpenRouter/);
+  assert.equal(await page.inputValue("#providerModel"),"custom-openrouter");
+  assert.equal(await page.inputValue("#providerBaseUrl"),"https://proxy.example.test/openrouter/v1");
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   await page.click('[data-provider="ollama"]');
   assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
-  await page.click('[data-provider="raixis"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  await page.click('#connectionMode [data-provider="raixis"]');
   assert.equal(await page.isVisible("#raixisPanel"),true);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
   assert.deepEqual(errors,[]);

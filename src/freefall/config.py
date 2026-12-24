@@ -400,16 +400,6 @@ class Config:
         """The configured URL before check_base_url. Only for callers with a
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
-        if vendor == "bailian":
-            return f"https://{self.qwen_host()}/compatible-mode/v1"
-        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            return DEFAULT_BASE_URLS["ark"]
-        if (
-            vendor == "deepseek"
-            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        ):
-            return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
@@ -430,6 +420,25 @@ class Config:
                     raise ValueError(f"{api_env_name} must not contain a query string or fragment")
                 return f"{api_env}/api/seeddive/v1"
             return (self.base_urls.get("raixis") or "").rstrip("/")
+        app_base_urls = {
+            v.strip().lower() for v in (os.environ.get("FREEFALL_APP_BASE_URLS") or "").split(",") if v.strip()
+        }
+        if not is_official_build() and vendor in app_base_urls:
+            env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
+            if env:
+                if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in env:
+                    return env
+                return env.rstrip("/")
+        if vendor == "bailian":
+            return f"https://{self.qwen_host()}/compatible-mode/v1"
+        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
         # The compatible planner trims the path itself. A final slash can be part of a query value.

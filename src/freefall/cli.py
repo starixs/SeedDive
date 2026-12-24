@@ -533,6 +533,9 @@ APP_PROVIDERS = {
     "deepseek": "deepseek",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
+    "openai compatible": "openai-compatible",
+    "openai-compatible": "openai-compatible",
+    "custom": "openai-compatible",
     "local": "ollama",
     "demo": "fake",
 }

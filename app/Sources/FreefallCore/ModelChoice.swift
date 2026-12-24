@@ -32,6 +32,7 @@ public enum ModelChoice {
                                       edition: AppEdition = .openSource) -> Bool {
         let p = BrainLaunch.provider(named: name, edition: edition)
         if p.scripted { return true }
+        if p.keyOptional { return false }
         if let account = p.keyAccount { return !keySaved(account) }
         return false
     }
@@ -50,7 +51,7 @@ public enum ModelChoice {
                          note: why + tr("检测到 Codex 已登录 ChatGPT，可免密钥直接使用。",
                                         " You are signed in to ChatGPT in the Codex CLI, so StarDive can use that plan with no API key."))
         }
-        if let ready = BrainLaunch.providers(for: edition).first(where: { q in q.keyAccount.map(keySaved) ?? false }) {
+        if let ready = BrainLaunch.providers(for: edition).first(where: { q in !q.keyOptional && (q.keyAccount.map(keySaved) ?? false) }) {
             return Offer(provider: ready.name,
                          title: tr("改用 \(ready.name)", "Use \(ready.name)"),
                          note: why + tr("已检测到可用的 \(ready.name) 密钥。", " Your \(ready.name) key is already saved."))
@@ -98,7 +99,7 @@ public enum ModelChoice {
     static var keyedProviders: [BrainLaunch.Provider] { keyedProviders(for: .openSource) }
 
     static func keyedProviders(for edition: AppEdition) -> [BrainLaunch.Provider] {
-        BrainLaunch.providers(for: edition).filter { $0.keyAccount != nil }
+        BrainLaunch.providers(for: edition).filter { $0.keyAccount != nil && !$0.keyOptional }
     }
 
     /// The model a new user starts on (same rule as first_model.pick):
