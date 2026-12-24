@@ -414,14 +414,16 @@ class WindowsField:
             return None
         return cls(item["cmd_id"], frame.seq, float(ready_at), (x, y, w, h))
 
+    def click_frame(self, session: Session) -> Frame | None:
+        return next((f for f in session.ring.latest(PRIVATE_CLICK_MAX_FRAMES) if f.seq == self.seq), None)
+
     def valid(self, session: Session, source: Frame) -> bool:
         if not windows_private_click_session(session) or "input.bound_type" not in session.capabilities:
             return False
         captured = source.meta.get("captured")
         if not (source.seq > self.seq and isinstance(captured, float) and captured > self.ready_at):
             return False
-        frames = session.ring.latest(PRIVATE_CLICK_MAX_FRAMES)
-        click = next((f for f in frames if f.seq == self.seq), None)
+        click = self.click_frame(session)
         if click is None or not _no_held_input(session):
             return False
         view = _private_click_source_view(session, click, session.clock.now())

@@ -1866,26 +1866,35 @@ class QwenDirectLiveAgent:
                     ),
                     self.heartbeat_s,
                 )
-                # A frame captured during SetValue may still show the old
-                # draft. Prefer one post-readback view within this same wait.
-                # A synchronous repaint or a static field needs no new proof.
-                if (
-                    changed
-                    and step.readback_at is not None
-                    and isinstance(step.after_click, WindowsField)
-                    and not shows_after(changed, acknowledged_at, step.readback_at)
-                    and await step.after_click.only_caret_changes([raw_frame, changed])
-                ):
-                    later = await self.s.ring.wait_for(
-                        lambda f: (
-                            f.seq > changed.seq
-                            and f.meta.get("meta_received")
-                            and shows_after(f, acknowledged_at, step.readback_at)
-                        ),
-                        min(PRIVATE_CLICK_WAIT_S, max(0, deadline - asyncio.get_running_loop().time())),
-                    )
-                    if later is not None:
-                        changed = later
+                # A UIA acknowledgment can precede the focus outline. Compare
+                # with the actual click frame, even if the model saw an older one.
+                if changed is not None:
+                    field = step.text_target
+                    prefer_after = None
+                    if isinstance(field, WindowsField):
+                        clicked = field.click_frame(self.s)
+                        if clicked is not None and changed.jpeg == clicked.jpeg:
+                            prefer_after = field.ready_at
+                    elif (
+                        step.readback_at is not None
+                        and isinstance(step.after_click, WindowsField)
+                        and not shows_after(changed, acknowledged_at, step.readback_at)
+                        and await step.after_click.only_caret_changes([raw_frame, changed])
+                    ):
+                        # SetValue can also overlap a capture of the old draft.
+                        prefer_after = step.readback_at
+                    if prefer_after is not None:
+                        later = await self.s.ring.wait_for(
+                            lambda f: (
+                                f.seq > changed.seq
+                                and f.meta.get("meta_received")
+                                and shows_after(f, acknowledged_at, prefer_after)
+                                and (field is None or f.jpeg != changed.jpeg)
+                            ),
+                            min(PRIVATE_CLICK_WAIT_S, max(0, deadline - asyncio.get_running_loop().time())),
+                        )
+                        if later is not None:
+                            changed = later
             else:
 
                 async def next_change(seq: int, deadline: float) -> Frame | None:

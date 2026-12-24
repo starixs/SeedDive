@@ -470,6 +470,60 @@ def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captu
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("state", ["late", "painted", "static", "held"])
+def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, state):
+    from freefall.skydive.dsl import parse_dsl_line
+
+    async def run():
+        s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.05})
+        source = s.ring.newest()
+        # The client verifies a newer frame than the model image.
+        badge = (13, 61, 105)
+        verified = await _push_frame(s, 26, _frame_jpeg(badge=badge), t=100.02, unchanged=True)
+        focused = _frame_jpeg(badge=badge, patch=((90, 75, 230, 79), (8, 23, 43)))
+        act, wait = s.live_act, s.ring.wait_for
+        evidence, waits = [], []
+
+        async def clicked(*args, **kwargs):
+            await act(*args, **kwargs)
+            first = focused if state == "painted" else verified.jpeg
+            # The OS has acknowledged focus but the compositor can still
+            # deliver a copy of the unfocused field 2.5 ms later.
+            await _push_frame(s, 27, first, t=100.1, meta={"captured": 100.0525}, unchanged=True)
+
+        async def next_frame(predicate, timeout):
+            waits.append(timeout)
+            if len(waits) == 2:
+                if state == "held":
+                    s.frames_held = "paused"
+                elif state == "late":
+                    await _push_frame(s, 28, verified.jpeg, t=100.2, unchanged=True)
+                    await _push_frame(s, 29, focused, t=100.4, unchanged=True)
+            return await wait(predicate, 0)
+
+        monkeypatch.setattr(s, "live_act", clicked)
+        monkeypatch.setattr(s.ring, "wait_for", next_frame)
+        monkeypatch.setattr(s.live, "_trace", lambda kind, **d: evidence.append(d.get("evidence_seq")))
+        result = await s.live._dispatch_dsl(parse_dsl_line("click 235 265"), source, 100.0)
+        assert len(ws.commands) == 1 and ws.commands[0]["private_click_seq"] == 26
+        if state == "held":
+            assert result == ("effect_unknown", "failed") and s.live._clicked_field is None
+            return
+        assert result == ("dispatched_check_new_frame", "observe")
+        assert evidence[-1] == (29 if state == "late" else 27)
+        assert len(waits) == (1 if state == "painted" else 2)
+        if len(waits) > 1:
+            assert 0 < waits[-1] <= windows_click.PRIVATE_CLICK_WAIT_S
+        # The original stale view still cannot authorize a write.
+        if state == "late":
+            stale = s.ring.latest(3)[0]
+            edit = LiveStep(stale, "background", after_click=s.live._clicked_field)
+            await act(['type "draft"'], step=edit)
+            assert not edit.sent and len(ws.commands) == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stamp", [None, 99.9, True, "100.2", 10**400, float("inf"), float("nan")])
 def test_bound_click_rejects_a_missing_or_invalid_result_clock(monkeypatch, stamp):
     async def run():
