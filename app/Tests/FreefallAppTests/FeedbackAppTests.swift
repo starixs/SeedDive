@@ -136,4 +136,129 @@ private final class FeedbackPasteboard: PasteboardWriting {
         content: SettingsView(state: oss).about.frame(width: 600).environment(\.onboardingStatic, true)
     )
     #expect(settingsAbout.cgImage != nil)
+
+    // Official form with WeChat QR popover open renders cleanly in both light and dark modes,
+    // as well as on the sign-in-required screen.
+    for scheme in [ColorScheme.light, .dark] {
+        let qrPopImg = ImageRenderer(
+            content: FeedbackView(
+                state: official,
+                context: UserFeedback.Context(source: .problem),
+                previewWeChatPopover: true
+            )
+            .environment(\.onboardingStatic, true)
+            .environment(\.colorScheme, scheme)
+        )
+        #expect(qrPopImg.cgImage != nil)
+    }
+
+    let (signedOutOfficial, soStore, soSuite) = feedbackTestState(edition: .official)
+    defer { soStore.removePersistentDomain(forName: soSuite) }
+    signedOutOfficial.raixisStatus = .signedOut
+    let signedOutImg = ImageRenderer(
+        content: FeedbackView(
+            state: signedOutOfficial,
+            context: UserFeedback.Context(source: .settings),
+            previewWeChatPopover: true
+        )
+        .environment(\.onboardingStatic, true)
+    )
+    #expect(signedOutImg.cgImage != nil)
+}
+
+private func makeSamplePNGData(size: Int = 24) throws -> Data {
+    let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: size,
+        pixelsHigh: size,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    )!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor.black.setFill()
+    NSRect(x: 0, y: 0, width: size, height: size).fill()
+    NSGraphicsContext.restoreGraphicsState()
+    return try #require(rep.representation(using: .png, properties: [:]))
+}
+
+@MainActor
+@Test func weChatQRStoreLoadsBundledFallbackCachesRemoteAndSurvivesInvalidResponses() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("stardive-qr-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let bundledURL = tmp.appendingPathComponent("bundled.png")
+    let cacheURL = tmp.appendingPathComponent("cache/wechat-feedback-qr.png")
+    let bundledPNG = try makeSamplePNGData(size: 16)
+    let remotePNG = try makeSamplePNGData(size: 32)
+    try bundledPNG.write(to: bundledURL)
+
+    // 1. Bundled fallback loads immediately; invalid remote HTML 404 never wipes bundled image or writes cache.
+    let badStore = FeedbackWeChatQRStore(
+        bundledURLs: [bundledURL],
+        cacheURL: cacheURL,
+        remoteURL: UserFeedback.WeChatGroup.defaultRemoteURL,
+        fetchRemote: { _ in Data("<html>404</html>".utf8) }
+    )
+    badStore.loadLocalIfNeeded()
+    #expect(badStore.loadState == .ready)
+    #expect(badStore.image?.size.width == 16)
+
+    await badStore.refreshNow(allowRemote: true)
+    #expect(badStore.loadState == .ready)
+    #expect(badStore.image?.size.width == 16)
+    #expect(!FileManager.default.fileExists(atPath: cacheURL.path))
+
+    // 2. Valid remote PNG updates in-memory image and persists to cache.
+    let okStore = FeedbackWeChatQRStore(
+        bundledURLs: [bundledURL],
+        cacheURL: cacheURL,
+        remoteURL: UserFeedback.WeChatGroup.defaultRemoteURL,
+        fetchRemote: { _ in remotePNG }
+    )
+    await okStore.refreshNow(allowRemote: true)
+    #expect(okStore.loadState == .ready)
+    #expect(okStore.image?.size.width == 32)
+    #expect(FileManager.default.fileExists(atPath: cacheURL.path))
+
+    // 3. Subsequent launch reads cached remote PNG before bundled fallback with zero network.
+    let offlineStore = FeedbackWeChatQRStore(
+        bundledURLs: [bundledURL],
+        cacheURL: cacheURL,
+        remoteURL: nil,
+        fetchRemote: { _ in Issue.record("unexpected remote fetch"); return nil }
+    )
+    await offlineStore.refreshNow(allowRemote: false)
+    #expect(offlineStore.loadState == .ready)
+    #expect(offlineStore.image?.size.width == 32)
+
+    // 4. After an app upgrade ships a newer bundled QR, offline launch prefers the newer bundled image over a stale cache.
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: cacheURL.path)
+    try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: bundledURL.path)
+    let upgradedOfflineStore = FeedbackWeChatQRStore(
+        bundledURLs: [bundledURL],
+        cacheURL: cacheURL,
+        remoteURL: nil,
+        fetchRemote: { _ in Issue.record("unexpected remote fetch"); return nil }
+    )
+    await upgradedOfflineStore.refreshNow(allowRemote: false)
+    #expect(upgradedOfflineStore.loadState == .ready)
+    #expect(upgradedOfflineStore.image?.size.width == 16)
+
+    // 5. With neither bundled nor remote QR available, reports honest unavailable state.
+    let emptyStore = FeedbackWeChatQRStore(
+        bundledURLs: [tmp.appendingPathComponent("missing.png")],
+        cacheURL: tmp.appendingPathComponent("missing-cache.png"),
+        remoteURL: UserFeedback.WeChatGroup.defaultRemoteURL,
+        fetchRemote: { _ in nil }
+    )
+    await emptyStore.refreshNow(allowRemote: true)
+    #expect(emptyStore.loadState == .unavailable)
+    #expect(emptyStore.image == nil)
 }

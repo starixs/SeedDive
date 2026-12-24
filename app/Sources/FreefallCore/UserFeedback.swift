@@ -387,4 +387,101 @@ public enum UserFeedback {
             return components.url ?? URL(string: "\(repoBase)/issues/new?template=bug_report.yml")!
         }
     }
+
+    /// Bundled fallback lookup, cache path, and boundary validation for the
+    /// official WeChat feedback group QR popover.
+    public enum WeChatGroup {
+        public static let resourceSubdirectory = "StarDive"
+        public static let bundledFilename = "wechat-feedback-qr.png"
+        public static let infoPlistURLKey = "StarDiveFeedbackWeChatQRURL"
+        public static let defaultRemoteURL = URL(string: "https://api.raixis.com/api/feedback/stardive-wechat-qr.png")!
+        public static let previewSamplePayload = "https://www.starixs.com/downloads/stardive"
+        public static let maxQRBytes = 2 * 1024 * 1024
+
+        /// Only allow `https://` URLs on `raixis.com`, `starixs.com`, or their subdomains
+        /// on port 443, rejecting credentials, percent-encoded hosts, and invalid DNS labels.
+        public static func validatedRemoteURL(_ raw: String?) -> URL? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+                  let components = URLComponents(string: trimmed),
+                  components.scheme?.lowercased() == "https",
+                  components.user == nil, components.password == nil,
+                  components.port == nil || components.port == 443,
+                  let rawHost = components.host, !rawHost.isEmpty,
+                  let encodedHost = components.percentEncodedHost,
+                  encodedHost == rawHost,
+                  !encodedHost.contains("%")
+            else { return nil }
+            let stripped = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+            guard !stripped.isEmpty, !stripped.hasPrefix("."), !stripped.contains("..") else { return nil }
+            let host = stripped.lowercased()
+            let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+            let validLabels = !labels.isEmpty && labels.allSatisfy { label in
+                guard !label.isEmpty, !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+                return label.unicodeScalars.allSatisfy { s in
+                    (s.value >= 0x61 && s.value <= 0x7A)
+                        || (s.value >= 0x30 && s.value <= 0x39)
+                        || s.value == 0x2D
+                }
+            }
+            let allowedHost = host == "raixis.com" || host.hasSuffix(".raixis.com")
+                || host == "starixs.com" || host.hasSuffix(".starixs.com")
+            guard validLabels, allowedHost else { return nil }
+            return components.url
+        }
+
+        /// Resolves the remote QR URL from Info.plist override if valid, otherwise `defaultRemoteURL`.
+        /// An explicit empty string or `"off"` in Info.plist disables remote refresh.
+        public static func resolvedRemoteURL(infoDictionary: [String: Any]? = Bundle.main.infoDictionary) -> URL? {
+            if let raw = infoDictionary?[infoPlistURLKey] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.caseInsensitiveCompare("off") == .orderedSame {
+                    return nil
+                }
+                return validatedRemoteURL(trimmed) ?? defaultRemoteURL
+            }
+            return defaultRemoteURL
+        }
+
+        /// Bundled QR lookup order: `.app/Contents/Resources/StarDive/` first,
+        /// then the development checkout's `app/Resources/StarDive/`.
+        public static func bundledCandidates(resources: URL?, bundlePath: String) -> [URL] {
+            var out: [URL] = []
+            if let resources {
+                out.append(resources.appendingPathComponent(resourceSubdirectory).appendingPathComponent(bundledFilename))
+            }
+            let root = BrainLaunch.rootNextTo(bundlePath: bundlePath)
+            out.append(
+                URL(fileURLWithPath: root)
+                    .appendingPathComponent("app/Resources")
+                    .appendingPathComponent(resourceSubdirectory)
+                    .appendingPathComponent(bundledFilename)
+            )
+            return out
+        }
+
+        /// Cache location for the latest verified remote QR image.
+        public static func cacheFileURL(cachesDirectory: URL) -> URL {
+            cachesDirectory
+                .appendingPathComponent("StarDive", isDirectory: true)
+                .appendingPathComponent(bundledFilename)
+        }
+
+        /// Validates image bytes at the process/network boundary: non-empty, within `maxQRBytes`,
+        /// and matching PNG, JPEG, or WebP magic headers so HTML error pages never overwrite cache.
+        public static func isValidImageData(_ data: Data) -> Bool {
+            guard data.count >= 12, data.count <= maxQRBytes else { return false }
+            let bytes = [UInt8](data.prefix(12))
+            if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+                return true
+            }
+            if bytes.starts(with: [0xFF, 0xD8, 0xFF]) {
+                return true
+            }
+            if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+               bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+                return true
+            }
+            return false
+        }
+    }
 }

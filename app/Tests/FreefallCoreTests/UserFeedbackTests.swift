@@ -156,3 +156,68 @@ import Testing
     #expect(UserFeedback.GitHub.featureRequestURL.absoluteString.contains("template=feature_request.yml"))
     #expect(UserFeedback.GitHub.securityAdvisoryURL.absoluteString == "https://github.com/starixs/StarDive/security/advisories/new")
 }
+
+@Test func weChatGroupURLAndImageBoundaryValidationEnforcesSafety() throws {
+    #expect(UserFeedback.WeChatGroup.defaultRemoteURL.absoluteString
+            == "https://api.raixis.com/api/feedback/stardive-wechat-qr.png")
+    #expect(UserFeedback.WeChatGroup.validatedRemoteURL("https://api.raixis.com/api/feedback/stardive-wechat-qr.png")
+            == URL(string: "https://api.raixis.com/api/feedback/stardive-wechat-qr.png"))
+    #expect(UserFeedback.WeChatGroup.validatedRemoteURL("https://www.raixis.com/downloads/stardive/qr.png")
+            == URL(string: "https://www.raixis.com/downloads/stardive/qr.png"))
+    #expect(UserFeedback.WeChatGroup.validatedRemoteURL("https://cdn.starixs.com:443/stardive/wechat-qr.png")
+            == URL(string: "https://cdn.starixs.com:443/stardive/wechat-qr.png"))
+    #expect(UserFeedback.WeChatGroup.validatedRemoteURL("https://raixis.com/qr.png") != nil)
+
+    let rejected = [
+        "",
+        "http://www.raixis.com/qr.png",
+        "https://evil-raixis.com/qr.png",
+        "https://raixis.com.evil.com/qr.png",
+        "https://user:pass@www.raixis.com/qr.png",
+        "https://www.raixis.com:8443/qr.png",
+        "https://evil.com%2f.raixis.com/qr.png",
+        "https://.raixis.com/qr.png",
+    ]
+    for raw in rejected {
+        #expect(UserFeedback.WeChatGroup.validatedRemoteURL(raw) == nil)
+    }
+
+    #expect(UserFeedback.WeChatGroup.resolvedRemoteURL(infoDictionary: [:]) == UserFeedback.WeChatGroup.defaultRemoteURL)
+    #expect(UserFeedback.WeChatGroup.resolvedRemoteURL(infoDictionary: [UserFeedback.WeChatGroup.infoPlistURLKey: ""]) == nil)
+    #expect(UserFeedback.WeChatGroup.resolvedRemoteURL(infoDictionary: [UserFeedback.WeChatGroup.infoPlistURLKey: "off"]) == nil)
+    #expect(UserFeedback.WeChatGroup.resolvedRemoteURL(infoDictionary: [
+        UserFeedback.WeChatGroup.infoPlistURLKey: "https://cdn.raixis.com/custom-qr.png",
+    ]) == URL(string: "https://cdn.raixis.com/custom-qr.png"))
+    #expect(UserFeedback.WeChatGroup.resolvedRemoteURL(infoDictionary: [
+        UserFeedback.WeChatGroup.infoPlistURLKey: "https://untrusted.example/qr.png",
+    ]) == UserFeedback.WeChatGroup.defaultRemoteURL)
+
+    let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+    let jpegHeader = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01])
+    let webpHeader = Data([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+    let html404 = Data("<!doctype html><html><body>404 Not Found</body></html>".utf8)
+    let oversized = pngHeader + Data(repeating: 0, count: UserFeedback.WeChatGroup.maxQRBytes)
+
+    #expect(UserFeedback.WeChatGroup.isValidImageData(pngHeader))
+    #expect(UserFeedback.WeChatGroup.isValidImageData(jpegHeader))
+    #expect(UserFeedback.WeChatGroup.isValidImageData(webpHeader))
+    #expect(!UserFeedback.WeChatGroup.isValidImageData(html404))
+    #expect(!UserFeedback.WeChatGroup.isValidImageData(Data()))
+    #expect(!UserFeedback.WeChatGroup.isValidImageData(oversized))
+
+    let candidates = UserFeedback.WeChatGroup.bundledCandidates(
+        resources: URL(fileURLWithPath: "/Applications/StarDive.app/Contents/Resources"),
+        bundlePath: "/tmp/StarDive/app/build/StarDive.app"
+    )
+    #expect(candidates.first?.path == "/Applications/StarDive.app/Contents/Resources/StarDive/wechat-feedback-qr.png")
+    #expect(candidates.last?.path.hasSuffix("/app/Resources/StarDive/wechat-feedback-qr.png") == true)
+
+    let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let bundledAsset = repoRoot.appendingPathComponent("app/Resources/StarDive/wechat-feedback-qr.png")
+    let bundledBytes = try Data(contentsOf: bundledAsset)
+    #expect(UserFeedback.WeChatGroup.isValidImageData(bundledBytes))
+}

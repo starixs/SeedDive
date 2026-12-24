@@ -13,6 +13,8 @@ struct FeedbackView: View {
     var dismiss: () -> Void = {}
 
     @Environment(\.onboardingStatic) private var preview
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var wechatQRStore: FeedbackWeChatQRStore
     @ViewState private var draft = UserFeedback.Draft()
     @ViewState private var useRaixisFormInOSS = false
     @ViewState private var showDiagnosticPreview = false
@@ -23,31 +25,86 @@ struct FeedbackView: View {
     @ViewState private var ossStatusNote: String?
     @ViewState private var ossStatusIsError = false
     @ViewState private var initialized = false
+    @ViewState private var showWeChatPopover: Bool
+    @ViewState private var wechatButtonHovered = false
+
+    init(
+        state: AppState,
+        context: UserFeedback.Context,
+        dismiss: @escaping () -> Void = {},
+        previewWeChatPopover: Bool = false,
+        wechatQRStore: FeedbackWeChatQRStore? = nil
+    ) {
+        self.state = state
+        self.context = context
+        self.dismiss = dismiss
+        _showWeChatPopover = State(initialValue: previewWeChatPopover)
+        _wechatQRStore = StateObject(wrappedValue: wechatQRStore ?? FeedbackWeChatQRStore())
+    }
 
     private var showsOfficialForm: Bool {
         UserFeedback.prefersOfficialFlow(edition: state.edition) || useRaixisFormInOSS
     }
 
+    private var showsOfficialFooterBar: Bool {
+        showsOfficialForm && receipt == nil
+    }
+
+    private var popoverAnimation: Animation? {
+        (reduceMotion || Theme.Motion.reduce) ? nil : .spring(response: 0.22, dampingFraction: 0.88)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Rectangle().fill(P.hairline).frame(height: 1)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if showsOfficialForm {
-                        officialContent
-                    } else {
-                        openSourceContent
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 14)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            if showsOfficialForm && receipt == nil && state.raixisStatus.isSignedIn {
+        ZStack(alignment: .bottomLeading) {
+            VStack(alignment: .leading, spacing: 0) {
+                header
                 Rectangle().fill(P.hairline).frame(height: 1)
-                officialFooterBar
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if showsOfficialForm {
+                            officialContent
+                        } else {
+                            openSourceContent
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 14)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                if showsOfficialFooterBar {
+                    Rectangle().fill(P.hairline).frame(height: 1)
+                    officialFooterBar
+                }
+            }
+
+            if showWeChatPopover && showsOfficialFooterBar {
+                // Covers the full window behind the popover so clicking blank space or
+                // clicking the trigger button again dismisses cleanly with zero re-open flicker.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { setWeChatPopover(false) }
+                    .accessibilityHidden(true)
+
+                WeChatFeedbackPopoverCard(
+                    store: wechatQRStore,
+                    preview: preview,
+                    arrowCenterX: 67,
+                    onRetry: { wechatQRStore.refresh(allowRemote: !preview) }
+                )
+                .padding(.leading, 14)
+                .padding(.bottom, 50)
+                .transition((reduceMotion || Theme.Motion.reduce)
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading)))
+                .zIndex(2)
+
+                Button("") { setWeChatPopover(false) }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.plain)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
             }
         }
         .frame(width: showsOfficialForm ? 488 : 464, height: showsOfficialForm ? 692 : 504)
@@ -65,8 +122,33 @@ struct FeedbackView: View {
                 if !mail.isEmpty { draft.email = mail }
             }
         }
+        .onChange(of: state.feedbackSubmitting) { _, submitting in
+            if submitting && showWeChatPopover {
+                setWeChatPopover(false)
+            }
+        }
+        .onExitCommand {
+            if showWeChatPopover {
+                setWeChatPopover(false)
+            }
+        }
+        .onKeyPress(.escape) {
+            guard showWeChatPopover else { return .ignored }
+            setWeChatPopover(false)
+            return .handled
+        }
         .onDisappear {
+            wechatQRStore.cancel()
             if !preview { state.cancelFeedbackSubmission() }
+        }
+    }
+
+    private func setWeChatPopover(_ open: Bool) {
+        if open {
+            wechatQRStore.refresh(allowRemote: !preview)
+        }
+        withAnimation(popoverAnimation) {
+            showWeChatPopover = open
         }
     }
 
@@ -83,6 +165,7 @@ struct FeedbackView: View {
         if !preview && state.edition == .official && state.raixisStatus == .unchecked {
             state.refreshRaixisAccount(showError: false)
         }
+        wechatQRStore.loadLocalIfNeeded()
     }
 
     private var header: some View {
@@ -326,21 +409,55 @@ struct FeedbackView: View {
             if state.feedbackSubmitting {
                 if !preview { ProgressView().controlSize(.small) }
                 Text(tr("正在提交…", "Submitting…")).font(T.callout).foregroundStyle(P.ink2)
+            } else {
+                wechatGroupButton
             }
             Spacer()
-            Button(tr("取消", "Cancel")) {
-                state.cancelFeedbackSubmission()
-                dismiss()
+            if state.raixisStatus.isSignedIn {
+                Button(tr("取消", "Cancel")) {
+                    state.cancelFeedbackSubmission()
+                    dismiss()
+                }
+                Button(tr("提交反馈", "Submit feedback")) {
+                    submitOfficial()
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .disabled(state.feedbackSubmitting)
+            } else {
+                Button(tr("关闭", "Close")) {
+                    dismiss()
+                }
             }
-            Button(tr("提交反馈", "Submit feedback")) {
-                submitOfficial()
-            }
-            .buttonStyle(SeedPrimaryButton())
-            .disabled(state.feedbackSubmitting)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
         .background(P.surfaceSunken)
+    }
+
+    /// Unified single hit target wrapping both the green WeChat icon and label inside one tinted pill.
+    private var wechatGroupButton: some View {
+        let highlighted = showWeChatPopover || wechatButtonHovered
+        return Button {
+            setWeChatPopover(!showWeChatPopover)
+        } label: {
+            HStack(spacing: 6) {
+                WeChatBrandIcon(size: 16)
+                Text(tr("加入微信反馈群", "WeChat feedback group"))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(P.accent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 30)
+            .background(highlighted ? P.tint : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, -6)
+        .onHover { wechatButtonHovered = $0 }
+        .accessibilityLabel(tr("加入微信反馈群", "Join WeChat feedback group"))
+        .accessibilityHint(tr("显示或收起 StarDive 反馈群二维码", "Show or hide the StarDive feedback group QR code"))
+        .accessibilityAddTraits(showWeChatPopover ? .isSelected : [])
     }
 
     private func receiptView(id: String, message: String) -> some View {

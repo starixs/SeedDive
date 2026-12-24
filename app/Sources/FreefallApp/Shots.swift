@@ -58,15 +58,18 @@ enum Shots {
             if name == "settings-about" { state.settingsPane = .about }
             w = AppWindows.window(SettingsView(state: state).environment(\.onboardingStatic, true),
                                   title: tr("设置", "Settings"))
-        case "feedback-official":
+        case "feedback-official", "feedback-official-qr":
             let official = AppState(store: AppState.store, edition: .official)
             official.quietSessions = true
             official.raixisStatus = .signedIn(.init(email: "demo@example.com", displayName: "StarDive Demo", credits: 120))
             official.keyIsSaved = { _ in true }
             let ctx = UserFeedback.Context(source: .problem, prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
                                            prefilledProblem: tr("未能在目标应用中定位输入框。", "Could not locate input field in target app."))
-            w = AppWindows.window(FeedbackView(state: official, context: ctx).environment(\.onboardingStatic, true),
-                                  title: tr("提交反馈", "Send feedback"))
+            w = AppWindows.window(
+                FeedbackView(state: official, context: ctx, previewWeChatPopover: name == "feedback-official-qr")
+                    .environment(\.onboardingStatic, true),
+                title: tr("提交反馈", "Send feedback")
+            )
         case "feedback-oss":
             let oss = AppState(store: AppState.store, edition: .openSource)
             oss.quietSessions = true
