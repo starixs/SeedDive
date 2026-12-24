@@ -612,7 +612,6 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let grab_started = Instant::now();
-        let pre_grab = grab_started.saturating_duration_since(self.started).as_secs_f64();
         if self.cfg.mode == Mode::Background
             && let Some(target) = self.binding()
         {
@@ -647,24 +646,23 @@ impl<T: Transport> Client<T> {
             }
             None
         };
-        let frame = match self.b.capture.grab(display, &plan) {
+        let timed = self.private_click_active() && plan.windows == Some(1);
+        let result = if timed {
+            self.b.capture.grab_with_time(display, &plan)
+        } else {
+            self.b
+                .capture
+                .grab(display, &plan)
+                .map(|frame| (frame, FrameCaptureTime::Unsupported))
+        };
+        let (frame, reported) = match result {
             Ok(frame) => frame,
             Err(err) => {
                 self.invalidate_private_frames();
                 return Err(err);
             }
         };
-        let post_grab = Instant::now();
-        let captured = if self.private_click_active() && plan.windows == Some(1) {
-            single_window_captured_at(
-                self.started,
-                grab_started,
-                post_grab,
-                self.b.capture.last_single_window_captured_at(),
-            )
-        } else {
-            pre_grab
-        };
+        let captured = single_window_captured_at(self.started, grab_started, Instant::now(), reported);
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.invalidate_private_frames();
             self.log
@@ -2248,8 +2246,13 @@ mod tests {
             frame.height = height;
             Ok(frame)
         }
-        fn last_single_window_captured_at(&self) -> FrameCaptureTime {
-            self.1.borrow().last_single_window_captured_at
+        fn grab_with_time(
+            &mut self,
+            display: u32,
+            plan: &privacy::CapturePlan,
+        ) -> Result<(crate::backend::Frame, FrameCaptureTime), String> {
+            let frame = self.grab(display, plan)?;
+            Ok((frame, self.1.borrow().last_single_window_captured_at))
         }
     }
 

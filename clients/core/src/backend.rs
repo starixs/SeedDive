@@ -64,11 +64,10 @@ pub trait Capture {
     fn has_pending_frame(&mut self) -> bool {
         false
     }
-    /// Conservative capture instant of the pixels returned by the most recent
-    /// single-window `grab`. Defaults to `Unsupported` for backends that do not
-    /// track per-frame capture times.
-    fn last_single_window_captured_at(&self) -> FrameCaptureTime {
-        FrameCaptureTime::Unsupported
+    /// Request a conservative capture time with this single-window frame.
+    fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
+        self.grab(display, plan)
+            .map(|frame| (frame, FrameCaptureTime::Unsupported))
     }
 }
 

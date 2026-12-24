@@ -265,6 +265,7 @@ fn query_qpc() -> Option<(i64, i64)> {
 struct PendingRecheck {
     hwnd: isize,
     rel_100ns: i64,
+    fetch: (Instant, i64, i64),
     upper_bound: Instant,
 }
 
@@ -281,13 +282,14 @@ fn frame_captured_at(
     };
     if let Some(at) = frame::wgc_capture_instant(now, qpc_now, qpc_freq, rel_100ns) {
         (Some(at), None)
-    } else if frame::wgc_is_leading(qpc_now, qpc_freq, rel_100ns) {
+    } else if now >= upper_bound && frame::wgc_is_leading(qpc_now, qpc_freq, rel_100ns) {
         (
             None,
             Some(PendingRecheck {
                 hwnd: 0,
+                fetch: (now, qpc_now, qpc_freq),
                 rel_100ns,
-                upper_bound: upper_bound.min(now),
+                upper_bound,
             }),
         )
     } else {
@@ -300,6 +302,7 @@ fn commit_rechecked_capture(
     pending: PendingRecheck,
     now: Instant,
     qpc: Option<(i64, i64)>,
+    wait: impl FnOnce(Duration) -> Option<(Instant, i64, i64)>,
 ) -> FrameCaptureTime {
     let Some(last) = last else {
         return FrameCaptureTime::Unavailable;
@@ -307,10 +310,10 @@ fn commit_rechecked_capture(
     if last.captured_at.is_some() {
         return FrameCaptureTime::Unavailable;
     }
-    let Some((qpc_now, qpc_freq)) = qpc else {
+    let Some(qpc) = qpc else {
         return FrameCaptureTime::Unavailable;
     };
-    let Some(at) = frame::wgc_recheck_capture_instant(pending.upper_bound, now, qpc_now, qpc_freq, pending.rel_100ns)
+    let Some(at) = frame::wgc_resolve_lead(pending.upper_bound, pending.rel_100ns, pending.fetch, now, qpc, wait)
     else {
         return FrameCaptureTime::Unavailable;
     };
@@ -461,7 +464,7 @@ impl Stream {
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(frame::FIRST_FRAME_POLL);
         }
         self.dirty = false;
         self.last
@@ -554,8 +557,6 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
-    /// Conservative capture instant of the last successful single-window private grab.
-    last_single_window_captured_at: FrameCaptureTime,
 }
 
 impl WinCapture {
@@ -592,7 +593,6 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
-            last_single_window_captured_at: FrameCaptureTime::Unavailable,
         })
     }
 
@@ -677,6 +677,11 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
 }
 
+fn owned_by(hwnd: isize, target: TargetBinding) -> bool {
+    let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+    pid == target.pid && probe::start_time(pid) == Some(target.start_time)
+}
+
 impl Capture for WinCapture {
     fn refresh(&mut self) {
         self.refresh_layout();
@@ -733,17 +738,11 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let grab_started = Instant::now();
-        self.last_single_window_captured_at = FrameCaptureTime::Unavailable;
-        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, grab_started)?;
-        check_display(display, &self.monitors, &monitors())?;
-        if let Some(pending) = pending {
-            let last = self.streams.get_mut(&pending.hwnd).and_then(|s| s.last.as_mut());
-            let now = Instant::now();
-            captured_at = commit_rechecked_capture(last, pending, now, query_qpc());
-        }
-        self.last_single_window_captured_at = captured_at;
-        Ok(frame)
+        self.grab_checked(display, plan, false).map(|(frame, _)| frame)
+    }
+
+    fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
+        self.grab_checked(display, plan, true)
     }
 
     fn has_pending_frame(&mut self) -> bool {
@@ -756,13 +755,42 @@ impl Capture for WinCapture {
         }
         changed
     }
-
-    fn last_single_window_captured_at(&self) -> FrameCaptureTime {
-        self.last_single_window_captured_at
-    }
 }
 
 impl WinCapture {
+    fn grab_checked(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+        timed: bool,
+    ) -> Result<(Frame, FrameCaptureTime), String> {
+        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, Instant::now())?;
+        check_display(display, &self.monitors, &monitors())?;
+        if let Some(pending) = pending {
+            let hwnd = pending.hwnd;
+            let last = self.streams.get_mut(&hwnd).and_then(|s| s.last.as_mut());
+            let mut waited = false;
+            captured_at = commit_rechecked_capture(last, pending, Instant::now(), query_qpc(), |delay| {
+                if !timed {
+                    return None;
+                }
+                waited = true;
+                std::thread::sleep(delay);
+                let now = Instant::now();
+                let (counter, freq) = query_qpc()?;
+                Some((now, counter, freq))
+            });
+            if waited {
+                if !frame.owner.is_some_and(|target| owned_by(hwnd, target)) {
+                    self.streams.remove(&hwnd);
+                    return Err("capture: a window changed owner".into());
+                }
+                check_display(display, &self.monitors, &monitors())?;
+            }
+        }
+        Ok((frame, captured_at))
+    }
+
     fn grab_planned(
         &mut self,
         display: u32,
@@ -783,8 +811,7 @@ impl WinCapture {
         let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect) in order {
             // The app the window belongs to (a Store app frame: the app, not the frame host).
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+            if !owned_by(hwnd, target) {
                 return Err("capture: a window changed owner".into());
             }
             for k in keep {
@@ -807,8 +834,7 @@ impl WinCapture {
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
-            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+            if !owned_by(hwnd, target) {
                 self.streams.remove(&hwnd);
                 continue;
             }
@@ -881,6 +907,7 @@ mod tests {
         let pending = || PendingRecheck {
             hwnd: 1,
             rel_100ns: rel,
+            fetch: (bound, rel - 37_270, freq),
             upper_bound: bound,
         };
 
@@ -890,18 +917,43 @@ mod tests {
         };
         for qpc in [Some((rel - 1, freq)), None] {
             assert_eq!(
-                commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, qpc),
+                commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, qpc, |_| None),
                 FrameCaptureTime::Unavailable
             );
             assert_eq!(cached.captured_at, None);
         }
         assert_eq!(
-            commit_rechecked_capture(None, pending(), recheck_now, Some((rel, freq))),
+            commit_rechecked_capture(None, pending(), recheck_now, Some((rel, freq)), |_| panic!()),
             FrameCaptureTime::Unavailable
         );
 
+        let mut late = CachedFrame {
+            image: Bgra::black(1, 1),
+            captured_at: None,
+        };
         assert_eq!(
-            commit_rechecked_capture(Some(&mut cached), pending(), recheck_now, Some((rel, freq))),
+            commit_rechecked_capture(
+                Some(&mut late),
+                pending(),
+                recheck_now,
+                Some((rel - 8_000, freq)),
+                |wait| {
+                    assert_eq!(wait, Duration::from_micros(800));
+                    Some((recheck_now + wait, rel, freq))
+                }
+            ),
+            FrameCaptureTime::Known(bound)
+        );
+        assert_eq!(late.captured_at, Some(bound));
+
+        assert_eq!(
+            commit_rechecked_capture(
+                Some(&mut cached),
+                pending(),
+                recheck_now,
+                Some((rel, freq)),
+                |_| panic!()
+            ),
             FrameCaptureTime::Known(bound)
         );
         assert_eq!(cached.captured_at, Some(bound));
@@ -914,6 +966,7 @@ mod tests {
                 },
                 recheck_now,
                 Some((rel, freq)),
+                |_| panic!(),
             ),
             FrameCaptureTime::Unavailable
         );

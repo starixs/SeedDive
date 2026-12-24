@@ -89,6 +89,36 @@ pub fn wgc_recheck_capture_instant(
     wgc_capture_instant(now, qpc_now, qpc_freq, system_relative_100ns).map(|at| at.min(upper_bound))
 }
 
+pub const FIRST_FRAME_POLL: Duration = Duration::from_millis(10);
+
+/// Only a fresh clock sample can resolve a lead. Sleeping itself proves nothing.
+pub fn wgc_resolve_lead(
+    bound: Instant,
+    rel: i64,
+    (fetched_at, fetch, freq): (Instant, i64, i64),
+    now: Instant,
+    (counter, rate): (i64, i64),
+    wait: impl FnOnce(Duration) -> Option<(Instant, i64, i64)>,
+) -> Option<Instant> {
+    if fetch <= 0 || fetched_at < bound || now < fetched_at || counter < fetch || rate != freq {
+        return None;
+    }
+    if !wgc_is_leading(counter, freq, rel) {
+        return wgc_recheck_capture_instant(bound, now, counter, freq, rel);
+    }
+    // Keep the fractional QPC tick until the final round up to nanoseconds.
+    let gap = rel as i128 * freq as i128 - counter as i128 * QPC_HNS_PER_SEC;
+    let nanos = u128::try_from(gap).ok()?.checked_mul(100)?.div_ceil(freq as u128);
+    if nanos > FIRST_FRAME_POLL.as_nanos() {
+        return None;
+    }
+    let (later, ticks, rate) = wait(Duration::from_nanos(nanos as u64))?;
+    if later < now || rate != freq {
+        return None;
+    }
+    wgc_recheck_capture_instant(bound, later, ticks, freq, rel)
+}
+
 /// Resolve the single-window capture timestamp for a private grab.
 /// Non-single-window plans report `Unsupported`; a single-window plan needs
 /// exactly one captured window with a known timestamp, otherwise `Unavailable`.
@@ -816,6 +846,64 @@ mod tests {
         assert_eq!(
             single_window_capture_time(None, [Some(t)]),
             FrameCaptureTime::Unsupported
+        );
+    }
+
+    #[test]
+    fn wgc_waits_only_for_remaining_lead_and_requires_real_progress() {
+        let bound = Instant::now();
+        let now = bound + Duration::from_millis(2);
+        let freq = 10_000_000;
+        let rel = 500 * freq;
+        let fetch = (bound, rel - 110_000, freq);
+        let resolve = |gap, after| {
+            wgc_resolve_lead(bound, rel, fetch, now, (rel - gap, freq), |delay| {
+                assert_eq!(delay, Duration::from_nanos(gap as u64 * 100));
+                after
+            })
+        };
+        for gap in [43_550, 67_300, 100_000] {
+            let later = now + Duration::from_millis(10);
+            assert_eq!(resolve(gap, Some((later, rel, freq))), Some(bound));
+            for bad in [
+                None,
+                Some((later, rel - 1, freq)),
+                Some((bound, rel, freq)),
+                Some((later, rel, freq + 1)),
+            ] {
+                assert_eq!(resolve(gap, bad), None);
+            }
+        }
+        for (gap, expected) in [(0, Some(bound)), (100_001, None)] {
+            assert_eq!(
+                wgc_resolve_lead(bound, rel, fetch, now, (rel - gap, freq), |_| panic!("unexpected wait")),
+                expected
+            );
+        }
+        for invalid in [
+            (now, 0, freq),
+            (now, rel - 1, freq),
+            (now + Duration::from_nanos(1), rel - 3, freq),
+        ] {
+            assert_eq!(
+                wgc_resolve_lead(bound, rel, invalid, now, (rel - 2, freq), |_| panic!("clock rollback")),
+                None
+            );
+        }
+        // One tick at 3 MHz takes 333 1/3 ns.
+        assert_eq!(
+            wgc_resolve_lead(
+                bound,
+                10_000_000,
+                (bound, 2_999_998, 3_000_000),
+                now,
+                (2_999_999, 3_000_000),
+                |delay| {
+                    assert_eq!(delay, Duration::from_nanos(334));
+                    Some((now + delay, 3_000_000, 3_000_000))
+                }
+            ),
+            Some(bound)
         );
     }
 
