@@ -142,6 +142,20 @@ def test_table_privacy_and_validation():
     assert len(many) == 150 and many.truncated
 
 
+def test_at_prefers_an_open_layer_then_the_smallest_control():
+    base = dict(n=1, role="AXButton", title="Base", x=0, y=0, w=40, h=40)
+    inner = dict(n=2, role="AXStaticText", value="label", x=20, y=20, w=6, h=6)
+    popover = dict(n=3, role="AXButton", title="Delete", x=10, y=10, w=40, h=30, layer="popover")
+    plain = table(base, inner)
+    assert plain.at(22, 22) is plain.get(2)  # the deepest control in the window
+    assert plain.at(40, 40) is None  # right/bottom edges are outside
+    layered = table(base, inner, popover)
+    assert layered.at(5, 5) is layered.get(1)  # open layer does not cover this point
+    assert layered.at(22, 22) is layered.get(3)  # the open layer covers the smaller label
+    assert layered.at(30, 18) is layered.get(3)
+    assert layered.at(100, 100) is None
+
+
 def test_prompt_lists_elements_in_the_models_space():
     t = table(FIELD, SEARCH, RESULT, dict(SEND, enabled=False))
     lines = t.lines()

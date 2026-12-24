@@ -976,16 +976,10 @@ class Brain:
             self.feedback.append(line)
 
     def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+        """The element of this turn's table under a point (open layers
+        first), or None."""
         table = self.table
-        if table is None:
-            return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        return table.at(x, y) if table is not None else None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -1189,20 +1183,17 @@ class Brain:
     def _snap(self, cmd: Command) -> Command:
         """`point X Y` on an element of this turn's table becomes `point #N`:
         the client then flies to the element's exact frame (re-read when it
-        runs) instead of the model's pixel guess. The smallest element under
-        the point wins; with none, the pixel point stays."""
+        runs) instead of the model's pixel guess. The element under the point
+        wins (an open layer before the window behind it, then the smallest
+        control); with none, the pixel point stays."""
         table = self.table
         if table is None or cmd.verb != "point_at":
             return cmd
         x, y = cmd.args["x"], cmd.args["y"]
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        if not hits:
+        el = table.at(x, y)
+        if el is None:
             return cmd
-        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+        n = next(n for n, item in table.elements.items() if item is el)
         label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
         return Command(
@@ -2735,7 +2726,7 @@ class Brain:
         elif cmd.verb in ("click", "double") and self.table is not None:
             x, y = cmd.args.get("x"), cmd.args.get("y")
             if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-                hit = self.table.at(x, y) if hasattr(self.table, "at") else None
+                hit = self.table.at(x, y)
                 if isinstance(hit, dict):
                     elements = [hit]
         under = ""

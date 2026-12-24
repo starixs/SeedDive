@@ -111,6 +111,22 @@ class ElementTable:
             return round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
         return cx, cy
 
+    def at(self, x: float, y: float) -> dict | None:
+        """The element under a point in frame pixels, or None.
+
+        An element in an open layer (menu, popover, sheet, dialog) is drawn
+        over the window behind it, so it wins over a smaller base control at
+        the same point; the Live resolver ranks layers the same way. Within
+        that group the smallest element is the deepest control, ties going to
+        the lower element number.
+        """
+        hits = [
+            (0 if el.get("layer") else 1, el["w"] * el["h"], n, el)
+            for n, el in self.elements.items()
+            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+        ]
+        return min(hits, key=lambda hit: hit[:3])[3] if hits else None
+
     def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
