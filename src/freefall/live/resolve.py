@@ -187,6 +187,112 @@ BUTTON_PREFIXES = frozenset(
     "the a an click press tap please top bottom left right toolbar header footer sidebar "
     "black white gray grey blue red green yellow orange purple pink".split()
 )
+# Mandarin writes the same qualifiers without spaces and before the name
+# ("请点击蓝色的保存按钮" for button "保存"), so the part in front of a visible
+# name is read as a run of these whole words rather than split on spaces.
+# Only polite lead-ins, demonstratives and presentation words are listed: an
+# action word ("删除账号按钮" for button "账号") still names a different control.
+_ZH_BUTTON_PREFIXES = tuple(
+    sorted(
+        {
+            # polite lead-ins, click verbs and demonstratives
+            "请帮我",
+            "请你帮我",
+            "麻烦你",
+            "麻烦",
+            "请你",
+            "帮我",
+            "你帮我",
+            "请",
+            "点一下",
+            "点开",
+            "单击",
+            "点击",
+            "按一下",
+            "按下",
+            "点",
+            "按",
+            "一下",
+            "那个",
+            "这个",
+            "那",
+            "这",
+            # colours
+            "深青色",
+            "深蓝色",
+            "深绿色",
+            "浅蓝色",
+            "浅绿色",
+            "浅灰色",
+            "深灰色",
+            "红色",
+            "蓝色",
+            "绿色",
+            "黄色",
+            "橙色",
+            "紫色",
+            "粉色",
+            "黑色",
+            "白色",
+            "灰色",
+            "青色",
+            "红",
+            "蓝",
+            "绿",
+            "黄",
+            "橙",
+            "紫",
+            "粉",
+            "黑",
+            "白",
+            "灰",
+            "青",
+            # positions
+            "左上角",
+            "右上角",
+            "左下角",
+            "右下角",
+            "最左边",
+            "最右边",
+            "最上面",
+            "最下面",
+            "最左侧",
+            "最右侧",
+            "最上方",
+            "最下方",
+            "左上",
+            "右上",
+            "左下",
+            "右下",
+            "最左",
+            "最右",
+            "最上",
+            "最下",
+            "左边",
+            "右边",
+            "上边",
+            "下边",
+            "左面",
+            "右面",
+            "上面",
+            "下面",
+            "左侧",
+            "右侧",
+            "上侧",
+            "下侧",
+            "中间",
+            "中央",
+            "顶部",
+            "底部",
+            "顶栏",
+            "底栏",
+            "侧边栏",
+            "工具栏",
+            "菜单栏",
+        },
+        key=lambda word: (-len(word), word),
+    )
+)
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
@@ -474,6 +580,24 @@ def _direct_ax(
     return Ambiguous(target)
 
 
+def _zh_button_prefix(prefix: str) -> bool:
+    """True when `prefix` is only Chinese polite and presentation words
+    ("请点击", "蓝色的", "左上角的") that qualify a following visible name."""
+    i, matched = 0, False
+    while i < len(prefix):
+        if prefix[i].isspace() or prefix[i] == "的":
+            i += 1
+            continue
+        for word in _ZH_BUTTON_PREFIXES:
+            if prefix.startswith(word, i):
+                i += len(word)
+                matched = True
+                break
+        else:
+            return False
+    return matched
+
+
 def _supports_button(requested: str, name: str, identifier: str) -> bool:
     """Ignore a leading icon and a displayed shortcut, but keep action words."""
     label = re.split(
@@ -496,6 +620,10 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
         return True
     prefix, _, rest = requested.rpartition(" " + label)
     if prefix and not rest and set(prefix.split()) <= BUTTON_PREFIXES:
+        return True
+    # Chinese qualifiers join the name without spaces: "请点击保存" and
+    # "蓝色的保存" both name button "保存".
+    if requested.endswith(label) and _zh_button_prefix(requested[: -len(label)]):
         return True
     short = requested.removeprefix("the ")
     return short.isascii() and label.isascii() and short.isalpha() and label.isalpha() and label.startswith(short)

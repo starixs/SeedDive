@@ -599,6 +599,59 @@ def test_valid_button_names_and_ordinary_descriptions_still_resolve(query, candi
     assert match_ax(query, [candidate])[0] is candidate
 
 
+@pytest.mark.parametrize(
+    ("query", "title"),
+    [
+        ("请点击保存按钮", "保存"),
+        ("请点击蓝色的保存按钮", "保存"),
+        ("请点击蓝色的保存", "保存"),
+        ("帮我点一下那个保存按钮", "保存"),
+        ("麻烦你点击红色保存按钮", "保存"),
+        ("点击一下保存按钮", "保存"),
+        ("点击左上角的保存按钮", "保存"),
+        ("点击最左边的保存按钮", "保存"),
+        ("点一下右侧的保存按钮", "保存"),
+        ("点击“保存”按钮", "保存"),
+        ("请点击蓝色的保存按钮。", "保存"),
+        ("please click the blue Save button", "Save"),
+    ],
+)
+def test_polite_and_presentation_words_qualifying_a_button_name_still_resolve(query, title):
+    wanted = button(title)
+    assert match_ax(query, [wanted])[0] is wanted
+
+
+@pytest.mark.parametrize(
+    ("query", "visible"),
+    [
+        ("请点击确认按钮", "确认并发送"),
+        ("点击删除账号按钮", "账号"),
+        ("点击蓝色的删除账号按钮", "账号"),
+        ("点击红色的取消删除按钮", "删除"),
+        ("确认删除按钮", "删除"),
+        ("点击发送邮件按钮", "邮件"),
+        ("请点击发送按钮", "发送草稿"),
+        ("点击红色保存按钮", "另存为"),
+        ("请点击删除按钮", "删除并关闭"),
+    ],
+)
+def test_action_words_before_a_chinese_button_name_still_name_a_different_button(query, visible):
+    assert match_ax(query, [button(visible)]) is None
+
+
+def test_a_chinese_qualified_button_request_resolves_through_ax_without_asking():
+    async def run():
+        agent = make_agent([button("保存")])
+        found = await agent.tool_find("请点击蓝色的保存按钮")
+        assert found["found"] and found["via"] == "ax"
+        action = await agent.tool_act(['click @"请点击蓝色的保存按钮"'])
+        assert action["ok"] and agent.s.live_act.await_count == 1
+        assert not agent.decider.calls
+        agent.resolver.grounder.locate.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_a_real_miss_retries_and_uses_the_button_that_appears(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 
