@@ -40,6 +40,7 @@ pub struct WinInput {
     held: Held,
     landing: landing::Probe,
     receiver: Option<super::receiver::Proof>,
+    private_frames: super::private_click::Tracker,
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
@@ -54,7 +55,7 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// The window is the bound instance's (same pid, same start time).
-fn owned_by(h: HWND, target: TargetBinding) -> bool {
+pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
@@ -101,7 +102,7 @@ pub(super) fn in_scope(h: HWND) -> bool {
 
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
 // largest intersection, which can be on the other side of a monitor seam.
-fn scoped(h: HWND, point: Option<POINT>) -> bool {
+pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
     // SAFETY: read-only window queries. A destroyed window fails closed.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
@@ -117,19 +118,36 @@ fn scoped(h: HWND, point: Option<POINT>) -> bool {
     on_selected_display(root, point)
 }
 
-pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
-    let Ok(spec) = std::env::var("STARDIVE_DISPLAY") else {
-        return true;
+pub(super) fn selected_monitor(root: HWND, point: Option<POINT>) -> Option<(isize, [i32; 4])> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
-    // SAFETY: monitor lookup does not access the target's memory.
+    // SAFETY: read-only monitor lookup and sized MONITORINFO buffer.
     let actual = unsafe {
         match point {
-            Some(p) => windows::Win32::Graphics::Gdi::MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
+            Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
             None => MonitorFromWindow(root, MONITOR_DEFAULTTONULL),
         }
     };
-    !actual.0.is_null() && spec.split(',').next().and_then(|s| s.parse::<isize>().ok()) == Some(actual.0 as isize)
+    if actual.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid monitor handle and properly sized MONITORINFO buffer.
+    if !unsafe { GetMonitorInfoW(actual, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcMonitor;
+    let monitor = (actual.0 as isize, [r.left, r.top, r.right, r.bottom]);
+    let spec = std::env::var("STARDIVE_DISPLAY").ok();
+    winlist::monitor_matches_spec(monitor, spec.as_deref()).then_some(monitor)
+}
+
+pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
+    std::env::var_os("STARDIVE_DISPLAY").is_none() || selected_monitor(root, point).is_some()
 }
 
 // Keep the sender in physical pixels all the way to PostMessageW. Windows
@@ -144,6 +162,15 @@ fn message_point(h: HWND, mut point: POINT, client: bool) -> Result<isize, Strin
 }
 
 fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<isize>) -> Result<&'static str, String> {
+    background_with_guard(events, target, clicked, None)
+}
+
+fn background_with_guard(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    clicked: Option<isize>,
+    before_dispatch: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<&'static str, String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
     // authorize input, change a binding or relax the normal ownership checks.
     if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
@@ -168,15 +195,20 @@ fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<is
         };
         // SAFETY: read-only hit test. Revalidate the exact receiver before Invoke.
         let receiver = unsafe { WindowFromPoint(point) };
-        let matches = || {
+        let base_matches = || {
             (unsafe { WindowFromPoint(point) } == receiver)
                 && owned_by(receiver, target)
                 && clicked.is_none_or(|id| receiver.0 as isize == id && scoped(receiver, Some(point)))
         };
-        if !matches() {
+        if !base_matches() {
             return Err("off_target_window".into());
         }
-        if let Some(via) = super::ax::background_press(point, target, matches)? {
+        if let Some(guard) = before_dispatch {
+            guard()?;
+        }
+        if let Some(via) = super::ax::background_press(point, target, || {
+            base_matches() && before_dispatch.is_none_or(|guard| guard().is_ok())
+        })? {
             return Ok(via);
         }
     }
@@ -187,6 +219,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<is
     {
         return Err("off_target_window".into());
     }
+    let mut checked = false;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -199,7 +232,16 @@ fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<is
                 if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id) {
                     return Err("off_target_window".into());
                 }
-                post(h, msg, wparam, message_point(h, screen, true)?)?;
+                let lp = message_point(h, screen, true)?;
+                if !checked && let Some(guard) = before_dispatch {
+                    guard()?;
+                    // SAFETY: re-confirm the exact receiver right before PostMessageW.
+                    if unsafe { WindowFromPoint(screen) } != h || !owned_by(h, target) {
+                        return Err("off_target_window".into());
+                    }
+                    checked = true;
+                }
+                post(h, msg, wparam, lp)?;
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -706,7 +748,32 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn supports_private_click(&self) -> bool {
+        true
+    }
+
+    fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
+        self.private_frames.observe(target, region, seq);
+    }
+
+    fn reset_private_frames(&mut self) {
+        self.private_frames.reset();
+    }
+
+    fn guarded_click(
+        &mut self,
+        events: &[PlannedEvent],
+        target: TargetBinding,
+        source: u32,
+        latest: u32,
+    ) -> Result<&'static str, String> {
+        let verified = self.private_frames.verify(events, target, source, latest)?;
+        let recheck = || verified.recheck();
+        background_with_guard(events, target, Some(verified.receiver_id()), Some(&recheck))
+    }
+
     fn open_app(&mut self, name: &str) -> Result<(), String> {
+        self.private_frames.reset();
         self.activated = None;
         self.activated = super::launch::activate(name)?;
         Ok(())
@@ -725,6 +792,7 @@ impl Input for WinInput {
     }
 
     fn guarded_arrow(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        self.private_frames.reset();
         let proof = self.receiver.take().ok_or("focus_unverified")?;
         let [PlannedEvent::KeyDown { key: down }, PlannedEvent::KeyUp { key: up }] = events else {
             return Err("stale_target".into());
@@ -750,6 +818,8 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        // A background message can change the target without moving the physical pointer.
+        self.private_frames.reset();
         match mode {
             Mode::Background if target.is_some() => background(events, target.unwrap(), None),
             Mode::Background => {
@@ -805,6 +875,7 @@ type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> V
 
 impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        self.private_frames.reset();
         if self.held.is_empty() {
             return Ok(Vec::new());
         }

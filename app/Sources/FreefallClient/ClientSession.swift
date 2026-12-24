@@ -2428,6 +2428,10 @@ public final class ClientSession {
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
+        if cmd.private_click_seq != nil {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
         if refuseTarget {
             var out = ExecOutcome(ok: false, error: "read_only_display", via: "none")
             out.localNote = tr("请指定操作屏。参考屏只能读取。", "Choose the input display. Reference screens are read-only.")

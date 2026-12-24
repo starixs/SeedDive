@@ -17,6 +17,22 @@ import FreefallCore
         #expect(throws: DecodingError.self) { try decode("1") }
     }
 
+    @MainActor @Test func windowsClickCannotBecomeAnOrdinaryMacClick() async {
+        let session = ClientSession(config: SessionConfig())
+        #expect(!session.capabilities.contains("input.private_click"))
+        var result: ExecOutcome?
+        session.events.commandDone = { _, outcome in result = outcome }
+        session.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "cmds": [["cmd_id": "guard", "mode": "background", "line": "click 12 8",
+                      "seq": 1, "frame_seq": 1, "private_click_seq": 2]]
+        ]))
+        await PointerDispatchTests().waitUntil { result != nil }
+        #expect(result?.error == "stale_target")
+        #expect(session.executor.postedCount == 0)
+        let nullGuard = Data(#"{"cmd_id":"guard","line":"click 12 8","private_click_seq":null}"#.utf8)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(WireCommand.self, from: nullGuard) }
+    }
+
     @MainActor @Test func negotiatedOnlyForPrivateBackground() {
         var config = SessionConfig()
         func enabled() -> Bool { ClientSession(config: config).capabilities.contains("input.single_window") }

@@ -24,7 +24,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "audio.fallback_id"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "audio.fallback_id"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -157,6 +157,7 @@
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
                    {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]},
+                   {"client": "stardive-windows", "platform": "windows", "mode": "background", "modes": ["dry-run", "background"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.private_click"]},
                    {"client": "StarDive.app", "platform": "macos", "modes": ["dry-run"], "mode": "dry-run", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "dry-run", "capabilities": ["audio.fallback_id"]}]
     },
     "Display": {
@@ -468,6 +469,10 @@
     "WireCommand": {
       "x-swift": "WireCommand", "x-direction": "brain-to-client",
       "type": "object", "required": ["cmd_id", "line"], "additionalProperties": false,
+      "allOf": [{"if": {"required": ["private_click_seq"]},
+                 "then": {"required": ["seq", "frame_seq", "mode"],
+                          "properties": {"mode": {"const": "background"}, "line": {"pattern": "^click [0-9]+ [0-9]+$"},
+                                         "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false, "single_window": false}}}],
       "if": {"required": ["single_window"]},
       "then": {"required": ["mode", "frame_seq"],
                "properties": {"mode": {"const": "background"}, "line": {"enum": ["press left", "press right", "press up", "press down"]},
@@ -475,6 +480,7 @@
       "properties": {
         "cmd_id": {"type": "string"},
         "line": {"type": "string"},
+        "private_click_seq": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Requires input.private_click. Last frame verified in the unbroken sequence starting at seq = frame_seq. The client must still have this exact latest frame and verify the original private window before one left click. Never downgrade."},
         "single_window": {"type": "boolean", "const": true, "description": "Requires input.single_window in this private background session. Only a plain arrow press into the same uniquely visible standard window with non-editable, non-dialog focus. Refuse on uncertainty. Never downgrade to ordinary input."},
         "seq": {"type": "integer", "minimum": 0},
         "frame_seq": {"type": "integer", "minimum": 0},
@@ -494,6 +500,7 @@
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
       },
       "examples": [{"cmd_id": "0003", "line": "press #2", "seq": 18, "frame_seq": 18, "mode": "background", "element": {"table": "t1", "n": 2}},
+                   {"cmd_id": "c_guard", "line": "click 120 80", "seq": 21, "frame_seq": 21, "private_click_seq": 23, "mode": "background"},
                    {"cmd_id": "c_7", "line": "press left", "frame_seq": 21, "mode": "background", "single_window": true},
                    {"cmd_id": "c_6", "line": "double 170 118", "frame_seq": 20, "mode": "background", "open_folder": {"table": "t2", "n": 4}},
                    {"cmd_id": "c_7", "line": "double 170 118", "frame_seq": 20, "mode": "drive", "open_folder": {"table": "t2", "n": 4}},

@@ -1,17 +1,381 @@
 """Short-lived, local-only evidence for a Windows desktop click whose pixel mapping aged out."""
 
+from __future__ import annotations
+
 import asyncio
 from collections import deque
 from functools import lru_cache
+from io import BytesIO
+import re
 import sys
+from typing import TYPE_CHECKING
 
+from PIL import Image
+
+from ..config import RAIXIS_SKYDIVE
 from ..live.seed_view import SeedView, same_scene
+from ..raixis_auth import is_raixis_provider
+
+if TYPE_CHECKING:
+    from ..commands import Command
+    from ..types import Frame
+    from .dispatch import LiveStep, WireGate
+    from .session import Session
 
 # Gateway planning can take longer than a native realtime view. Never extend
 # Seed-Realtime's deadline or the Rust client's mapping/approval lifetimes.
 MAX_SECONDS = 15
 MAX_FRAMES = 48
 MAX_BYTES = 32 * 1024 * 1024
+
+PRIVATE_CLICK_MAX_SECONDS = 5.0
+PRIVATE_CLICK_MAX_LATEST_AGE = 2.5
+PRIVATE_CLICK_MAX_FRAMES = 16
+PRIVATE_CLICK_MAX_BYTES = 32 * 1024 * 1024
+PRIVATE_CLICK_ROI_RADIUS = 32
+# Client runner.rs captures every 300 ms (~360 ms frame-to-frame) and sends
+# JPEG -> media.frame.meta -> ax.elements in order on one connection.
+PRIVATE_CLICK_ROLLOVER_AGE = 0.22
+PRIVATE_CLICK_WAIT_S = 0.45
+
+_UINT32 = 0xFFFFFFFF
+_PLAIN_LEFT_CLICK = re.compile(r"click (?:0|[1-9][0-9]*) (?:0|[1-9][0-9]*)")
+_FORBIDDEN_PRIVATE_CLICK_FIELDS = ("element", "image", "open_folder", "after_click", "ax_only", "single_window")
+
+
+def is_plain_left_click_line(line: object) -> bool:
+    return isinstance(line, str) and bool(_PLAIN_LEFT_CLICK.fullmatch(line))
+
+
+def is_single_left_click(cmd: Command) -> bool:
+    return cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 1
+
+
+def windows_private_click_session(session: Session) -> bool:
+    live = session.live
+    cancel_event = getattr(live, "_cancel_event", None)
+    return bool(
+        session.private_click_negotiated
+        and not session.local
+        and session.owner
+        and session.desktop
+        and session.platform == "windows"
+        and session.mode == "background"
+        and session.private_capture
+        and "input.private_click" in session.capabilities
+        and not session.direct_live_client
+        and live is not None
+        and getattr(live, "spec", None) == RAIXIS_SKYDIVE
+        and not getattr(live, "_closed", False)
+        and not (cancel_event is not None and cancel_event.is_set())
+        and is_raixis_provider(session.cfg.provider)
+        and not session.stopping
+        and not session._closed
+        and not session.guard_tripped()
+        and session.frames_held is None
+    )
+
+
+def _no_held_input(session: Session, gate: WireGate | None = None) -> bool:
+    if session.held:
+        return False
+    held = session.state.get("held")
+    if held is not None and (not isinstance(held, list) or len(held) > 0):
+        return False
+    return gate is None or not (gate.held_keys() or gate.mouse_held())
+
+
+def _private_click_source_view(session: Session, source: Frame, now: float) -> SeedView | None:
+    if (
+        type(source.seq) is not int
+        or not (1 <= source.seq <= _UINT32)
+        or not (0 <= now - source.t <= PRIVATE_CLICK_MAX_SECONDS)
+    ):
+        return None
+    try:
+        view = SeedView.native_size(source)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        source.meta.get("meta_received") is not True
+        or "display" not in source.meta
+        or view._source.display is None
+        or "region" not in source.meta
+        or view._source.region is None
+        or "scale" not in source.meta
+        or view._source.scale is None
+        or "windows" not in source.meta
+        or type(source.meta.get("windows")) is not int
+        or source.meta["windows"] != 1
+        or session.frame_hold(source) is not None
+        or not session._frame_ready(source, session._fresh_cutoff)
+    ):
+        return None
+    return view
+
+
+def _private_click_table(
+    session: Session,
+    source: Frame,
+    needed_seq: int,
+    *,
+    require_table_seq: int | None = None,
+):
+    table = session.elements.latest
+    span = session.private_table_span
+    if (
+        table is None
+        or table.truncated
+        or not table.fits(source.width, source.height)
+        or span is None
+        or span[0] is not table
+        or span[1] > source.seq
+        or span[2] < needed_seq
+        or (require_table_seq is not None and table.frame_seq < require_table_seq)
+    ):
+        return None
+    return table
+
+
+def _private_click_chain(session: Session, source: Frame, *, require_latest_table: bool):
+    latest = session.ring.newest()
+    if (
+        latest is None
+        or latest is source
+        or type(source.seq) is not int
+        or type(latest.seq) is not int
+        or not (1 <= source.seq < latest.seq <= _UINT32)
+    ):
+        return None
+    now = session.clock.now()
+    view = _private_click_source_view(session, source, now)
+    if view is None or not (0 <= now - latest.t <= PRIVATE_CLICK_MAX_LATEST_AGE) or not (source.t <= latest.t):
+        return None
+    frames = session.ring.latest(PRIVATE_CLICK_MAX_FRAMES)
+    chain = [f for f in frames if f.seq >= source.seq]
+    if (
+        not chain
+        or chain[0] is not source
+        or chain[-1] is not latest
+        or len(chain) != latest.seq - source.seq + 1
+        or len(chain) > PRIVATE_CLICK_MAX_FRAMES
+        or sum(len(f.jpeg) for f in chain) > PRIVATE_CLICK_MAX_BYTES
+    ):
+        return None
+    tables_from = source.meta.get("tables_from")
+    for i, f in enumerate(chain):
+        if (
+            f.seq != source.seq + i
+            or f.meta.get("meta_received") is not True
+            or session.frame_hold(f) is not None
+            or not session._frame_ready(f, session._fresh_cutoff)
+            or f.meta.get("tables_from") != tables_from
+            or not view.same_surface(f)
+            or not (0 <= now - f.t <= PRIVATE_CLICK_MAX_SECONDS)
+        ):
+            return None
+    needed_seq = latest.seq if require_latest_table else latest.seq - 1
+    table = _private_click_table(
+        session,
+        source,
+        needed_seq,
+        require_table_seq=latest.seq if require_latest_table else None,
+    )
+    if table is None:
+        return None
+    return chain, latest, table
+
+
+def _rollover_risk(session: Session, source: Frame, latest: Frame) -> bool:
+    now = session.clock.now()
+    return (
+        type(source.seq) is int
+        and type(latest.seq) is int
+        and 0 <= now - source.t < PRIVATE_CLICK_MAX_SECONDS
+        and PRIVATE_CLICK_ROLLOVER_AGE <= now - latest.t < PRIVATE_CLICK_MAX_LATEST_AGE
+        and latest.seq - source.seq + 1 < PRIVATE_CLICK_MAX_FRAMES
+    )
+
+
+def private_click_needs_rollover_wait(session: Session, frame: Frame) -> bool:
+    """True when a valid same-frame private click is old enough to race client capture rollover."""
+    if session.ring.newest() is not frame or not _rollover_risk(session, frame, frame):
+        return False
+    now = session.clock.now()
+    return (
+        _private_click_source_view(session, frame, now) is not None
+        and _private_click_table(session, frame, frame.seq, require_table_seq=frame.seq) is not None
+    )
+
+
+async def _wait_for_private_table(session: Session, frame: Frame, seq: int, timeout: float) -> bool:
+    # A hold wakes the ring, not the element store. Check the source generation
+    # even if a resume arrives before this task runs. Never take the ring lock
+    # recursively from the predicate.
+    table = asyncio.create_task(session.elements.wait_for(seq, frame.width, frame.height, timeout=timeout))
+    held = asyncio.create_task(session.ring.wait_for(lambda _: session.frame_hold(frame) is not None, timeout))
+    tasks = [table, held]
+    cancel = getattr(session.live, "_cancel_event", None)
+    if cancel is not None:
+        tasks.append(asyncio.create_task(cancel.wait()))
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        return done == {table} and table.result() is not None
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _private_click_pixels_unchanged(source: Frame, chain: list[Frame], x: int, y: int, seen: set[bytes]) -> bool:
+    origin = source.jpeg
+    w, h = source.width, source.height
+    box = (
+        max(0, x - PRIVATE_CLICK_ROI_RADIUS),
+        max(0, y - PRIVATE_CLICK_ROI_RADIUS),
+        min(w, x + PRIVATE_CLICK_ROI_RADIUS),
+        min(h, y + PRIVATE_CLICK_ROI_RADIUS),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return False
+    unique = []
+    for frame in chain[1:]:
+        if frame.jpeg not in seen:
+            seen.add(frame.jpeg)
+            unique.append(frame)
+    if not unique:
+        return True
+    with Image.open(BytesIO(origin), formats=["JPEG"]) as base_im:
+        if base_im.size != (w, h):
+            return False
+        base_roi = base_im.crop(box).convert("RGB").tobytes()
+    for frame in unique:
+        with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as cur_im:
+            if cur_im.size != (w, h):
+                return False
+            if cur_im.crop(box).convert("RGB").tobytes() != base_roi:
+                return False
+        if not same_scene(origin, frame.jpeg):
+            return False
+    return True
+
+
+def _step_ready(session: Session, step: LiveStep) -> bool:
+    return bool(
+        not step.sent
+        and step.mode == "background"
+        and step.after_click is None
+        and (step.target_valid is None or step.target_valid())
+        and windows_private_click_session(session)
+    )
+
+
+def can_verify_private_click(session: Session, step: LiveStep) -> bool:
+    return (
+        _step_ready(session, step)
+        and _no_held_input(session)
+        and _private_click_chain(session, step.source, require_latest_table=False) is not None
+    )
+
+
+def private_click_candidate(
+    session: Session, step: LiveStep, cmd: Command, frame: Frame, gate: WireGate | None, item: dict
+) -> bool:
+    return (
+        frame is step.source
+        and _step_ready(session, step)
+        and is_single_left_click(cmd)
+        and set(cmd.args) == {"x", "y", "button", "count"}
+        and type(cmd.args["x"]) is int
+        and type(cmd.args["y"]) is int
+        and cmd.raw == f"click {cmd.args['x']} {cmd.args['y']}"
+        and gate is not None
+        and gate.ordinary_allow is cmd
+        and _no_held_input(session, gate)
+        and not any(k in item for k in _FORBIDDEN_PRIVATE_CLICK_FIELDS)
+        and 0 <= cmd.args["x"] < frame.width
+        and 0 <= cmd.args["y"] < frame.height
+    )
+
+
+async def verify_private_click(
+    session: Session,
+    step: LiveStep,
+    cmd: Command,
+    frame: Frame,
+    gate: WireGate | None,
+    item: dict,
+    *,
+    wait_for_next: bool = False,
+) -> Frame | None:
+    """Verify an unbroken single-window background frame chain without Win32 foreground reads."""
+    if not private_click_candidate(session, step, cmd, frame, gate, item):
+        return None
+    live, desktop, target_app = session.live, session.desktop, session.target_app
+    latest = session.ring.newest()
+    if latest is None:
+        return None
+
+    def authorized() -> bool:
+        return (
+            session.live is live
+            and session.desktop is desktop
+            and session.target_app == target_app
+            and private_click_candidate(session, step, cmd, frame, gate, item)
+        )
+
+    # Only this click may reuse its already checked JPEGs across a table wait.
+    seen = {frame.jpeg}
+
+    async def pixels_match(chain: list[Frame]) -> bool:
+        try:
+            return await asyncio.to_thread(
+                _private_click_pixels_unchanged, frame, chain, cmd.args["x"], cmd.args["y"], seen
+            )
+        except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError):
+            return False
+
+    found = None
+    target_seq: int | None = None
+    if latest is frame:
+        if not wait_for_next:
+            return None
+        target_seq = frame.seq + 1
+    else:
+        found = _private_click_chain(session, frame, require_latest_table=True)
+        if found is None:
+            found = _private_click_chain(session, frame, require_latest_table=False)
+            if found is None:
+                return None
+            target_seq = latest.seq
+        elif _rollover_risk(session, frame, latest):
+            target_seq = latest.seq + 1
+
+    if target_seq is not None:
+        # A later good frame cannot repair an existing break in the chain.
+        if found is not None and (not await pixels_match(found[0]) or not authorized()):
+            return None
+        now = session.clock.now()
+        wait_s = min(
+            PRIVATE_CLICK_WAIT_S,
+            PRIVATE_CLICK_MAX_SECONDS - (now - frame.t),
+            PRIVATE_CLICK_MAX_LATEST_AGE - (now - latest.t),
+        )
+        if wait_s <= 0 or not await _wait_for_private_table(session, frame, target_seq, wait_s):
+            return None
+        if not authorized():
+            return None
+        found = _private_click_chain(session, frame, require_latest_table=True)
+    if found is None or (target_seq is not None and found[1].seq < target_seq):
+        return None
+
+    chain, latest, table = found
+    if not await pixels_match(chain) or session.ring.newest() is not latest or not authorized():
+        return None
+    rechecked = _private_click_chain(session, frame, require_latest_table=True)
+    if rechecked is None or rechecked[1] is not latest or rechecked[2] is not table:
+        return None
+    return latest
 
 
 def _unchanged(view, chain, x, y):

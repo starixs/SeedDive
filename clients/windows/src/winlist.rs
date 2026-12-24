@@ -6,6 +6,11 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use freefall_client_core::lines::Button;
+use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
 /// Which monitor streams a re-enumerated layout invalidates (#748), pure:
@@ -1150,6 +1155,253 @@ mod layout_tests {
     }
 }
 
+/// Maximum frames retained for guarded private-mode clicks.
+pub const MAX_PRIVATE_FRAMES: usize = 16;
+/// Maximum age of the source frame for a guarded private-mode click.
+pub const MAX_PRIVATE_FRAME_AGE: Duration = Duration::from_secs(5);
+
+/// Minimal OS window proof for one private-mode frame (local memory only:
+/// no titles, pixels, control text, or external process identities).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateWindowSnapshot {
+    pub target: TargetBinding,
+    pub hwnd: isize,
+    pub bounds: [i32; 4],
+    pub monitor: (isize, [i32; 4]),
+    pub epoch: (u64, u64),
+    pub occluders: Vec<[i32; 4]>,
+}
+
+impl PrivateWindowSnapshot {
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.hwnd == other.hwnd
+            && self.bounds == other.bounds
+            && self.monitor == other.monitor
+            && self.epoch == other.epoch
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PrivateFrameEntry {
+    seq: u32,
+    snapshot: PrivateWindowSnapshot,
+    region: [f64; 4],
+    observed_at: Duration,
+}
+
+/// Bounded in-memory ring of consecutive private-frame window proofs.
+#[derive(Debug, Default, Clone)]
+pub struct PrivateFrameHistory {
+    frames: VecDeque<PrivateFrameEntry>,
+}
+
+impl PrivateFrameHistory {
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    /// Elapsed time on the tracker's clock, including the last OS recheck.
+    pub fn deadline(&self, source: u32) -> Option<Duration> {
+        let index = source.checked_sub(self.frames.front()?.seq)?;
+        self.frames
+            .get(index as usize)?
+            .observed_at
+            .checked_add(MAX_PRIVATE_FRAME_AGE)
+    }
+
+    pub fn record(&mut self, seq: u32, snapshot: PrivateWindowSnapshot, region: [f64; 4], observed_at: Duration) {
+        if seq == 0 || !bounds_intersect_region(snapshot.bounds, region) {
+            self.frames.clear();
+            return;
+        }
+        if let Some(last) = self.frames.back() {
+            let consecutive = last.seq.checked_add(1) == Some(seq)
+                && observed_at >= last.observed_at
+                && last.snapshot.same_identity(&snapshot);
+            if !consecutive {
+                self.frames.clear();
+            }
+        }
+        while let Some(front) = self.frames.front() {
+            let expired = observed_at
+                .checked_sub(front.observed_at)
+                .is_none_or(|age| age > MAX_PRIVATE_FRAME_AGE);
+            if expired {
+                self.frames.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.frames.push_back(PrivateFrameEntry {
+            seq,
+            snapshot,
+            region,
+            observed_at,
+        });
+        while self.frames.len() > MAX_PRIVATE_FRAMES {
+            self.frames.pop_front();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        target: TargetBinding,
+        source: u32,
+        latest: u32,
+        point: (f64, f64),
+        pixel: (i32, i32),
+        live: &PrivateWindowSnapshot,
+        now: Duration,
+    ) -> bool {
+        if source == 0 || latest <= source || live.target != target {
+            return false;
+        }
+        if !rect_contains_point(live.bounds, pixel.0, pixel.1) || is_occluded(&live.occluders, pixel.0, pixel.1) {
+            return false;
+        }
+        let (Some(first), Some(last)) = (self.frames.front(), self.frames.back()) else {
+            return false;
+        };
+        // `record` guarantees consecutive seqs, monotonic observed_at, and identical
+        // window identity across `self.frames`, so `latest` must equal the final entry.
+        if last.seq != latest || source < first.seq || !last.snapshot.same_identity(live) {
+            return false;
+        }
+        let start_idx = (source - first.seq) as usize;
+        if now < last.observed_at || self.deadline(source).is_none_or(|end| now > end) {
+            return false;
+        }
+        self.frames.iter().skip(start_idx).all(|frame| {
+            region_contains_point(frame.region, point.0, point.1)
+                && !is_occluded(&frame.snapshot.occluders, pixel.0, pixel.1)
+        })
+    }
+}
+
+/// Parse a plain unmodified single left click into `(x, y, floor_x, floor_y)`.
+pub fn private_click_point(events: &[PlannedEvent]) -> Option<(f64, f64, i32, i32)> {
+    let [
+        PlannedEvent::MouseMove { x, y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ] = events
+    else {
+        return None;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (fx, fy) = (x.floor(), y.floor());
+    let range = i32::MIN as f64..=i32::MAX as f64;
+    if !range.contains(&fx) || !range.contains(&fy) {
+        return None;
+    }
+    Some((*x, *y, fx as i32, fy as i32))
+}
+
+/// Unique standard on-screen window of `binding`, returning `(hwnd, bounds)`.
+/// Reuses [`unique_proof_window`] and rejects floating tool windows.
+pub fn private_proof_window(
+    raws: &[RawWindow],
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Option<(isize, [i32; 4])> {
+    let (hwnd, _) = unique_proof_window(raws, binding, start_time)?;
+    let raw = raws.iter().find(|w| w.hwnd == hwnd)?;
+    if raw.tool || !raw.on_screen() {
+        return None;
+    }
+    Some((hwnd, raw.bounds))
+}
+
+/// The indicator explicitly identified by the desktop process launching this session.
+#[derive(Clone, Copy)]
+pub struct BoundInk {
+    pub hwnd: isize,
+    pub owner: TargetBinding,
+}
+
+impl BoundInk {
+    pub fn matches(self, window: &RawWindow, start: Option<u64>, style: u32) -> bool {
+        // WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT.
+        const REQUIRED: u32 = 0x0800_0000 | 0x0008_0000 | 0x20;
+        self.hwnd == window.hwnd
+            && self.owner.pid == window.pid
+            && Some(self.owner.start_time) == start
+            && style & REQUIRED == REQUIRED
+    }
+}
+
+/// Clipped rectangles of every on-screen window above `target_hwnd` in z-order.
+pub fn occluder_rects(raws: &[RawWindow], target_hwnd: isize, target_bounds: [i32; 4]) -> Option<Vec<[i32; 4]>> {
+    let idx = raws.iter().position(|w| w.hwnd == target_hwnd)?;
+    let mut out = Vec::new();
+    for w in &raws[..idx] {
+        if !w.on_screen() {
+            continue;
+        }
+        let l = w.bounds[0].max(target_bounds[0]);
+        let t = w.bounds[1].max(target_bounds[1]);
+        let r = w.bounds[2].min(target_bounds[2]);
+        let b = w.bounds[3].min(target_bounds[3]);
+        if r > l && b > t {
+            out.push([l, t, r, b]);
+        }
+    }
+    Some(out)
+}
+
+fn rect_contains_point(rect: [i32; 4], x: i32, y: i32) -> bool {
+    rect[0] <= x && x < rect[2] && rect[1] <= y && y < rect[3]
+}
+
+/// True when any recorded occluder covers `(x, y)`.
+pub fn is_occluded(occluders: &[[i32; 4]], x: i32, y: i32) -> bool {
+    occluders.iter().any(|&r| rect_contains_point(r, x, y))
+}
+
+fn valid_region(region: [f64; 4]) -> bool {
+    region.iter().all(|v| v.is_finite()) && region[2] > 0.0 && region[3] > 0.0
+}
+
+fn region_contains_point(region: [f64; 4], x: f64, y: f64) -> bool {
+    valid_region(region) && x >= region[0] && x < region[0] + region[2] && y >= region[1] && y < region[1] + region[3]
+}
+
+fn bounds_intersect_region(bounds: [i32; 4], region: [f64; 4]) -> bool {
+    bounds[2] > bounds[0]
+        && bounds[3] > bounds[1]
+        && valid_region(region)
+        && (bounds[0] as f64) < region[0] + region[2]
+        && (bounds[2] as f64) > region[0]
+        && (bounds[1] as f64) < region[1] + region[3]
+        && (bounds[3] as f64) > region[1]
+}
+
+/// True when `monitor` is valid and matches optional `STARDIVE_DISPLAY` spec.
+pub fn monitor_matches_spec(monitor: (isize, [i32; 4]), spec: Option<&str>) -> bool {
+    if monitor.0 == 0 || monitor.1[2] <= monitor.1[0] || monitor.1[3] <= monitor.1[1] {
+        return false;
+    }
+    let Some(spec) = spec else {
+        return true;
+    };
+    let parts: Vec<&str> = spec.split(',').collect();
+    match parts.as_slice() {
+        [h] => h.parse::<isize>().ok() == Some(monitor.0),
+        [h, l, t, r, b] => {
+            h.parse::<isize>().ok() == Some(monitor.0)
+                && l.parse::<i32>().ok() == Some(monitor.1[0])
+                && t.parse::<i32>().ok() == Some(monitor.1[1])
+                && r.parse::<i32>().ok() == Some(monitor.1[2])
+                && b.parse::<i32>().ok() == Some(monitor.1[3])
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod ime_overlay_tests {
     use super::*;
@@ -1373,5 +1625,356 @@ mod ime_overlay_tests {
                 .collect::<Vec<_>>(),
             vec![500, 200]
         );
+    }
+}
+
+#[cfg(test)]
+mod private_click_tests {
+    use super::*;
+
+    const REGION: [f64; 4] = [92.0, 92.0, 416.0, 316.0];
+    const PT: (f64, f64) = (250.5, 250.5);
+    const PX: (i32, i32) = (250, 250);
+
+    fn target() -> TargetBinding {
+        TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        }
+    }
+
+    fn raw(hwnd: isize, pid: u32, class: &str, tool: bool, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            cloaked: false,
+            iconic: false,
+            tool,
+            bounds,
+            class: class.into(),
+            ..Default::default()
+        }
+    }
+
+    fn snap(occluders: Vec<[i32; 4]>) -> PrivateWindowSnapshot {
+        PrivateWindowSnapshot {
+            target: target(),
+            hwnd: 100,
+            bounds: [100, 100, 500, 400],
+            monitor: (7, [0, 0, 1920, 1080]),
+            epoch: (3, 9),
+            occluders,
+        }
+    }
+
+    fn history(entries: &[(u32, u64, Vec<[i32; 4]>)]) -> PrivateFrameHistory {
+        let mut hist = PrivateFrameHistory::default();
+        for (seq, ms, occluders) in entries {
+            hist.record(*seq, snap(occluders.clone()), REGION, Duration::from_millis(*ms));
+        }
+        hist
+    }
+
+    fn verify_at(
+        hist: &PrivateFrameHistory,
+        source: u32,
+        latest: u32,
+        live: &PrivateWindowSnapshot,
+        now_ms: u64,
+    ) -> bool {
+        hist.verify(target(), source, latest, PT, PX, live, Duration::from_millis(now_ms))
+    }
+
+    fn left_click(x: f64, y: f64) -> Vec<PlannedEvent> {
+        vec![
+            PlannedEvent::MouseMove { x, y },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ]
+    }
+
+    #[test]
+    fn private_click_point_accepts_only_plain_single_left_click() {
+        assert_eq!(
+            private_click_point(&left_click(250.5, 200.25)),
+            Some((250.5, 200.25, 250, 200))
+        );
+        assert_eq!(
+            private_click_point(&left_click(-120.2, -0.1)),
+            Some((-120.2, -0.1, -121, -1))
+        );
+        let rejected = [
+            left_click(f64::NAN, 10.0),
+            left_click(f64::INFINITY, 10.0),
+            left_click(1e20, 10.0),
+            vec![],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Right },
+                PlannedEvent::MouseUp { button: Button::Right },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Middle },
+                PlannedEvent::MouseUp { button: Button::Middle },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            vec![
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseMove { x: 20.0, y: 20.0 },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            vec![
+                PlannedEvent::KeyDown { key: "alt".into() },
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+                PlannedEvent::KeyUp { key: "alt".into() },
+            ],
+        ];
+        for events in rejected {
+            assert_eq!(private_click_point(&events), None, "must reject {events:?}");
+        }
+    }
+
+    #[test]
+    fn private_proof_window_rejects_multi_window_tool_and_shell() {
+        let t = target();
+        let start = |pid: u32| (pid == 42).then_some(4200);
+        let main = raw(100, 42, "Fixture", false, [100, 100, 500, 400]);
+        let second = raw(101, 42, "Fixture", false, [520, 100, 920, 400]);
+        let ime = raw(200, 42, "SoPY_Status", true, [1700, 1000, 1900, 1060]);
+        let tool_only = raw(201, 42, "FloatingPalette", true, [100, 100, 300, 200]);
+        let shell = raw(300, 42, "Shell_TrayWnd", false, [0, 1040, 1920, 1080]);
+
+        assert_eq!(
+            private_proof_window(&[ime, main.clone()], t, &start),
+            Some((100, [100, 100, 500, 400]))
+        );
+        assert_eq!(private_proof_window(&[second, main.clone()], t, &start), None);
+        assert_eq!(private_proof_window(&[tool_only], t, &start), None);
+        assert_eq!(private_proof_window(&[shell], t, &start), None);
+        let replaced = |pid: u32| (pid == 42).then_some(9999);
+        assert_eq!(private_proof_window(&[main], t, &replaced), None);
+    }
+
+    #[test]
+    fn valid_chain_requires_latest_after_source_and_equal_to_last_frame() {
+        let live = snap(vec![]);
+        // External window only touches corner away from PX.
+        let hist = history(&[
+            (10, 1000, vec![[100, 100, 150, 150]]),
+            (11, 1500, vec![]),
+            (12, 2000, vec![]),
+        ]);
+
+        assert!(verify_at(&hist, 10, 12, &live, 2100));
+        assert!(verify_at(&hist, 10, 12, &live, 6000)); // exact 5000ms from source=10
+
+        // A newer observed frame (12) must reject latest=11 even when stable.
+        assert!(!verify_at(&hist, 10, 11, &live, 2100));
+        // latest must be strictly greater than source (single-frame proof rejected).
+        assert!(!verify_at(&hist, 12, 12, &live, 2100));
+        let single = history(&[(10, 1000, vec![])]);
+        assert!(!verify_at(&single, 10, 10, &live, 1100));
+
+        // Half-open right/bottom edges are outside bounds.
+        assert!(!hist.verify(
+            target(),
+            10,
+            12,
+            (500.0, 250.0),
+            (500, 250),
+            &live,
+            Duration::from_millis(2100)
+        ));
+        assert!(!hist.verify(
+            target(),
+            10,
+            12,
+            (250.0, 400.0),
+            (250, 400),
+            &live,
+            Duration::from_millis(2100)
+        ));
+    }
+
+    #[test]
+    fn rejects_source_intermediate_latest_and_live_occlusion() {
+        let cover = vec![[200, 200, 300, 300]];
+        let clean = snap(vec![]);
+
+        let source_occ = history(&[(10, 1000, cover.clone()), (11, 1500, vec![])]);
+        assert!(!verify_at(&source_occ, 10, 11, &clean, 1600));
+
+        let mid_occ = history(&[(10, 1000, vec![]), (11, 1500, cover.clone()), (12, 2000, vec![])]);
+        assert!(!verify_at(&mid_occ, 10, 12, &clean, 2100));
+
+        let latest_occ = history(&[(10, 1000, vec![]), (11, 1500, cover.clone())]);
+        assert!(!verify_at(&latest_occ, 10, 11, &clean, 1600));
+
+        let live_occ = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        assert!(!verify_at(&live_occ, 10, 11, &snap(cover), 1600));
+    }
+
+    #[test]
+    fn only_the_bound_click_through_indicator_can_be_ignored() {
+        let ink = BoundInk {
+            hwnd: 205,
+            owner: target(),
+        };
+        let mut w = raw(205, 42, "Tauri Window", false, [100, 100, 500, 400]);
+        let flags = 0x080c_0138;
+        assert!(ink.matches(&w, Some(4200), flags));
+        for missing in [0x20, 0x80000, 0x8000000] {
+            assert!(!ink.matches(&w, Some(4200), flags & !missing));
+        }
+        assert!(!ink.matches(&w, None, flags));
+        assert!(!ink.matches(&w, Some(4201), flags));
+        w.hwnd += 1;
+        assert!(!ink.matches(&w, Some(4200), flags));
+        w.hwnd -= 1;
+        w.pid += 1;
+        assert!(!ink.matches(&w, Some(4200), flags));
+    }
+
+    #[test]
+    fn private_deadline_follows_the_source_not_the_newest_frame() {
+        let h = history(&[(10, 40, vec![]), (11, 2000, vec![]), (12, 4000, vec![])]);
+        assert_eq!(h.deadline(9), None);
+        assert_eq!(h.deadline(13), None);
+        assert_eq!(h.deadline(10), Some(Duration::from_millis(5040)));
+        assert_eq!(h.deadline(11), Some(Duration::from_millis(7000)));
+        assert!(verify_at(&h, 10, 12, &snap(vec![]), 5040));
+        assert!(!verify_at(&h, 10, 12, &snap(vec![]), 5041));
+    }
+
+    #[test]
+    fn occluder_rects_blocks_every_on_screen_window_above_target() {
+        let target_win = raw(100, 42, "Fixture", false, [100, 100, 500, 400]);
+        let above_ext = raw(200, 99, "Notepad", false, [50, 150, 300, 300]);
+        let above_overlay = raw(201, 88, "Overlay", true, [320, 150, 420, 300]);
+        let above_ime = raw(205, 42, "SoPY_Status", true, [420, 300, 520, 420]);
+        let mut above_hidden = raw(202, 99, "Hidden", false, [100, 100, 500, 400]);
+        above_hidden.visible = false;
+        let mut above_cloaked = raw(203, 99, "Cloaked", false, [100, 100, 500, 400]);
+        above_cloaked.cloaked = true;
+        let below_ext = raw(204, 99, "Behind", false, [100, 100, 500, 400]);
+        let raws = [
+            above_overlay,
+            above_hidden,
+            above_cloaked,
+            above_ime,
+            above_ext,
+            target_win,
+            below_ext,
+        ];
+
+        let rects = occluder_rects(&raws, 100, [100, 100, 500, 400]).unwrap();
+        assert_eq!(
+            rects,
+            vec![[320, 150, 420, 300], [420, 300, 500, 400], [100, 150, 300, 300]]
+        );
+        assert!(is_occluded(&rects, 250, 250));
+        assert!(is_occluded(&rects, 350, 200));
+        assert!(is_occluded(&rects, 450, 350));
+        assert!(!is_occluded(&rects, 310, 250));
+        assert_eq!(occluder_rects(&raws, 999, [100, 100, 500, 400]), None);
+    }
+
+    #[test]
+    fn rejects_skipped_frames_mutations_expiry_capacity_and_region_drift() {
+        let clean = snap(vec![]);
+
+        // Skipped frame 11 breaks chain 10..=12.
+        let skipped = history(&[(10, 1000, vec![]), (12, 1500, vec![])]);
+        assert!(!verify_at(&skipped, 10, 12, &clean, 1600));
+
+        // Clear drops prior frames.
+        let mut cleared = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        cleared.clear();
+        assert!(!verify_at(&cleared, 10, 11, &clean, 1600));
+
+        // Duplicate seq resets prior chain 10; fresh consecutive 11..=12 succeeds.
+        let mut dup = history(&[(10, 1000, vec![]), (11, 1500, vec![]), (11, 1600, vec![])]);
+        assert!(!verify_at(&dup, 10, 11, &clean, 1700));
+        assert!(!verify_at(&dup, 11, 11, &clean, 1700));
+        dup.record(12, clean.clone(), REGION, Duration::from_millis(1800));
+        assert!(verify_at(&dup, 11, 12, &clean, 1900));
+
+        // Mutations in bounds, hwnd, monitor handle/rect, input/motion epoch, or process identity.
+        let hist = history(&[(10, 1000, vec![]), (11, 1500, vec![])]);
+        let mut mutations = Vec::new();
+        for mutator in [
+            (|s: &mut PrivateWindowSnapshot| s.bounds = [101, 100, 501, 400]) as fn(&mut _),
+            |s| s.hwnd = 101,
+            |s| s.monitor = (8, [0, 0, 1920, 1080]),
+            |s| s.monitor = (7, [0, 0, 2560, 1440]),
+            |s| s.epoch = (4, 9),
+            |s| s.epoch = (3, 10),
+        ] {
+            let mut s = snap(vec![]);
+            mutator(&mut s);
+            mutations.push(s);
+        }
+        for mutated in &mutations {
+            assert!(!verify_at(&hist, 10, 11, mutated, 1600));
+        }
+        let replaced = TargetBinding {
+            pid: 42,
+            start_time: 9999,
+        };
+        assert!(!hist.verify(replaced, 10, 11, PT, PX, &clean, Duration::from_millis(1600)));
+
+        // Invalid seq order, zero seq, future latest, expiry (> 5s), and backwards clock.
+        for (source, latest, now_ms) in [
+            (0, 11, 1600),
+            (11, 10, 1600),
+            (10, 12, 1600),
+            (10, 11, 6001),
+            (10, 11, 1499),
+            (10, 11, 999),
+        ] {
+            assert!(!verify_at(&hist, source, latest, &clean, now_ms));
+        }
+
+        // Intermediate frame whose shared region no longer covers the click point fails.
+        let mut reg = history(&[(10, 1000, vec![])]);
+        reg.record(
+            11,
+            clean.clone(),
+            [100.0, 100.0, 100.0, 100.0],
+            Duration::from_millis(1500),
+        );
+        assert!(!verify_at(&reg, 10, 11, &clean, 1600));
+
+        // Capacity cap: 16 frames max (17th evicts 1st).
+        let mut cap = PrivateFrameHistory::default();
+        for seq in 1..=17u32 {
+            cap.record(seq, clean.clone(), REGION, Duration::from_millis(seq as u64 * 100));
+        }
+        assert!(!verify_at(&cap, 1, 17, &clean, 1800));
+        assert!(verify_at(&cap, 2, 17, &clean, 1800));
+    }
+
+    #[test]
+    fn monitor_matches_spec_enforces_selected_display() {
+        let m = (12345, [0, 0, 1920, 1080]);
+        assert!(monitor_matches_spec(m, None));
+        assert!(monitor_matches_spec(m, Some("12345")));
+        assert!(monitor_matches_spec(m, Some("12345,0,0,1920,1080")));
+        for bad in [Some("99999"), Some("12345,0,0,2560,1440"), Some("bad"), Some("")] {
+            assert!(!monitor_matches_spec(m, bad));
+        }
+        assert!(!monitor_matches_spec((0, [0, 0, 1920, 1080]), None));
+        assert!(!monitor_matches_spec((12345, [0, 0, 0, 1080]), None));
     }
 }

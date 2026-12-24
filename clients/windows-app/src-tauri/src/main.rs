@@ -296,6 +296,15 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     if matches!(op, "task" | "live") {
         cmd.env("STARDIVE_ISLAND_INPUT", "1");
     }
+    // Only our own click-through indicator can be excluded from the native window proof.
+    if op == "live"
+        && let Some(ink) = app.get_webview_window("ink").and_then(|w| w.hwnd().ok())
+    {
+        cmd.env(
+            "STARDIVE_INK_WINDOW",
+            format!("{}:{}", std::process::id(), ink.0 as isize),
+        );
+    }
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
     if job && lock.is_some() {
         return Err("请先停止当前任务".into());

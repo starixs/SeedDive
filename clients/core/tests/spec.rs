@@ -94,6 +94,7 @@ fn client_payloads_fit_the_spec() {
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
+            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             drive_consent: None,
             platform: Some("windows".into()),

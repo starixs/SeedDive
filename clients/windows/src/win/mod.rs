@@ -10,6 +10,7 @@ pub mod jpeg;
 mod landing;
 mod launch;
 pub mod monitor;
+mod private_click;
 pub mod probe;
 mod receiver;
 

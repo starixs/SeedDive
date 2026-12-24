@@ -384,6 +384,9 @@ TALK_PACKET_GAP_S = 12.0
 
 
 class Session:
+    private_click_negotiated = False
+    private_table_span = None
+
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
@@ -608,6 +611,7 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
+            self.private_table_span = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
@@ -711,6 +715,16 @@ class Session:
                 self.capabilities.add("draw")
                 if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
                     self.capabilities.add("seed.direct")
+                if (
+                    self.private_capture
+                    and capture == "app"
+                    and "input.private_click" in self.capabilities
+                    and self.ring.newest() is None
+                ):
+                    from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                    self.private_click_negotiated = True
+                    self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -855,6 +869,7 @@ class Session:
                 table = self.elements.latest
                 if invalidated and table is not None and table.frame_seq >= seq:
                     self.elements.clear()
+                    self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         pushed = self.ring.push(
@@ -1190,7 +1205,14 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
-                for f in self.ring.latest(self.cfg.ring_size):
+                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                limit = (
+                    max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES)
+                    if self.private_click_negotiated
+                    else self.cfg.ring_size
+                )
+                for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
@@ -1398,7 +1420,21 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d, ordered=True)
+                # The client starts its chain in live mode. An in-flight
+                # command can still change focus before its acknowledgement.
+                if not (
+                    self.private_click_negotiated
+                    and self.mode == "background"
+                    and self.live is not None
+                    and self.sent_cmd_id not in self.pending
+                ):
+                    self.elements.receive(d, ordered=True)
+                else:
+                    before_table = self.elements.latest
+                    before_received = self.elements.received
+                    self.elements.receive(d, ordered=True)
+                    if self.elements.received > before_received:
+                        self._note_private_table(before_table, d["frame_seq"], d.get("unchanged") is True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
@@ -1419,6 +1455,22 @@ class Session:
                     await self.publish_tasks()
             case _:
                 raise ValueError("unknown event")
+
+    def _note_private_table(self, before_table, seq: int, unchanged: bool) -> None:
+        current = self.elements.latest
+        if current is None or current.truncated:
+            self.private_table_span = None
+            return
+        span = self.private_table_span
+        if span is not None and seq <= span[2]:
+            self.private_table_span = (None, span[2], span[2])
+        elif unchanged and current is before_table:
+            if span is not None and span[0] is current and seq == span[2] + 1:
+                self.private_table_span = (current, span[1], seq)
+            else:
+                self.private_table_span = (current, seq, seq)
+        else:
+            self.private_table_span = (current, seq, seq)
 
     def draw_event(self, d):
         """`draw.event` from the client: the user cleared or dismissed drawings,
@@ -1549,6 +1601,12 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.sync_held()
         guide = self.mode == "guide"
+        gate = WireGate(
+            self,
+            decision,
+            direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
+        )
+        sink.gate = gate
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1556,11 +1614,7 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(
-                self,
-                decision,
-                direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
-            ),
+            gate=gate,
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
@@ -2183,6 +2237,7 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
@@ -3121,6 +3176,7 @@ class Session:
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
         self.click_history = None
+        self.private_table_span = None
         if agent is None:
             # Retire the unpublished attempt before yielding. No commands can
             # originate from it, and the client waits for a provider-matched off.
@@ -3263,11 +3319,17 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
+                from .windows_click import is_plain_left_click_line
+
                 windows_step = step is not None and self.platform == "windows"
                 if step and (
                     len(lines) != 1
                     or self.local
-                    or not step.valid(self, windows_click=windows_step and lines[0].startswith("click "))
+                    or not step.valid(
+                        self,
+                        windows_click=windows_step and lines[0].startswith("click "),
+                        private_click=windows_step and is_plain_left_click_line(lines[0]),
+                    )
                 ):
                     return ["denied: stale_view"]
                 brain = self.brain(direct=True, live_step=step) if step else self.brain(direct=True)
@@ -3333,6 +3395,7 @@ class Session:
             self.control_question = None
             self.stopping = True
             self._invalidate_observations()
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
             try:
@@ -3556,6 +3619,8 @@ class Session:
                         # withdrawn while the cancelled transcription drains.
                         self.idle()
                         self.validate_mode(mode)
+                    if mode != self.mode:
+                        self.private_table_span = None
                     self.mode = mode
                     return dict(mode=self.mode)
             case "stop":

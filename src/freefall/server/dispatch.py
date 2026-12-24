@@ -51,6 +51,13 @@ from ..tasks.routines import Recording
 from .action_approval import needs_approval, sensitive_control
 from .display_stream import AnswerView
 from .screen_directory import ScreenDirectory, names_for
+from .windows_click import (
+    can_verify_private_click,
+    is_single_left_click,
+    private_click_candidate,
+    private_click_needs_rollover_wait,
+    verify_private_click,
+)
 from .windows_outcome import activation_goal, literal, relative_target
 
 
@@ -470,6 +477,7 @@ class WireGate(SafetyGate):
         self.held = session.held
         self.line = session.typed_line
         self.unverified_target: Command | None = None
+        self.ordinary_allow: Command | None = None
 
     directory: ScreenDirectory | None = None
 
@@ -693,11 +701,26 @@ class WireGate(SafetyGate):
         return v
 
     async def finalize(self, cmd, v):
+        self.ordinary_allow = None
+        raw_allow = v.action == "allow"
         v = self.ordered_verdict(cmd, v)
         if self.direct:
             return await super().finalize(cmd, v)
         if cmd is self.unverified_target and self.confirmations and v.action == "allow":
             v.action, v.reason = "confirm", "target is unverified because the app's safety information is out of date"
+        self.ordinary_allow = (
+            cmd
+            if (
+                self.mode != "off"
+                and raw_allow
+                and v.action == "allow"
+                and not v.reason.endswith("(confirmations off)")
+                and cmd is not self.unverified_target
+                and not self.held_keys()
+                and not self.mouse_held()
+            )
+            else None
+        )
         s = self.s
         if getattr(s, "desktop", None) and s.platform == "windows" and s.owner:
             # Never put the reason, decider response or target label on the pipe.
@@ -870,14 +893,24 @@ class LiveStep:
                 bundle if isinstance(bundle, str) and bundle else None,
             )
 
-    def valid(self, session, *, windows_click=False):
+    def valid(self, session, *, windows_click=False, private_click=False):
         if self.target_valid and not self.target_valid():
             return False
         if self.mode != session.mode or session.stopping or session.frame_hold(self.source) is not None:
             return False
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
-        mismatch = _approval_mismatch(self.source, session.ring.newest(), session.clock.now())
+        latest = session.ring.newest()
+        mismatch = _approval_mismatch(self.source, latest, session.clock.now())
+        if (
+            private_click
+            and mismatch in (None, "pixels")
+            and latest is not None
+            and latest.seq > self.source.seq
+            and session.private_click_negotiated
+            and session.mode == "background"
+        ):
+            return can_verify_private_click(session, self)
         return mismatch is None or (
             mismatch == "pixels"
             and (
@@ -917,6 +950,7 @@ class WireSink(Executor):
         self.caption_points = None
         self.caption_click = None
         self.instant_mapping = None
+        self.gate = None
 
     @staticmethod
     def pointer_mapping(frame):
@@ -1272,20 +1306,74 @@ class WireSink(Executor):
             if self.stopping() or (live and getattr(live, "holding_input", lambda: False)()):
                 return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         step = self.live_step if not self.releasing() else None
+        verified_private = None
+        latest_frame = s.ring.newest()
+        private_click_scope = (
+            step is not None
+            and not action
+            and frame is step.source
+            and s.private_click_negotiated
+            and s.mode == "background"
+            and is_single_left_click(cmd)
+            and latest_frame is not None
+        )
+        step_mismatch = _approval_mismatch(frame, latest_frame, s.clock.now()) if private_click_scope else None
+        private_click_eligible = (
+            private_click_scope
+            and not approved
+            and step_mismatch in (None, "pixels")
+            and self.screen_directory is None
+            and self.strategy_guard is None
+            and self.instant_mapping is None
+            and not self.display_versions
+            and private_click_candidate(s, step, cmd, frame, self.gate, item)
+        )
+        private_click_rollover = (
+            private_click_eligible and latest_frame is frame and private_click_needs_rollover_wait(s, frame)
+        )
+        if (private_click_scope and latest_frame.seq > frame.seq) or private_click_rollover:
+            if not private_click_eligible:
+                return ExecResult(cmd, error="stale_target")
+            verified_private = await verify_private_click(
+                s, step, cmd, frame, self.gate, item, wait_for_next=private_click_rollover
+            )
+            timeline_mark(
+                "click_revalidated" if verified_private is not None else "click_changed",
+                cmd_id=item["cmd_id"],
+                verb=cmd.verb,
+            )
+            s.desktop.send("frame_refresh", same=verified_private is not None)
+            if self.stopping() or (live and getattr(live, "holding_input", lambda: False)()):
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if verified_private is None:
+                return ExecResult(cmd, error="stale_target")
         if step:
             # Re-check after any gate or user confirmation. Never rebase coordinates.
-            if step.sent or not step.valid(s, windows_click=verify_live):
+            if verified_private is not None:
+                if (
+                    step.sent
+                    or s.ring.newest() is not verified_private
+                    or not step.valid(s, private_click=True)
+                    or not private_click_candidate(s, step, cmd, frame, self.gate, item)
+                ):
+                    return ExecResult(cmd, error="stale_target")
+            elif step.sent or not step.valid(s, windows_click=verify_live):
                 return ExecResult(cmd, error="stale_target")
             # Windows already checked the source and may have refreshed its mapping.
             # Other clients need the original sequence for their native checks.
             if not _windows_desktop(s):
                 item["seq"] = item["frame_seq"] = step.source.seq
+            if verified_private is not None:
+                item["private_click_seq"] = verified_private.seq
+                item.pop("target", None)
             if step.after_click:
                 if cmd.verb != "type" or step.mode != "background":
                     return ExecResult(cmd, error="focus_unverified")
                 item["after_click"] = step.after_click
             step.sent = True
             step.error = "no_ack"
+            if self.gate is not None:
+                self.gate.ordinary_allow = None
         s.sent_cmd_id = s.cmd_id
         if desktop:
             # Record only dispatched steps, with the checked target and no typed content.
@@ -1311,6 +1399,8 @@ class WireSink(Executor):
             step.trace("dispatch", frame_seq=item["frame_seq"], serial=s.serial)
         if step and step.record_command:
             step.record_command(item, None)
+        if s.private_click_negotiated and cmd.verb in MUTATING | {"release", "move"}:
+            s.private_table_span = None
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if step and step.record_command:
             step.record_command(None, reply)

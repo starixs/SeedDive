@@ -650,6 +650,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var open_folder: ElementRef?
     /// Only after input.single_window negotiation. Never send an unguarded replacement.
     public var single_window: Bool?
+    /// Windows-only proof. A Mac must refuse the command if this is present.
+    public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID
@@ -672,7 +674,10 @@ public struct WireCommand: Codable, Equatable, Sendable {
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
         open_folder = try c.decodeIfPresent(ElementRef.self, forKey: .open_folder)
-        // An explicit null must not silently become an ordinary key press.
+        // A null guard must never become an ordinary click or key press.
+        if c.contains(.private_click_seq) {
+            private_click_seq = try c.decode(UInt32.self, forKey: .private_click_seq)
+        }
         if c.contains(.single_window) {
             single_window = try c.decode(Bool.self, forKey: .single_window)
         }

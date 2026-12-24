@@ -98,6 +98,26 @@ pub struct Inspection {
 }
 
 pub trait Input {
+    fn supports_private_click(&self) -> bool {
+        false
+    }
+
+    /// Record the physical window for this private frame before the grab.
+    fn observe_private_frame(&mut self, _target: TargetBinding, _region: [f64; 4], _seq: u32) {}
+
+    fn reset_private_frames(&mut self) {}
+
+    /// Verify the original receiver through the latest shared frame and post once.
+    fn guarded_click(
+        &mut self,
+        _events: &[PlannedEvent],
+        _target: TargetBinding,
+        _source: u32,
+        _latest: u32,
+    ) -> Result<&'static str, String> {
+        Err("stale_target".into())
+    }
+
     fn supports_guarded_keys(&self) -> bool {
         false
     }

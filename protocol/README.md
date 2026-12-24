@@ -41,6 +41,20 @@ ignore the field and execute the original gesture. Deploy the updated
 client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.
 
+A Windows client can advertise `input.private_click` in an owner-bound
+Background session sharing one app. For Qwen real-time voice via Raixis,
+a single left click that refers to an earlier frame needs proof even
+when the JPEGs match.
+A window that covered the target may be absent from an app-only capture.
+The brain checks the entire frame sequence, the scene, the 64×64 target
+area and the control table. It sends the original
+`seq` and `frame_seq` plus `private_click_seq`, the last frame checked.
+The client requires that exact latest sequence, the original mapping and
+continuous proof of the same window. It checks the receiver and user
+takeover immediately before input. A missing or invalid proof stops the
+click. Never retry it as an ordinary click. Older clients keep the full
+image check.
+
 For a plain arrow key that requires a single window, the brain must first
 check for `input.single_window` in this session's capabilities. Only a Mac
 client capturing one app in Background mode advertises it. Set
