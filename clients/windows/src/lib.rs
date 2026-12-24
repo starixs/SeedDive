@@ -189,6 +189,7 @@ fn desktop_launch(a: &Args) -> bool {
 
 /// Only full-screen desktop Drive sessions can invoke `win::launch::activate`,
 /// so prewarm `shell:AppsFolder` and the default browser only in that scope.
+#[cfg(any(windows, test))]
 fn should_prewarm_catalog(a: &Args, desktop: bool, has_display: bool) -> bool {
     a.private.is_none() && a.mode == freefall_client_core::protocol::Mode::Drive && desktop && has_display
 }
