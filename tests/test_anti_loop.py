@@ -61,15 +61,16 @@ def test_dead_button_hits_same_16px_zone_at_most_twice_and_triggers_inspect():
             self._base_jpeg = _jpeg(1000, 1000, (80, 80, 80))
 
         def frame(self, seq: int) -> None:
-            # A real desktop clock/badge flickers in a tiny top-right corner (<2% of tiles)
-            # so FrameRing sees a changed frame, while the stubborn popup at (500,500) never closes.
+            # Simulates a stubborn popup whose close button flashes on click (passing click-ROI
+            # visibility checks) while the popup itself never closes (<8% tiles changed).
             import io
             from PIL import Image, ImageDraw
 
             im = Image.new("RGB", (1000, 1000), (80, 80, 80))
             draw = ImageDraw.Draw(im)
             draw.rectangle([420, 420, 580, 580], fill=(230, 230, 230))  # stubborn popup
-            draw.rectangle([940, 10, 990, 40], fill=((seq * 60) % 255, 20, 200))  # corner clock tick
+            btn_color = (40, 110, 240) if seq % 2 else (210, 60, 60)
+            draw.rectangle([490, 490, 510, 510], fill=btn_color)  # button press highlight inside click ROI
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=80)
             self.session.media(HEADER.pack(1, float(seq), seq) + buf.getvalue())

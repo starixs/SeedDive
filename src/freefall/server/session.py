@@ -546,6 +546,9 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.desktop_memory = None
+        self._fastbrain_task_seq = 0
+        self._pending_fastbrain_purge = False
+        self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -1727,27 +1730,97 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
+    def _purge_managed_fastbrain_db(self) -> None:
+        """Purge the managed fast-brain SQLite store for an authenticated local owner."""
+        if not self.owner:
+            return
+        data_dir = getattr(self.cfg, "data_dir", "") or ""
+        if not data_dir:
+            return
+        from pathlib import Path
+
+        db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
+        if not db_path.exists() or db_path.is_symlink():
+            self._pending_fastbrain_purge = False
+            return
+        from ..skydive.context import ColdMemoryStore
+
+        try:
+            store = ColdMemoryStore(db_path, encrypt=False)
+            try:
+                store.purge_scope("", vacuum=True)
+            finally:
+                store.close()
+            self._pending_fastbrain_purge = False
+        except Exception as exc:
+            self._pending_fastbrain_purge = True
+            log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+
     def set_memory(self, text):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
         updated = text.strip()
-        if self.memory and self.memory != updated:
-            # A provider dialog can retain its original instructions. Never
-            # attach an obsolete memory snapshot to a future wake.
-            self.voice_session_id = "s_" + uuid.uuid4().hex
-            if not updated:
-                # A cold provider can otherwise recover erased information from
-                # a prior reply or from a task that completes after revocation.
-                self.voice_context.reset_history()
-                self._conversation_tasks.clear()
-                if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
-                    self.live.revoke_memory()
-        self.memory = updated
-        if not self.memory:
+        changed = self.memory != updated
+        if not updated:
+            had_memory = bool(self.memory)
+            if had_memory or self.live is not None or self._qwen_text_agent is not None:
+                self.voice_session_id = "s_" + uuid.uuid4().hex
+            self.voice_context.reset_history()
+            self._conversation_tasks.clear()
             self._history.clear()
-            for agent in (self.live, getattr(self, "_qwen_text_agent", None)):
-                if agent is not None and not isinstance(agent, SeedRealtimeAgent) and hasattr(agent, "revoke_memory"):
-                    agent.revoke_memory()
+            if had_memory:
+                self.guide_history.clear()
+                self._guide_history_times.clear()
+            revoked_live = False
+            if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
+                self.live.revoke_memory()
+            elif self.live is not None and hasattr(self.live, "revoke_memory"):
+                self.live.revoke_memory()
+                revoked_live = True
+            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
+                self._qwen_text_agent.revoke_memory()
+                revoked_live = True
+            for retiring in list(self._retiring_live_agents):
+                if hasattr(retiring, "revoke_memory"):
+                    retiring.revoke_memory()
+                    revoked_live = True
+            if not revoked_live and (had_memory or self._pending_fastbrain_purge):
+                self._purge_managed_fastbrain_db()
+        elif self.memory and changed:
+            self.voice_session_id = "s_" + uuid.uuid4().hex
+        self.memory = updated
+        if updated and changed:
+            if self.live is not None and hasattr(self.live, "refresh_user_context"):
+                self.live.refresh_user_context()
+            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
+                self._qwen_text_agent.refresh_user_context()
+
+    async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
+        """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""
+        if self.mode == "dry-run":
+            return
+        from ..skydive.context import contains_sensitive_secret, redact_memory_text
+
+        if not isinstance(title, str) or not title.strip() or contains_sensitive_secret(title):
+            return
+        safe_title = redact_memory_text(title.strip(), limit=200).strip()
+        if not safe_title or "[redacted" in safe_title:
+            return
+        if self.desktop_memory is not None:
+            try:
+                self.desktop_memory.record(safe_title)
+            except (OSError, ValueError):
+                pass
+            else:
+                self.memory = self.desktop_memory.context()
+        self._fastbrain_task_seq += 1
+        task_id = f"fb_{self._fastbrain_task_seq}"
+        await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
+        final_state = "done" if outcome in ("done", "asked") else "stopped"
+        payload = {"task_id": task_id, "state": final_state, "title": safe_title, "origin": "user"}
+        if outcome == "asked":
+            payload["needs_input"] = True
+        await self.emit("task.updated", **payload)
 
     @property
     def memory_on(self):
@@ -1839,10 +1912,19 @@ class Session:
                 return None
         return spec
 
+    def _track_retiring_live(self, agent) -> None:
+        if not hasattr(agent, "revoke_memory"):
+            return
+        writer = getattr(agent, "_write_worker", None)
+        if writer is not None and not writer.done():
+            self._retiring_live_agents.add(agent)
+            writer.add_done_callback(lambda _t, a=agent: self._retiring_live_agents.discard(a))
+
     async def _close_qwen_text_agent(self) -> None:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
         if agent is not None:
+            self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None, selection=None):
@@ -3298,6 +3380,7 @@ class Session:
             # A stopped stream can still be saving the previous conversation.
             stop_stream = getattr(agent, "stop_stream", None)
             if notify and not self._closed and stop_stream is not None:
+                self._track_retiring_live(agent)
                 await stop_stream(self._live_writes)
             else:
                 await agent.close()
