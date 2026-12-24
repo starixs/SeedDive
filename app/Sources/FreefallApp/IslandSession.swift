@@ -200,6 +200,25 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    @Published private(set) var hasCustomPosition = false
+    private var panelDragging = false
+    var isPanelDragging: Bool { panelDragging }
+    var isPointDragging: Bool { dragging }
+    var dragBegin: (() -> Void)?
+    var dragMove: ((CGPoint) -> Void)?
+    var dragEnd: (() -> Void)?
+    var resetPosition: (() -> Void)?
+
+    func setPanelDragging(_ active: Bool) {
+        guard panelDragging != active else { return }
+        panelDragging = active
+        armTimeout()
+    }
+
+    func updateCustomPosition(_ custom: Bool) {
+        if hasCustomPosition != custom { hasCustomPosition = custom }
+    }
+
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
     var isTimeoutSuppressed: Bool { timeoutSuppressed }
@@ -545,7 +564,7 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
-        state.canStop || (phase == .reply && state.turnProgress == .question)
+        panelDragging || state.canStop || (phase == .reply && state.turnProgress == .question)
     }
 
     private var isPausedListeningPhase: Bool {

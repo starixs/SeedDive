@@ -14,6 +14,7 @@ struct AgentIsland: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.onboardingStatic) private var still
     @ViewState private var raised = false
+    @ViewState private var panelDragActive = false
 
     init(session: IslandSession) {
         self.session = session
@@ -54,6 +55,40 @@ struct AgentIsland: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: isCompactPill ? 28 : 22, style: .continuous)
+        islandSurface(shape: shape)
+            .clipShape(shape)
+            .foregroundStyle(isCompactPill ? Color.white : P.ink).tint(isCompactPill ? P.signal : P.accent)
+            .environment(\.colorScheme, isCompactPill ? .dark : scheme)
+            .onHover { inside in
+                session.hover(inside)
+                if case .approval(let decision) = session.content, state.overlay.model.confirm?.start == decision.start {
+                    state.overlay.model.hoverConfirm(inside)
+                }
+            }
+            .onMoveCommand { direction in
+                guard phase == .approval else { return }
+                if direction == .left { session.send(.biasLeft) }
+                else if direction == .right { session.send(.biasRight) }
+            }
+            .onExitCommand {
+                if case .approval(let c) = session.content { state.decline(c) }
+                else if inPlaceTyping { session.toggleEditing() }
+                else { session.send(state.canStop ? .stop : .dismiss) }
+            }
+            .onChange(of: phase, initial: true) { _, new in
+                if new == .typing { DispatchQueue.main.async { typing = true } }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("StarDive Agent Island")
+            .accessibilityValue(signalDescription)
+            .onChange(of: session.signal) { _, _ in
+                guard !still, phase != .approval, !signalDescription.isEmpty else { return }
+                Announcer.shared.announce(signalDescription)
+            }
+    }
+
+    @ViewBuilder
+    private var islandBodyContent: some View {
         ZStack {
             if phase == .approval, case .approval(let decision) = session.content {
                 decisionView(decision)
@@ -92,51 +127,35 @@ struct AgentIsland: View {
                 }
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, isCompactPill ? 10 : 12)
-        .frame(width: session.size.width, height: session.size.height)
-        .background(isCompactPill ? P.midnight : P.surface, in: shape)
-        .overlay(shape.strokeBorder(phase == .approval ? P.hold.opacity(0.75) : phase == .invitation ? P.signal.opacity(0.66) : isCompactPill ? Color.white.opacity(0.19) : P.hairlineStrong,
-                                    lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
-            .allowsHitTesting(false))
-        .overlay(alignment: .topLeading) {
-            if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
-                IslandMark(signal: session.signal, level: state.micBars,
-                           background: isCompactPill ? P.midnight : P.surface,
-                           ink: isCompactPill ? .white : P.ink,
-                           still: still)
-                    .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
-                    .allowsHitTesting(false)
+    }
+
+    private func islandSurface(shape: RoundedRectangle) -> some View {
+        islandBodyContent
+            .padding(.horizontal, 16).padding(.vertical, isCompactPill ? 10 : 12)
+            .frame(width: session.size.width, height: session.size.height)
+            .background {
+                shape
+                    .fill(isCompactPill ? P.midnight : P.surface)
+                    .contentShape(shape)
+                    .onTapGesture(count: 2) {
+                        guard session.hasCustomPosition, phase != .typing, phase != .approval else { return }
+                        session.resetPosition?()
+                    }
             }
-        }
-        .clipShape(shape)
-        .foregroundStyle(isCompactPill ? Color.white : P.ink).tint(isCompactPill ? P.signal : P.accent)
-        .environment(\.colorScheme, isCompactPill ? .dark : scheme)
-        .onHover { inside in
-            session.hover(inside)
-            if case .approval(let decision) = session.content, state.overlay.model.confirm?.start == decision.start {
-                state.overlay.model.hoverConfirm(inside)
+            .gesture(panelDragGesture)
+            .overlay(shape.strokeBorder(phase == .approval ? P.hold.opacity(0.75) : phase == .invitation ? P.signal.opacity(0.66) : isCompactPill ? Color.white.opacity(0.19) : P.hairlineStrong,
+                                        lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
+                .allowsHitTesting(false))
+            .overlay(alignment: .topLeading) {
+                if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
+                    IslandMark(signal: session.signal, level: state.micBars,
+                               background: isCompactPill ? P.midnight : P.surface,
+                               ink: isCompactPill ? .white : P.ink,
+                               still: still)
+                        .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .onMoveCommand { direction in
-            guard phase == .approval else { return }
-            if direction == .left { session.send(.biasLeft) }
-            else if direction == .right { session.send(.biasRight) }
-        }
-        .onExitCommand {
-            if case .approval(let c) = session.content { state.decline(c) }
-            else if inPlaceTyping { session.toggleEditing() }
-            else { session.send(state.canStop ? .stop : .dismiss) }
-        }
-        .onChange(of: phase, initial: true) { _, new in
-            if new == .typing { DispatchQueue.main.async { typing = true } }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("StarDive Agent Island")
-        .accessibilityValue(signalDescription)
-        .onChange(of: session.signal) { _, _ in
-            guard !still, phase != .approval, !signalDescription.isEmpty else { return }
-            Announcer.shared.announce(signalDescription)
-        }
     }
 
     private var signalDescription: String {
@@ -369,6 +388,7 @@ struct AgentIsland: View {
                         Text(session.transcript).font(T.caption).lineLimit(1)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if session.pointCount > 0 {
                     HStack(spacing: 4) {
@@ -666,6 +686,23 @@ struct AgentIsland: View {
         return state.arkCaptureIssue != nil
     }
 
+    private var panelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { _ in
+                guard !session.isPointDragging else { return }
+                if !panelDragActive {
+                    panelDragActive = true
+                    session.dragBegin?()
+                }
+                session.dragMove?(NSEvent.mouseLocation)
+            }
+            .onEnded { _ in
+                guard panelDragActive else { return }
+                panelDragActive = false
+                session.dragEnd?()
+            }
+    }
+
     private var more: some View {
         SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
                  verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
@@ -762,6 +799,15 @@ struct AgentIsland: View {
                 state.showSettings(.general)
             },
         ]
+        if session.hasCustomPosition {
+            navItems.append(SeedMenuItem(
+                id: "reset-position",
+                title: tr("恢复默认位置", "Reset position"),
+                symbol: "arrow.counterclockwise"
+            ) {
+                session.resetPosition?()
+            })
+        }
         if !state.live && !state.canStop && phase != .hidden {
             navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
                 session.send(.dismiss)
