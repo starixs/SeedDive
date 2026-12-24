@@ -218,7 +218,7 @@ final class IslandSession: ObservableObject {
             let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
         } else if (phase == .listening || (phase == .typing && pointCount == 0))
-            && (state.live || (state.listeningPaused && state.automaticIslandVoice)) {
+            && (state.live || state.usesUnifiedIsland) {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         let text: String
@@ -294,6 +294,17 @@ final class IslandSession: ObservableObject {
             self.editing = true
             self.refresh()
         }
+        state.onEscapePause = { [weak self] in
+            guard let self else { return }
+            self.clearPoints()
+            if self.editing {
+                self.editing = false
+                self.finishEditing()
+            }
+            self.invitation = false
+            self.cancelWait()
+            self.schedule()
+        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
@@ -315,7 +326,7 @@ final class IslandSession: ObservableObject {
 
     func invite() {
         guard state.onboarded, phase == .hidden else { return }
-        invitation = true
+        if !state.usesUnifiedIsland { invitation = true }
         presented = true
         refresh()
     }
@@ -375,7 +386,7 @@ final class IslandSession: ObservableObject {
             presented = true
             invitation = false
             editing = true
-        case .tapSpeech where state.automaticIslandVoice:
+        case .tapSpeech where state.usesUnifiedIsland:
             toggleLive()
             return
         case .beginSpeech, .tapSpeech:
@@ -414,11 +425,12 @@ final class IslandSession: ObservableObject {
             editing = false
             finishEditing()
             invitation = false
-            presented = state.live
+            let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
+            presented = keepVisible
             wasBusy = false
             latestTask = nil
             completion = ""
-            set(state.live ? .listening : .hidden)
+            set(keepVisible ? .listening : .hidden)
             return
         case .dismiss:
             state.cancelLiveStart()
@@ -666,10 +678,12 @@ final class IslandSession: ObservableObject {
         }
         if let answer = state.answer, !answer.isEmpty {
             set(.reply, .text(answer))
-        } else if state.live || (state.listeningPaused && state.automaticIslandVoice) {
+        } else if state.live {
             set(.listening)
         } else if awaitingSpeech {
             set(.processing)
+        } else if state.usesUnifiedIsland {
+            set(.listening)
         } else if !completion.isEmpty {
             set(.finished, .text(completion))
         } else {

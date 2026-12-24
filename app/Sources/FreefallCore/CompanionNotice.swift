@@ -310,8 +310,8 @@ public enum ListeningGuidance {
     }
 
     public static var pauseHelp: String {
-        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（点麦克风即可恢复）",
-           "Pause listening and mute while silent to avoid ongoing credit and token usage (click the mic to resume)")
+        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（连按两次 Esc 也可暂停，点麦克风即可恢复）",
+           "Pause listening and mute while silent to avoid ongoing credit and token usage (press Esc twice to pause, click the mic to resume)")
     }
 
     public static var resumeHelp: String {

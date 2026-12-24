@@ -60,7 +60,7 @@ extension SettingsView {
             }
         }
         PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
-            PreferenceRow(tr("立即停止所有任务", "Stop everything")) {
+            PreferenceRow(tr("暂停聆听并停止任务", "Pause listening & stop tasks")) {
                 StopShortcutHint()
             }
             PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {

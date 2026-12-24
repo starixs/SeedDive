@@ -249,11 +249,12 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
         #expect(r.cgImage != nil, "island failed to render for \(status)")
     }
 
-    // Once signed in, the island transitions out of sign-in problem state cleanly.
+    // Once signed in, the island transitions out of sign-in problem state cleanly
+    // onto the unified paused listening bar (legacy .ready screen is retired).
     state.raixisStatus = .signedIn(.init(email: "alice@example.com", displayName: "Alice", credits: 42))
     #expect(!state.needsRaixisSignIn)
     island.refresh()
-    #expect(island.phase == .ready)
+    #expect(island.phase == .listening && !state.live)
 }
 
 @MainActor

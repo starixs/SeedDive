@@ -441,7 +441,7 @@ struct SettingsView: View {
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
                                  tr("允许操控真实键鼠", "Control real mouse and keyboard"),
                                  $state.driveConsent)
-                PreferenceRow(tr("紧急停止", "Stop everything")) {
+                PreferenceRow(tr("暂停与紧急停止", "Pause & emergency stop")) {
                     StopShortcutHint()
                 }
                 PreferenceRow(tr("鼠标接管灵敏度", "Pointer tolerance")) {
@@ -857,7 +857,7 @@ struct StopShortcutHint: View {
             SeedKeycap(text: "Esc")
             if !SeedLanguage.chinese { Text("twice within 1 second") }
             if showsAction {
-                Text(tr("即可停止任务并关麦", "to stop and mute")).foregroundStyle(P.danger)
+                Text(tr("即可暂停聆听并停止任务", "to pause listening and stop tasks")).foregroundStyle(P.danger)
             }
         }
         .font(T.label)

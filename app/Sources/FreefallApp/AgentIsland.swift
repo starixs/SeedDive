@@ -68,7 +68,7 @@ struct AgentIsland: View {
                 HStack(spacing: 10) {
                     markSlot
                     if phase == .invitation {
-                        if state.automaticIslandVoice {
+                        if state.usesUnifiedIsland {
                             wakeHint
                         } else if state.shortcutNote == nil {
                             shortcut
@@ -171,7 +171,7 @@ struct AgentIsland: View {
     }
 
     private var isPausedListening: Bool {
-        !state.live && state.listeningPaused && state.automaticIslandVoice
+        !state.live && state.usesUnifiedIsland
     }
 
     private var isListeningBarContext: Bool {
@@ -192,27 +192,18 @@ struct AgentIsland: View {
     }
 
     @ViewBuilder private var wakeHint: some View {
-        if state.listeningPaused {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(ListeningGuidance.pausedHeadline)
-                        .font(phase == .invitation ? T.headline : T.title)
-                        .lineLimit(1).minimumScaleFactor(0.82)
-                    VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
-                }
-                if phase != .invitation {
-                    Text(pausedCaption)
-                        .font(T.caption).foregroundStyle(P.ink2)
-                        .lineLimit(1).minimumScaleFactor(0.85)
-                }
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(ListeningGuidance.pausedHeadline)
+                    .font(phase == .invitation ? T.headline : T.title)
+                    .lineLimit(1).minimumScaleFactor(0.82)
+                VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
             }
-        } else if let key = state.workingOpenShortcut {
-            HStack(spacing: 6) {
-                SeedKeycap(text: key.display, lit: phase == .invitation)
-                Text(tr("唤起即听", "to talk")).font(T.headline)
+            if phase != .invitation {
+                Text(pausedCaption)
+                    .font(T.caption).foregroundStyle(P.ink2)
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
-        } else {
-            Text(tr("从菜单栏唤起", "Open from menu bar")).font(T.headline)
         }
     }
 
@@ -342,12 +333,7 @@ struct AgentIsland: View {
                     more
                 }
             case .ready:
-                if state.usesSkydive && !state.automaticIslandVoice && !state.voiceKeptLocal && !state.voiceStaysLocal {
-                    Button { session.toggleLive() } label: {
-                        Label(tr("开始监听", "Start listening"), systemImage: "mic")
-                    }.buttonStyle(SeedActionLink())
-                    Spacer(minLength: 0)
-                } else if state.automaticIslandVoice {
+                if state.usesUnifiedIsland {
                     wakeHint
                     Spacer(minLength: 0)
                 } else {
@@ -415,7 +401,7 @@ struct AgentIsland: View {
                     if phase == .reply {
                         if state.live && state.liveReady && state.menuBarMicWarning == nil {
                             VoiceprintWave(active: true, level: state.micBars, onDark: isCompactPill, still: still)
-                        } else if state.listeningPaused {
+                        } else if isPausedListening {
                             VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
                         }
                     }
@@ -469,7 +455,7 @@ struct AgentIsland: View {
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
             let pausedInPlace = (phase == .listening || inPlaceTyping) && isPausedListening && !state.listening && !state.awaitingLiveStart
-            let showResume = !state.live && state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart
+            let showResume = !state.live && state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart
                 && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready || phase == .reply)
             if taskStop {
                 if state.live { pauseListeningButton }
@@ -837,7 +823,7 @@ struct AgentIsland: View {
                         .background(P.negative, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(tr("停止当前任务。连按两次 Esc 可同时关麦", "Stop this task. Press Esc twice to also stop listening."))
+                .help(tr("停止当前任务。连按两次 Esc 可同时暂停聆听", "Stop this task. Press Esc twice to also pause listening."))
                 .accessibilityLabel(tr("停止任务", "Stop task"))
             }
             ScrollView {
