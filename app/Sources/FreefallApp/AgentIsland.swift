@@ -508,6 +508,12 @@ struct AgentIsland: View {
         if state.testRun != nil {
             return tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
         }
+        if state.pausedByIdleSilence {
+            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+                return tr("静默超时已暂停 · \(key.display) 或点麦恢复", "Paused after silence · \(key.display) or click mic")
+            }
+            return tr("静默超时已暂停 · 点麦克风恢复", "Paused after silence · Click mic to resume")
+        }
         if state.automaticIslandVoice, let key = state.workingOpenShortcut {
             return tr("不消耗 Token · \(key.display) 或点麦恢复", "Muted · \(key.display) or click mic")
         }

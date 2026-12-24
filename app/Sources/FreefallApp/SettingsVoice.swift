@@ -129,6 +129,16 @@ extension SettingsView {
                 PreferenceHint(tr("未检测到可用麦克风，仍可直接打字使用 StarDive。",
                                   "No microphone detected. You can still type commands in StarDive."))
             }
+            PreferenceRow(tr("静默自动暂停", "Auto-pause on silence")) {
+                SeedSelect(
+                    tr("静默自动暂停", "Auto-pause on silence"),
+                    selection: $state.idlePauseMinutes,
+                    options: AppState.idlePauseOptions.map { SeedSelectOption($0.minutes, title: $0.title) }
+                )
+                .frame(width: 244)
+            }
+            PreferenceHint(tr("持续聆听且无任务时，连续静默达到该时长后自动暂停并关麦，避免持续消耗积分与 Token。",
+                              "While listening with no active task, automatically pauses and mutes after this quiet period to avoid ongoing credit and token usage."))
         }.onAppear {
             if !preview {
                 microphoneList = state.microphones.inputDevices()

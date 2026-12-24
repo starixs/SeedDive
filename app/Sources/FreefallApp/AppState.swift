@@ -630,10 +630,16 @@ final class AppState: ObservableObject {
         }
     }
     @Published var label: BuddyState = .idle {
-        didSet { if menuBarActivity.isActive { cancelLiveStart() } }
+        didSet {
+            if menuBarActivity.isActive { cancelLiveStart() }
+            refreshIdleSilenceTimer()
+        }
     }
     @Published var tasks: [TaskRecord] = [] {
-        didSet { if awaitingLiveStart && current != nil { cancelLiveStart() } }
+        didSet {
+            if awaitingLiveStart && current != nil { cancelLiveStart() }
+            refreshIdleSilenceTimer()
+        }
     }
     private var editedWhilePending = false
     @Published var draft = "" {
@@ -643,19 +649,27 @@ final class AppState: ObservableObject {
         }
     }
     @Published var listening = false
-    @Published var turnProgress: TurnProgress = .idle
+    @Published var turnProgress: TurnProgress = .idle {
+        didSet { refreshIdleSilenceTimer() }
+    }
     var progressTimer: DispatchWorkItem?
     static let liveConfirmationSeconds = 30
     var confirmationWait: Double { Double(live ? Self.liveConfirmationSeconds : countdown) }
     @Published var live = false {
-        didSet { session?.confirmCountdown = confirmationWait }
+        didSet {
+            session?.confirmCountdown = confirmationWait
+            if live { pausedByIdleSilence = false }
+            refreshIdleSilenceTimer()
+        }
     }
     @Published var liveDetail: String?
     @Published var reviewingReplay = false
     @Published private(set) var replay = SkydiveReplay.idle {
         didSet { testRun?.changed(from: oldValue, to: replay) }
     }
-    @Published private(set) var testRun: LocalTestRun?
+    @Published private(set) var testRun: LocalTestRun? {
+        didSet { refreshIdleSilenceTimer() }
+    }
     @Published private(set) var testSave: Task<Void, Never>?
     var recordingOrSaving: Bool { testRun != nil || testSave != nil }
     var installingUpdate: () -> Bool = { false }
@@ -785,13 +799,105 @@ final class AppState: ObservableObject {
         client.startLive(provider: selectedLiveProvider, recordReplay: recordReplay)
     }
     @Published private(set) var listeningPaused = false
+    @Published private(set) var pausedByIdleSilence = false
+    static let defaultIdlePauseMinutes = 5
+    static let idleVoiceActivityLevelThreshold: Double = 0.16
+    static var idlePauseOptions: [(minutes: Int, title: String)] {
+        [
+            (0, tr("关闭", "Off")),
+            (1, tr("1 分钟", "1 min")),
+            (3, tr("3 分钟", "3 min")),
+            (5, tr("5 分钟", "5 min")),
+            (10, tr("10 分钟", "10 min")),
+        ]
+    }
 
-    func pauseListening() {
+    static func normalizedIdlePauseMinutes(_ raw: Int) -> Int {
+        [0, 1, 3, 5, 10].contains(raw) ? raw : defaultIdlePauseMinutes
+    }
+
+    @Published var idlePauseMinutes: Int {
+        didSet {
+            let normalized = Self.normalizedIdlePauseMinutes(idlePauseMinutes)
+            if idlePauseMinutes != normalized {
+                idlePauseMinutes = normalized
+                return
+            }
+            defaults.set(idlePauseMinutes, forKey: "idlePauseMinutes")
+            refreshIdleSilenceTimer(forceReset: true)
+        }
+    }
+
+    private var isIslandTyping = false
+    private var idlePauseWork: DispatchWorkItem?
+    private var lastIdleResetAt: TimeInterval = -.infinity
+    lazy var scheduleIdlePause: (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    var canArmIdleSilencePause: Bool {
+        let labelBusy = label == .working || label == .thinking || label == .waiting
+        let turnBusy = turnProgress == .working || turnProgress == .thinking || turnProgress == .waiting
+        return idlePauseMinutes > 0
+            && live
+            && liveReady
+            && !listening
+            && current == nil
+            && pendingDecision == nil
+            && pendingText.isEmpty
+            && !waitingForDecision
+            && !labelBusy
+            && !turnBusy
+            && !isIslandTyping
+            && testRun == nil
+    }
+
+    func setIslandTyping(_ active: Bool) {
+        guard isIslandTyping != active else { return }
+        isIslandTyping = active
+        refreshIdleSilenceTimer(forceReset: !active)
+    }
+
+    private func cancelIdleSilenceTimer() {
+        idlePauseWork?.cancel()
+        idlePauseWork = nil
+    }
+
+    func refreshIdleSilenceTimer(forceReset: Bool = false) {
+        guard canArmIdleSilencePause else {
+            cancelIdleSilenceTimer()
+            return
+        }
+        if !forceReset && idlePauseWork != nil { return }
+        cancelIdleSilenceTimer()
+        lastIdleResetAt = audioClock()
+        let delay = TimeInterval(idlePauseMinutes * 60)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.canArmIdleSilencePause else { return }
+            self.pauseListening(byIdleSilence: true)
+        }
+        idlePauseWork = work
+        scheduleIdlePause(delay, work)
+    }
+
+    func noteIdleVoiceActivity(force: Bool = false) {
+        guard canArmIdleSilencePause else { return }
+        let now = audioClock()
+        if !force && now - lastIdleResetAt < 1.0 { return }
+        refreshIdleSilenceTimer(forceReset: true)
+    }
+
+    func pauseListening(byIdleSilence: Bool = false) {
         testRun?.wantsFirstStream = false
-        guard live || awaitingLiveStart || wantsLive else { return }
+        cancelIdleSilenceTimer()
+        guard live || awaitingLiveStart || wantsLive else {
+            pausedByIdleSilence = false
+            return
+        }
         cancelLiveStart()
         wantsLive = false
         listeningPaused = true
+        pausedByIdleSilence = byIdleSilence
         if live { setLive(false) }
     }
 
@@ -942,7 +1048,9 @@ final class AppState: ObservableObject {
     var needsTarget: Bool { captureMode == .app ? sharedApp == nil : reviewDisplays }
     @Published var arkFrameReady = false
     @Published var arkCaptureIssue: String? { didSet { if arkCaptureIssue != nil { cancelLiveStart() } } }
-    @Published var liveReady = false
+    @Published var liveReady = false {
+        didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
+    }
     @Published var micBars: Int?
     @Published var barDetail = ""
     @Published var settingsPane: SettingsView.Pane? = .general
@@ -1381,6 +1489,9 @@ final class AppState: ObservableObject {
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
+        idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
+            ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
+            : Self.defaultIdlePauseMinutes
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         skydiveForArk = d.bool(forKey: "skydiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
@@ -1413,6 +1524,7 @@ final class AppState: ObservableObject {
         overlay.model.$confirm.removeDuplicates()
             .handleEvents(receiveOutput: { [weak self] decision in
                 if decision != nil { self?.cancelLiveStart() }
+                self?.refreshIdleSilenceTimer(forceReset: decision == nil)
             })
             .assign(to: &$pendingDecision)
         overlay.drawing.setVisibleToModel(drawingsVisible)
@@ -2406,8 +2518,9 @@ final class AppState: ObservableObject {
         // playback is disabled, without starting a second system voice.
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
-            guard let self, let s, self.session === s, self.live, self.liveReady, self.usesSeedRealtime,
-                  !self.answerIsProblem else { return }
+            guard let self, let s, self.session === s, self.live, self.liveReady else { return }
+            self.noteIdleVoiceActivity(force: true)
+            guard self.usesSeedRealtime, !self.answerIsProblem else { return }
             // Hosted ASR does not guarantee a separate user activity event.
             // Retire the visible answer without deleting conversation history.
             if self.hostedVoice, line.role == "user", line.final == true {
@@ -2422,6 +2535,7 @@ final class AppState: ObservableObject {
         }
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
+            if self.liveReady { self.noteIdleVoiceActivity(force: true) }
             if activity.who == "user", activity.active, self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
             guard self.usesSeedModel else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
@@ -2809,12 +2923,16 @@ final class AppState: ObservableObject {
         audioWatch.start(now: audioClock())
         audioWatchLock.unlock()
         mic.onLevel = { [weak self] lv in
-            DispatchQueue.main.async {
+            let apply = {
                 guard let self, self.audioGeneration == gen else { return }
                 self.overlay.model.setMicLevel(lv)
                 let bars = min(5, max(0, Int(ceil((lv.isFinite ? min(1, max(0, lv)) : 0) * 7))))
                 if self.micBars != bars { self.micBars = bars }
+                if lv.isFinite && lv >= Self.idleVoiceActivityLevelThreshold {
+                    self.noteIdleVoiceActivity()
+                }
             }
+            if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
         }
         mic.onChunk = { [weak self] c in
             guard let self else { return }
@@ -3103,6 +3221,7 @@ final class AppState: ObservableObject {
     /// pause so the island immediately resumes listening.
     func clearListeningPause() {
         listeningPaused = false
+        pausedByIdleSilence = false
     }
 
     /// Returns false when automatic voice wake could not start because no

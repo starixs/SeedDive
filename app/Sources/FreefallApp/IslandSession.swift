@@ -203,7 +203,7 @@ final class IslandSession: ObservableObject {
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
     var isTimeoutSuppressed: Bool { timeoutSuppressed }
-    private var armedTimeout: TimeInterval?
+    private(set) var armedTimeout: TimeInterval?
     /// Quiet delay before a paused listening island automatically tucks away.
     var pausedDismissDelay: TimeInterval = 6
     var isMenuOpen: () -> Bool = { MainActor.assumeIsolated { SeedDropdownCoordinator.shared.isOpen } }
@@ -599,6 +599,7 @@ final class IslandSession: ObservableObject {
         if changed {
             if next != .typing && next != .ready && next != .listening { clearPoints() }
             phase = next
+            state.setIslandTyping(next == .typing)
             if next != .approval { decisionBias = .none }
             if next == .hidden { hovering = false }
         }
