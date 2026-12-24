@@ -1876,7 +1876,7 @@ class QwenDirectLiveAgent:
                     elif (
                         step.readback_at is not None
                         and isinstance(step.after_click, WindowsField)
-                        and await step.after_click.only_caret_changes([raw_frame, changed])
+                        and await step.after_click.edit_unpainted(raw_frame, changed)
                     ):
                         # UIA can read the new value before the first repaint.
                         # Neither the old draft nor its blinking caret is a repaint.

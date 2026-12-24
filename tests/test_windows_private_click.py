@@ -628,7 +628,19 @@ def test_bound_edit_out_of_range_clocks(monkeypatch, oversize):
 
 @pytest.mark.parametrize(
     "state",
-    ["unchanged", "blink", "painted", "static", "after_readback", "painted_after_readback", "blink_after_readback"],
+    [
+        "unchanged",
+        "blink",
+        "painted",
+        "static",
+        "after_readback",
+        "painted_after_readback",
+        "painted_title_after_readback",
+        "painted_scene_after_readback",
+        "blink_after_readback",
+        "title_after_readback",
+        "title_blink_after_readback",
+    ],
 )
 def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state):
     from freefall.skydive.dsl import parse_dsl_line
@@ -639,8 +651,17 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
         await s.live_act(["click 150 95"], step=click)
         s.live._clicked_field = click.text_target
         source = await _push_frame(s, 26, _frame_jpeg(), t=100.2, unchanged=True)
-        repaint = _frame_jpeg(patch=((139, 86, 175, 102), (28, 28, 28)))
-        first = {"blink": _blink(), "painted": repaint}.get(state.removesuffix("_after_readback"), source.jpeg)
+        text = ((139, 86, 175, 102), (28, 28, 28))
+        repaint = _frame_jpeg(patch=text)
+        badge = (111, 43, 51)
+        first = {
+            "blink": _blink(),
+            "painted": repaint,
+            "painted_title": _frame_jpeg(badge=badge, patch=text),
+            "painted_scene": _frame_jpeg(bg=(25, 25, 25)),
+            "title": _frame_jpeg(badge=badge),
+            "title_blink": _frame_jpeg(badge=badge, patch=((139, 80, 140, 109), (12, 12, 12))),
+        }.get(state.removesuffix("_after_readback"), source.jpeg)
         captured = 100.263 if state.endswith("after_readback") else 100.2004
         act, wait = s.live_act, s.ring.wait_for
         observations, waits = [], []

@@ -460,6 +460,32 @@ class WindowsField:
         except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError):
             return False
 
+    async def edit_unpainted(self, before: Frame, after: Frame) -> bool:
+        """Prefer a later observation when only the title or caret has repainted."""
+        if before.jpeg == after.jpeg:
+            return True
+        try:
+            return await asyncio.to_thread(_edit_unpainted, before, after, self.caret)
+        except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError):
+            return False
+
+
+def _edit_unpainted(before: Frame, after: Frame, caret: tuple[int, int, int, int]) -> bool:
+    # Only the post-write observation may ignore distant changes. Authorization
+    # below still checks the entire frame chain. Align to JPEG chroma blocks.
+    x, y, w, h = caret
+    r = PRIVATE_CLICK_ROI_RADIUS
+    left, top = max(0, x - r) // 16 * 16, max(0, y - r) // 16 * 16
+    region = left, top, min(before.width, x + w + r), min(before.height, y + h + r)
+    with (
+        Image.open(BytesIO(before.jpeg), formats=["JPEG"]) as a,
+        Image.open(BytesIO(after.jpeg), formats=["JPEG"]) as b,
+    ):
+        if a.size != b.size or a.size != (before.width, before.height):
+            return False
+        diff = ImageChops.difference(a.crop(region).convert("RGB"), b.crop(region).convert("RGB"))
+    return _unchanged_or_blink(diff, (x - left, y - top, w, h)) and same_scene(before.jpeg, after.jpeg)
+
 
 def _only_caret_changes(chain: list[Frame], caret: tuple[int, int, int, int]) -> bool:
     # A blink alternates between at most two images. Reject an intervening
@@ -482,6 +508,10 @@ def _only_caret_changes(chain: list[Frame], caret: tuple[int, int, int, int]) ->
         if before.size != after.size or before.size != (chain[0].width, chain[0].height):
             return False
         diff = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
+    return _unchanged_or_blink(diff, caret)
+
+
+def _unchanged_or_blink(diff: Image.Image, caret: tuple[int, int, int, int]) -> bool:
     box = diff.getbbox()
     if box is None:
         return True
