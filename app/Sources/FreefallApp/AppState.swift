@@ -1375,7 +1375,7 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
-        drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
+        drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? false
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""

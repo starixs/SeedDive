@@ -80,9 +80,9 @@ public struct SessionConfig {
     /// brain and the session without recording anything.
     public var blankFrames = false
     /// The model sees its own drawings in the frames (Settings > Drawings,
-    /// on by default). Full-screen capture only: Private mode frames never
-    /// hold the drawing layer.
-    public var drawingsVisible = true
+    /// off by default to prevent annotations from contaminating model frames).
+    /// Full-screen capture only: Private mode frames never hold the drawing layer.
+    public var drawingsVisible = false
     public init() {}
 }
 

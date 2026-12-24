@@ -5,7 +5,8 @@ import SwiftUI
 /// Transparent panel covering one screen at screen-saver level. Click-through
 /// everywhere except over a pill (stop, cancel, now): `OverlayController`
 /// turns mouse events on only while the pointer is over one. Never activates
-/// StarDive. ScreenCapturer filters model frames independently of macOS screenshots.
+/// StarDive. `sharingType = .none` keeps overlays invisible to screen sharing,
+/// system recording, and model captures (preventing self-capture contamination).
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
 
@@ -20,6 +21,7 @@ final class OverlayPanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
+        sharingType = .none
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         setFrame(screen.frame, display: false)
     }

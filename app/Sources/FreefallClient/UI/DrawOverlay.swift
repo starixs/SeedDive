@@ -268,6 +268,7 @@ final class DrawPanel: NSPanel {
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         isMovable = false
+        sharingType = .none
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         setFrame(frame, display: false)
     }
@@ -302,8 +303,8 @@ public final class DrawOverlayController {
     var tracking = false
     let trackQueue = DispatchQueue(label: "com.starixs.StarDive.draw.track")
 
-    /// Frames sent to the model include the drawings (default on).
-    public private(set) var visibleToModel = true
+    /// Frames sent to the model exclude the drawings by default to avoid self-capture contamination.
+    public private(set) var visibleToModel = false
     public static let windowsChanged = Notification.Name("FreefallDrawWindowsChanged")
 
     public init(store: DrawingStore = DrawingStore()) {
@@ -321,6 +322,7 @@ public final class DrawOverlayController {
 
     public func setVisibleToModel(_ on: Bool) {
         visibleToModel = on
+        panels.forEach { $0.sharingType = on ? .readOnly : .none }
         publish()
     }
 
@@ -346,6 +348,7 @@ public final class DrawOverlayController {
         panels = displays.map { d in
             let p = DrawPanel(display: d, mainHeight: mainH)
             p.controller = self
+            p.sharingType = visibleToModel ? .readOnly : .none
             p.contentView = FirstClickHostingView(rootView: DrawLayerView(store: store, bounds: OverlayGeometry.frame(of: d),
                                                                           controller: self))
             p.orderFrontRegardless()
