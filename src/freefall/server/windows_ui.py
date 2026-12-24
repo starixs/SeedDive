@@ -382,6 +382,8 @@ async def show(session, cmd, frame):
             "id",
             "color",
             "width",
+            "speed",
+            "icon",
             "keep",
             "straight",
         }
@@ -389,11 +391,10 @@ async def show(session, cmd, frame):
     verb = cmd.verb.removeprefix("el_")
     if el := cmd.args.get("element"):
         x, y, w, h = (el[k] for k in ("x", "y", "w", "h"))
+        args["element"] = dict(x=x, y=y, w=w, h=h)
         args.update(x=x + w / 2, y=y + h / 2, r=max(w, h) / 2)
         if verb in ("box", "highlight", "ellipse"):
             args.update(x=x, y=y, w=w, h=h)
-        if verb == "arrow":
-            verb = "point"
     return await ask_ui(session, "draw", 3, shape=verb, args=args, **geometry)
 
 

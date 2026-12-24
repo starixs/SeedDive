@@ -1,7 +1,13 @@
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)]
+#[path = "../../../windows/src/draw.rs"]
+mod draw;
 mod island;
 mod journal;
+#[allow(dead_code)]
+#[path = "../../../windows/src/win/overlay.rs"]
+mod native_overlay;
 
 use serde_json::{Value, json};
 use std::{
@@ -106,6 +112,7 @@ fn stop(app: &AppHandle) {
     MOTION.fetch_add(1, Ordering::AcqRel);
     notify(app, json!({"stop": true}));
     let _ = app.emit("cancel", ());
+    app.state::<native_overlay::NativeOverlayService>().clear();
     if let Some(ink) = app.get_webview_window("ink") {
         let _ = ink.hide();
     }
@@ -140,6 +147,7 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
         }
         "clear" | "fade" => {
             MOTION.fetch_add(1, Ordering::AcqRel);
+            app.state::<native_overlay::NativeOverlayService>().clear();
             if action == "clear" {
                 let _ = app.emit_to("ink", "reset-ink", ());
             }
@@ -397,9 +405,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 MOTION.fetch_add(1, Ordering::AcqRel);
                 active = None;
                 let ev = &msg["drawing"];
-                if project(&app, ev).is_none() {
-                    notify(&app, json!({"draw":ev["id"],"ok":false}));
-                }
+                let ok = draw::RawDrawEvent::from_value(ev)
+                    .map(|raw| app.state::<native_overlay::NativeOverlayService>().draw(raw))
+                    .unwrap_or(false);
+                notify(&app, json!({"draw":ev["id"],"ok":ok}));
             }
             Some("pointer_end") => {
                 if let Some((_, command, _)) = &active
@@ -691,6 +700,7 @@ fn main() {
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
         .manage(Context::default())
+        .manage(native_overlay::NativeOverlayService::spawn(true))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()

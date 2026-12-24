@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "stardive-fixture"
 path = "src/bin/fixture.rs"
 
+[[bin]]
+name = "stardive-overlay"
+path = "src/bin/overlay.rs"
+
 [dependencies]
 freefall-client-core.workspace = true
 serde.workspace = true
@@ -40,8 +44,12 @@ features = [
     "Win32_Networking_WinSock",
     "Win32_Storage_Packaging_Appx",
     "Win32_Storage_FileSystem",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
