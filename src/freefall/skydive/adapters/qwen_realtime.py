@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import ssl
 import time
@@ -26,7 +27,7 @@ from ...config import ws_proxy
 from ...live.seed_realtime import _Connect as hosted_connect
 from ...providers.base import ProviderError
 from ..audio import CHUNK_BYTES, wait_for_qwen_session
-from ..context import ContextManager
+from ..context import ContextManager, classify_utterance
 from ..vision import ScaledFrame
 from .base import ModelSessionAdapter, TurnTelemetry
 
@@ -42,24 +43,37 @@ class _WsTurn:
 
 
 def _snapshot_memory_key(snapshot: str) -> str:
-    """Stable key for durable memory (tasks + VFS notes), ignoring per-step action churn."""
+    """Stable key for durable memory; hashes actions when no durable tasks/notes exist."""
     if not snapshot:
         return ""
     durable: list[str] = []
-    skip_actions = False
+    skip_volatile = False
     in_vfs = False
     for line in snapshot.splitlines():
         if line == "[MEMORY SNAPSHOT]":
             continue
-        if not in_vfs and line.startswith("Prior actions and receipts"):
-            skip_actions = True
-            continue
         if line.startswith("VFS "):
-            skip_actions = False
+            skip_volatile = False
             in_vfs = True
-        if not skip_actions:
+        elif not in_vfs and (
+            line.startswith("Prior actions and receipts")
+            or line.startswith("Compacted summary")
+            or line.startswith("History frames (load_history")
+        ):
+            skip_volatile = True
+            continue
+        elif not in_vfs and (
+            line.startswith("Failed actions")
+            or line.startswith("Steering notes:")
+            or line.startswith("Tasks:")
+            or line.startswith("Primary goal")
+        ):
+            skip_volatile = False
+        if not skip_volatile:
             durable.append(line)
-    return "\n".join(durable) if durable else "[actions]"
+    if durable:
+        return hashlib.sha256("\n".join(durable).encode("utf-8")).hexdigest()[:24]
+    return "actions:" + hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:24]
 
 
 class HostedError(ProviderError):
@@ -261,15 +275,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._active_voice_goal: str = ""
         self._active_voice_audio_id: str | None = None
         self._active_voice_source_in_window: bool = False
+        self._pending_prev_goal: str = ""
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
         self._ws_pruned_items: int = 0
         self._prestreamed = bytearray()
+        self._recovery_allowed: bool = True
+        self._hydrated_recovered: bool = False
 
     def _clear_voice_goal(self) -> None:
         self._active_voice_goal = ""
         self._active_voice_audio_id = None
         self._active_voice_source_in_window = False
+        self._pending_prev_goal = ""
         self._goal_pinned_text = ""
         self._goal_context = None
         self._goal_step = 0
@@ -281,6 +299,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_pinned_text = ""
         self._active_voice_audio_id = None
         self._active_voice_source_in_window = False
+        self._pending_prev_goal = ""
         self._prestreamed.clear()
         if not preserve_goal:
             self._clear_voice_goal()
@@ -296,6 +315,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             # Only a successful reconnect can resume the preceding turn.
             # Authentication and dialing can fail before a socket exists.
             self._clear_voice_goal()
+            self._recovery_allowed = False
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if self.hosted_session is None:
@@ -342,6 +362,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             "modalities": ["text"],
                             "instructions": system_prompt,
                             "input_audio_format": "pcm16",
+                            "input_audio_transcription": {"model": "gummy-realtime-v1"},
                             "turn_detection": None,
                         },
                     }
@@ -358,7 +379,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
 
     async def close(self, *, abort: bool = False) -> None:
+        self._recovery_allowed = False
         await self._retire_socket(abort=abort, preserve_goal=False)
+
+    async def retire_socket(self, *, abort: bool = False, preserve_goal: bool = True) -> None:
+        """Retire the active WebSocket, preserving confirmed goal/recovery eligibility when requested."""
+        self._recovery_allowed = preserve_goal
+        await self._retire_socket(abort=abort, preserve_goal=preserve_goal)
+
+    async def disconnect_idle(self) -> None:
+        """Close an idle WebSocket (e.g. 30s silence) while keeping context ready for instant resume."""
+        if self._ws is not None:
+            await self.retire_socket(abort=False, preserve_goal=True)
 
     async def _retire_socket(self, *, abort: bool = False, preserve_goal: bool = False) -> None:
         # A second takeover can cancel close itself. Retire this session before
@@ -429,6 +461,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 and (cancel_event is None or not cancel_event.is_set())
             )
         except asyncio.CancelledError:
+            self._recovery_allowed = False
             if self._ws is ws:
                 await self.close(abort=True)
             raise
@@ -438,7 +471,38 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         finally:
             # Never reuse a partial response. Reconnect only on the next request.
             if not completed and self._ws is ws:
+                self._recovery_allowed = recoverable_drop
                 await self._retire_socket(preserve_goal=recoverable_drop)
+
+    def _apply_transcript_intent(
+        self, context: ContextManager, transcript: str, candidate_prev_goal: str
+    ) -> None:
+        text = transcript.strip()
+        if not text:
+            return
+        sync_persist = not hasattr(context, "writes")
+        kind = classify_utterance(text, has_active_goal=bool(candidate_prev_goal))
+        if kind == "steering" and candidate_prev_goal:
+            self._active_voice_goal = candidate_prev_goal
+            if hasattr(context, "record_user_intent"):
+                if not context.active_primary_goal_text:
+                    context.record_user_intent(
+                        candidate_prev_goal,
+                        step_id=max(1, context.step_count - 1),
+                        source="voice",
+                        persist=sync_persist,
+                    )
+                context.record_user_intent(text, step_id=context.step_count, source="voice", persist=sync_persist)
+        else:
+            self._active_voice_goal = text
+            if hasattr(context, "record_user_intent"):
+                context.record_user_intent(
+                    text,
+                    step_id=context.step_count,
+                    source="voice",
+                    force_new_goal=(kind == "new_goal" and not candidate_prev_goal),
+                    persist=sync_persist,
+                )
 
     async def _stream(
         self,
@@ -473,19 +537,40 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # `conversation.item.delete` so visual tokens stay constant over
         # hundreds of turns without WS reconnect stalls.
         window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
-        if self._goal_context is not None and (
-            self._goal_context() is not context or context.step_count < self._goal_step
-        ):
+        ctx_step = int(getattr(context, "step_count", 0))
+        if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
             self._clear_voice_goal()
+            self._hydrated_recovered = False
+
+        hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
+        same_context = self._goal_context is None or self._goal_context() is context
+        reopened = (
+            not self._ws_turn_items
+            and self._recovery_allowed
+            and ((ctx_step > 1 and (bool(self._active_voice_goal) or same_context)) or hydrated_recover)
+        )
+        candidate_prev_goal = ""
         if has_audio:
-            # Keep previous turns as history, never promote them to the new goal.
+            ctx_goal_obj = getattr(context, "primary_goal", None)
+            ctx_active_goal = getattr(context, "active_primary_goal_text", "") if (self._recovery_allowed and same_context) else ""
+            prior_still_active = ctx_goal_obj is None or ctx_goal_obj.status not in ("done", "cancelled")
+            candidate_prev_goal = (self._active_voice_goal if prior_still_active else "") or ctx_active_goal
+            # Clear current WS pin before new audio; if ASR classifies this as a
+            # mid-task steering note, PrimaryGoal is restored immediately.
             self._clear_voice_goal()
+            self._pending_prev_goal = candidate_prev_goal
             for turn in self._ws_turn_items:
                 turn.is_voice_source = False
             if window_enabled and self._goal_item_id:
                 await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
                 self._ws_pruned_items += 1
                 self._goal_item_id = None
+        elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
+            recovered_goal = getattr(context, "active_primary_goal_text", "")
+            if recovered_goal:
+                self._active_voice_goal = recovered_goal
+                self._goal_context = weakref.ref(context)
+                self._goal_step = context.step_count
 
         sent_snapshot_key = ""
         pending_pin_create = False
@@ -500,7 +585,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
 
-            reopened = not self._ws_turn_items and context.step_count > 1
             if (
                 not has_audio
                 and self._active_voice_goal
@@ -529,19 +613,43 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_pinned_text = self._active_voice_goal
                 pending_pin_create = True
 
-            # A short socket window can evict a note well before the first
-            # local compaction. Refresh whenever the surviving window lacks
-            # a snapshot matching the latest VFS notes and tasks.
-            if pruning or reopened or context.compactions:
-                snapshot = context.live_snapshot()
-                cur_key = _snapshot_memory_key(snapshot)
-                if snapshot and not any(t.snapshot_key == cur_key for t in self._ws_turn_items):
+            has_urgent_memory = bool(getattr(context, "failures", None)) or bool(
+                getattr(context, "steering_notes", None)
+            )
+            if pruning or reopened or context.compactions or has_urgent_memory:
+                if reopened and hasattr(context, "build_recovery_packet"):
+                    snapshot = context.build_recovery_packet()
+                else:
+                    try:
+                        snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
+                    except TypeError:
+                        snapshot = context.live_snapshot()
+                cur_key = (
+                    context.snapshot_durable_key(snapshot)
+                    if hasattr(context, "snapshot_durable_key")
+                    else _snapshot_memory_key(snapshot)
+                )
+                last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
+                if snapshot and (reopened or last_snap_key != cur_key):
                     sent_snapshot_key = cur_key
                     current = context.latest_turn_text()
                     # A visual follow-up may already include the receipt plus a transient instruction.
                     if current and not user_text.startswith(current):
                         user_text = f"{current}\n{user_text}" if (user_text and user_text not in current) else current
                     user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+        elif reopened and hasattr(context, "build_recovery_packet"):
+            snapshot = context.build_recovery_packet()
+            if snapshot:
+                user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+
+        if recalled_frame is not None:
+            recall_anchor = (
+                f"[Recalled history frame step={recalled_frame.seq}] "
+                f"(first attached image is historical step {recalled_frame.seq}; "
+                "second attached image is the current screen)"
+            )
+            if recall_anchor not in user_text:
+                user_text = f"{recall_anchor}\n{user_text}" if user_text else recall_anchor
 
         # DashScope requires at least one input_audio_buffer.append before input_image_buffer.append.
         if has_prestreamed:
@@ -663,114 +771,126 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 tel.transcript = transcripts[audio_item]
                 tel.extra["transcript_received"] = True
 
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                tel.cancelled = True
-                try:
-                    await ws.send(json.dumps({"type": "response.cancel"}))
-                except Exception:
-                    pass
-                break
-
-            try:
-                if remaining <= 0:
-                    raise TimeoutError
-                started = time.monotonic()
-                async with asyncio.timeout(remaining):
-                    raw = await ws.recv()
-                remaining -= time.monotonic() - started
-            except TimeoutError:
-                tel.error = "realtime_timeout"
-                break
-
-            ev = json.loads(raw)
-            et = ev.get("type", "")
-            if et == "input_audio_buffer.committed":
-                committed_id = str(ev.get("item_id") or "")
-                if committed_id:
-                    audio_item = committed_id
-                    _record_item(audio_item)
-                    _publish_committed_transcript()
-            elif et == "conversation.item.created":
-                item = ev.get("item") or {}
-                iid = str(item.get("id") or "")
-                content_list = item.get("content") or []
-                is_pinned = any(
-                    isinstance(c, dict) and str(c.get("text", "")).startswith("[Active voice goal]:")
-                    for c in content_list
-                )
-                if (
-                    not is_pinned
-                    and pending_pin_create
-                    and iid
-                    and iid != audio_item
-                    and not content_list
-                    and item.get("role") in (None, "", "user")
-                ):
-                    is_pinned = True
-                if iid and is_pinned:
-                    self._goal_item_id = iid
-                    pending_pin_create = False
-                    if iid in seen_item_ids:
-                        seen_item_ids.discard(iid)
-                        cur_item_ids.remove(iid)
-                elif iid:
-                    _record_item(iid)
-            elif et in ("response.output_item.added", "response.output_item.done"):
-                item = ev.get("item") or {}
-                if isinstance(item, dict):
-                    _record_item(item.get("id"))
-            elif et == "response.text.delta":
-                delta = ev.get("delta") or ""
-                if delta:
-                    if first_tok_at is None:
-                        first_tok_at = time.monotonic()
-                        tel.ttft_ms = (first_tok_at - t0) * 1000.0
-                    acc.append(delta)
-                    yield delta
-            elif et == "conversation.item.input_audio_transcription.completed":
-                if isinstance(ev.get("transcript"), str):
-                    tid = str(ev.get("item_id") or "")
-                    text = ev["transcript"].strip()
-                    if has_audio:
-                        transcripts[tid] = text
-                        if audio_item and tid == audio_item:
-                            _publish_committed_transcript()
-                    elif self._active_voice_audio_id and tid == self._active_voice_audio_id:
-                        self._active_voice_audio_id = None
-                        if text and not self._active_voice_goal:
-                            self._active_voice_goal = text
-                            # Publish before the next delta, just as for a
-                            # transcript delivered in the first response.
-                            tel.transcript = text
-                            tel.extra["transcript_received"] = True
-            elif et == "response.done":
-                resp = ev.get("response") or {}
-                for out_item in resp.get("output") or ():
-                    if isinstance(out_item, dict):
-                        _record_item(out_item.get("id"))
-                status = resp.get("status")
-                if status in ("cancelled", "canceled"):
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
                     tel.cancelled = True
-                    tel.error = "response_cancelled"
-                elif status in ("failed", "incomplete"):
-                    tel.error = f"response_{status}"
-                usage = resp.get("usage") or {}
-                tel.input_tokens = int(usage.get("input_tokens") or 0)
-                tel.output_tokens = int(usage.get("output_tokens") or 0)
-                in_det = usage.get("input_tokens_details") or {}
-                tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
-                tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
-                tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
-                break
-            elif et == "error":
-                raw_err = ev.get("error")
-                err_probe = str(raw_err or "realtime_error")
-                # Ignore benign delete-not-found races during pruning.
-                if "delete" in err_probe.lower() or "item_id" in err_probe.lower():
-                    continue
-                tel.error = _extract_error_code(raw_err)
-                break
+                    try:
+                        await ws.send(json.dumps({"type": "response.cancel"}))
+                    except Exception:
+                        pass
+                    break
+
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    started = time.monotonic()
+                    async with asyncio.timeout(remaining):
+                        raw = await ws.recv()
+                    remaining -= time.monotonic() - started
+                except TimeoutError:
+                    tel.error = "realtime_timeout"
+                    break
+
+                ev = json.loads(raw)
+                et = ev.get("type", "")
+                if et == "input_audio_buffer.committed":
+                    committed_id = str(ev.get("item_id") or "")
+                    if committed_id:
+                        audio_item = committed_id
+                        _record_item(audio_item)
+                        _publish_committed_transcript()
+                elif et == "conversation.item.created":
+                    item = ev.get("item") or {}
+                    iid = str(item.get("id") or "")
+                    content_list = item.get("content") or []
+                    is_pinned = any(
+                        isinstance(c, dict) and str(c.get("text", "")).startswith("[Active voice goal]:")
+                        for c in content_list
+                    )
+                    if (
+                        not is_pinned
+                        and pending_pin_create
+                        and iid
+                        and iid != audio_item
+                        and not content_list
+                        and item.get("role") in (None, "", "user")
+                    ):
+                        is_pinned = True
+                    if iid and is_pinned:
+                        self._goal_item_id = iid
+                        pending_pin_create = False
+                        if iid in seen_item_ids:
+                            seen_item_ids.discard(iid)
+                            cur_item_ids.remove(iid)
+                    elif iid:
+                        _record_item(iid)
+                elif et in ("response.output_item.added", "response.output_item.done"):
+                    item = ev.get("item") or {}
+                    if isinstance(item, dict):
+                        _record_item(item.get("id"))
+                elif et == "response.text.delta":
+                    delta = ev.get("delta") or ""
+                    if delta:
+                        if first_tok_at is None:
+                            first_tok_at = time.monotonic()
+                            tel.ttft_ms = (first_tok_at - t0) * 1000.0
+                        acc.append(delta)
+                        yield delta
+                elif et == "conversation.item.input_audio_transcription.completed":
+                    if isinstance(ev.get("transcript"), str):
+                        tid = str(ev.get("item_id") or "")
+                        text = ev["transcript"].strip()
+                        if has_audio:
+                            transcripts[tid] = text
+                            if audio_item and tid == audio_item:
+                                _publish_committed_transcript()
+                        elif self._active_voice_audio_id and tid == self._active_voice_audio_id:
+                            self._active_voice_audio_id = None
+                            prev_candidate, self._pending_prev_goal = self._pending_prev_goal, ""
+                            if text and not self._active_voice_goal:
+                                self._apply_transcript_intent(context, text, prev_candidate)
+                                tel.transcript = text
+                                tel.extra["transcript_received"] = True
+                elif et == "response.done":
+                    resp = ev.get("response") or {}
+                    for out_item in resp.get("output") or ():
+                        if isinstance(out_item, dict):
+                            _record_item(out_item.get("id"))
+                    status = resp.get("status")
+                    if status in ("cancelled", "canceled"):
+                        tel.cancelled = True
+                        tel.error = "response_cancelled"
+                    elif status in ("failed", "incomplete"):
+                        tel.error = f"response_{status}"
+                    usage = resp.get("usage") or {}
+                    tel.input_tokens = int(usage.get("input_tokens") or 0)
+                    tel.output_tokens = int(usage.get("output_tokens") or 0)
+                    in_det = usage.get("input_tokens_details") or {}
+                    tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
+                    tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                    tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
+                    break
+                elif et == "error":
+                    raw_err = ev.get("error")
+                    err_probe = str(raw_err or "realtime_error")
+                    # Ignore benign delete-not-found races during pruning.
+                    if "delete" in err_probe.lower() or "item_id" in err_probe.lower():
+                        continue
+                    tel.error = _extract_error_code(raw_err)
+                    break
+        except Exception:
+            if (
+                has_audio
+                and not acc
+                and tel.transcript
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                prev_candidate, self._pending_prev_goal = self._pending_prev_goal, ""
+                self._goal_context = weakref.ref(context)
+                self._goal_step = context.step_count
+                self._apply_transcript_intent(context, tel.transcript, prev_candidate)
+            raise
 
         # A delayed transcript from the preceding response can arrive on the
         # same socket. Prefer the committed audio ID, then this turn's items.
@@ -783,21 +903,30 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         break
 
         if not tel.cancelled and not tel.error:
+            self._recovery_allowed = True
+            if hydrated_recover:
+                self._hydrated_recovered = True
             if has_audio:
                 self._goal_context = weakref.ref(context)
                 self._goal_step = context.step_count
                 if tel.transcript:
-                    self._active_voice_goal = tel.transcript
+                    prev_candidate, self._pending_prev_goal = self._pending_prev_goal, ""
+                    self._apply_transcript_intent(context, tel.transcript, prev_candidate)
                     self._active_voice_audio_id = None
-                elif not tel.extra.get("transcript_received"):
-                    self._active_voice_audio_id = audio_item or None
-                self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
+                elif not tel.extra.get("transcript_received") and audio_item:
+                    self._active_voice_audio_id = audio_item
+                else:
+                    self._pending_prev_goal = ""
+                    self._active_voice_audio_id = None
+                self._active_voice_source_in_window = bool(
+                    window_enabled and cur_item_ids and (not self._active_voice_goal or self._active_voice_goal == tel.transcript)
+                )
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
-                        is_voice_source=has_audio,
+                        is_voice_source=has_audio and (not self._active_voice_goal or self._active_voice_goal == tel.transcript),
                     )
                 )
 
