@@ -40,8 +40,11 @@ python scripts/bench_regressions.py --semantic-index "/path to local benchmark/i
 The checker reads the inline JSON without running page scripts, following
 links or opening any answer file. It reconciles speech segments with tasks,
 excludes noise, and recounts understanding, grounding, completion, misoperation
-and efficiency by segment, task and task type. It checks the development split
-and the declared size of the sealed split. The output contains aggregate counts.
+and efficiency by segment, task and task type. It checks the denominators for
+known and applicable outcomes and counts primary and secondary causes separately
+across all six layers. A single task can have several primary causes. It also
+checks the development split and the declared size of the sealed split. The
+output contains aggregate counts.
 
 A passing check establishes the integrity of the baseline counts. Score each
 candidate separately on the same tasks. Count only a calibrated pass as complete.

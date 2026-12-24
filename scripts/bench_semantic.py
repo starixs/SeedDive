@@ -4,6 +4,7 @@ from collections import Counter
 from html.parser import HTMLParser
 
 _TASK_TYPES = ("单步任务", "多步任务", "纠错任务", "长程任务")
+_LAYERS = ("语音理解", "视觉定位", "任务规划", "运行时解析", "客户端执行", "结果核验")
 _OUTCOMES = {"pass", "partial", "fail", "unknown"}
 _VERDICTS = {
     "understanding": _OUTCOMES,
@@ -70,10 +71,35 @@ def _check_level(level, rows):
     _check_counts(level, {"total": len(rows)})
     for dimension, allowed in _VERDICTS.items():
         counts = Counter(row[dimension] for row in rows)
-        reported = level[dimension]["counts"]
+        stats = level[dimension]
+        reported = stats["counts"]
         _require(counts.keys() <= allowed, "invalid verdict")
         _require(isinstance(reported, dict) and reported.keys() == counts.keys(), "invalid categories")
         _check_counts(reported, counts)
+        applicable = len(rows) - counts["na"]
+        _check_counts(stats, {"known": applicable - counts["unknown"], "unknown": counts["unknown"]})
+        if dimension == "grounding":
+            _check_counts(stats, {"applicable": applicable})
+        if dimension == "misoperation":
+            _check_counts(
+                stats, {"major_misop_count": counts["major"], "any_misop_count": counts["minor"] + counts["major"]}
+            )
+
+
+def _check_attributions(summary, scope, rows):
+    # A task can have several primary causes. Count labels independently of outcomes.
+    counts = {severity: dict.fromkeys(_LAYERS, 0) for severity in ("primary", "secondary")}
+    for row in rows:
+        labels = row["attributions"]
+        _require(isinstance(labels, list), "invalid attributions")
+        for item in labels:
+            severity, layer = item["severity"], item["layer"]
+            _require(severity in counts and layer in _LAYERS, "invalid attribution")
+            counts[severity][layer] += 1
+    for severity, expected in counts.items():
+        reported = summary[f"{scope}_{severity}"]
+        _require(isinstance(reported, dict) and reported.keys() == expected.keys(), "invalid layers")
+        _check_counts(reported, expected)
 
 
 def _check_splits(generalization):
@@ -131,7 +157,7 @@ def semantic_checks(data: dict) -> list[dict]:
         if noise:
             continue
         owners[sid] = (segment["task_id"], segment["task_type"])
-        valid.append({key: evaluation[key]["verdict"] for key in _VERDICTS})
+        valid.append(evaluation)
         for field, total in _TOTALS.items():
             totals[total] += _number(segment["actual"][field])
 
@@ -151,8 +177,10 @@ def semantic_checks(data: dict) -> list[dict]:
     _require(not owners, "unassigned segments")
 
     verdicts = [task["verdicts"] for task in tasks]
-    _check_level(summary["segment_level"], valid)
+    _check_level(summary["segment_level"], [{key: row[key]["verdict"] for key in _VERDICTS} for row in valid])
     _check_level(summary["task_level"], verdicts)
+    _check_attributions(summary["attribution_6layer"], "segment", valid)
+    _check_attributions(summary["attribution_6layer"], "task", tasks)
     for kind, rows in groups.items():
         _check_level(summary["by_task_type"][kind], rows)
     noise_count = len(segments) - len(valid)

@@ -16,18 +16,27 @@ class BlindCases(list):
 
 
 def _level(total, completion, errors, efficiency):
-    return {
+    level = {
         "total": total,
         "understanding": {"counts": {"pass": total} if total else {}},
-        "grounding": {"counts": {"na": total} if total else {}},
+        "grounding": {"counts": {"na": total} if total else {}, "applicable": 0},
         "task_completion": {"counts": completion},
-        "misoperation": {"counts": errors},
+        "misoperation": {
+            "counts": errors,
+            "major_misop_count": errors.get("major", 0),
+            "any_misop_count": errors.get("major", 0) + errors.get("minor", 0),
+        },
         "efficiency": {"counts": efficiency},
     }
+    for key in ("understanding", "grounding", "task_completion", "misoperation", "efficiency"):
+        level[key].update(known=0 if key == "grounding" else total, unknown=0)
+    return level
 
 
 @pytest.fixture
 def data():
+    layers = dict.fromkeys(("语音理解", "视觉定位", "任务规划", "运行时解析", "客户端执行", "结果核验"), 0)
+
     def segment(n, tid, kind):
         return {
             "seg_id": f"S{n:03d}",
@@ -36,6 +45,7 @@ def data():
             "task_type": kind,
             "eval": {
                 "excluded_noise": tid == "NOISE",
+                "attributions": [{"layer": "客户端执行", "severity": "primary"}],
                 "understanding": {"verdict": "pass"},
                 "grounding": {"verdict": "na"},
                 "task_completion": {"verdict": "partial"},
@@ -55,6 +65,11 @@ def data():
         "tasks": [
             {
                 "task_id": "T01",
+                "attributions": [
+                    {"layer": "任务规划", "severity": "primary"},
+                    {"layer": "客户端执行", "severity": "primary"},
+                    {"layer": "结果核验", "severity": "secondary"},
+                ],
                 "task_type": "多步任务",
                 "segment_ids": ["S001", "S003"],
                 "segment_count": 2,
@@ -68,6 +83,7 @@ def data():
             },
             {
                 "task_id": "T09",
+                "attributions": [],
                 "task_type": "单步任务",
                 "segment_ids": ["S004"],
                 "segment_count": 1,
@@ -82,6 +98,12 @@ def data():
         ],
         "summary": {
             "schema": "semantic-bench-summary-v3-human-calibrated",
+            "attribution_6layer": {
+                "segment_primary": layers | {"客户端执行": 3},
+                "segment_secondary": layers.copy(),
+                "task_primary": layers | {"任务规划": 1, "客户端执行": 1},
+                "task_secondary": layers | {"结果核验": 1},
+            },
             "segment_level": _level(3, {"partial": 3}, {"none": 3}, {"efficient": 3}),
             "task_level": _level(2, {"fail": 1, "pass": 1}, {"major": 1, "none": 1}, {"stalled": 1, "efficient": 1}),
             "by_task_type": {
@@ -196,6 +218,17 @@ def test_partial_is_not_a_strict_completion(data):
     assert semantic_checks(data)[0]["completed_tasks"] == 0
 
 
+def test_unknown_grounding_is_applicable_but_not_known(data):
+    data["tasks"][0]["verdicts"]["grounding"] = "unknown"
+    summary = data["summary"]
+    for level in (summary["task_level"], summary["by_task_type"]["多步任务"]):
+        counts = {"unknown": 1}
+        if level["total"] == 2:
+            counts["na"] = 1
+        level["grounding"].update(counts=counts, applicable=1, unknown=1)
+    assert semantic_checks(data)[0]["tasks"] == 2
+
+
 @pytest.mark.parametrize(
     ("path", "value"),
     [
@@ -214,6 +247,16 @@ def test_partial_is_not_a_strict_completion(data):
         ("tasks.1.task_id", "T01"),
         ("summary.segment_level.total", 4),
         ("summary.task_level.misoperation.counts.major", True),
+        ("summary.task_level.misoperation.major_misop_count", 0),
+        ("summary.task_level.misoperation.any_misop_count", 2),
+        ("summary.task_level.task_completion.known", 1),
+        ("summary.task_level.grounding.applicable", 1),
+        ("summary.segment_level.efficiency.unknown", 1),
+        ("summary.attribution_6layer.segment_primary.客户端执行", 4),
+        ("summary.attribution_6layer.task_primary.任务规划", False),
+        ("summary.attribution_6layer.task_secondary.结果核验", 0),
+        ("tasks.0.attributions.0.severity", "private"),
+        ("segments.0.eval.attributions.0.layer", "private"),
         ("summary.by_task_type.长程任务.efficiency.counts", {"unknown": 0}),
         ("summary.by_task_type.单步任务.grounding.counts", {"pass": 1}),
         ("summary.execution_efficiency_quant.total_model_steps", 16),
