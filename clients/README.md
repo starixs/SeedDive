@@ -82,7 +82,7 @@ client's README for details. Both binaries share the runner.
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
-| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
+| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound. [GNOME 46 option](#optional-stop-shortcut-on-gnome-shell-46) |
 
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
@@ -123,6 +123,46 @@ What has run where:
   at runtime have not run; the AppImage script has run there (see the PR).
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
+
+### Optional stop shortcut on GNOME Shell 46
+
+On GNOME 46 Wayland systems without a working GlobalShortcuts portal, the
+Linux client can use **Ctrl+Super+Escape** for Background mode. This requires
+the bundled local extension and an explicit choice for each invocation.
+The extension runs inside GNOME Shell. Review the files in
+`clients/linux/gnome/stop-stardive@local` before installing them.
+
+From the repository root, run the following commands as your desktop user.
+
+```sh
+gnome-extensions pack clients/linux/gnome/stop-stardive@local
+gnome-extensions install ./stop-stardive@local.shell-extension.zip
+```
+
+Sign out and back in to let Shell discover the extension. Enable it and
+test the key combination without starting a capture or a brain session.
+
+```sh
+gnome-extensions enable stop-stardive@local
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux --example check_gnome_stop
+```
+
+Press **Ctrl+Super+Escape** within 15 seconds of the prompt. Only a key
+press passes this check. After the check succeeds, use a PipeWire build
+and replace `NAME` and `TASK` with your application and instruction.
+
+```sh
+STARDIVE_GNOME_STOP=1 stardive-linux --mode background --private NAME --text TASK
+```
+
+Screen sharing still requires the portal and the normal consent flow.
+The extension reserves the shortcut for one session at a time and releases
+it on exit. A failed binding prevents Background mode from starting.
+Pressing the shortcut, disabling the extension or losing the connection
+stops the session. The default portal path never switches to the extension
+after a cancellation or failure. To remove the extension, run
+`gnome-extensions disable stop-stardive@local` followed by
+`gnome-extensions uninstall stop-stardive@local`.
 
 ### Building a Linux AppImage
 

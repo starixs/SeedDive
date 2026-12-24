@@ -11,7 +11,8 @@
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
 //!   screen, window source for Private mode) with frames from PipeWire
 //!   (`pipewire` feature); drive-mode input through the RemoteDesktop portal;
-//!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//!   the GlobalShortcuts portal binds the stop shortcut by default. GNOME
+//!   46 Background sessions can opt into the local Shell extension.
 //! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
@@ -42,6 +43,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+pub mod gnome_stop;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
@@ -67,13 +70,19 @@ pub const CLIENT_NAME: &str = concat!(
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
+    sharing_notice(
+        a,
+        "Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+    )
+}
+
+fn sharing_notice(a: &Args, stop: &str) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
     format!(
-        "StarDive is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+        "StarDive is sharing {what} with the brain at {} until this run ends. {stop}",
         a.brain
     )
 }
@@ -150,12 +159,17 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    let notice = if monitor.uses_gnome_shortcut() {
+        sharing_notice(a, "Press Ctrl+Super+Escape to stop everything.")
+    } else {
+        disclosure(a)
+    };
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(Gate::terminal(a.yes).sharing(notice)),
         owner_token: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
@@ -236,6 +250,7 @@ mod linux {
     use freefall_client_core::protocol::AxElement;
 
     use crate::display::{self, DisplayServer};
+    use crate::gnome_stop;
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
 
@@ -265,7 +280,6 @@ mod linux {
             require_pipewire()?;
         }
         let probe = ProcProbe;
-        let (monitor, tx) = ChannelMonitor::new();
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
         // neither connects to the accessibility bus nor turns it on.
         let mut atspi = match private {
@@ -293,6 +307,7 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
+                let (monitor, tx) = ChannelMonitor::new();
                 let (monitor, monitor_error) = match x11::start_monitor(tx) {
                     Ok(()) => (Some(monitor), None),
                     Err(err) => (None, Some(err)),
@@ -325,11 +340,20 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                // No bound stop shortcut means no monitor: acting modes are refused.
-                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
-                    Ok(()) => (Some(monitor), None),
-                    Err(err) => (None, Some(err)),
-                };
+                // Only use the extension when explicitly selected. Portal
+                // cancellation or failure never switches the stop mechanism.
+                let (monitor, monitor_error) =
+                    if gnome_stop::requested(mode, std::env::var("STARDIVE_GNOME_STOP").ok().as_deref()) {
+                        let monitor = gnome_stop::start()?;
+                        eprintln!("GNOME emergency stop: Ctrl+Super+Escape");
+                        (Some(monitor), None)
+                    } else {
+                        let (monitor, tx) = ChannelMonitor::new();
+                        match portal_dbus::start_shortcut_monitor(tx) {
+                            Ok(()) => (Some(monitor), None),
+                            Err(err) => (None, Some(err)),
+                        }
+                    };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),

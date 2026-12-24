@@ -8,7 +8,8 @@
 //!
 //! Wayland: a client can not see global keys. The GlobalShortcuts portal
 //! binds a stop shortcut the user confirms in the compositor; any activation
-//! stops everything at once.
+//! stops everything at once. On GNOME 46 the user can instead opt into
+//! the Shell extension for Background mode.
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
@@ -126,6 +127,9 @@ pub struct ChannelMonitor {
     dead: bool,
     /// `idle()` keeps its own sender, so the channel never disconnects.
     _keep: Option<Sender<Signal>>,
+    /// Keep the extension binding alive only while the session is running.
+    #[cfg(target_os = "linux")]
+    pub(crate) gnome: Option<crate::gnome_stop::Binding>,
 }
 
 impl ChannelMonitor {
@@ -137,6 +141,8 @@ impl ChannelMonitor {
                 start: Instant::now(),
                 dead: false,
                 _keep: None,
+                #[cfg(target_os = "linux")]
+                gnome: None,
             },
             tx,
         )
@@ -152,6 +158,19 @@ impl ChannelMonitor {
             start: Instant::now(),
             dead: false,
             _keep: Some(tx),
+            #[cfg(target_os = "linux")]
+            gnome: None,
+        }
+    }
+
+    pub(crate) fn uses_gnome_shortcut(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.gnome.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
