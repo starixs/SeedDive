@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
     private var indicatorObserver: AnyCancellable?
-    private var sleepObserver: NSObjectProtocol?
+    private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// tr("检查更新…", "Check for Updates…") or turns on the daily check.
     var updates: UpdateController?
@@ -111,10 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Published emits before the properties are set.
             DispatchQueue.main.async { self?.refreshIndicator() }
         }
-        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.state.handleSystemSleep() }
+        sleepLockMonitor = SystemSleepLockMonitor { [weak self] in
+            self?.state.handleSystemSleep()
         }
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
@@ -336,6 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        sleepLockMonitor?.stop()
+        sleepLockMonitor = nil
         permissionGuide?.dismiss()
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app

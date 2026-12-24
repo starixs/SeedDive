@@ -6,6 +6,54 @@ import FreefallCore
 import os
 import Security
 
+/// Observes macOS sleep, display sleep, fast-user-switch session resign, and
+/// screen-lock notifications so active voice listening always pauses cleanly.
+final class SystemSleepLockMonitor {
+    static let screenLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    static let workspacePauseNotifications: [Notification.Name] = [
+        NSWorkspace.willSleepNotification,
+        NSWorkspace.screensDidSleepNotification,
+        NSWorkspace.sessionDidResignActiveNotification,
+    ]
+
+    private let workspaceCenter: NotificationCenter
+    private let distributedCenter: NotificationCenter
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var distributedTokens: [NSObjectProtocol] = []
+
+    init(
+        workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedCenter: NotificationCenter = DistributedNotificationCenter.default(),
+        onPauseTrigger: @escaping @MainActor () -> Void
+    ) {
+        self.workspaceCenter = workspaceCenter
+        self.distributedCenter = distributedCenter
+        for name in Self.workspacePauseNotifications {
+            let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { onPauseTrigger() }
+            }
+            workspaceTokens.append(token)
+        }
+        let lockToken = distributedCenter.addObserver(
+            forName: Self.screenLockedNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { onPauseTrigger() }
+        }
+        distributedTokens.append(lockToken)
+    }
+
+    func stop() {
+        for token in workspaceTokens { workspaceCenter.removeObserver(token) }
+        for token in distributedTokens { distributedCenter.removeObserver(token) }
+        workspaceTokens.removeAll()
+        distributedTokens.removeAll()
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 /// One executed line and its six clocks (ms), for the popover and History.
 struct Step: Identifiable, Codable, Equatable {
     enum Status: String, Codable { case done, active, waiting, todo, failed }
@@ -795,9 +843,10 @@ final class AppState: ObservableObject {
         if live { setLive(false) }
     }
 
-    /// Mac is entering sleep (lid closed / idle sleep): pause any active or
-    /// pending listening session immediately so no mic or realtime connection
-    /// stays open across sleep, and require explicit user resume after wake.
+    /// Mac is entering sleep, display sleep, screen lock, or fast-user-switch:
+    /// pause any active or pending listening session immediately so no mic or
+    /// realtime connection stays open while unattended, and require explicit
+    /// user resume after wake/unlock.
     func handleSystemSleep() {
         if listening { discardListening() }
         if live || awaitingLiveStart || wantsLive {
