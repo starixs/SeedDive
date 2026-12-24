@@ -417,6 +417,15 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    fn capture_plan(&self, bounds: [f64; 4]) -> Result<privacy::CapturePlan, privacy::Refusal> {
+        let windows = if self.bound_type_active() {
+            self.b.capture.bound_capture_windows()
+        } else {
+            self.b.capture.windows()
+        };
+        privacy::plan_capture(&self.cfg.scope, bounds, &windows)
+    }
+
     fn live_single_window(&mut self, display: u32, mapping: Mapping) -> Option<[f64; 4]> {
         self.b.capture.refresh();
         let live_plan = self
@@ -425,7 +434,7 @@ impl<T: Transport> Client<T> {
             .verify_display()
             .ok()
             .and_then(|()| self.b.capture.display_bounds(display))
-            .and_then(|bounds| privacy::plan_capture(&self.cfg.scope, bounds, &self.b.capture.windows()).ok())?;
+            .and_then(|bounds| self.capture_plan(bounds).ok())?;
         if live_plan.windows != Some(1) || live_plan.region != mapping.region {
             return None;
         }
@@ -592,8 +601,7 @@ impl<T: Transport> Client<T> {
             self.invalidate_private_frames();
             return Err("unknown display".into());
         };
-        let windows = self.b.capture.windows();
-        let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
+        let plan = match self.capture_plan(bounds) {
             Ok(p) => p,
             Err(why) => {
                 self.invalidate_private_frames();
@@ -2128,6 +2136,7 @@ mod tests {
         guarded: Vec<(Vec<plan::PlannedEvent>, TargetBinding, u32, u32)>,
         guarded_result: Result<&'static str, String>,
         windows: Vec<privacy::WindowInfo>,
+        detached_ime: Option<privacy::WindowInfo>,
         frame_size: [u32; 2],
         bounds: Option<[f64; 4]>,
         verify_ok: bool,
@@ -2218,6 +2227,10 @@ mod tests {
             (display == 1).then(|| self.1.borrow().bounds).flatten()
         }
         fn windows(&self) -> Vec<privacy::WindowInfo> {
+            let s = self.1.borrow();
+            s.windows.iter().chain(&s.detached_ime).cloned().collect()
+        }
+        fn bound_capture_windows(&self) -> Vec<privacy::WindowInfo> {
             self.1.borrow().windows.clone()
         }
         fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
@@ -2383,6 +2396,7 @@ mod tests {
             guarded: Vec::new(),
             guarded_result: Ok("pid-events"),
             windows: backends.capture.windows(),
+            detached_ime: None,
             frame_size: fakes::FIXTURE_SIZE,
             bounds: backends.capture.display_bounds(1),
             verify_ok: true,
@@ -3295,6 +3309,28 @@ mod tests {
         );
         drain(&mut peer);
         (c, peer, h, s, handle)
+    }
+
+    #[test]
+    fn bound_capture_uses_the_same_window_filter_for_frames_and_click_rechecks() {
+        let (mut c, mut peer, _, s) = bound_type_client();
+        let bounds = s.borrow().bounds.unwrap();
+        let before = c.capture_plan(bounds).unwrap();
+        s.borrow_mut().detached_ime = Some(privacy::WindowInfo {
+            owner: APP,
+            rect: [950.0, 620.0, 160.0, 40.0],
+            on_screen: true,
+        });
+        assert_eq!(c.capture_plan(bounds).unwrap(), before);
+        assert!(c.capture_once().unwrap());
+        assert_eq!(s.borrow().observed.len(), 2);
+        let result = send_cmd(&mut c, &mut peer, json!([plain_click("live", 2)]));
+        assert_eq!(result[0]["ok"], true);
+        assert_eq!(s.borrow().bind_calls.len(), 1);
+        c.stop_seed_live().unwrap();
+        assert_eq!(c.capture_plan(bounds).unwrap().windows, Some(2));
+        c.start_seed_live("Raixis-Realtime").unwrap();
+        assert_eq!(c.capture_plan(bounds).unwrap().windows, Some(2));
     }
 
     #[test]

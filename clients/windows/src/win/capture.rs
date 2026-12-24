@@ -725,6 +725,13 @@ impl Capture for WinCapture {
         probe::windows().into_iter().map(|(_, w)| w).collect()
     }
 
+    fn bound_capture_windows(&self) -> Vec<WindowInfo> {
+        let Some(target) = self.target else {
+            return self.windows();
+        };
+        winlist::bound_capture_windows(probe::raw_windows(), target, &probe::memo_start_time())
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let grab_started = Instant::now();
         self.last_single_window_captured_at = FrameCaptureTime::Unavailable;

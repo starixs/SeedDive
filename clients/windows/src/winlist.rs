@@ -1394,6 +1394,21 @@ pub fn private_proof_window(
     Some((hwnd, raw.bounds))
 }
 
+/// A detached IME status tool can appear when an edit gains focus. It must
+/// not expand the crop of a proven single business window. This narrows only
+/// the capture plan. Painting, occlusion and hit testing still see every HWND.
+#[cfg(any(windows, test))]
+pub(crate) fn bound_capture_windows(
+    mut raws: Vec<RawWindow>,
+    binding: TargetBinding,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<WindowInfo> {
+    if let Some((_, root)) = private_proof_window(&raws, binding, start_time) {
+        raws.retain(|w| w.pid != binding.pid || !is_ime_tool_overlay(w) || rects_overlap(w.bounds, root));
+    }
+    window_infos(&raws, start_time).into_iter().map(|(_, w)| w).collect()
+}
+
 /// The indicator explicitly identified by the desktop process launching this session.
 #[derive(Clone, Copy)]
 pub struct BoundInk {
@@ -1558,6 +1573,62 @@ mod ime_overlay_tests {
         let mut wrong_case = ime_only[0].clone();
         wrong_case.class = "sopy_status".into();
         assert!(!is_ime_tool_overlay(&wrong_case));
+    }
+
+    #[test]
+    fn bound_capture_keeps_the_root_stable_only_for_a_detached_ime_tool() {
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 4200,
+        };
+        let start = |pid| Some(u64::from(pid) * 100);
+        let main = fixture_win(100, 42, "Editor", false, [4, 732, 1268, 1376]);
+        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
+        let plan = |raws| bound_capture_windows(raws, target, &start);
+        let root = plan(vec![main.clone()]);
+        assert_eq!(root.len(), 1);
+        for class in IME_TOOL_OVERLAY_CLASSES {
+            let aux = RawWindow {
+                class: class.into(),
+                ..ime.clone()
+            };
+            assert_eq!(plan(vec![aux, main.clone()]), root);
+        }
+        let overlapping = RawWindow {
+            bounds: [1267, 740, 1300, 880],
+            ..ime.clone()
+        };
+        let pair = vec![overlapping, main.clone()];
+        assert_eq!(
+            occluder_rects(&pair, main.hwnd, main.bounds),
+            Some(vec![[1267, 740, 1268, 880]])
+        );
+        let mut mixed = pair.clone();
+        mixed.push(fixture_win(300, 42, "MSCTFIME UI", true, ime.bounds));
+        let both = plan(pair);
+        assert_eq!(both.len(), 2);
+        assert_eq!(plan(mixed), both);
+        for other in [
+            RawWindow {
+                tool: false,
+                ..ime.clone()
+            },
+            RawWindow {
+                class: "Palette".into(),
+                ..ime.clone()
+            },
+            RawWindow { pid: 24, ..ime.clone() },
+        ] {
+            assert_eq!(plan(vec![other, main.clone()]).len(), 2);
+        }
+        let popup = fixture_win(300, 42, "Dialog", false, [300, 800, 500, 900]);
+        assert_eq!(plan(vec![ime.clone(), popup, main.clone()]).len(), 3);
+        assert_eq!(plan(vec![ime.clone()]).len(), 1);
+        let stale = TargetBinding {
+            start_time: 1,
+            ..target
+        };
+        assert_eq!(bound_capture_windows(vec![ime, main], stale, &start).len(), 2);
     }
 
     #[test]
