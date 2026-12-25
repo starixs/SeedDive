@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from .. import raixis_auth
 from ..audio import local_speech
 from ..audio.utterance import is_stop
-from ..capture.ring import META_GRACE_S, shows_after
+from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line
 from ..config import RAIXIS_SKYDIVE, Config, split_spec
 from ..providers.base import ProviderError
@@ -591,7 +591,8 @@ class QwenDirectLiveAgent:
                     "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
                 ) + (
                     "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
-                    "不要猜图标坐标或用快捷键。等待新画面并核实目标后再继续，结果未知不要重试。\n"
+                    "不要猜图标坐标或用快捷键。访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
+                    "不要对网址或路径用 open。等待新画面并核实目标后再继续，结果未知不要重试。\n"
                 )
         self._base_system_prompt = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
         self._synced_live_context = ""
@@ -1834,6 +1835,9 @@ class QwenDirectLiveAgent:
         selection: Any = None,
     ) -> None:
         self._busy = True
+        self._stale_observe_count = 0
+        self._invalid_open_retries = 0
+        self._empty_step_retries = 0
         self._cancel_idle_timer()
         turn_gen = self.context.generation
         if self._managed_disk_db and not getattr(self.s, "memory_on", False):
@@ -2082,6 +2086,7 @@ class QwenDirectLiveAgent:
                 # next utterance must never consume a previous response's deltas.
                 control = "continue"
                 blocked_reason: str | None = None
+                replied_this_step = False
 
                 # Input can stream on complete lines. A final statement or
                 # question must wait for the provider's completion status.
@@ -2145,7 +2150,7 @@ class QwenDirectLiveAgent:
                     executed=executed,
                 ):
                     nonlocal control, blocked_reason, next_tier, recalled_frame, blocked_by, last_action
-                    nonlocal terminal_event, input_hint, unverified_typing
+                    nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -2169,8 +2174,22 @@ class QwenDirectLiveAgent:
                             deferred.append(ev)
                             continue
                         if ev.kind == "cancelled" and ev.verb == "open":
+                            if windows_desktop_open(self.s) and self._invalid_open_retries < 1:
+                                self._invalid_open_retries += 1
+                                executed.append(f"open->{ev.reason}")
+                                input_hint = (
+                                    "open 仅支持已安装应用的纯名称，不能包含网址、路径或参数。"
+                                    "访问网页或网页搜索时，请先 open 浏览器，再在浏览器内操作。"
+                                )
+                                control = "observe"
+                                return
                             control = "failed"
                             self.stats["last_error"] = ev.reason
+                            await self._emit_reply(
+                                "仅支持打开已安装应用，无法直接打开链接或路径，已停止。",
+                                text_input=text_input,
+                            )
+                            replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
                             await self._handle_stream_event(ev, raw_frame, frame_ts=frame_ts)
@@ -2204,9 +2223,31 @@ class QwenDirectLiveAgent:
                             status = "unknown" if rcpt in ("no_ack", "effect_unknown") else control
                             self._trace("receipt", step=turn_rec.step_id, status=status)
                         if control == "done":
-                            await answer(str(ev.command.args.get("text", "")).strip())
+                            done_text = str(ev.command.args.get("text", "")).strip()
+                            await answer(done_text)
+                            if done_text:
+                                replied_this_step = True
+                        elif control == "asked" and str(ev.command.args.get("text", "")).strip():
+                            replied_this_step = True
                         elif control == "observe" and ev.command.verb == "click":
-                            input_hint = _AFTER_CLICK
+                            if rcpt == "stale_target" or rcpt.startswith("skipped_roi_mutated"):
+                                input_hint = (
+                                    "目标区域在页面加载或渲染期间发生变化，未发送点击；"
+                                    "请根据最新画面重新确认目标坐标后再操作。"
+                                )
+                            else:
+                                input_hint = _AFTER_CLICK
+                        elif control == "observe" and ev.command.verb == "open":
+                            if rcpt == "open_needs_location":
+                                input_hint = (
+                                    "目标应用在后台运行且未能通过系统自动唤醒，请从当前画面任务栏或托盘点击它的图标，"
+                                    "不要重复执行同一个 open。"
+                                )
+                            elif rcpt == "open_not_found":
+                                input_hint = (
+                                    "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
+                                    "或换用准确的已安装应用名称/直接点击画面图标。"
+                                )
                         elif ev.command.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
                             unverified_typing = True
@@ -2321,6 +2362,7 @@ class QwenDirectLiveAgent:
                                 else "操作未确认，已停止。"
                             )
                             await self._emit_reply(msg, text_input=text_input)
+                            replied_this_step = True
 
                 try:
                     if opening is not None:
@@ -2519,7 +2561,18 @@ class QwenDirectLiveAgent:
                         voice_goal = tel.transcript
                         sync_readonly()
                         self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
-                    await self.s.emit("live.transcript", role="user", text=tel.transcript, final=True)
+                    transcript_extra: dict[str, Any] = {}
+                    if replied_this_step:
+                        transcript_extra["after_reply"] = True
+                    elif executed:
+                        transcript_extra["acting"] = True
+                    await self.s.emit(
+                        "live.transcript",
+                        role="user",
+                        text=tel.transcript,
+                        final=True,
+                        **transcript_extra,
+                    )
 
                 if tel.error:
                     self.stats["last_error"] = tel.error
@@ -2541,6 +2594,17 @@ class QwenDirectLiveAgent:
                         executed.append("answer")
                         control = "done"
                         terminal = True
+                    elif windows_desktop_open(self.s) and index > 0 and not terminal:
+                        if self._empty_step_retries < 1:
+                            self._empty_step_retries += 1
+                            executed.append("no_command_retry")
+                            input_hint = (
+                                "上一轮未输出有效操作或总结，请结合最新画面继续执行下一步，或用 done 说明当前状态。"
+                            )
+                            control = "observe"
+                        else:
+                            await self._emit_reply("未能继续识别下一步操作，请查看当前画面。", text_input=text_input)
+                            replied_this_step = True
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
                 self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=turn_gen)
                 if self.flywheel is not None:
@@ -2866,6 +2930,10 @@ class QwenDirectLiveAgent:
                 )
                 if mutated:
                     self.stats["roi_blocks"] += 1
+                    if windows_desktop_open(self.s) and getattr(self, "_stale_observe_count", 0) < 2:
+                        self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
+                        self._unconfirmed = ""
+                        return f"skipped_roi_mutated({diff_val:.1f})", "observe"
                     return f"skipped_roi_mutated({diff_val:.1f})", "failed"
 
         # The native mapping applies desktop origin and scale exactly once.
@@ -2934,6 +3002,12 @@ class QwenDirectLiveAgent:
                     # the model observe the refusal and fall back (e.g. open a browser).
                     self._unconfirmed = ""
                     return step.error, "observe"
+                if not step.sent and step.error == "stale_target" and getattr(self, "_stale_observe_count", 0) < 2:
+                    # Pre-send pixel/focus verification blocked before any OS input was posted
+                    # (e.g., a newly opened app was still settling). Re-observe the fresh frame.
+                    self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
+                    self._unconfirmed = ""
+                    return "stale_target", "observe"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
@@ -3060,6 +3134,7 @@ class QwenDirectLiveAgent:
                     self._inspect_next_turn = True
                     self._unconfirmed = f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
                 return "effect_unknown", "failed"
+            self._stale_observe_count = 0
             self._clicked_field = step.text_target
             # Unrelated pixels can change after launch or typing. Neither
             # authorizes replay of the same line in a model continuation.

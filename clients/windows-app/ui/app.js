@@ -1561,10 +1561,15 @@ function island(){
         say("未提交操作",caption.lastElementChild.textContent);
       }else if(m.kind==="task"&&!gateway&&connected){
         live.planning=m.state==="active";
-        if(live.planning)live.problem=false;
+        if(live.planning){live.problem=false;live.hasReply=false;}
         if(live.planning)say("任务已提交","正在规划操作");
-        else if(m.state==="done")say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":"正在听下一句");
+        else if(m.state==="done"){live.hasReply=true;say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":"正在听下一句");}
         else if(m.state==="stopped"&&!live.problem)say("任务已停止","正在听下一句");
+      }else if(m.kind==="status"&&!gateway&&connected){
+        if(m.label==="Working"){live.hasReply=false;live.problem=false;}
+        else if(m.label==="Listening"&&!live.planning&&!live.hearing&&!live.problem&&!live.hasReply){
+          say("正在聆听",p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
+        }
       }else if(m.kind==="speaker"){
         if(!gateway&&live.planning)return;
         const hint={short:"声音太短，请说完整一句",other:"声音未匹配，已忽略",recognizing:"正在转写",locked:"已识别本次说话人",matched:"声音已匹配",ignored:"未收到有效指令",retry:"未能核对这句话，请重试"};
@@ -1614,7 +1619,9 @@ function island(){
         stopSpeech();reply="";
         flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="transcript"){
-        if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";}
+        if(m.role==="user"&&m.after_reply)return;
+        if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}
+        if(m.role==="agent")live.hasReply=true;
         if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
         if(!gateway&&live.planning&&m.role==="user")return;
@@ -1624,7 +1631,7 @@ function island(){
           return;
         }
         if(m.role==="agent"&&m.final)clearChoices();
-        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
+        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":m.acting?"执行中 · 可插话":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
           m.role==="user"?"transcript_visible":m.final?"answer_visible":"");
       }else if(m.kind==="audio"&&connected&&!gateway&&prefs().read){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);

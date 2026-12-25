@@ -1262,6 +1262,8 @@ class Task:
                     emit("live", stream=self.live_id, kind=kind, pcm=msg["pcm"])
                 elif kind == "transcript" and msg.get("role") in ("agent", "user"):
                     final = msg.get("final") is True
+                    after_reply = msg.get("after_reply") is True
+                    acting = msg.get("acting") is True
                     if final:
                         conversation(msg["role"], text)
                     if not final and not self.partial_received:
@@ -1270,10 +1272,10 @@ class Task:
                             self.timeline.add("partial_" + msg["role"])
                     if final:
                         self.partial_received = False
-                        if msg["role"] == "user":
+                        if msg["role"] == "user" and not after_reply:
                             self.live_audio = False
                         self.record("live_" + msg["role"])
-                        if msg["role"] == "user":
+                        if msg["role"] == "user" and not after_reply:
                             if self.provider == "raixis":
                                 self.reply_generation += 1
                                 self.synthesizing = None
@@ -1290,6 +1292,10 @@ class Task:
                         extra["question"] = True
                         if options:
                             extra["options"] = options
+                    if after_reply:
+                        extra["after_reply"] = True
+                    if acting:
+                        extra["acting"] = True
                     emit(
                         "live",
                         stream=self.live_id,
@@ -1311,6 +1317,10 @@ class Task:
                     else:
                         self.reply_generation += 1
                         emit("live", stream=self.live_id, kind="interrupted")
+            elif event == "status" and self.live_id:
+                label = msg.get("label")
+                if label in ("Listening", "Working"):
+                    emit("live", stream=self.live_id, kind="status", label=label)
             elif event == "approve":
                 self.begin_prompt(ident, msg)
             elif event == "dismiss" and ident:

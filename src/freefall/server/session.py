@@ -3537,6 +3537,9 @@ class Session:
                         windows_click=windows_step and lines[0].startswith("click "),
                         private_click=windows_step and is_plain_left_click_line(lines[0]),
                         typing=windows_step and lines[0].startswith("type "),
+                        windows_open=windows_step and lines[0].startswith("open "),
+                        windows_drive_input=windows_step
+                        and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
                     )
                 ):
                     return ["denied: stale_view"]

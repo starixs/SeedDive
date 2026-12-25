@@ -392,15 +392,16 @@ async def _refresh_click(session, frame, item, cmd, *, verify_live=False):
         or session.private_capture
     ):
         return not verify_live and _refresh_windows_mapping(session, frame, item)
-    latest = session.ring.newest()
+    verified = await history.verify_latest(session, frame, cmd.args["x"], cmd.args["y"])
+    current_floor = getattr(session, "mapping_floor", None)
     ok = (
-        latest is not None
-        and latest.seq >= floor
-        and await history.verify(session, frame, latest, cmd.args["x"], cmd.args["y"])
+        verified is not None
+        and history is session.click_history
+        and isinstance(current_floor, int)
+        and verified.seq >= current_floor
     )
-    ok = ok and history is session.click_history and session.mapping_floor == floor
-    if ok and frame.seq < floor:
-        item["seq"] = item["frame_seq"] = latest.seq
+    if ok and frame.seq < current_floor:
+        item["seq"] = item["frame_seq"] = verified.seq
     timeline_mark("click_revalidated" if ok else "click_changed", cmd_id=item["cmd_id"], verb=cmd.verb)
     session.desktop.send("frame_refresh", same=ok)
     return ok
@@ -932,7 +933,16 @@ class LiveStep:
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
-    def valid(self, session, *, windows_click=False, private_click=False, typing=False):
+    def valid(
+        self,
+        session,
+        *,
+        windows_click=False,
+        private_click=False,
+        typing=False,
+        windows_open=False,
+        windows_drive_input=False,
+    ):
         if self.target_valid and not self.target_valid():
             return False
         if self.mode != session.mode or session.stopping or session.frame_hold(self.source) is not None:
@@ -963,6 +973,14 @@ class LiveStep:
             and (
                 session.direct_live_client
                 or (windows_click and _windows_desktop(session) and session.click_history is not None)
+                or (windows_open and _windows_desktop(session) and not session.private_capture)
+                or (
+                    windows_drive_input
+                    and _windows_desktop(session)
+                    and not session.private_capture
+                    and session.click_history is not None
+                    and session.click_history.same_foreground(session, self.source, latest)
+                )
             )
         )
 
@@ -1322,6 +1340,24 @@ class WireSink(Executor):
             and cmd.verb not in ELEMENT_REF_VERBS
         ):
             # Even a retained mapping needs foreground and ROI evidence when pixels changed.
+            latest_for_live = s.ring.newest()
+            if (
+                self.live_step is not None
+                and cmd.verb == "click"
+                and frame is self.live_step.source
+                and latest_for_live is not None
+                and latest_for_live.seq > frame.seq
+                and not latest_for_live.meta.get("meta_received")
+                and s.clock.now() - latest_for_live.t <= 0.2
+            ):
+                wait_for = getattr(s.ring, "wait_for", None)
+                if callable(wait_for):
+                    await wait_for(
+                        lambda f, seq=latest_for_live.seq: (
+                            f.seq > seq or (f.seq == seq and bool(f.meta.get("meta_received")))
+                        ),
+                        0.05,
+                    )
             verify_live = (
                 self.live_step is not None
                 and cmd.verb == "click"
@@ -1330,6 +1366,8 @@ class WireSink(Executor):
             )
             mapping_available = await _refresh_click(s, frame, item, cmd, verify_live=verify_live)
             if verify_live and not mapping_available:
+                if self.live_step is not None:
+                    self.live_step.error = "stale_target"
                 return ExecResult(cmd, error="stale_target")
         # A discarded Windows mapping has its own refusal and recovery hint.
         if outdated and mapping_available:
@@ -1421,7 +1459,12 @@ class WireSink(Executor):
                     return ExecResult(cmd, error="stale_target")
                 if self.stopping() or (live and getattr(live, "holding_input", lambda: False)()):
                     return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
-            elif step.sent or not step.valid(s, windows_click=verify_live):
+            elif step.sent or not step.valid(
+                s,
+                windows_click=verify_live,
+                windows_open=_windows_desktop(s) and cmd.verb == "open",
+                windows_drive_input=_windows_desktop(s) and cmd.verb in ("type", "press", "hotkey", "scroll"),
+            ):
                 return ExecResult(cmd, error="stale_target")
             # Windows already checked the source and may have refreshed its mapping.
             # Other clients need the original sequence for their native checks.

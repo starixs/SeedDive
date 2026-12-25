@@ -108,7 +108,7 @@ if (-not (Test-Path -LiteralPath $sileroLicense)) {
     }
 }
 
-$root = [IO.Path]::GetFullPath($BuildRoot, (Get-Location).Path)
+$root = [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).Path, $BuildRoot))
 $profileFlags = @(if ($Profile -eq 'release') { '--release' })
 $subDir = if ($Profile -eq 'release') { 'release' } else { 'debug' }
 

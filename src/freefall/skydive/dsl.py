@@ -395,25 +395,27 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb == "open":
         # Mac OpenTarget.resolve checks these home folders before installed apps.
-        tail = raw[5:].strip()
-        name = ((_parse_single_quoted(tail) or "") if tail[:1].translate(_SMART) in "\"'" else tail).strip()
-        if (
-            not raw.startswith("open ")
-            or not re.fullmatch(r"[^\W_][\w +()-]{0,199}", name)
-            or " ".join(name.split()).casefold()
-            in {
-                "home",
-                "home folder",
-                "desktop",
-                "documents",
-                "downloads",
-                "pictures",
-                "music",
-                "movies",
-                "public",
-                "applications",
-            }
-        ):
+        # Allow lowercase `open` even after list/backtick stripping (`1. open Foo`, `` `open Foo` ``)
+        # or quoted `Open "Foo"`, while rejecting unquoted capitalized prose ("Open the window").
+        if verb_word.lower() != "open" or (verb_word[:1].isupper() and rest[:1].translate(_SMART) not in "\"'"):
+            return None
+        name = ((_parse_single_quoted(rest) or "") if rest[:1].translate(_SMART) in "\"'" else rest).strip()
+        # Tolerate a bare Windows `.exe` suffix (`open chrome.exe` -> `chrome`) without admitting
+        # paths, URLs, or other extensions like `.org` / `.sh`.
+        if name.lower().endswith(".exe") and len(name) > 4:
+            name = name[:-4].strip()
+        if not re.fullmatch(r"[^\W_][\w +()-]{0,199}", name) or " ".join(name.split()).casefold() in {
+            "home",
+            "home folder",
+            "desktop",
+            "documents",
+            "downloads",
+            "pictures",
+            "music",
+            "movies",
+            "public",
+            "applications",
+        }:
             return None
         return ActionCommand(verb, {"text": name}, raw=raw)
 

@@ -18,7 +18,8 @@ VERBS = frozenset("move click double scroll drag open press type wait".split())
 TOOLS = frozenset("cua_run_code act draw task inspect find say check".split())
 ERRORS = frozenset(
     """
-    app_not_in_front opened_app_not_at_target invalid_app_name open_not_found off_target_app open_timeout
+    app_not_in_front opened_app_not_at_target invalid_app_name open_not_found open_needs_location
+    ambiguous_app unsupported_app off_target_app open_timeout
     open_failed open_invalid_url stale_view stale_target superseded_by_user invalid_action_or_missing_view
     invalid_grid_or_outside_shared_pixels type_target_mismatch focus_unverified insertion_unverified
     target_changed target_not_front no_target_app off_target_window no_frame_mapping mode_unavailable

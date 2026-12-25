@@ -123,3 +123,61 @@ def test_windows_draw_uses_mapped_ui(monkeypatch):
         s.ws.send.assert_not_awaited()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "line,fg_changes,expect_sent",
+    [
+        ('open "计算器"', False, True),
+        ('open "计算器"', True, True),
+        ("press ArrowLeft", False, True),
+        ('type "2048"', False, True),
+        ("press ArrowLeft", True, False),
+        ('type "2048"', True, False),
+    ],
+)
+def test_windows_live_open_and_drive_input_survive_pixel_blink(monkeypatch, line, fg_changes, expect_sent):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = desktop()
+        monkeypatch.setattr(windows_ui, "send", Mock())
+        fg_state = [1]
+        monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])
+        s.request = AsyncMock(
+            return_value={
+                "ok": True,
+                "observed": {"via": "windows-app", "open": "app", "opened_app": "计算器"}
+                if line.startswith("open ")
+                else {"via": "hid-events"},
+            }
+        )
+        source = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now()))
+        await s.receive(
+            json.dumps(
+                dict(
+                    type="media.frame.meta",
+                    data=dict(seq=1, display=1, scale=1, region=[0, 0, 640, 360], mapping_floor=0),
+                )
+            )
+        )
+        if fg_changes:
+            fg_state[0] = 2
+        s.ring.push(Frame(jpeg(8), 640, 360, s.clock.now()))
+        await s.receive(
+            json.dumps(
+                dict(
+                    type="media.frame.meta",
+                    data=dict(seq=2, display=1, scale=1, region=[0, 0, 640, 360], mapping_floor=0),
+                )
+            )
+        )
+        step = LiveStep(source, "drive")
+        await s.live_act([line], step=step)
+        assert step.sent is expect_sent
+        if expect_sent:
+            s.request.assert_awaited_once()
+        else:
+            s.request.assert_not_awaited()
+
+    asyncio.run(run())
