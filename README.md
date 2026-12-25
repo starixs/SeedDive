@@ -1,11 +1,7 @@
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>简体中文</b> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-light.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-light.webp" width="100%" alt="StarDive · 开口即达，不抢你的鼠标" />
-  </picture>
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/stardive-og.jpg" width="100%" alt="StarDive · Mac 和 Windows 中文语音助手" />
 </p>
 
 <p align="center">面向 <b>macOS · Windows</b> 的原生中文语音桌面控制框架<br />开源版免登录可用自有密钥与本地模型 · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">交流群</a></p>

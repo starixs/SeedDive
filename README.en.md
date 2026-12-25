@@ -1,11 +1,7 @@
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">简体中文</a> · <b>English</b></p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-light.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-light.webp" width="100%" alt="StarDive · Speak to act. Keep your cursor." />
-  </picture>
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/stardive-og.jpg" width="100%" alt="StarDive · Mandarin voice control for Mac and Windows" />
 </p>
 
 <p align="center">Native Mandarin voice desktop control framework for <b>macOS · Windows</b><br />Open-source build runs with BYOK &amp; local models without sign-in · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
