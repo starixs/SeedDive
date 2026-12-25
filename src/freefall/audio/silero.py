@@ -72,7 +72,13 @@ class _Ort:
 
 
 class SileroDetector:
-    def __init__(self, model_path: str | Path | None = None, *, probability: Callable | None = None):
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        *,
+        probability: Callable | None = None,
+        require_firered: bool = False,
+    ):
         self.backend = "unavailable"
         self.reason = ""
         self._buffer = bytearray()
@@ -84,20 +90,43 @@ class SileroDetector:
         errors = []
         if model_path is None:
             from .firered_vad import FireRedVAD
-            from .speaker_embedding import VAD, default_speaker_models_root, model_dir
+            from .speaker_embedding import VAD, bundled_vad_dirs, default_speaker_models_root, model_dir
 
             directory = model_dir(default_speaker_models_root())
             override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
-            for candidate in [Path(override), directory] if override else [directory]:
+            raw_candidates = [
+                *([Path(override)] if override else []),
+                *bundled_vad_dirs(),
+                directory,
+            ]
+            candidates: list[Path] = []
+            for cand in raw_candidates:
+                if cand not in candidates:
+                    candidates.append(cand)
+            for candidate in candidates:
                 try:
                     self._infer = FireRedVAD(candidate)
                     self.backend = "firered"
                     return
                 except Exception as exc:
                     errors.append(f"FireRed: {type(exc).__name__}")
+            if require_firered:
+                self.reason = ", ".join(errors) or "FireRedVAD unavailable"
+                return
             paths = [directory / VAD, Path.home() / ".local/share/stardive" / VAD]
             if override := os.getenv("SKYDIVE_SILERO_ONNX"):
                 paths.insert(0, Path(override))
+        elif require_firered:
+            from .firered_vad import FireRedVAD
+
+            cand = Path(model_path)
+            try:
+                self._infer = FireRedVAD(cand)
+                self.backend = "firered"
+                return
+            except Exception as exc:
+                self.reason = f"FireRed: {type(exc).__name__}"
+                return
         else:
             paths = [Path(model_path)]
         for path in paths:

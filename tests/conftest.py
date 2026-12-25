@@ -54,8 +54,25 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
     tests never see the real models folder, or a developer's downloaded model
     would answer where the test expects an error. Tests that need one set
     FREEFALL_MODELS_DIR themselves."""
+    from freefall.audio.silero import SileroDetector
+    from freefall.server.session import Session
+    from freefall.skydive.audio_gate import AudioGate
+
     monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path_factory.mktemp("speech-models")))
     monkeypatch.setenv("SKYDIVE_AUDIO_CACHE", str(tmp_path_factory.mktemp("skydive-audio-cache")))
+    # Offline unit tests isolate FREEFALL_MODELS_DIR to an empty tmp dir (no bundled
+    # firered_vad.onnx in git). Provide a deterministic injected gate on Session while
+    # keeping allow_fallback=False active; strict-VAD tests call the original method directly.
+    Session._real_make_macos_audio_gate = Session._make_macos_audio_gate
+    monkeypatch.setattr(
+        Session,
+        "_make_macos_audio_gate",
+        lambda self, settings: AudioGate(
+            detector=SileroDetector(probability=lambda _: 0.0),
+            profile=settings,
+            allow_fallback=False,
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)

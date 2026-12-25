@@ -42,7 +42,7 @@ from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import Command, PIXELS
 from .. import raixis_auth
-from ..config import RAIXIS_REALTIME, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -2324,12 +2324,7 @@ class Session:
         # Only a new user request or accepted local voice turn may authorize a
         # long strategy. Never record its state-dependent moves as a routine.
         options = {}
-        if (
-            not choice
-            and (user or linked_voice)
-            and key is None
-            and not (routine or screen_request.read_only)
-        ):
+        if not choice and (user or linked_voice) and key is None and not (routine or screen_request.read_only):
             options = strategy.eligible(self, b, text)
         if (
             not options
@@ -3149,6 +3144,19 @@ class Session:
         agent.mic_task = None
         agent.mic_overflow = False
 
+    def _make_macos_audio_gate(self, settings):
+        """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
+        from ..audio.silero import SileroDetector
+        from ..skydive.audio_gate import AudioGate
+
+        detector = SileroDetector(require_firered=True)
+        if not detector.available or detector.backend != "firered":
+            raise LiveStartError(
+                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
+                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
+            )
+        return AudioGate(detector=detector, profile=settings, allow_fallback=False)
+
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
@@ -3325,11 +3333,10 @@ class Session:
                         from pathlib import Path
 
                         from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from ..skydive.audio_gate import AudioGate
 
                         root = Path(self.cfg.data_dir).expanduser()
                         settings, mic = MicProfileStore(root).resolve_gate_profile()
-                        gate = AudioGate(profile=settings)
+                        gate = self._make_macos_audio_gate(settings)
                         meta = dict(
                             mic_uid=mic.mic_uid,
                             device_name=mic.device_name,

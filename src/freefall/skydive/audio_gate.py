@@ -43,8 +43,16 @@ class AudioGate:
         profile: GateProfile | None = None,
         max_pending_bytes: int | None = None,
         max_utterance_ms: int | None = None,
+        allow_fallback: bool = True,
     ):
-        self.detector = detector if detector is not None else SileroDetector()
+        self.detector = detector if detector is not None else SileroDetector(require_firered=not allow_fallback)
+        self.allow_fallback = allow_fallback
+        if not self.allow_fallback and (
+            not self.detector.available or self.detector.backend not in ("firered", "injected")
+        ):
+            raise RuntimeError(
+                f"FireRedVAD required (fallback forbidden): {self.detector.reason or self.detector.backend}"
+            )
         self.clock = clock
         self.clock_offset_s = clock_offset_s
         self.max_pending_bytes = max_pending_bytes
@@ -172,6 +180,8 @@ class AudioGate:
         level = pcm_rms(pcm)
         self._levels.append(level)
         neural = self.detector.available
+        if not neural and not self.allow_fallback:
+            raise RuntimeError(f"FireRedVAD unavailable (fallback forbidden): {self.detector.reason}")
         prob = self.detector.feed(pcm) if neural else float(0.012 <= pcm_zcr(pcm) <= 0.38)
         p = self.profile
         detected = prob >= p.vad_threshold
@@ -267,6 +277,9 @@ class AudioGate:
         try:
             voice = self._voice(pcm, 650 if target_silence_ms is None else target_silence_ms)
         except RuntimeError:
+            if not self.allow_fallback:
+                self.reset()
+                raise
             events.append(self._event("reset", reason="inference"))
             self.reset()
             return events

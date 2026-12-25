@@ -691,14 +691,15 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
 
 
 def stage_bundled_models(brain: Path, cache: Path, root: Path = ROOT) -> list[dict]:
-    """Bundle the default offline speech model (SenseVoice Small) inside
-    Contents/Resources/brain/models/, verified against its pinned SHA-256 hashes."""
+    """Bundle the default offline speech model (SenseVoice Small) and strict
+    FireRedVAD weights inside Contents/Resources/brain/models/, verified against
+    pinned SHA-256 hashes."""
     src_dir = str(root / "src")
     added = src_dir not in sys.path
     if added:
         sys.path.insert(0, src_dir)
     try:
-        from freefall.audio import local_speech
+        from freefall.audio import local_speech, speaker_embedding
     finally:
         if added and src_dir in sys.path:
             sys.path.remove(src_dir)
@@ -736,6 +737,80 @@ def stage_bundled_models(brain: Path, cache: Path, root: Path = ROOT) -> list[di
             }
         )
         log(f"bundled speech model {spec} ({sum(f['bytes'] for f in file_rows) // (1 << 20)} MiB, sha256 ok)")
+
+    # Bundle pinned FireRedVAD weights (firered_vad.onnx + cmvn.json) so macOS fast-brain
+    # runs FireRedVAD out of the box with zero degradation to Silero or energy heuristics.
+    vad_folder = speaker_embedding.BUNDLED_FIRERED_DIR
+    vad_cache = cache_models / vad_folder
+    vad_cache.mkdir(parents=True, exist_ok=True)
+    vad_dest = brain / "models" / vad_folder
+    if vad_dest.exists():
+        shutil.rmtree(vad_dest)
+    vad_dest.mkdir(parents=True, exist_ok=True)
+    vad_files = []
+    existing_vad_dirs = [
+        vad_cache,
+        speaker_embedding.model_dir(speaker_embedding.default_speaker_models_root()),
+        *speaker_embedding.bundled_vad_dirs(),
+    ]
+    for name in (speaker_embedding.FIRERED, speaker_embedding.CMVN):
+        expected_sha, _ = speaker_embedding.MODELS[name]
+        cached_file = vad_cache / name
+        if not (cached_file.is_file() and sha256(cached_file) == expected_sha):
+            copied = False
+            for src_dir_cand in existing_vad_dirs:
+                cand = src_dir_cand / name
+                if cand.is_file() and sha256(cand) == expected_sha:
+                    if cand.resolve() != cached_file.resolve():
+                        shutil.copy2(cand, cached_file)
+                    copied = True
+                    break
+            if not copied:
+                tmp_file = cached_file.with_suffix(cached_file.suffix + ".part")
+                for url in speaker_embedding.model_urls(name):
+                    try:
+                        subprocess.run(
+                            [
+                                "curl",
+                                "-fsSL",
+                                "--proto",
+                                "=https",
+                                "--proto-redir",
+                                "=https",
+                                "--connect-timeout",
+                                "15",
+                                "--retry",
+                                "3",
+                                "-o",
+                                str(tmp_file),
+                                url,
+                            ],
+                            check=True,
+                        )
+                        if sha256(tmp_file) == expected_sha:
+                            tmp_file.replace(cached_file)
+                            copied = True
+                            break
+                        tmp_file.unlink(missing_ok=True)
+                    except Exception:
+                        tmp_file.unlink(missing_ok=True)
+            if not copied or not cached_file.is_file() or sha256(cached_file) != expected_sha:
+                raise SystemExit(f"error: bundled FireRedVAD {name} failed download or SHA-256 check")
+        dst_file = vad_dest / name
+        shutil.copy2(cached_file, dst_file)
+        if sha256(dst_file) != expected_sha:
+            raise SystemExit(f"error: bundled FireRedVAD {name} failed final SHA-256 check")
+        vad_files.append({"name": name, "bytes": dst_file.stat().st_size, "sha256": expected_sha})
+    rows.append(
+        {
+            "spec": "firered-vad:v1",
+            "folder": vad_folder,
+            "repo": "Mazino0/fire-red-streaming-vad-onnx",
+            "revision": "pinned-sha256",
+            "files": vad_files,
+        }
+    )
+    log(f"bundled FireRedVAD ({sum(f['bytes'] for f in vad_files) // 1024} KiB, sha256 ok)")
     return rows
 
 
@@ -858,8 +933,12 @@ def smoke_code() -> str:
     return (
         f"import {', '.join(SMOKE_IMPORTS)}; "
         "from freefall.audio import local_speech; "
+        "from freefall.audio.silero import SileroDetector; "
         "assert sys.prefix.endswith('/brain/python'), sys.prefix; "
         "assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; "
+        "_vad = SileroDetector(require_firered=True); "
+        "assert _vad.backend == 'firered', f'bundled FireRedVAD failed: {_vad.reason}'; "
+        "assert 0.0 <= _vad.feed(bytes(640)) <= 1.0; "
         "print(sys.version.split()[0])" + PILLOW_SMOKE
     )
 
