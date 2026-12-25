@@ -61,6 +61,8 @@ class AudioGate:
         self._opening_floor = 0.0
         self._levels = deque(maxlen=38)
         self._pre = bytearray()
+        self.state: GateState = "closed"
+        self.shadow_open = False
         self.reset()
 
     def reset(self):
@@ -69,13 +71,22 @@ class AudioGate:
         self.noise_floor = self.profile.initial_noise_floor
         self._room.clear()
         self.shadow_noise_floor = 0.0
-        self.shadow_hits = self._shadow_silent = self._shadow_age = 0
-        self.shadow_open = False
+        self._close_shadow()
         self._levels.clear()
         self._close()
 
+    def _close_shadow(self):
+        if self.shadow_open and not self._shadow_overlapped:
+            self._stats["shadow_only_opens"] += 1
+        self._shadow_overlapped = False
+        self.shadow_open = False
+        self.shadow_hits = self._shadow_silent = self._shadow_age = 0
+
     def _close(self):
-        self.state: GateState = "closed"
+        if self.state == "open" and not self._actual_overlapped:
+            self._stats["calibrated_only_opens"] += 1
+        self._actual_overlapped = False
+        self.state = "closed"
         self._pre.clear()
         self._hits = self._silent = 0
         self._escaped = False
@@ -178,8 +189,7 @@ class AudioGate:
         if self.shadow_open:
             self._shadow_silent = 0 if shadow_voice else self._shadow_silent + 20
             if self._shadow_silent >= silence or (steady and not neural and mean >= 300):
-                self.shadow_open = False
-                self.shadow_hits = self._shadow_age = self._shadow_silent = 0
+                self._close_shadow()
         else:
             self._shadow_age += 1
             self.shadow_hits, self.shadow_open = self._onset(
@@ -191,8 +201,8 @@ class AudioGate:
             )
             if self.shadow_open:
                 self._stats["shadow_default_opens"] += 1
-                self._stats["shadow_only_opens"] += int(self.state == "closed")
-                self._shadow_started = True
+                if self.state == "open":
+                    self._actual_overlapped = self._shadow_overlapped = True
         if self.state == "closed":
             self._stats["frames_blocked_by_rms"] += int(
                 detected and level < max(p.min_rms, self.noise_floor * p.noise_margin)
@@ -236,7 +246,6 @@ class AudioGate:
         self._pending_bytes = 0
         self.sample_pos += 320
         try:
-            self._shadow_started = False
             voice = self._voice(pcm, 650 if target_silence_ms is None else target_silence_ms)
         except RuntimeError:
             events.append(self._event("reset", reason="inference"))
@@ -254,10 +263,8 @@ class AudioGate:
                 self._stats["false_bursts_suppressed"] += 1
             if opened:
                 self._stats["opens"] += 1
-                if self._shadow_started:
-                    self._stats["shadow_only_opens"] -= 1
-                if not self.shadow_open:
-                    self._stats["calibrated_only_opens"] += 1
+                if self.shadow_open:
+                    self._actual_overlapped = self._shadow_overlapped = True
                 self._opening_floor = self.noise_floor
                 self._voiced = list(self._levels)[-5:]
                 self.state = "open"

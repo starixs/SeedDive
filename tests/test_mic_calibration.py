@@ -97,9 +97,31 @@ def test_pair(mode, level, field):
     for _ in range(100):
         g.feed_packet(tone(level), target_silence_ms=2000)
     m = g.drain_window_metrics()
-    assert m[field] == 1 and m["frames_total"] == 100
+    assert m[field] == 0 and m["frames_total"] == 100
     assert m["opens"] + m["shadow_default_opens"] == 1
-    assert g.drain_window_metrics()["frames_total"] == 0
+    g.reset()
+    assert g.drain_window_metrics()[field] == 1
+    g.reset()
+    assert g.drain_window_metrics()[field] == 0
+
+
+@pytest.mark.parametrize("mode,start", [("quiet", 300), ("nearfield", 550)])
+@pytest.mark.parametrize("delay", range(1, 8))
+def test_rising_onsets_across_windows(mode, start, delay):
+    g = gate(profile=gate_profile_for(None, mode_override=mode))
+    # One threshold is crossed first. Drain while only that gate is open.
+    for i in range(delay + 5):
+        g.feed_packet(tone(start + 10 * i if i < delay else 1000))
+        if i == 4:
+            assert (g.state == "open") != g.shadow_open
+            first = g.drain_window_metrics()
+            assert first["shadow_only_opens"] == first["calibrated_only_opens"] == 0
+    assert g.state == "open" and g.shadow_open
+    for _ in range(33):
+        g.feed_packet(bytes(640))
+    assert g.state == "closed" and not g.shadow_open
+    last = g.drain_window_metrics()
+    assert last["shadow_only_opens"] == last["calibrated_only_opens"] == 0
 
 
 def test_profile_priority_and_recovery(tmp_path, monkeypatch):
@@ -137,6 +159,28 @@ def test_local_vad_and_pair():
         g.feed_packet(pcm[i : i + 640])
     m = g.drain_window_metrics()
     assert m["opens"] and m["shadow_default_opens"]
+
+    assert len(paths) >= 14
+    for mode in ("quiet", "nearfield"):
+        g = AudioGate(vad(), profile=gate_profile_for(None, mode_override=mode))
+        offsets = []
+        for path in paths:
+            pcm, rate = read_wav(path)
+            assert rate == 16000
+            pcm += bytes(-len(pcm) % 640 + 50 * 640)
+            actual = shadow = None
+            for i in range(0, len(pcm), 640):
+                g.feed_packet(pcm[i : i + 640])
+                if actual is None and g.state == "open":
+                    actual = i // 640
+                if shadow is None and g.shadow_open:
+                    shadow = i // 640
+            m = g.drain_window_metrics()
+            assert m["opens"] == m["shadow_default_opens"] == 1, (mode, path.name)
+            assert g.state == "closed" and not g.shadow_open
+            assert m["shadow_only_opens"] == m["calibrated_only_opens"] == 0, (mode, path.name)
+            offsets.append(actual - shadow)
+        assert any(1 <= abs(offset) <= 7 for offset in offsets)
 
 
 def test_eval(monkeypatch, tmp_path):
