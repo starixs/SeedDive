@@ -3009,8 +3009,9 @@ public final class ClientSession {
                 }
                 return
             } else if !wasApproved, (reviewClick || reviewFocusKey),
-                      failClosedOnAXFailure, LocalAXGuard.isGenericOrEmpty(target) {
-                let label = (target?.nameText ?? target?.combinedText ?? "")
+                      failClosedOnAXFailure, LocalAXGuard.isGenericOrEmpty(target, forReturnSubmit: isReturnSubmit) {
+                let defaultName = isReturnSubmit ? target?.defaultButton ?? "" : ""
+                let label = (defaultName.isEmpty ? target?.nameText ?? "" : defaultName)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary: String
                 if !label.isEmpty {
@@ -3043,14 +3044,16 @@ public final class ClientSession {
                     guard let self else { return "stale_context" }
                     if self.generation != ticket { return "stale_context" }
                     if self.surfaceEpoch != surface && needsView { return "stale_target" }
-                    // AX discovery can block. Revalidate a frame that arrived
-                    // since review, before the gesture can change its own UI.
-                    if backend.postedCount == postedBefore {
+                    // A hover can open a popup between move and down. Check
+                    // again until the button is held, and before a second
+                    // down. A drag's own motion must not invalidate its up.
+                    if backend.postedCount == postedBefore || (validatePatch && backend.held.button == nil) {
+                        // Discovery itself can outlive the original receiver.
+                        if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
                         if !patchIsCurrent() {
                             self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                             return "stale_target"
                         }
-                        if wasApproved && reviewRecipient() != process { return "stale_target" }
                     }
                     return self.finalReviewGate.checkTemporalAndEpoch(
                         frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false

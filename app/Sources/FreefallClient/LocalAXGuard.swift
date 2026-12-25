@@ -313,8 +313,9 @@ public final class LocalAXGuard {
                 if let match = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
                                             label: "", riskKeywords: riskKeywords) { return match }
                 // Return invokes the default, even with keyboard focus on Cancel.
-                if isGenericOrEmpty(button) {
-                    return matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords)
+                if isGenericOrEmpty(button),
+                   let match = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+                    return match
                 }
             }
         }
@@ -371,13 +372,17 @@ public final class LocalAXGuard {
     /// True when the target control has no readable label (e.g., an icon-only web button)
     /// or only a generic confirmation caption ("OK", "确定", "Confirm"). Used as a semantic
     /// fallback when the active user instruction involves payment or deletion.
-    public static func isGenericOrEmpty(_ snap: AXTargetSnapshot?) -> Bool {
+    public static func isGenericOrEmpty(_ snap: AXTargetSnapshot?, forReturnSubmit: Bool = false) -> Bool {
         guard let snap else { return true }
+        if forReturnSubmit, !snap.defaultButton.isEmpty, snap.role != "AXTextArea" || !snap.dialog.isEmpty {
+            return isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: snap.defaultButton))
+        }
         if isBacksOut(snap) { return false }
-        let raw = AXNode.textRoles.contains(snap.role) ? snap.nameText : snap.combinedText
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty { return true }
-        return genericNames.contains(trimmed)
+        let fields = [snap.title, snap.label, AXNode.textRoles.contains(snap.role) ? "" : snap.value]
+        return fields.allSatisfy {
+            let name = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return name.isEmpty || genericNames.contains(name)
+        }
     }
 
     /// Returns a human-readable label when `keys` combined with `held` forms a destructive delete chord.

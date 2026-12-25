@@ -8,7 +8,7 @@ import Testing
 @MainActor @Suite struct LaneBDispatchTests {
     private let display = PointerDispatchTests.display
 
-    private func session(_ poster: RecordingPoster, mode: InputMode = .drive,
+    private func session(_ poster: EventPoster, mode: InputMode = .drive,
                          provider: String? = LiveProviders.raixisSkydive,
                          confirmations: Bool = true) -> ClientSession {
         var config = SessionConfig()
@@ -168,6 +168,54 @@ import Testing
         let result = try await send(kind == "shortcut" ? "press cmd+delete" : "click 640 400",
                                     to: s, sensitive: true)
         #expect(shown == 1)
+        #expect(result.error == "stale_target")
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func hoverMutationIsCheckedAgainBeforeButtonDown() async throws {
+        final class HoverPoster: EventPoster {
+            var sent: [OSEvent.Kind] = []
+            var onMove: () -> Void = {}
+            func post(_ event: OSEvent, to target: PostTarget) {
+                sent.append(event.kind)
+                if event.kind == .mouseMove { onMove() }
+            }
+        }
+        let poster = HoverPoster()
+        let s = session(poster)
+        let next = grid(640)
+        let area = display
+        poster.onMove = { [weak s] in
+            guard let s else { return }
+            s.history.record(seq: 2, ts: s.clock.now(), changedRect: [640, 400, 15, 5], grid: next, display: area)
+        }
+        let result = try await send("click 640 400", to: s)
+        #expect(result.error == "stale_target")
+        #expect(result.via == "hid-events" && result.observed["posted"] == "1")
+        #expect(poster.sent == [.mouseMove])
+    }
+
+    @Test func sensitiveReturnWithGenericDefaultAndCancelFocusRequiresReview() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "确定")) }
+        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
+        let result = try await send("press return", to: s, sensitive: true)
+        #expect(result.error == "local_ax_guard_cancelled")
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func changingTheKeyboardRecipientDuringAXReadRefusesTheKey() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        var pid: pid_t = 42
+        s.executor.frontmostPID = { pid }
+        s.executor.processIdentity = { ProcessIdentity(pid: $0, startSec: 10, startUsec: 0) }
+        s.readFocusedOutcome = {
+            pid = 43
+            return .resolved(AXTargetSnapshot(role: "AXTextField", title: "搜索"))
+        }
+        let result = try await send("press return", to: s)
         #expect(result.error == "stale_target")
         #expect(poster.log.isEmpty)
     }
