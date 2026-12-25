@@ -281,18 +281,21 @@ public enum Apps {
 
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
-    /// The app that owns the on-screen window under a global point.
+    /// The app that owns the on-screen window under a global point
+    /// (including sheets, popovers, modals and menus up to popup-menu level).
     public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
+        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
         for w in info {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
                 let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
                 let b = w[kCGWindowBounds as String] as? [String: CGFloat]
             else { continue }
             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            if r.contains(p) { return pid }
+            if r.width >= 1, r.height >= 1, r.contains(p) { return pid }
         }
         return nil
     }

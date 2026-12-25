@@ -400,15 +400,15 @@ public final class LocalAXGuard {
         return nil
     }
 
-    /// True when a keyboard command triggers Return/Enter submission (activating a dialog's default button).
+    /// True when a keyboard command triggers Return/Enter submission (activating a dialog's
+    /// default button, or sending/submitting via Cmd+Return / Ctrl+Return in chat & web forms).
     public static func isReturnSubmit(_ command: Command, held: Set<String> = []) -> Bool {
         switch command {
         case .hold(let key):
             return isReturnSubmit(.press(keys: [key]), held: held)
         case .press(let keys):
             let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
-            let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
-            return normalized.contains("return") && !hasShortcutModifier
+            return normalized.contains("return") && !normalized.contains("option")
         case .type(let text):
             return text.contains("\n") || text.contains("\r")
         default:
@@ -418,16 +418,14 @@ public final class LocalAXGuard {
 
     /// True when a keyboard command can activate the currently focused button or dialog.
     public static func needsFocusReview(_ command: Command, held: Set<String> = []) -> Bool {
+        if isReturnSubmit(command, held: held) { return true }
         switch command {
         case .hold(let key):
             return needsFocusReview(.press(keys: [key]), held: held)
         case .press(let keys):
             let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
-            let activates = normalized.contains("return") || normalized.contains("space")
             let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
-            return activates && !hasShortcutModifier
-        case .type(let text):
-            return text.contains("\n") || text.contains("\r")
+            return normalized.contains("space") && !hasShortcutModifier
         default:
             return false
         }

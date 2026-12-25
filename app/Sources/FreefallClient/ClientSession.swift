@@ -480,8 +480,10 @@ public final class ClientSession {
             self?.events.disconnected(why)
             self?.close()
         }
-        // Connect only after the takeover tap is installed in drive mode.
-        if config.inputTap || config.mode == .drive {
+        // Connect only after the takeover tap is installed in real drive mode.
+        // Recording-only modes (--self-test, firstLook) never inject real input.
+        let requiresDriveTap = config.mode == .drive && !config.recordInputOnly
+        if config.inputTap || requiresDriveTap {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
@@ -492,7 +494,7 @@ public final class ClientSession {
                 DispatchQueue.main.async { self?.escapePressed() }
             }
             if !installTap(t) {
-                if config.mode == .drive {
+                if requiresDriveTap {
                     events.disconnected("Drive requires Input Monitoring")
                     return
                 }
@@ -840,6 +842,7 @@ public final class ClientSession {
     private var wakeRestartScheduled = false
     private var screenObservers: [NSObjectProtocol] = []
     private var screenObserverCenter: NotificationCenter?
+    private var screenLockObserver: NSObjectProtocol?
 
     /// One second after the first stop in a row, doubling up to 30 seconds.
     static func captureRestartDelay(after restarts: Int) -> TimeInterval {
@@ -889,6 +892,10 @@ public final class ClientSession {
         screenObservers.forEach { center.removeObserver($0) }
         screenObservers.removeAll()
         screenObserverCenter = nil
+        if let lock = screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(lock)
+            screenLockObserver = nil
+        }
     }
 
     /// A frame got through: the last interruption is over, and the next one
@@ -934,6 +941,9 @@ public final class ClientSession {
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.screensSlept()
             },
+            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSlept()
+            },
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.screensWoke()
             },
@@ -941,16 +951,27 @@ public final class ClientSession {
                 self?.screensWoke()
             },
         ]
+        if center === NSWorkspace.shared.notificationCenter {
+            screenLockObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.screensSlept()
+            }
+        }
     }
 
-    /// Displays or the Mac entered sleep: drop late frames and defer any
-    /// pending capture restart until wake.
+    /// Displays or the Mac entered sleep or screen lock: drop late frames,
+    /// halt any in-flight input commands so held keys/buttons are released,
+    /// and defer any pending capture restart until wake.
     func screensSlept() {
         screensAsleep = true
         wakeRestartScheduled = false
         if captureRestart != nil {
             cancelCaptureRestart()
             capturing = false
+        }
+        if inFlight != nil || !queue.isEmpty || !executor.held.isEmpty {
+            halt(nack: .userInput)
         }
     }
 
@@ -3030,7 +3051,7 @@ public final class ClientSession {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
                !self.displayStillShared(mapping.display) ||
-                self.surfaceEpoch != surface || self.clock.now() > frameDeadline {
+                self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
@@ -3590,6 +3611,8 @@ public final class ClientSession {
         busy = false
         generation = UUID()
         if let review = localReview, overlay?.model.confirm?.id == review.id {
+            overlay?.model.answerConfirm(false)
+        } else if scope != nil, overlay?.model.confirm != nil {
             overlay?.model.answerConfirm(false)
         }
         localReview = nil

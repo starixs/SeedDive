@@ -402,7 +402,8 @@ public struct FrameHistory: Sendable {
         guard let p = point else { return true }
         if later.contains(where: { $0.changedRect == nil }) { return true }
         if let baseGrid = base.grid, let latestGrid = later.last?.grid {
-            return baseGrid.targetChanged(comparedTo: latestGrid, around: p)
+            let sameSurface = base.display != nil && base.display == later.last?.display
+            return baseGrid.targetChanged(comparedTo: latestGrid, around: p, allowScaledSameSurface: sameSurface)
         }
         for e in later {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed

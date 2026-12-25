@@ -429,8 +429,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks. While a local dry run is
-        active, list its session even if the app connects. Each has `outcome`:
+        """List this session's active, queued, done and stopped tasks. Each has `outcome`:
         "needs_input" (done on a question for the user: bring it back to them), "completed",
         "stopped", or null while active or queued."""
         await _check_raixis_login()
@@ -470,7 +469,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_set_mode(mode: Mode) -> dict:
-        """Select a supported input mode while idle. Only the app can grant drive consent."""
+        """Select a supported input mode (`drive` or `background`) while idle."""
         await _check_raixis_login()
         return await bridge.call("set_mode", mode=mode)
 

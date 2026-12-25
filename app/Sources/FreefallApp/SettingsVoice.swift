@@ -60,7 +60,7 @@ extension SettingsView {
 
     var voiceBusy: Bool {
         state.live || state.wantsLive || state.awaitingLiveStart || state.listening || state.current != nil
-            || state.waitingForDecision || state.status == .connecting
+            || state.drainingLiveTask || state.waitingForDecision || state.status == .connecting
     }
 
     var accountVoiceTitle: String {
@@ -136,8 +136,8 @@ extension SettingsView {
                 )
                 .frame(width: 244)
             }
-            PreferenceHint(tr("持续聆听且无任务时，连续静默达到该时长后自动暂停并关麦。",
-                              "While listening with no active task, automatically pauses and mutes after this quiet period."))
+            PreferenceHint(tr("持续聆听期间连续静默达到该时长后自动暂停并关麦；正在执行中的任务将继续完成。",
+                              "While listening continuously, automatically pauses and mutes after this quiet period; an in-flight task continues to finish."))
         }.onAppear {
             if !preview {
                 microphoneList = state.microphones.inputDevices()

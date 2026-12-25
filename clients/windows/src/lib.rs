@@ -151,11 +151,7 @@ fn desktop_candidate(a: &Args, owned: bool) -> bool {
 }
 
 fn desktop_ready(a: &Args, owned: bool) -> bool {
-    owned
-        && !a.fake
-        && a.yes
-        && a.stay == 0
-        && a.private.as_ref().is_none_or(|app| !app.trim().is_empty())
+    owned && !a.fake && a.yes && a.stay == 0 && a.private.as_ref().is_none_or(|app| !app.trim().is_empty())
 }
 
 /// Read a single submission from the launcher's private pipe. Leave it open

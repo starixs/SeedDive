@@ -1109,9 +1109,17 @@ impl<T: Transport> Client<T> {
                 && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
-                let now = Instant::now();
-                if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
-                    break;
+                let credit = c
+                    .elapsed_credit_ms
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u64)
+                    .unwrap_or(0);
+                let effective_ms = ms.saturating_sub(credit);
+                if effective_ms > 0 {
+                    let now = Instant::now();
+                    if now < *self.wake.get_or_insert(now + Duration::from_millis(effective_ms)) {
+                        break;
+                    }
                 }
                 self.wake = None;
             }
@@ -1308,6 +1316,10 @@ impl<T: Transport> Client<T> {
         {
             return (Err("focus_unverified".into()), None);
         }
+        if c.readonly_mode == Some(true) {
+            self.lose_bound_text();
+            return (Err("skipped:readonly_mode".into()), None);
+        }
         if self.stopped {
             return (Err("bad_command: stopped by the user".into()), None);
         }
@@ -1411,6 +1423,10 @@ impl<T: Transport> Client<T> {
             || !self.unreported_buttons.is_empty()
         {
             return Err("stale_target".into());
+        }
+        if c.readonly_mode == Some(true) {
+            self.lose_bound_text();
+            return Err("skipped:readonly_mode".into());
         }
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
@@ -1566,6 +1582,12 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if c.readonly_mode == Some(true)
+            && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
+        {
+            self.lose_bound_text();
+            return Err("skipped:readonly_mode".into());
+        }
         if matches!(line, Line::Type { .. }) && self.bound_text.is_some() {
             if self.bound_type_active() {
                 self.bound_text = Some(BoundTextSlot::Lost);

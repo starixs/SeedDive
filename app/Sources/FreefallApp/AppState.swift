@@ -2130,11 +2130,18 @@ final class AppState: ObservableObject {
         guard disclosureAccepted || firstLook else {
             status = .off
             needsDisclosure = true
+            // Stop an already-opened hardware mic without clearing wantsLive
+            // so accepting the disclosure resumes continuous voice cleanly.
+            if live { endLive(notify: false) }
             showDisclosure()
             return
         }
         if usesSeedModel && !quietSessions && !firstLook && onboarded {
-            if needsTarget || needsRaixisSignIn { status = .off; return }
+            if needsTarget || needsRaixisSignIn {
+                status = .off
+                endLiveWithoutSession()
+                return
+            }
         }
         // A fresh session has no frame evidence. Starting discovery can itself
         // display the macOS permission alert, including on a system relaunch.

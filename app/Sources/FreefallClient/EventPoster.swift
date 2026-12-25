@@ -38,6 +38,7 @@ public final class RecordingPoster: EventPoster {
 /// Builds CGEvents tagged with `StarDive.eventTag` and posts them.
 public final class CGEventPoster: EventPoster {
     let source: CGEventSource?
+    private let stateLock = NSLock()
     /// Last position we sent to each target, used for button events without coordinates.
     var lastPoint: [PostTarget: CGPoint] = [:]
 
@@ -93,8 +94,12 @@ public final class CGEventPoster: EventPoster {
     func processMouse(_ e: OSEvent, pid: pid_t, point: CGPoint, windows: [Window],
                       expectedWindow: Window? = nil) throws -> CGEvent {
         let continuing = e.kind == .mouseDrag || e.kind == .mouseUp
-        let press = continuing ? presses[pid] : nil
-        defer { if e.kind == .mouseUp { presses[pid] = nil } }
+        let (press, eventNum): ((id: CGWindowID, number: Int)?, Int) = stateLock.withLock {
+            let p = continuing ? presses[pid] : nil
+            if e.kind == .mouseUp { presses[pid] = nil }
+            if e.kind == .mouseDown { nextNumber = nextNumber % 32767 + 1 }
+            return (p, p?.number ?? nextNumber)
+        }
         guard let window = windows.first(where: { w in
             if continuing { return w.id == press?.id }
             return w.frame.contains(point)
@@ -103,7 +108,6 @@ public final class CGEventPoster: EventPoster {
         if let expectedWindow, window.id != expectedWindow.id || window.frame != expectedWindow.frame {
             throw PostError.createFailed("changed target window")
         }
-        if e.kind == .mouseDown { nextNumber = nextNumber % 32767 + 1 }
         // For a foreign window AppKit flips the input around the main display.
         // The receiving process interprets the resulting Quartz point relative
         // to the window's top left. Setting cgEvent.location loses that binding.
@@ -113,7 +117,7 @@ public final class CGEventPoster: EventPoster {
         guard let type = NSEvent.EventType(rawValue: UInt(mouse.type.rawValue)),
               let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(window.id), context: nil,
-                  eventNumber: press?.number ?? nextNumber, clickCount: e.clickState,
+                  eventNumber: eventNum, clickCount: e.clickState,
                   pressure: e.kind == .mouseDown || e.kind == .mouseDrag ? 1 : 0)?.cgEvent
         else { throw PostError.createFailed(e.kind.rawValue) }
         event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(mouse.button.rawValue))
@@ -121,7 +125,9 @@ public final class CGEventPoster: EventPoster {
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
         tag(event, flags: e.flags)
         if e.kind == .mouseDrag { event.flags.insert(.maskNonCoalesced) }
-        if e.kind == .mouseDown { presses[pid] = (window.id, nextNumber) }
+        if e.kind == .mouseDown {
+            stateLock.withLock { presses[pid] = (window.id, eventNum) }
+        }
         return event
     }
 
@@ -156,7 +162,7 @@ public final class CGEventPoster: EventPoster {
     }
 
     func currentPoint(_ target: PostTarget) -> CGPoint {
-        if let p = lastPoint[target] { return p }
+        if let p = stateLock.withLock({ lastPoint[target] }) { return p }
         return CGEvent(source: nil)?.location ?? .zero
     }
 
@@ -176,19 +182,23 @@ public final class CGEventPoster: EventPoster {
             let ev: CGEvent
             switch target {
             case .process(let pid):
-                let pressed = e.kind == .mouseDrag || e.kind == .mouseUp ? presses[pid]?.id : nil
+                let (pressed, priorClick) = stateLock.withLock {
+                    (e.kind == .mouseDrag || e.kind == .mouseUp ? presses[pid]?.id : nil, clickWindow)
+                }
                 let windows = Self.windows(pid: pid, pressed: pressed)
                 var expected: Window?
                 if e.kind == .mouseDown && e.clickState > 1 {
-                    guard let first = clickWindow, first.pid == pid, first.point == point, first.button == e.button else {
+                    guard let first = priorClick, first.pid == pid, first.point == point, first.button == e.button else {
                         throw PostError.createFailed("changed click target")
                     }
                     expected = first.window
                 }
                 ev = try processMouse(e, pid: pid, point: point, windows: windows, expectedWindow: expected)
-                if e.kind == .mouseMove || e.kind == .mouseDrag { clickWindow = nil }
-                if e.kind == .mouseDown, let window = windows.first(where: { $0.id == presses[pid]?.id }) {
-                    clickWindow = (pid, window, point, e.button)
+                stateLock.withLock {
+                    if e.kind == .mouseMove || e.kind == .mouseDrag { clickWindow = nil }
+                    if e.kind == .mouseDown, let window = windows.first(where: { $0.id == presses[pid]?.id }) {
+                        clickWindow = (pid, window, point, e.button)
+                    }
                 }
             case .system:
                 let mouse = mouseType(e)
@@ -202,15 +212,17 @@ public final class CGEventPoster: EventPoster {
                 ev = event
             }
             deliver(ev, target)
-            lastPoint[target] = point
+            stateLock.withLock { lastPoint[target] = point }
         case .keyDown, .keyUp:
             // Character keys follow the user's layout (AZERTY code 0 is "q").
-            guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
+            guard let key = e.key else { throw PostError.createFailed(e.kind.rawValue) }
+            let cached = stateLock.withLock { downStrokes[key] }
+            guard let stroke = cached ?? KeyboardLayout.shared.resolveStroke(key),
                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
             tag(ev, flags: e.flags | stroke.flags)
             deliver(ev, target)
-            downStrokes[key] = e.kind == .keyDown ? stroke : nil
+            stateLock.withLock { downStrokes[key] = e.kind == .keyDown ? stroke : nil }
         case .unicode:
             let units = Array((e.text ?? "").utf16)
             for down in [true, false] {
@@ -226,6 +238,13 @@ public final class CGEventPoster: EventPoster {
                 throw PostError.createFailed("scroll")
             }
             ev.location = point
+            if case .process(let pid) = target {
+                guard let window = Self.windows(pid: pid).first(where: { $0.frame.contains(point) }) else {
+                    throw PostError.createFailed("target window")
+                }
+                ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+                ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
+            }
             tag(ev, flags: e.flags)
             deliver(ev, target)
         }

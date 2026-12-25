@@ -32,6 +32,13 @@ import Testing
         let s = ClientSession(config: config)
         defer { s.close() }
         s.inventory = { selection.layout }
+        // Synthetic displays [3, 12, 7] do not exist on the host OS; keep
+        // key-destination checks deterministic regardless of real frontmost app.
+        let fgDisplay = selection.geometries.first(where: { $0.id == selection.foreground })
+        s.executor.frontmostPID = { 99999 }
+        s.executor.focusedBounds = { _ in
+            fgDisplay.map { CGRect(x: $0.x + 10, y: $0.y + 10, width: 100, height: 40) }
+        }
         var group: LinkedDisplayCapture?
         s.beginLinkedCapture = { group = $0 }  // never open ScreenCaptureKit
         var connected = false

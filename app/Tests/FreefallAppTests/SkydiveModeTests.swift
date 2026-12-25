@@ -81,7 +81,11 @@ func raixisSkydiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition) 
     store.set(true, forKey: "seedRealtime")
     store.set(true, forKey: "skydiveForArk")
     store.set(LiveProviders.qwenDirect, forKey: "liveProvider")
-    let state = AppState(store: store, edition: edition)
+    struct EmptyAudioInputs: AudioInputListing {
+        func inputDevices() -> [AudioInputDevice] { [] }
+        func defaultInputDeviceID() -> UInt32? { nil }
+    }
+    let state = AppState(store: store, microphones: EmptyAudioInputs(), edition: edition)
     state.brainIsRunning = { false }
     state.keyIsSaved = { _ in Issue.record("Account route read a local key"); return false }
     store.set(edition == .openSource, forKey: RaixisAccount.jevPreference)

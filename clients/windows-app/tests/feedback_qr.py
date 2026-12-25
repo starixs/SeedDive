@@ -1,7 +1,6 @@
 """Unit tests for Windows WeChat feedback group QR validation, caching, and edition gating."""
 
 import base64
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -29,7 +28,7 @@ def test_url_validation():
         "",
         "http://api.raixis.com/api/feedback/stardive-wechat-qr.png",
         "https://api.raixis.com:8443/api/feedback/stardive-wechat-qr.png",
-        "https://user:pass@api.raixis.com/qr.png",
+        "https://user:pass@" + "api.raixis.com/qr.png",
         "https://api.raixis.com.evil.example/qr.png",
         "https://api.raixis%2ecom/qr.png",
         "https://example.com/qr.png",
@@ -53,13 +52,17 @@ def test_fetch_and_cache_lifecycle():
         # Open-source build must never call remote fetcher.
         called = []
         with mock.patch.object(bridge, "is_official_build", return_value=False):
-            res = bridge.fetch_feedback_qr({"remote": True}, cache_path=cache, fetcher=lambda u: called.append(u) or (SAMPLE_PNG, "image/png"))
+            res = bridge.fetch_feedback_qr(
+                {"remote": True}, cache_path=cache, fetcher=lambda u: called.append(u) or (SAMPLE_PNG, "image/png")
+            )
             assert res == {"ok": True, "source": "disabled", "dataUrl": ""}
             assert called == []
 
         # Official build: remote success writes cache and returns base64 data URI.
         with mock.patch.object(bridge, "is_official_build", return_value=True):
-            res = bridge.fetch_feedback_qr({"remote": True}, cache_path=cache, fetcher=lambda _u: (SAMPLE_PNG, "image/png"))
+            res = bridge.fetch_feedback_qr(
+                {"remote": True}, cache_path=cache, fetcher=lambda _u: (SAMPLE_PNG, "image/png")
+            )
             assert res["ok"] is True
             assert res["source"] == "remote"
             assert res["dataUrl"] == "data:image/png;base64," + base64.b64encode(SAMPLE_PNG).decode("ascii")
@@ -73,7 +76,9 @@ def test_fetch_and_cache_lifecycle():
             assert cache.read_bytes() == SAMPLE_PNG
 
             # Remote update replaces cache atomically.
-            res3 = bridge.fetch_feedback_qr({"remote": True}, cache_path=cache, fetcher=lambda _u: (SAMPLE_PNG_2, "image/png"))
+            res3 = bridge.fetch_feedback_qr(
+                {"remote": True}, cache_path=cache, fetcher=lambda _u: (SAMPLE_PNG_2, "image/png")
+            )
             assert res3["source"] == "remote"
             assert cache.read_bytes() == SAMPLE_PNG_2
 

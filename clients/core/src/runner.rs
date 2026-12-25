@@ -140,7 +140,9 @@ fn print_local(arg: &str, name: &str, platform: &str, extra: Option<&str>) -> bo
             if let Some(line) = extra {
                 println!("{line}");
             }
-            println!("\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop.");
+            println!(
+                "\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop."
+            );
             println!("  background   Send input to the selected app. Press Esc twice to stop.");
             println!("\n--text runs one task. A positive --stay keeps the session open for MCP.");
             println!("Both share the full display by default. Use --private for one app.");
@@ -304,10 +306,11 @@ pub fn run_with_output(
         && client_name.starts_with("stardive-windows/")
         && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     cfg.mode = a.mode;
-    if a.mode == Mode::Background && a.private.is_none() {
-        if !verified || a.fake || cfg.platform.as_deref() != Some("windows") || !a.yes || a.text.is_none() {
-            return Err("control requires an authorized desktop session".into());
-        }
+    if a.mode == Mode::Background
+        && a.private.is_none()
+        && (!verified || a.fake || cfg.platform.as_deref() != Some("windows") || !a.yes || a.text.is_none())
+    {
+        return Err("control requires an authorized desktop session".into());
     }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -804,8 +807,7 @@ fn wait_for_task_with_live<T: Transport>(
     let mut end = RunEnd::for_live_text(text, live_text);
     let mut last_frame = Duration::ZERO;
     let mut paint = PaintChecks::default();
-    let observe_input = c.cfg.owner_token.is_some()
-        && c.cfg.client_name.starts_with("stardive-windows/");
+    let observe_input = c.cfg.owner_token.is_some() && c.cfg.client_name.starts_with("stardive-windows/");
     let mut pacer = FramePacer::default();
     let loop_origin = Instant::now();
     pacer.note_sent(loop_origin, c.last_frame_captured_at());

@@ -134,7 +134,8 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.needsFocusReview(.press(keys: ["space"])))
         #expect(LocalAXGuard.needsFocusReview(.type(text: "ok\n")))
         #expect(!LocalAXGuard.needsFocusReview(.press(keys: ["cmd", "space"])))
-        #expect(!LocalAXGuard.needsFocusReview(.press(keys: ["cmd", "return"])))
+        #expect(LocalAXGuard.needsFocusReview(.press(keys: ["cmd", "return"])))
+        #expect(!LocalAXGuard.needsFocusReview(.press(keys: ["option", "return"])))
         #expect(!LocalAXGuard.needsFocusReview(.type(text: "hello")))
     }
 

@@ -568,6 +568,7 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
                  beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
         var droppedAt: Double?
+        var prevKind: OSEvent.Kind?
         do {
             for e in evs {
                 // Let the receiver process the first up before the second
@@ -575,6 +576,12 @@ public final class Executor {
                 if case .process = target, e.kind == .mouseDown, e.clickState > 1 {
                     usleep(40_000)
                 }
+                // Pace consecutive 20-unit UTF-16 chunks slightly so Electron/Chromium
+                // and IME queues do not drop or reorder long typed strings.
+                if e.kind == .unicode, prevKind == .unicode {
+                    usleep(4_000)
+                }
+                prevKind = e.kind
                 if cancelled { throw CancellationError() }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?

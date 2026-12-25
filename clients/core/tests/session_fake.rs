@@ -186,7 +186,12 @@ fn full_screen_drive_dispatches_and_validates_modes() {
     assert_eq!(r[1]["ok"], json!(true));
     assert_eq!(r[2]["observed"]["via"], json!("noop"));
     assert_eq!(r[3]["error"], json!("no_frame_mapping"));
-    assert!(r[4]["error"].as_str().unwrap().starts_with("bad_command: mode background"));
+    assert!(
+        r[4]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("bad_command: mode background")
+    );
     assert_eq!(r[5]["error"], json!("no_target_app"));
     assert!(!h.posted.borrow().is_empty());
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
@@ -1275,11 +1280,7 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 
 #[test]
 fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
-    for (private, owner, reaches_backend) in [
-        (false, true, true),
-        (false, false, false),
-        (true, true, false),
-    ] {
+    for (private, owner, reaches_backend) in [(false, true, true), (false, false, false), (true, true, false)] {
         let (mut c, mut brain, h) = session(Mode::Drive, private);
         c.cfg.platform = Some("windows".into());
         c.cfg.owner_token = owner.then(|| "test".into());
@@ -1861,4 +1862,52 @@ fn private_click_capability_requires_windows_owner_private_background_and_backen
             assert_eq!(h.posted.borrow().len(), 3);
         }
     }
+}
+
+#[test]
+fn readonly_mode_refuses_mutating_and_move_commands_but_allows_noop() {
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    let (mut c, mut brain, _) = start_with_owner(cfg, backends);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "ro_click", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "readonly_mode": true},
+            {"cmd_id": "ro_type", "line": "type \"hi\"", "frame_seq": 1, "mode": "drive", "readonly_mode": true},
+            {"cmd_id": "ro_move", "line": "move 120 120", "frame_seq": 1, "mode": "drive", "readonly_mode": true},
+            {"cmd_id": "ro_wait", "line": "wait 1", "frame_seq": 1, "mode": "drive", "readonly_mode": true, "elapsed_credit_ms": 50.0}
+        ]),
+    );
+    assert_eq!(r[0]["ok"], false);
+    assert_eq!(r[0]["error"], "skipped:readonly_mode");
+    assert_eq!(r[1]["ok"], false);
+    assert_eq!(r[1]["error"], "skipped:readonly_mode");
+    assert_eq!(r[2]["ok"], false);
+    assert_eq!(r[2]["error"], "skipped:readonly_mode");
+    assert_eq!(r[3]["ok"], true);
+    assert!(h.posted.borrow().is_empty(), "readonly_mode must never post input");
+}
+
+#[test]
+fn wait_deducts_elapsed_credit_ms() {
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    let (mut c, mut brain, _) = start_with_owner(cfg, backends);
+    let t0 = std::time::Instant::now();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "w_credit", "line": "wait 5000", "mode": "drive", "elapsed_credit_ms": 5000.0}
+        ]),
+    );
+    assert_eq!(r[0]["ok"], true);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
 }

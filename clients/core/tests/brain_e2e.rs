@@ -138,7 +138,10 @@ fn drive_demo_with_the_real_brain_posts_through_fake_input() {
     assert!(c.results.len() >= 4, "{lines:?}");
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     assert!(
-        h.posted.borrow().iter().any(|(_, e)| e.to_string().contains("mouse_down")),
+        h.posted
+            .borrow()
+            .iter()
+            .any(|(_, e)| e.to_string().contains("mouse_down")),
         "the demo click was dispatched: {:?}",
         h.posted.borrow()
     );
@@ -295,7 +298,9 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
 
 #[test]
 fn private_background_demo_with_the_real_brain_stays_on_the_target() {
-    let Some(b) = brain_with_options(None, false) else { return };
+    let Some(b) = brain_with_options(None, false) else {
+        return;
+    };
     let (backends, h) = fakes::backends(Some(APP));
     h.tree.borrow_mut().push(AxNode {
         role: "button".into(),
