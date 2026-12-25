@@ -66,9 +66,11 @@ from ..skydive.dsl import (
     plain_reply,
     resolve_overlay_color,
 )
+from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
 from ..skydive.memory_policy import resolve_managed_memory_policy, upgrade_context_to_managed_disk
+from ..skydive.pointer_trail import HumanPointerTrail
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
 from ..skydive.readonly_guard import evaluate_readonly_dispatch
@@ -86,7 +88,7 @@ from ..skydive.vision import (
 from ..types import Frame
 from .agent import offers_open, windows_desktop_open
 from .base import resample_pcm16
-from .seed_context import shared_cursor, shared_frame_bounds
+from .seed_context import shared_frame_bounds
 
 if TYPE_CHECKING:
     from ..server.windows_click import WindowsField
@@ -619,6 +621,9 @@ class QwenDirectLiveAgent:
         self._display_origin: tuple[int, int] = (0, 0)
         self._display_size: tuple[int, int] = (0, 0)
         self._cursor_pt: tuple[float, float] | None = None
+        self._last_fast_lane_scroll: tuple[float, int, int] | None = None
+        if not hasattr(self.s, "pointer_trail"):
+            self.s.pointer_trail = HumanPointerTrail()
 
         # Actions and memory writes drain independently.
         self._pcm16_buf = bytearray()
@@ -690,6 +695,8 @@ class QwenDirectLiveAgent:
             "stream_cancels_emitted": 0,
             "roi_blocks": 0,
             "readonly_blocks": 0,
+            "local_fast_lane_hits": 0,
+            "local_fast_lane_ms": deque(maxlen=200),
             "history_recalls": 0,
             "screen_wakes": 0,
             "live_audio_chunks_sent": 0,
@@ -1013,14 +1020,28 @@ class QwenDirectLiveAgent:
         vy: float = 0.0,
         display_origin: tuple[int, int] | None = None,
         display_size: tuple[int, int] | None = None,
+        source: str = "human",
+        injected: bool = False,
     ) -> None:
         """Ingest client SEI desktop-logical cursor position, velocity, and display layout."""
-        self._cursor_pt = (float(x_pt), float(y_pt))
         if display_origin is not None:
             self._display_origin = (int(display_origin[0]), int(display_origin[1]))
         if display_size is not None:
             self._display_size = (int(display_size[0]), int(display_size[1]))
-        if self.flywheel is not None:
+        trail = getattr(self.s, "pointer_trail", None)
+        accepted = True
+        if trail is not None:
+            accepted = trail.record_pointer(
+                float(x_pt),
+                float(y_pt),
+                vx=float(vx),
+                vy=float(vy),
+                source=source,
+                injected=injected,
+            )
+        if accepted:
+            self._cursor_pt = (float(x_pt), float(y_pt))
+        if self.flywheel is not None and accepted:
             self.flywheel.record_event(
                 "sei",
                 {
@@ -1031,9 +1052,44 @@ class QwenDirectLiveAgent:
                 },
             )
 
+    def _verified_human_cursor_px(self, frame: Frame) -> tuple[int, int] | None:
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is not None:
+            return trail.latest_in_frame(self.s, frame)
+        return None
+
+    def _mark_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame) -> None:
+        if self.s.mode != "drive" or verb not in ("click", "double", "drag", "move", "scroll"):
+            return
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is None or raw_frame.width <= 0 or raw_frame.height <= 0:
+            return
+        bounds = shared_frame_bounds(self.s, raw_frame)
+        if bounds is not None:
+            ox, oy, dw, dh = bounds
+        elif min(self._display_size) > 0:
+            ox, oy = self._display_origin
+            dw, dh = self._display_size
+        else:
+            ox, oy, dw, dh = 0.0, 0.0, float(raw_frame.width), float(raw_frame.height)
+        px = args.get("x", args.get("x1"))
+        py = args.get("y", args.get("y1"))
+        if not isinstance(px, (int, float)) or not isinstance(py, (int, float)):
+            return
+        x_pt = ox + (float(px) / raw_frame.width) * dw
+        y_pt = oy + (float(py) / raw_frame.height) * dh
+        end_pt = None
+        if verb == "drag" and isinstance(args.get("x2"), (int, float)) and isinstance(args.get("y2"), (int, float)):
+            end_pt = (
+                ox + (float(args["x2"]) / raw_frame.width) * dw,
+                oy + (float(args["y2"]) / raw_frame.height) * dh,
+            )
+        trail.mark_ai_pointer_action(x_pt, y_pt, end_pt=end_pt)
+        self._cursor_pt = None
+
     def _normalized_pointer(self, frame: Frame) -> tuple[int, int] | None:
         """Keep the desktop layout and velocity local, including on inspect turns."""
-        if self.s.capture_mode != "screen" or self._cursor_pt is None:
+        if self.s.capture_mode != "screen":
             return None
         bounds = shared_frame_bounds(self.s, frame)
         if bounds is not None:
@@ -1043,6 +1099,18 @@ class QwenDirectLiveAgent:
             ox, oy = self._display_origin
             dw, dh = self._display_size
         else:
+            return None
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is not None:
+            sample = trail.latest_human_pointer()
+            if sample is not None:
+                x, y = sample.x_pt, sample.y_pt
+                if ox <= x < ox + dw and oy <= y < oy + dh:
+                    return logical_to_norm(x, y, dw, dh, ox, oy)
+                return None
+            if trail.has_ai_barrier:
+                return None
+        if self._cursor_pt is None:
             return None
         x, y = self._cursor_pt
         if ox <= x < ox + dw and oy <= y < oy + dh:
@@ -1271,7 +1339,7 @@ class QwenDirectLiveAgent:
             self._opening.cancel()
             self._opening = None
         cursor = None
-        if frame is not None and (point := shared_cursor(self.s, frame)) is not None:
+        if frame is not None and (point := self._verified_human_cursor_px(frame)) is not None:
             x, y = point
             norm = logical_to_norm(x, y, frame.width, frame.height)
             cursor = (frame.meta.get("display"), frame.meta.get("region"), norm)
@@ -1420,16 +1488,137 @@ class QwenDirectLiveAgent:
             ):
                 await self.adapter.close()
 
-    def _cursor_from_pointer(self, pointer: tuple[int, int] | None = None) -> tuple[Any, Any, tuple[int, int]] | None:
+    def _cursor_from_pointer(self, pointer: Any = None) -> tuple[Any, Any, tuple[int, int]] | None:
         frame = self.s.ring.newest() or self._latest_frame
         if frame is None:
             return None
-        point = pointer if pointer is not None else shared_cursor(self.s, frame)
+        point = self._resolve_human_pointer_px(frame, pointer)
         if point is None:
             return None
         x, y = point
         norm = logical_to_norm(x, y, frame.width, frame.height)
         return (frame.meta.get("display"), frame.meta.get("region"), norm)
+
+    def _resolve_human_pointer_px(self, frame: Frame, pointer: Any = None) -> tuple[int, int] | None:
+        if (
+            isinstance(pointer, dict)
+            and type(pointer.get("x")) in (int, float)
+            and type(pointer.get("y")) in (int, float)
+        ):
+            from ..instant import pointer_in_frame
+
+            return pointer_in_frame(float(pointer["x"]), float(pointer["y"]), frame, self.s.displays)
+        if isinstance(pointer, tuple) and len(pointer) == 2:
+            return (int(pointer[0]), int(pointer[1]))
+        return self._verified_human_cursor_px(frame)
+
+    async def _try_local_fast_lane(
+        self,
+        text: str,
+        *,
+        pointer: Any = None,
+        speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
+        authority: _TurnAuthority | None = None,
+        text_input: bool = False,
+        selection: Any = None,
+        readonly: bool = False,
+    ) -> bool:
+        """Run unambiguous high-frequency commands locally (<2 ms, 0 cloud tokens) via SafetyGate."""
+        cleaned = (text or "").strip()
+        if not cleaned or self._closed:
+            return False
+        app_name = self.s.target_app or (
+            self.s.state.get("frontmost_app") if isinstance(self.s.state.get("frontmost_app"), str) else None
+        )
+        intent, match_ms = match_fast_lane(
+            cleaned,
+            mode=self.s.mode,
+            capture_mode=self.s.capture_mode,
+            platform=getattr(self.s, "platform", None),
+            app=app_name,
+            last_scroll=self._last_fast_lane_scroll,
+            pending_ask_options=self._pending_ask_options,
+            has_selection=selection is not None,
+            readonly=readonly,
+            allow_open=self._can_open() and self._target_valid(),
+        )
+        if intent is None:
+            return False
+
+        raw_frame = self.s.ring.newest() or self._latest_frame
+        if raw_frame is None or self.s.frame_hold(raw_frame) is not None or self._sharing_disabled():
+            return False
+
+        turn_authority = self._capture_authority() if authority is None else authority
+        if reason := self._turn_block_reason(turn_authority):
+            await self._reject_blocked(reason, text_input=text_input)
+            return True
+
+        pointer_px = self._resolve_human_pointer_px(raw_frame, pointer)
+        if pointer_px is None and speech_cursor is not None and self.s.capture_mode == "screen":
+            display, region, norm_pt = speech_cursor
+            if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
+                pointer_px = (
+                    int(round(norm_pt[0] * raw_frame.width / 1000.0)),
+                    int(round(norm_pt[1] * raw_frame.height / 1000.0)),
+                )
+
+        planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
+        if planned is None:
+            return False
+
+        self._pending_ask_options.clear()
+        await self.s.label("Working")
+        frame_ts = time.monotonic()
+        wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
+        from ..server.dispatch import LiveStep
+
+        step = LiveStep(
+            raw_frame,
+            self.s.mode,
+            frame_ts=wire_ts,
+            epoch=self._interrupt_seq,
+            sensitive_intent=True if is_sensitive_intent(cleaned) else None,
+        )
+        step.target_valid = lambda: (
+            self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
+        )
+        if self.flywheel is not None:
+            step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
+        if self.replay:
+            step.command_observer = self.replay.command
+
+        try:
+            await self.s.live_act(planned.lines, step=step)
+        finally:
+            self.stats["commands_dispatched"] += int(step.sent)
+            if step.sent:
+                for cmd in planned.commands:
+                    self._mark_ai_pointer_move(cmd.verb, cmd.args, raw_frame)
+
+        self.stats["local_fast_lane_hits"] += 1
+        self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
+        if intent.kind == "open" and step.opened and planned.commands:
+            name, bundle = step.opened
+            self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
+            self._opened_windows_fg = None
+        if intent.kind in ("scroll", "repeat") and step.acknowledged_at is not None and planned.commands:
+            c0 = planned.commands[0]
+            self._last_fast_lane_scroll = (
+                time.monotonic(),
+                int(c0.args.get("dx", 0)),
+                int(c0.args.get("dy", 0)),
+            )
+        self._trace(
+            "local_fast_lane",
+            intent_kind=intent.kind,
+            match_ms=round(planned.match_ms, 3),
+            sent=bool(step.sent),
+            ack=step.acknowledged_at is not None,
+        )
+        if not self._closed and not self.s.stopping:
+            await self.s.label("Listening")
+        return True
 
     def submit_text(
         self,
@@ -1487,6 +1676,15 @@ class QwenDirectLiveAgent:
         self._active_turn = asyncio.current_task()
         self.turn = self._active_turn
         try:
+            if await self._try_local_fast_lane(
+                cleaned,
+                pointer=pointer,
+                speech_cursor=cursor,
+                authority=authority,
+                text_input=True,
+                selection=selection,
+            ):
+                return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
@@ -1966,6 +2164,22 @@ class QwenDirectLiveAgent:
             readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
             readonly_decided = bool(local_transcript and local_transcript.strip())
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
+
+        fast_lane_text = user_note if text_input else local_transcript
+        if fast_lane_text and await self._try_local_fast_lane(
+            fast_lane_text,
+            speech_cursor=speech_cursor,
+            authority=turn_authority,
+            text_input=text_input,
+            selection=selection,
+            readonly=readonly_intent,
+        ):
+            if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                with suppress(Exception):
+                    await self.adapter.clear_live_audio()
+            self._busy = False
+            self._arm_idle_disconnect()
+            return
         if self.s.mode == "guide":
             pending_text = (
                 "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
@@ -2430,22 +2644,19 @@ class QwenDirectLiveAgent:
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
-                        elif (
-                            control == "failed"
-                            or (
-                                not (control == "observe" and rcpt == "stale_target")
-                                and rcpt.startswith(
-                                    (
-                                        "effect_unknown",
-                                        "skipped_roi_mutated",
-                                        "stale_target",
-                                        "no_ack",
-                                        "rejected",
-                                        "open_unavailable",
-                                        "draw_failed",
-                                        "frame_held",
-                                        "loop_blocked_same_zone",
-                                    )
+                        elif control == "failed" or (
+                            not (control == "observe" and rcpt == "stale_target")
+                            and rcpt.startswith(
+                                (
+                                    "effect_unknown",
+                                    "skipped_roi_mutated",
+                                    "stale_target",
+                                    "no_ack",
+                                    "rejected",
+                                    "open_unavailable",
+                                    "draw_failed",
+                                    "frame_held",
+                                    "loop_blocked_same_zone",
                                 )
                             )
                         ):
@@ -3265,6 +3476,8 @@ class QwenDirectLiveAgent:
                 await self.s.live_act([line], step=step)
             finally:
                 self.stats["commands_dispatched"] += int(step.sent)
+                if step.sent:
+                    self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 # Cancellation can land during the ACK or subsequent frame
                 # wait. Neither proves that it is safe to send this line again.
                 if step.sent and parsed.verb in MUTATING:

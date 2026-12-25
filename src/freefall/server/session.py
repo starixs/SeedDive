@@ -552,6 +552,9 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        from ..skydive.pointer_trail import HumanPointerTrail
+
+        self.pointer_trail = HumanPointerTrail()
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # the most recent talk-key release for on-device transcription
         self._start_pointer = None  # handed to start() once, immediately before the call
@@ -1399,6 +1402,22 @@ class Session:
                     if not self.display_inbox.contains_pointer(d.get("pointer")):
                         self.state.pop("pointer", None)
                 self.state_t = time.monotonic()
+                kept_pointer = self.state.get("pointer")
+                if (
+                    isinstance(kept_pointer, dict)
+                    and type(kept_pointer.get("x")) in (int, float)
+                    and type(kept_pointer.get("y")) in (int, float)
+                ):
+                    self.pointer_trail.record_pointer(
+                        float(kept_pointer["x"]),
+                        float(kept_pointer["y"]),
+                        ts=self.state_t,
+                        source=str(kept_pointer.get("source", "human")),
+                        injected=bool(kept_pointer.get("injected", False)),
+                        from_client_state=True,
+                    )
+                else:
+                    self.pointer_trail.clear_current(ts=self.state_t)
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
