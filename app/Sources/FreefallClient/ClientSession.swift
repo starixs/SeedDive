@@ -150,6 +150,9 @@ public final class ClientSession {
     public var speakLive: Bool { didSet { if oldValue, !speakLive { flushVoice() } } }
     public var events = SessionEvents()
     public let clock = SessionClock()
+    /// Pure-memory five-gate client final-review fence executed before OS input
+    /// dispatch and screen annotation rendering.
+    public let finalReviewGate = FinalReviewGate()
     public let executor: Executor
     public let connection: BrainConnection
     public let overlay: OverlayController?
@@ -412,8 +415,14 @@ public final class ClientSession {
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, input in
-                if self?.isReviewInteraction(d, input) == true { return }
-                DispatchQueue.main.async { self?.userInput(d) }
+                guard let self else { return }
+                if self.isReviewInteraction(d, input) { return }
+                // Synchronous pure-memory fence before hopping to main so in-flight
+                // worker actions observe the takeover within the same millisecond.
+                if d == .interrupt || d == .killAll {
+                    self.finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: true)
+                }
+                DispatchQueue.main.async { self.userInput(d) }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -1989,6 +1998,9 @@ public final class ClientSession {
                 if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 if !l.on { endSeedReply() }
                 if skydive && (!l.on || l.provider != live?.provider) { halt(nack: nil) }
+                if l.on && (live == nil || live?.provider != l.provider) {
+                    finalReviewGate.resetEpochForNewLiveRun()
+                }
                 live = l.on ? l : nil
                 if !l.on { flushVoice() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
@@ -2027,6 +2039,9 @@ public final class ClientSession {
                     }
                     awaitingManualInput = false
                     return
+                }
+                if a.interrupted == true || a.cancel_actions == true {
+                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -2150,6 +2165,10 @@ public final class ClientSession {
             return
         }
         guard !stopped, framesHeld == nil, let m = latest else { return }
+        let capturedTs = i.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        guard finalReviewGate.evaluateAnnotation(frameTs: i.frame_ts, capturedTs: capturedTs, epoch: i.epoch).isAllowed else {
+            return
+        }
         if let seq = i.frame_seq {
             guard frames[seq] == m, invalidThrough.map({ seq > $0 }) ?? true else { return }
         }
@@ -2320,6 +2339,13 @@ public final class ClientSession {
     /// model, the run goes on.
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
+        let capturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        if spec.shape != .erase,
+           case .veto(_, let err, _) = finalReviewGate.evaluateAnnotation(
+               frameTs: cmd.frame_ts, capturedTs: capturedTs, epoch: cmd.epoch) {
+            done(ExecOutcome(ok: false, error: err, via: "none"))
+            return
+        }
         guard let o = overlay else {
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
@@ -2369,6 +2395,12 @@ public final class ClientSession {
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
             let display = {
                 guard self.generation == ticket else { return }
+                if spec.shape != .erase,
+                   let err = self.finalReviewGate.checkTemporalAndEpoch(
+                       frameTs: cmd.frame_ts, capturedTs: capturedTs, epoch: cmd.epoch, recordEpoch: false).errorCode {
+                    done(ExecOutcome(ok: false, error: err, via: "none"))
+                    return
+                }
                 if covers {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
                     return
@@ -2539,8 +2571,24 @@ public final class ClientSession {
             return
         }
         if command.verb != "answer" && command.verb != "done" { readingAnswerID = nil }
-        if cmd.readonly_mode == true, command.isMutating {
-            finish(cmd, ExecOutcome(ok: false, error: "readonly_mode", via: "none"))
+        let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        let waitRequestedMs: Int? = {
+            if case .wait(let ms) = command { return ms }
+            return nil
+        }()
+        let gateVerdict = finalReviewGate.evaluateAction(ActionReviewContext(
+            frameTs: cmd.frame_ts,
+            capturedTs: frameCapturedTs,
+            epoch: cmd.epoch,
+            readonlyMode: cmd.readonly_mode == true,
+            isMutating: command.isMutating,
+            targetValid: true,
+            surfaceMutated: false,
+            waitMs: waitRequestedMs,
+            elapsedCreditMs: cmd.elapsed_credit_ms
+        ))
+        if case .veto(_, let error, _) = gateVerdict {
+            finish(cmd, ExecOutcome(ok: false, error: error, via: "none"))
             return
         }
         let frameDeadline: Double?
@@ -2662,8 +2710,12 @@ public final class ClientSession {
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
-            let creditMs = cmd.elapsed_credit_ms.flatMap { $0.isFinite && $0 > 0 ? Int($0.rounded()) : nil } ?? 0
-            let remainingMs = max(0, ms - creditMs)
+            let remainingMs: Int
+            if case .allow(let rem) = gateVerdict, let rem {
+                remainingMs = rem
+            } else {
+                remainingMs = FinalReviewGate.deductWaitCredit(waitMs: ms, elapsedCreditMs: cmd.elapsed_credit_ms)
+            }
             if remainingMs == 0 {
                 finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: clock.now()))
                 return
@@ -2820,18 +2872,31 @@ public final class ClientSession {
                     }
                 }
                 return
+            } else if let staleErr = self.finalReviewGate.checkTemporalAndEpoch(
+                frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+            ).errorCode {
+                out = ExecOutcome(ok: false, error: staleErr, via: "none")
             } else {
                 guard self.generation == ticket else { return }
+                let preDispatchCheck: () -> String? = { [weak self] in
+                    guard let self else { return "stale_context" }
+                    if self.generation != ticket { return "stale_context" }
+                    return self.finalReviewGate.checkTemporalAndEpoch(
+                        frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+                    ).errorCode
+                }
                 if let scoped {
-                    if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display) {
+                    if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display),
+                       preDispatchCheck() == nil {
                         out = scoped.perform(command)
                     } else {
-                        out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+                        out = ExecOutcome(ok: false, error: preDispatchCheck() ?? "stale_target", via: "none")
                     }
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
-                                      folder: folder, reviewedProcess: owner, singleWindow: windowCheck)
+                                      folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
+                                      preDispatchCheck: preDispatchCheck)
                 }
             }
             let show = scoped != nil && command.isShow
@@ -2891,6 +2956,13 @@ public final class ClientSession {
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+        let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        let checkElementGate: () -> String? = { [weak self] in
+            guard let self else { return "stale_context" }
+            return self.finalReviewGate.checkTemporalAndEpoch(
+                frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+            ).errorCode
+        }
         if let ref = cmd.element, ref.table.hasPrefix("ui_") {
             defer { controlToken = nil }
             guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
@@ -2904,8 +2976,13 @@ public final class ClientSession {
             let surface = surfaceEpoch
             work.async { [weak self] in
                 guard let self, self.generation == ticket else { return }
-                let outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
-                    axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface })
+                let outcome: ExecOutcome
+                if let err = checkElementGate() {
+                    outcome = ExecOutcome(ok: false, error: err, via: "none")
+                } else {
+                    outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
+                        axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface && checkElementGate() == nil })
+                }
                 DispatchQueue.main.async {
                     guard self.generation == ticket else { return }
                     if outcome.ok, command.isShow { self.show(command, mapping: mapping, outcome: outcome) }
@@ -2923,8 +3000,13 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket })
+            let out: ExecOutcome
+            if let err = checkElementGate() {
+                out = ExecOutcome(ok: false, error: err, via: "none")
+            } else {
+                out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket && checkElementGate() == nil })
+            }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -3007,8 +3089,11 @@ public final class ClientSession {
     func userInput(_ d: InputArbiter.Decision) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt:
+            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
+            halt(nack: .userInput)
         case .killAll:
+            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
             halt(nack: .escape)
             stopped = true
             showStoppedHint()
@@ -3032,7 +3117,10 @@ public final class ClientSession {
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
     func halt(nack scope: NackScope?, forceNack: Bool = false) {
-        if scope != nil { initialRequest = nil }
+        if scope != nil {
+            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
+            initialRequest = nil
+        }
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
