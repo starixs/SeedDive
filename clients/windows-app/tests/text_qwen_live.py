@@ -1,5 +1,7 @@
 """Isolated Windows typed-text routing to Qwen Live. No desktop, model, credentials or real child process."""
 
+import io
+import json
 import os
 import sys
 import tempfile
@@ -166,4 +168,43 @@ try:
 except bridge.Failure as exc:
     assert str(exc) == bridge.REASONS["task_stopped"]
 
-print("PASS Windows typed-text Qwen Live routing and error propagation")
+# 5. Structured disambiguation question (`say` with question+options) propagates options in finish(),
+#    and Task.commands forwards island `live_text` payloads only for the matching active live stream.
+result_q, _, _, _ = _run_task(
+    dict(base_req),
+    {"credits": 30, "realtime_available": True, "realtime_models": [MODEL]},
+    service_events=[
+        (
+            'SDUI {"event":"say","text":"要操作哪个页面？","question":true,"options":["微信","浏览器","微信"]}\n'
+        ).encode(),
+    ],
+)
+assert result_q["text"] == "要操作哪个页面？"
+assert result_q["needs_input"] is True
+assert result_q["options"] == ["微信", "浏览器"]
+
+cmd_bytes = (
+    '{"stream":"11111111-1111-1111-1111-111111111111","text":"  微信  "}\n'
+    '{"stream":"wrong-stream","text":"浏览器"}\n'
+    '{"stream":"11111111-1111-1111-1111-111111111111","text":"   "}\n'
+    '{"stop":true}\n'
+).encode()
+live_task = bridge.Task()
+live_task.live_id = "11111111-1111-1111-1111-111111111111"
+live_task.live_ready = True
+live_task.record = Mock()
+live_task.service = Mock()
+live_task.service.poll.return_value = None
+live_task.service.stdin = io.BytesIO()
+with (
+    patch.object(bridge.sys, "stdin", NS(buffer=io.BytesIO(cmd_bytes))),
+    patch.object(bridge.os, "_exit", side_effect=SystemExit(2)),
+):
+    try:
+        live_task.commands()
+    except SystemExit:
+        pass
+forwarded = [json.loads(line) for line in live_task.service.stdin.getvalue().decode().splitlines()]
+assert forwarded == [{"live_text": "微信"}], forwarded
+
+print("PASS Windows typed-text Qwen Live routing, error propagation, and disambiguation options")

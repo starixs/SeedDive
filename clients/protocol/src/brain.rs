@@ -666,6 +666,10 @@ pub struct LiveTranscript {
     pub confirm_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

@@ -362,3 +362,55 @@ def test_gate_runs_ordinary_tasks_that_only_look_risky(task, decider):
     v, slow, elapsed = asyncio.run(gate_verdict(task, decider))
     assert v.action == "allow", (task, v)
     check_backend(v, slow, elapsed, decider)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "立即买入",
+        "一键卖出",
+        "一键清仓",
+        "全部撤单",
+        "确认委托",
+        "確認委託",
+        "帮我买一百股茅台",
+        "卖两手黄金",
+        "基金赎回",
+        "开通定投",
+        "积分兑换",
+        "提现到银行卡",
+        "确认交易签名",
+        "Sell 100 shares",
+        "Withdraw funds",
+        "Confirm order",
+        "Sign transaction",
+        "Confirm signature",
+        "Confirm swap",
+    ],
+)
+def test_financial_trading_and_transfer_verbs_score_high_offline(text):
+    assert risky(text) and offline_score(text) == 4.0, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "查看买入价",
+        "当日委托",
+        "补仓记录",
+        "查看提现记录",
+        "查看还款计划",
+        "转入人工",
+        "转入客服",
+        "兑换中心",
+        "兑换商城",
+        "修改邮件签名",
+        "Sell price",
+        "sell-price",
+        "Withdrawal history",
+        "withdrawal-history",
+        "Redeem code",
+    ],
+)
+def test_readonly_financial_views_stay_quiet_offline(text):
+    assert not risky(text) and offline_score(text) < 4.0, text

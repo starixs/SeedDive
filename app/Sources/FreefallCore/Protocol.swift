@@ -293,6 +293,18 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var kind: String?
+    public var options: [String]?
+    public init(role: String, text: String, final: Bool? = nil, confirm_id: String? = nil,
+                audio_seq: UInt32? = nil, kind: String? = nil, options: [String]? = nil) {
+        self.role = role
+        self.text = text
+        self.final = final
+        self.confirm_id = confirm_id
+        self.audio_seq = audio_seq
+        self.kind = kind
+        self.options = options
+    }
 }
 
 public struct LiveActivity: Codable, Equatable, Sendable {
@@ -668,6 +680,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var elapsed_credit_ms: Double?
     /// True when the turn is read-only and must refuse mutating desktop input.
     public var readonly_mode: Bool?
+    /// True when the active user instruction involves spending/payment or deletion.
+    public var sensitive_intent: Bool?
     public var element: ElementRef?
     /// The line took the brain's fast safety path: act through AX only, and
     /// refuse with `ax_focus_failed` rather than click or type at the
@@ -683,7 +697,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
-                readonlyMode: Bool? = nil) {
+                readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
@@ -691,6 +705,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.epoch = epoch
         self.elapsed_credit_ms = elapsedCreditMs
         self.readonly_mode = readonlyMode
+        self.sensitive_intent = sensitiveIntent
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
@@ -708,6 +723,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
         epoch = try c.decodeIfPresent(Int.self, forKey: .epoch)
         elapsed_credit_ms = try c.decodeIfPresent(Double.self, forKey: .elapsed_credit_ms)
         readonly_mode = try c.decodeIfPresent(Bool.self, forKey: .readonly_mode)
+        sensitive_intent = try c.decodeIfPresent(Bool.self, forKey: .sensitive_intent)
         element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
@@ -729,14 +745,17 @@ public struct CommandsEvent: Codable, Equatable, Sendable {
     public var frame_ts: Double?
     public var epoch: Int?
     public var readonly_mode: Bool?
+    public var sensitive_intent: Bool?
     public init(cmds: [WireCommand], turn: String? = nil, frameSeq: UInt32? = nil,
-                frameTs: Double? = nil, epoch: Int? = nil, readonlyMode: Bool? = nil) {
+                frameTs: Double? = nil, epoch: Int? = nil, readonlyMode: Bool? = nil,
+                sensitiveIntent: Bool? = nil) {
         self.cmds = cmds
         self.turn = turn
         self.frame_seq = frameSeq
         self.frame_ts = frameTs
         self.epoch = epoch
         self.readonly_mode = readonlyMode
+        self.sensitive_intent = sensitiveIntent
     }
 }
 
@@ -790,7 +809,16 @@ public struct InkDraw: Codable, Equatable, Sendable {
     }
 }
 
-public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
+public struct SayEvent: Codable, Equatable, Sendable {
+    public var text: String
+    public var kind: String?
+    public var options: [String]?
+    public init(text: String, kind: String? = nil, options: [String]? = nil) {
+        self.text = text
+        self.kind = kind
+        self.options = options
+    }
+}
 
 public struct RoutineStep: Codable, Equatable, Sendable {
     public var action: String

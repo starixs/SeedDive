@@ -341,10 +341,21 @@ async def desktop_preference():
         s.request = request
         f = s.ring.push(Frame(b"mock", 900, 600, 9.9, meta={"display": 1, "region": [0, 0, 900, 600]}))
         gate, sink = WireGate(s, None), WireSink(s)
+        # Ordinary messaging (click, type, Enter) no longer asks on Windows desktop.
         for i, line in enumerate(("click 200 450", 'type "你好"', "press return")):
+            s.cmd_id = f"msg_{i}"
+            cmd = parse_line(line)
+            v = await gate.assess(cmd, f, "Task: 给样例发送消息")
+            assert v.action == "allow", (line, v)
+            v = await gate.finalize(cmd, v)
+            assert v.action == "allow"
+        # Spending / deletion asks when confirmRisky is on, and allows when off.
+        seen.clear()
+        s.acted.clear()
+        for i, line in enumerate(("click 200 450", "press return")):
             s.cmd_id = str(i)
             cmd = parse_line(line)
-            v = await gate.assess(cmd, f, "给样例发送消息")
+            v = await gate.assess(cmd, f, "Task: 确认删除这个文件")
             assert v.action == "confirm", (line, v)
             v = await gate.finalize(cmd, v)
             if ask:
@@ -353,16 +364,12 @@ async def desktop_preference():
             assert v.action == "allow"
             assert not (await sink.execute(cmd, f)).error
         if not ask:
-            assert seen == ["computer.commands"] * 3
-            assert [x[1] for x in s.acted] == ["click", "type", "press"]
+            assert seen == ["computer.commands"] * 2
+            assert [x[1] for x in s.acted] == ["click", "press"]
             assert not any(c.args[0] == "approval_pending" for c in s.desktop.send.call_args_list)
             assert (await gate.check(parse_line('type "freefall run --yes-live --text demo"'), f)).action == "deny"
-            assert len(seen) == 3
-            close = await gate.check(parse_line("press ctrl+w"), f)
-            assert close.action == "deny" and seen[-1] == "confirm.request"
-    print(
-        "PASS Windows attach, live gate plus mock transport: 3 commands, 0 prompts, on/off, unowned, hard deny and close"
-    )
+            assert len(seen) == 2
+    print("PASS Windows attach, local approval policy: messaging exempt, deletion asks on/off, unowned and hard deny")
 
 
 async def test():
@@ -416,21 +423,22 @@ async def test():
     b._planned_held, b._plan_app, b._focus = set(), None, None
     b._client_stale = True
 
-    async def plan(line):
+    async def plan(line, task="给测试用户发送消息"):
         cmd = parse_line(line, elements=table)
-        decision = await gate.assess(cmd, live, "给测试用户发送消息", **b._plan(cmd))
+        decision = await gate.assess(cmd, live, "Task: " + task, **b._plan(cmd))
         return cmd, decision
 
     cmd, v = await plan("click 135 468")
     assert cmd.raw == "focus #1" and v.action == "allow", (cmd, v)
     cmd, v = await plan('type "你好"')
     assert cmd.raw == 'type #1 "你好"' and v.fast and v.action == "allow", (cmd, v)
-    assert (await plan("press return"))[1].action == "confirm"
-    assert (await plan('type "你好"'))[1].action == "confirm"
-    assert (await plan('type #1 "a\\nb"'))[1].action != "allow"
+    assert (await plan("press return"))[1].action == "allow"
+    assert (await plan("press return", task="删除选中的文件"))[1].action == "confirm"
+    assert (await plan('type "你好"'))[1].action == "allow"
+    assert (await plan('type #1 "a\\nb"', task="确认付款下单"))[1].action == "confirm"
     with patch.object(table, "truncated", True):
         assert not (await plan('type #1 "hello"'))[1].fast
-    print("PASS bound UIA focus and single-line text, Return and unbound typing still ask")
+    print("PASS bound UIA focus and single-line text, messaging exempt, payment/deletion asks")
 
     for changes in (
         dict(role="button", title="Send"),
@@ -483,7 +491,7 @@ async def test():
         assert (await plan(line))[0].verb == "click"
     print("PASS ambiguous, stale, protected, nonempty, disabled, background and held-key targets")
 
-    click, v = await plan("click 679 367")
+    click, v = await plan("click 679 367", task="删除这个文件")
 
     async def post_dialog_capture():
         await asyncio.sleep(0.01)
