@@ -137,8 +137,9 @@ D-Bus interface prevents the client from starting Background mode.
 From the repository root, run the following commands as your desktop user.
 
 ```sh
-gnome-extensions pack clients/linux/gnome/stop-stardive@local
-gnome-extensions install ./stop-stardive@local.shell-extension.zip
+extension_id=stop-stardive@local
+gnome-extensions pack "clients/linux/gnome/${extension_id}"
+gnome-extensions install "./${extension_id}.shell-extension.zip"
 ```
 
 Sign out and back in to let Shell discover the extension. Enable it and
