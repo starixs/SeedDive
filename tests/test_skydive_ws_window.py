@@ -280,24 +280,33 @@ def test_unsolicited_upstream_asr_events_are_ignored(monkeypatch):
 
 
 def test_multistep_voice_task_pins_original_audio_across_pruning_until_new_voice_turn(monkeypatch):
-    """Without upstream ASR, the original voice audio item stays pinned across WS pruning until replaced."""
-    peer = _Peer([_Turn() for _ in range(12)])
+    """Without upstream ASR, the original voice audio item stays pinned across pruning and steering until replaced."""
+    peer = _Peer([_Turn() for _ in range(14)])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
 
     async def run():
         adapter, ctx = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2), ContextManager("sys")
         try:
+            steer_aud = ""
             for step in range(8):
-                turn, _ = await _step(adapter, ctx, step + 1, audio=(step == 0), receipt=f"ok_{step}")
+                is_steer = step == 2
+                if is_steer:
+                    ctx.steering = True
+                    ctx.record_user_intent("点上面那个", step_id=step + 1, source="voice", force_steering=True)
+                before_ids = set(peer.live)
+                turn, _ = await _step(adapter, ctx, step + 1, audio=(step == 0 or is_steer), receipt=f"ok_{step}")
+                if is_steer:
+                    steer_aud = next(k for k in set(peer.live) - before_ids if k.startswith("aud_"))
+                ctx.steering = False
                 ctx.finish_turn(turn, "click 500 500", "ok")
-            # Step 1 audio item ("aud_1") must remain live on the WS after pruning steps 0..4,
-            # while its assistant output ("out_2") and intermediate steps were evicted.
+            # Step 1 audio ("aud_1") remains pinned; steering audio and old outputs were pruned.
             assert "aud_1" in peer.live
             assert "aud_1" not in peer.deleted
+            assert steer_aud and steer_aud in peer.deleted and steer_aud not in peer.live
             assert "out_2" in peer.deleted
             assert not peer.bad_deletes
 
-            # A fresh non-steering voice turn replaces and deletes the old pinned audio item.
+            # A fresh non-steering voice turn replaces and deletes the old pinned audio item with zero leaks.
             turn9, _ = await _step(adapter, ctx, 9, audio=True, receipt="ok_8")
             ctx.finish_turn(turn9, "click 500 500", "ok")
             assert "aud_1" in peer.deleted and "aud_1" not in peer.live

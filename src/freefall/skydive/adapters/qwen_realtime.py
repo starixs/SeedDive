@@ -678,7 +678,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             while len(self._ws_turn_items) > self.max_hot_ws_turns:
                 old_turn = self._ws_turn_items.pop(0)
                 keep_audio = (
-                    old_turn.is_voice_source and bool(old_turn.audio_item_id) and not self._active_voice_goal
+                    old_turn.is_voice_source
+                    and bool(old_turn.audio_item_id)
+                    and not self._active_voice_goal
+                    and self._pinned_audio_item_id is None
                 )
                 if keep_audio:
                     self._pinned_audio_item_id = old_turn.audio_item_id
@@ -970,19 +973,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._recovery_allowed = True
             if hydrated_recover:
                 self._hydrated_recovered = True
-            if has_audio:
+            is_primary_voice = has_audio and not getattr(context, "steering", False) and not self._active_voice_goal
+            if is_primary_voice:
                 self._goal_context = weakref.ref(context)
                 self._goal_step = context.step_count
-                self._active_voice_source_in_window = bool(
-                    window_enabled and cur_item_ids and not self._active_voice_goal
-                )
+                self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
-                        is_voice_source=has_audio and not self._active_voice_goal,
-                        audio_item_id=audio_item if has_audio else "",
+                        is_voice_source=is_primary_voice,
+                        audio_item_id=audio_item if is_primary_voice else "",
                     )
                 )
 

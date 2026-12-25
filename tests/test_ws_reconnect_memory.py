@@ -370,7 +370,9 @@ def test_barge_in_steering_preserves_primary_goal(monkeypatch):
             agent._cancel_event.clear()
             agent.context.steering = True
             agent.context.record_user_intent("点上面那个", source="voice", force_steering=True, persist=False)
-            await agent._run_utterance(bytes(640), "[语音纠正] 点上面那个", interrupted=True, local_transcript="点上面那个")
+            await agent._run_utterance(
+                bytes(640), "[语音纠正] 点上面那个", interrupted=True, local_transcript="点上面那个"
+            )
             agent.context.steering = False
             assert agent.context.primary_goal.text == "帮我整理年度报表"
             assert [n.text for n in agent.context.steering_notes] == ["点上面那个"]
@@ -382,14 +384,14 @@ def test_barge_in_steering_preserves_primary_goal(monkeypatch):
 
 
 def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monkeypatch):
-    """Starting a fresh voice turn clears any prior text goal so clicking a choice never resumes the old task."""
+    """Starting a fresh voice turn clears any prior text goal (even with pending options) so choices never resume it."""
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_live_control import Client
 
     peer = _Peer(
         [
-            _Turn(reply="done 旧文字任务完成"),
-            _Turn(reply='ask "要操作哪个窗口？" options="飞书|浏览器"'),
+            _Turn(reply="ask 要发送哪份财务表格？ | Q3 | Q4"),
+            _Turn(reply="ask 要操作哪个窗口？ | 飞书 | 浏览器"),
             _Turn(reply="done 已打开飞书"),
         ]
     )
@@ -405,13 +407,15 @@ def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monk
         try:
             await agent._run_utterance(None, "整理旧的财务表格", text_input=True)
             assert agent.context.primary_goal is not None
+            assert agent._pending_ask_options == ["Q3", "Q4"]
             await agent._run_utterance(bytes(640))
             assert agent.context.primary_goal is None
+            assert agent._pending_ask_options == ["飞书", "浏览器"]
             before = len(peer.sent)
             await agent._run_utterance(None, "飞书", text_input=True)
             created_choice = "\n".join(_created(peer, before))
             assert "整理旧的财务表格" not in created_choice
-            assert "飞书" in created_choice
+            assert "[用户已选择目标: 飞书] 请直接继续完成刚才的请求。" in created_choice
         finally:
             await agent.close()
 

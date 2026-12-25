@@ -2687,7 +2687,10 @@ class QwenDirectLiveAgent:
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
         elif audio_pcm:
             self._checkpoint_paused = False
-            if not getattr(self.context, "steering", False) and not pending_options:
+            matched_voice_option = bool(
+                pending_options and local_transcript and _matches_pending_option(local_transcript, pending_options)
+            )
+            if not getattr(self.context, "steering", False) and not matched_voice_option:
                 self.context.clear_primary_goal(generation=turn_gen)
                 self._click_anchors.clear()
                 self._click_anchor_lumas.clear()

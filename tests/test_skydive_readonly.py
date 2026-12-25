@@ -540,9 +540,7 @@ def test_authority_change_while_streaming_aborts_before_dispatch(monkeypatch, re
 def test_terminal_after_blocked_readonly_input_ignores_all_later_lines(monkeypatch, verb, split):
     lines = ["click 500 500\n", f"{verb} 已完成\n", "wait 0\n"]
     deltas = lines if split else ["".join(lines)]
-    client, agent, _ = asyncio.run(
-        _run_turns(monkeypatch, [_WireTurn(transcript="翻译这段英文", deltas=deltas)])
-    )
+    client, agent, _ = asyncio.run(_run_turns(monkeypatch, [_WireTurn(transcript="翻译这段英文", deltas=deltas)]))
     assert not client.commands and agent.stats["steps"] == 1
     assert len(client.agent_texts) == 1 and "未执行" in client.agent_texts[0]
     assert client.user_texts == []

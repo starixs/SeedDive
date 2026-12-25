@@ -522,7 +522,15 @@ final class AppState: ObservableObject {
     /// Triggered by Settings' rollback action when a previous version is stored.
     var rollbackUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
-    @Published var voiceLocal: Bool { didSet { if voiceLocal != oldValue { endDoubaoLive() }; defaults.set(voiceLocal, forKey: "voiceLocal") } }
+    @Published var voiceLocal: Bool {
+        didSet {
+            if voiceLocal != oldValue {
+                endDoubaoLive()
+                shortcutsChanged?()
+            }
+            defaults.set(voiceLocal, forKey: "voiceLocal")
+        }
+    }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
@@ -1019,6 +1027,7 @@ final class AppState: ObservableObject {
             guard speechModel != oldValue else { return }
             defaults.set(speechModel, forKey: "speechModel")
             if !speechModel.isEmpty && (live || session?.hasDrainingLive == true) { endLive(notify: true) }
+            shortcutsChanged?()
             brainSettingsChanged()
         }
     }
@@ -1658,7 +1667,9 @@ final class AppState: ObservableObject {
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
-    @Published var brainReportsVoiceLocal: Bool?
+    @Published var brainReportsVoiceLocal: Bool? {
+        didSet { if brainReportsVoiceLocal != oldValue { shortcutsChanged?() } }
+    }
     /// Only the primary push-to-talk transcriber. Local fallback and Live are separate.
     @Published private(set) var brainReportsTranscriptionOff = false
     /// A same-service override can change the planner without changing the disclosure.

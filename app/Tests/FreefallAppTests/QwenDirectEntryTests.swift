@@ -94,11 +94,20 @@ struct QwenDirectEntryTests {
         #expect(open.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)
 
-        // Turning on local transcription restores push-to-talk instead of leaving zero voice paths.
+        // Turning on local transcription restores push-to-talk and refreshes global shortcuts immediately.
+        var shortcutRefreshes = 0
+        open.shortcutsChanged = { shortcutRefreshes += 1 }
         open.voiceLocal = true
         #expect(!open.usesSkydive)
         #expect(open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 1)
         open.voiceLocal = false
+        #expect(shortcutRefreshes == 2)
+        open.speechModel = "sensevoice:small"
+        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 3)
+        open.speechModel = ""
+        open.shortcutsChanged = nil
 
         open.provider = "Local"
         open.liveProvider = LiveProviders.appDefault
