@@ -39,11 +39,15 @@ class AudioGate:
         clock: Callable[[], float] = time.monotonic,
         clock_offset_s: float = 0,
         max_pending_bytes: int | None = None,
+        max_utterance_ms: int | None = None,
     ):
         self.detector = detector if detector is not None else SileroDetector()
         self.clock = clock
         self.clock_offset_s = clock_offset_s
         self.max_pending_bytes = max_pending_bytes
+        if max_utterance_ms is not None and max_utterance_ms < 100:
+            raise ValueError("utterance limit must include the 100 ms onset")
+        self.max_samples = None if max_utterance_ms is None else 16 * max_utterance_ms
         self.sample_pos = 0
         self.utterance_id = 0
         self._levels = deque(maxlen=38)
@@ -130,7 +134,7 @@ class AudioGate:
             return events
         if self.state == "closed":
             self._pre.extend(pcm)
-            del self._pre[:-8000]
+            del self._pre[:-min(8000, 2 * (self.max_samples or 4000))]
             threshold = max(300, self.noise_floor * 1.5)
             self._hits = self._hits + 1 if voice and self._levels[-1] >= threshold else 0
             # The first 32 ms verdict covers the entire first 20 ms packet too.
@@ -150,11 +154,13 @@ class AudioGate:
                 self._start = self.sample_pos - len(self._pre) // 2
                 events.append(self._event("open", bytes(self._pre)))
                 self._pre.clear()
+                if self.sample_pos - self._start == self.max_samples:
+                    events.append(self._event("close", reason="limit"))
+                    self._close()
             return events
         self._silent = 0 if voice else self._silent + 20
-        # A full 250 ms pre-roll leaves half a packet at the 25 s boundary.
-        limit_end = self._start + 400000
-        end = min(self.sample_pos, limit_end)
+        limit_end = self._start + self.max_samples if self.max_samples is not None else None
+        end = min(self.sample_pos, limit_end) if limit_end is not None else self.sample_pos
         if end < self.sample_pos:
             pcm = pcm[: -2 * (self.sample_pos - end)]
         events.append(self._event("audio", pcm, end=end))

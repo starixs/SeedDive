@@ -119,7 +119,7 @@ def test_idle_prefix_tail_and_resume(setup):
 
 def test_full_preroll_at_limit(setup):
     transport, _, _, _ = setup
-    gate = AudioGate(SileroDetector(probability=lambda _: 1), clock=lambda: 1)
+    gate = AudioGate(SileroDetector(probability=lambda _: 1), clock=lambda: 1, max_utterance_ms=25_000)
     for _ in range(13):
         assert not gate.feed_packet(bytes(640))
 
@@ -253,6 +253,31 @@ def test_retired_prefix_never_redials(setup):
         with pytest.raises(ConnectionError, match="prefix"):
             await transport.commit(1, 1, audio_pcm=b"aabb")
         assert len(peers) == 1 and peers[0].audio == b"aa"
+        await transport.close()
+
+    run_virtual(run)
+
+
+@pytest.mark.parametrize("seconds", [45, 61])
+def test_continuous_speech_commits_once(setup, seconds):
+    transport, peers, started, _ = setup
+    gate = AudioGate(SileroDetector(probability=lambda _: 1), clock=lambda: 1)
+    packet = b"\x00\x04" * 320
+
+    async def run(advance):
+        for _ in range(seconds * 50):
+            for event in gate.feed_packet(packet):
+                assert event.kind in ("open", "audio")
+                await transport.send(1, event.utterance_id, event.sample_start, event.pcm16)
+        await started.wait()
+        advance(0.3)
+        peer = peers[0]
+        await peer.appended.wait()
+        peer.release.set()
+        pcm = packet * (seconds * 50)
+        await transport.commit(1, 1, audio_pcm=pcm)
+        assert peer.audio == pcm
+        assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 1
         await transport.close()
 
     run_virtual(run)

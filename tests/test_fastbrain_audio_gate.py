@@ -58,7 +58,7 @@ def test_exact_intervals_and_tail():
 
 
 def test_click_and_hard_stop():
-    g = gate()
+    g = gate(max_utterance_ms=25_000)
     for p in [tone(1100)] * 4 + [QUIET]:
         assert not g.feed_packet(p)
     g.reset()

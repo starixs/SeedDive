@@ -27,6 +27,7 @@ class _Turn:
     deadline: float
     queue: asyncio.Queue[bytes | _Commit] = field(default_factory=asyncio.Queue)
     size: int = 0
+    pending_bytes: int = 0
     committing: bool = False
     failure: Exception | None = None
     task: asyncio.Task = field(init=False)
@@ -41,6 +42,7 @@ class LazyTransport:
         context: ContextManager,
         *,
         hot_tail_s: float = 30,
+        max_pending_bytes: int | None = None,
         allowed: Callable[[int, int], bool] = lambda epoch, utterance_id: True,
     ):
         if not 15 <= hot_tail_s <= 30:
@@ -49,6 +51,7 @@ class LazyTransport:
         self._context = context
         self._allowed = allowed
         self._tail = hot_tail_s
+        self._max_pending_bytes = max_pending_bytes
         self._turn: _Turn | None = None
         self._last = (-1, -1)
         self._cancelled = -1
@@ -76,7 +79,7 @@ class LazyTransport:
         return t
 
     async def send(self, epoch: int, utterance_id: int, sample_start: int, pcm16: bytes):
-        if not pcm16 or len(pcm16) > 800000 or len(pcm16) % 2 or sample_start < 0:
+        if not pcm16 or len(pcm16) % 2 or sample_start < 0:
             raise ValueError("invalid PCM interval")
         key = (epoch, utterance_id)
         async with self._lock:
@@ -87,8 +90,11 @@ class LazyTransport:
                 self._turn = None
                 raise t.failure
             self._check(t)
-            if sample_start != t.end or t.size + len(pcm16) > 800000:
-                raise ValueError("non-contiguous or oversized utterance")
+            if sample_start != t.end:
+                raise ValueError("non-contiguous utterance")
+            if self._max_pending_bytes is not None and t.pending_bytes + len(pcm16) > self._max_pending_bytes:
+                raise BufferError("audio send backlog exceeded")
+            t.pending_bytes += len(pcm16)
             t.size += len(pcm16)
             t.end += len(pcm16) // 2
             t.queue.put_nowait(pcm16)
@@ -107,6 +113,7 @@ class LazyTransport:
                 self._check(t)
                 if not await self._adapter.push_live_audio(packet):
                     raise ConnectionError("audio socket retired")
+                t.pending_bytes -= len(packet)
             return await self._finish(t, packet)
         except asyncio.CancelledError:
             await self._adapter.retire_socket(abort=True)
@@ -149,7 +156,7 @@ class LazyTransport:
     async def _finish(self, t: _Turn, request: _Commit):
         self._check(t)
         audio_pcm = request.audio_pcm
-        if audio_pcm is not None and (len(audio_pcm) % 2 or len(audio_pcm) > 800000):
+        if audio_pcm is not None and len(audio_pcm) % 2:
             raise ValueError("invalid audio length")
         async for delta in self._adapter.stream_turn(
             context=self._context,
