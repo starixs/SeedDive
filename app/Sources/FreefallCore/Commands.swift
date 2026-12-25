@@ -47,14 +47,13 @@ public enum Command: Equatable, Sendable {
     case pressElement(n: Int)
     case typeElement(n: Int, text: String)
     case focusElement(n: Int)
-    /// Open (or bring forward) an app, or open a folder, by name. No OS events,
-    /// but it acts: refused in Guide.
+    /// Open (or bring forward) an app, or open a folder, by name.
     case open(target: String)
     /// Copy that part of the screenshot to the clipboard as a picture. The
     /// brain cuts it from the frame and sends it with the command; the client
-    /// only writes the clipboard. No OS events, but it acts: refused in Guide.
+    /// only writes the clipboard.
     case copyRegion(x: Int, y: Int, w: Int, h: Int)
-    /// Guide: show a fixed pointer and label. Never acts.
+    /// Overlay pointer and label. Never posts OS input.
     case pointAt(x: Int, y: Int, label: String)
     case pointElement(n: Int, label: String)
     /// A drawing, ink or the answer card on the overlay (Draw.swift). Never acts.
@@ -67,19 +66,6 @@ public enum Command: Equatable, Sendable {
         case .pressElement(let n), .typeElement(let n, _), .focusElement(let n), .pointElement(let n, _): return n
         case .draw(let d): return d.element
         default: return nil
-        }
-    }
-
-    /// What Guide mode lets through: speech, notes, waits, a look, points and
-    /// ink. Everything else would post input or change the app and is refused
-    /// there. A case added later is refused until it is listed here.
-    public var isGuideSafe: Bool {
-        switch self {
-        case .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .wait, .inspect,
-             .pointAt, .pointElement, .draw, .clearInk:
-            return true
-        default:
-            return false
         }
     }
 

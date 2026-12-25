@@ -78,7 +78,6 @@ struct PushToTalkRetirementTests {
             realtimeAvailable: true, skydiveAvailable: true
         ))
         let view = OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [true, true, true])
-        #expect(!view.showPointingExample)
         #expect(!view.talkHint.contains("按住"))
         #expect(!view.talkHint.contains("Hold"))
 

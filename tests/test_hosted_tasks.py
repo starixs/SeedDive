@@ -40,7 +40,6 @@ async def hosted(monkeypatch, mode="drive"):
     s.owner = True
     s.mode = mode
     s.modes.add(mode)
-    s.consent = mode == "drive"
     try:
         peer.push("session.created")
         await s.live_start(RAIXIS_REALTIME)
@@ -81,7 +80,7 @@ async def result(peer, cid="c1"):
     return results()[cid]
 
 
-@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 def test_only_final_user_request_goes_to_shared_planner(monkeypatch, mode):
     async def run():
         async with hosted(monkeypatch, mode) as (s, peer, messages):
@@ -131,7 +130,7 @@ def test_hosted_silence_releases_cloud_while_desktop_job_runs(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "guide", "dry-run", "background"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 def test_real_planner_keeps_the_full_folder_name(monkeypatch, mode):
     from freefall.types import Frame
     from test_completion_feedback import listing
@@ -154,8 +153,7 @@ def test_real_planner_keeps_the_full_folder_name(monkeypatch, mode):
             brain, task = s.plan.await_args.args[:2]
             assert task.title == "打开蚯蚓 APP"
             assert not brain.gate.direct and brain.executor.live_action is None
-            assert brain.cfg.guide == (mode == "guide")
-            assert brain.cfg.dry_run == (mode == "dry-run")
+            assert brain.cfg.mode == mode
 
     asyncio.run(run())
 
@@ -276,7 +274,6 @@ def test_folder_request_runs_once_through_receipt_and_fresh_evidence(monkeypatch
             s.platform = "macos"
             s.capture_mode = "app"
             s.target_app = "Finder"
-            s.consent = True
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=["double 170 118\nclick 300 200\n", "double 170 118\n"])
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
@@ -343,7 +340,7 @@ def test_changed_scope_after_speech_refuses_submitted_task(monkeypatch, swap):
             elif swap == "display":
                 s._frame_generation += 1
             else:
-                s.mode = "guide"
+                s.mode = "background"
             call(peer, 1, op="start")
             assert not (await result(peer))["ok"]
             s.start.assert_not_awaited()
@@ -351,7 +348,7 @@ def test_changed_scope_after_speech_refuses_submitted_task(monkeypatch, swap):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize("op", ["start", "supplement", "replace"])
 @pytest.mark.parametrize("draining", [True, False])
 def test_new_spoken_goal_after_completion(monkeypatch, mode, op, draining):
@@ -419,7 +416,7 @@ def test_late_fragment_does_not_replay_completed_task(monkeypatch, words):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
     "status", ["ready", "local", "direction", "ambiguous", "stale", "pending", "missing_proof", "shortcut"]
 )
@@ -443,7 +440,6 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
             if status == "direction":
                 s.capabilities.add("ax.directory.window")
-            s.consent = True
             s.voice_context.restore("test-account", False)
             from freefall.server.dispatch import WireGate
 
@@ -530,19 +526,19 @@ def test_scoped_screen_folder_voice(monkeypatch, mode, status, scope, raixis_gri
                 visual.assert_not_awaited()
             if status == "shortcut":
                 verbs = [cmd["line"].split()[0] for cmd in actions]
-                assert verbs == (["point"] if mode == "guide" else ["click", "press"])
+                assert verbs == ["click", "press"]
                 assert all(cmd["open_folder"] == {"table": token, "n": 1} for cmd in actions)
                 assert updates[-1]["state"] == "done"
-            elif status == "pending" and mode in ("drive", "background"):
+            elif status == "pending":
                 assert len(actions) == 1 and len(queries) == 2
                 assert not any(k == "say" and "已打开" in d.get("text", "") for k, d in events)
-            elif status in ("pending", "missing_proof", "ready", "local", "direction"):
+            elif status in ("missing_proof", "ready", "local", "direction"):
                 assert len(actions) == 1
                 assert actions[0]["open_folder"] == {"table": token, "n": 1}
                 # AX coordinates belong to this 1280 x 831 frame, even on a grid-based model.
-                assert actions[0]["line"].split()[:3] == ["point" if mode == "guide" else "double", "170", "118"]
+                assert actions[0]["line"].split()[:3] == ["double", "170", "118"]
                 assert updates[-1]["state"] == "done"
-                assert len(queries) == (1 if mode in ("guide", "dry-run") else 2)
+                assert len(queries) == 2
             else:
                 assert not actions
                 assert updates[-1]["needs_input"] is True
@@ -785,7 +781,6 @@ def test_clearing_memory_retires_active_dialog_but_keeps_listener(monkeypatch):
         "disabled",
         "retired",
         "floor",
-        "no_consent",
         "raw",
         "legacy",
     ],
@@ -799,7 +794,7 @@ def test_local_directory_risk_exception_is_scoped(case, monkeypatch):
 
     async def run():
         s = Session(Config(decider="fake"), ws=SimpleNamespace())
-        s.platform, s.mode, s.owner, s.consent = "macos", "drive", True, case != "no_consent"
+        s.platform, s.mode, s.owner = "macos", "drive", True
         s.current = 1
         if case != "foreign":
             s.user_tasks.add(1)

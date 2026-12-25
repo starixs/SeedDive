@@ -48,8 +48,8 @@ def test_string_for_a_list_field_is_rejected(tmp_path):
 
 def test_string_for_a_boolean_field_is_rejected(tmp_path):
     # Before: "false" is a truthy string, so the setting silently did nothing.
-    with pytest.raises(ValueError, match="dry_run"):
-        load_config(write(tmp_path, 'dry_run = "false"\n'))
+    with pytest.raises(ValueError, match="confirmations"):
+        load_config(write(tmp_path, 'confirmations = "false"\n'))
 
 
 def test_boolean_for_an_integer_field_is_rejected(tmp_path):
@@ -79,11 +79,11 @@ def test_valid_values_still_load(tmp_path):
     cfg = load_config(
         write(
             tmp_path,
-            'provider = "fake:demo"\nmax_turns = 3\nfps = 2.5\ndry_run = false\n'
+            'provider = "fake:demo"\nmax_turns = 3\nfps = 2.5\nconfirmations = false\n'
             'exclude_bundle_ids = ["com.apple.Safari"]\n',
         )
     )
-    assert (cfg.provider, cfg.max_turns, cfg.fps, cfg.dry_run, cfg.exclude_bundle_ids) == (
+    assert (cfg.provider, cfg.max_turns, cfg.fps, cfg.confirmations, cfg.exclude_bundle_ids) == (
         "fake:demo",
         3,
         2.5,

@@ -12,7 +12,6 @@ enum OnboardingRender {
     struct Shot {
         let name: String
         let step: OnboardingStep
-        var guide: GuidePhase = .idle
         /// Accessibility, Screen Recording, Microphone; nil = this Mac's real state.
         var grants: [Bool]? = [true, false, false]
         /// The speech installer as shown (no brain is asked).
@@ -103,7 +102,7 @@ enum OnboardingRender {
         s.speechModel = ""
         s.captureMode = .screen
         s.privateApp = ""
-        s.mode = .background
+        s.mode = .drive
         s.voiceOn = false
         s.voiceEngine = .system
         s.voiceLocal = false
@@ -137,7 +136,7 @@ enum OnboardingRender {
                 }
                 let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
                 app.appearance = appearance
-                let view = OnboardingView(state: state, flow: .walked(to: shot.step), guide: shot.guide,
+                let view = OnboardingView(state: state, flow: .walked(to: shot.step),
                                           previewGrants: shot.grants, speechPreview: shot.speech,
                                           keyCheck: shot.keyCheck, manualOpen: shot.manualOpen)
                     .environment(\.onboardingStatic, true)

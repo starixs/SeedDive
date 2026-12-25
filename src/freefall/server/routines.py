@@ -123,7 +123,7 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
             if error == "stale_target" or recoverable(error, session.mode):
                 return None
             return RunResult("stopped", "routine action failed")
-        if index < len(routine.steps) and not brain.cfg.dry_run:
+        if index < len(routine.steps):
             # A changed or unchanged table must correspond to a subsequent frame.
             if not await brain.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, brain.cfg.app_response_timeout_s):
                 return RunResult("stopped") if _stopped(session, brain) else None

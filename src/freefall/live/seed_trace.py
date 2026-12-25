@@ -32,7 +32,7 @@ ERRORS = frozenset(
 CHANNELS = frozenset(
     """
     ax-confirm ax-focus ax-insert ax-press ax-read ax-select-all ax-value clipboard hid-events
-    none noop workspace pid-events dry-run overlay
+    none noop workspace pid-events overlay
 """.split()
 )
 
@@ -64,7 +64,7 @@ _VALUES = {
     "tool": TOOLS,
     "verb": VERBS,
     "via": CHANNELS,
-    "mode": {"guide", "drive", "background", "dry-run"},
+    "mode": {"drive", "background"},
     "effect": {"observed", "unknown", "not_checked"},
     "stage": {"frames", "events", "audio"},
     "state": {"sent", "skipped", "send_unknown", "abandoned"},

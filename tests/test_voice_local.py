@@ -252,10 +252,11 @@ def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, mo
         main(
             [
                 "run",
+                "--yes-live",
                 "--config",
                 str(conf),
                 "--provider",
-                "fake:scripted",
+                "ollama:scripted",
                 "--decider",
                 "local",
                 "--no-tap",
@@ -523,21 +524,26 @@ def _fake_capture(monkeypatch):
 def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
     """Done check 1: networking to anything but loopback blocked, `stardive run
     --voice-file` with the local speech-to-text spec transcribes a `say` WAV."""
+    from freefall.act.quartz import RecordingBackend
+    from freefall.providers.fake import FakeProvider
+
     wav = say_wav("Open a new tab", tmp_path / "request.wav")
     whisper.text = "Open a new tab."
-    script = tmp_path / "script.txt"
-    script.write_text('press cmd+t\ndone "opened a new tab"\n')
-    monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(script))
+    monkeypatch.setattr(
+        "freefall.providers.get_provider", lambda *_: FakeProvider(script='press cmd+t\ndone "opened a new tab"\n')
+    )
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     conf = tmp_path / "c.toml"
     conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
     _fake_capture(monkeypatch)
     code = main(
         [
             "run",
+            "--yes-live",
             "--config",
             str(conf),
             "--provider",
-            "fake:scripted",
+            "ollama:scripted",
             "--decider",
             "local",
             "--no-tap",
@@ -592,7 +598,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
         async with serve(hub.websocket, "127.0.0.1", 0, origins=[None]) as server:
             port = server.sockets[0].getsockname()[1]
             async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as ws:
-                await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+                await send(ws, "session.create", mode="drive", modes=["drive"])
                 await ws.send(frame())
                 step = int(rate * 0.04) * 2
                 for i in range(0, len(pcm), step):
@@ -618,7 +624,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     titles = [e["data"]["title"] for e in events if e["type"] == "task.updated"]
     assert titles[0] == SPANISH
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
-    assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "dry-run" for c in cmds)
+    assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "drive" for c in cmds)
     prompt = planner.calls[0]["messages"][0].content
     assert "the user speaks Spanish" in prompt
     assert planner.calls[0]["messages"][1].content.startswith(f"Task: {SPANISH}")
@@ -751,7 +757,7 @@ def test_session_created_reports_whether_voice_stays_local():
     async def created(stt):
         ws = WS()
         await Session(Config(stt=stt, provider="fake:demo", decider="local"), ws=ws).create(
-            {"mode": "dry-run", "modes": ["dry-run"]}
+            {"mode": "drive", "modes": ["drive"]}
         )
         return next(e for e in ws.sent if e["type"] == "session.created")
 

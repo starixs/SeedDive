@@ -21,7 +21,7 @@ def test_app_keeps_all_qwen_roles_on_selected_platform(tmp_path, monkeypatch):
     assert cfg.qwen_host() == "maas.qianwenaiapi.com"
     assert cfg.decider == "structured:bailian:qwen3-vl-plus" and cfg.grounder == cfg.provider
     assert cfg.stt == "bailian:qwen3-asr-flash"
-    assert cfg.live_provider == "qwen:qwen3.8-omni-flash-realtime"
+    assert cfg.live_provider == "qwen-direct:qwen3.8-omni-flash-realtime"
     assert cfg.confirmations and not cfg.pointer
     assert cfg.key_envs["bailian"] == cfg.key_envs["dashscope"] == ["DASHSCOPE_API_KEY"]
 

@@ -48,23 +48,38 @@ fn repo() -> PathBuf {
 }
 
 fn brain() -> Option<FakeBrain> {
-    brain_with_token(None)
+    brain_with_options(None, true)
 }
 
 /// The fake brain, started with `token` as its owner token (as a launcher does).
 fn brain_with_token(token: Option<&str>) -> Option<FakeBrain> {
+    brain_with_options(token, true)
+}
+
+fn brain_with_options(token: Option<&str>, no_confirm: bool) -> Option<FakeBrain> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
         eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
         return None;
     };
     let root = repo();
-    let data = root.join(".scratch/fake-brain");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let data = root
+        .join(".scratch/fake-brain")
+        .join(format!("{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
-        .arg(root.join("clients/scripts/fake_brain.py"))
+    let mut cmd = Command::new(python);
+    cmd.arg(root.join("clients/scripts/fake_brain.py"))
         .arg("--data-dir")
-        .arg(&data)
+        .arg(&data);
+    if no_confirm {
+        cmd.arg("--no-confirm");
+    }
+    let mut child = cmd
         .current_dir(&root)
+        .env("HOME", &data)
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("GEMINI_API_KEY")
@@ -111,7 +126,7 @@ fn run_demo(c: &mut Client<WsTransport>) {
 }
 
 #[test]
-fn dry_run_demo_with_the_real_brain_posts_nothing() {
+fn drive_demo_with_the_real_brain_posts_through_fake_input() {
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(None);
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
@@ -122,14 +137,11 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
     let lines: Vec<&str> = c.results.iter().map(|r| r.cmd_id.as_str()).collect();
     assert!(c.results.len() >= 4, "{lines:?}");
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    let click = c.results.iter().find(|r| {
-        r.observed
-            .as_ref()
-            .is_some_and(|o| o["planned"].to_string().contains("mouse_down"))
-    });
-    assert!(click.is_some(), "the demo click was planned: {:?}", c.results);
-    assert!(c.said.iter().any(|s| s.contains("dry run")), "{:?}", c.said);
-    assert!(h.posted.borrow().is_empty(), "dry-run posts nothing");
+    assert!(
+        h.posted.borrow().iter().any(|(_, e)| e.to_string().contains("mouse_down")),
+        "the demo click was dispatched: {:?}",
+        h.posted.borrow()
+    );
 }
 
 #[test]
@@ -283,7 +295,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
 
 #[test]
 fn private_background_demo_with_the_real_brain_stays_on_the_target() {
-    let Some(b) = brain() else { return };
+    let Some(b) = brain_with_options(None, false) else { return };
     let (backends, h) = fakes::backends(Some(APP));
     h.tree.borrow_mut().push(AxNode {
         role: "button".into(),

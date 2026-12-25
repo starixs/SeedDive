@@ -32,7 +32,7 @@ extension SettingsView {
     /// Show the model from the actual voice selection, without the engine prefix.
     var qwenVoiceModel: String? {
         let route = state.selectedLiveProvider
-        guard route == Bailian.live || route == LiveProviders.qwenDirect else { return nil }
+        guard route == LiveProviders.qwenDirect else { return nil }
         return route.split(separator: ":", maxSplits: 1).last.map(String.init)
     }
 
@@ -71,22 +71,21 @@ extension SettingsView {
     @ViewBuilder private var voiceMode: some View {
         PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
             if state.canChooseSkydive {
-                liveEnginePicker.disabled(voiceBusy)
+                if state.provider != Bailian.name {
+                    liveEnginePicker.disabled(voiceBusy)
+                }
                 if let id = qwenVoiceModel {
                     PreferenceRow(tr("实时语音模型", "Realtime voice model")) {
                         Text(verbatim: id).font(T.mono)
                     }
                 }
-                if state.usesSkydive {
+                if state.usesSkydive || state.provider == Bailian.name {
                     PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
                                       "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
                     SkydiveControls(state: state, busy: voiceBusy)
                 } else {
-                    PreferenceHint(state.provider == Bailian.name
-                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。「多步任务」会逐步检查操作结果，支持中途改口。",
-                             "Both modes use this voice model. Standard uses desktop tools. For multi-step tasks, StarDive checks each result and lets you change your request.")
-                        : tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
-                             "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
+                    PreferenceHint(tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
+                                      "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
                 }
             } else {
                 PreferenceHint(tr("当前服务不支持「多步任务」。切换到千问后，可以用语音连续操作，随时打断或改口。",
@@ -262,15 +261,7 @@ extension SettingsView {
                 }
             }
         }
-        if isOfficial && state.speechModel.isEmpty {
-            SeedCard(padding: 16) {
-                DisclosureGroup(tr("本机离线转写（可选）", "On-device transcription (optional)"), isExpanded: $showLocalSpeech) {
-                    SpeechRecognitionSection(state: state, embedded: true).padding(.top, 12)
-                }
-                .font(T.headline)
-                .foregroundStyle(P.ink)
-            }
-        } else {
+        if !isOfficial {
             SpeechRecognitionSection(state: state)
         }
         spokenReplies
@@ -393,8 +384,8 @@ private struct SkydiveControls: View {
         }
         if !state.live && !draft.replacing {
             HStack {
-                Text(state.effectiveMode.title).font(T.label).foregroundStyle(P.accent)
-                PreferenceHint(state.effectiveMode.note)
+                Text(state.mode.title).font(T.label).foregroundStyle(P.accent)
+                PreferenceHint(state.mode.note)
                 Spacer()
                 Button(tr("更改操作模式", "Change mode")) { state.settingsPane = .general }
                     .buttonStyle(SeedActionLink()).fixedSize()

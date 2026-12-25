@@ -89,7 +89,7 @@ def test_a_malformed_choice_is_refused(bad):
 
 def test_an_mcp_caller_cannot_route_a_task_to_an_unconfigured_cloud():
     async def run():
-        async with _session(_cfg(), "dry-run") as (_, s):
+        async with _session(_cfg(), "drive") as (_, s):
             for args in (
                 {"provider": "openrouter:google/gemini-3.1-flash-lite"},
                 {"decider": "jev"},
@@ -107,7 +107,7 @@ def test_an_mcp_caller_cannot_route_a_task_to_an_unconfigured_cloud():
 
 def test_live_start_refuses_a_provider_the_user_did_not_configure():
     async def run():
-        async with _session(_cfg(), "dry-run") as (_, s):
+        async with _session(_cfg(), "drive") as (_, s):
             s.owner = False  # any client but the app that started the brain
             sent = []
             emit = s.emit

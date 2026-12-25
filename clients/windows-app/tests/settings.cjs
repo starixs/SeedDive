@@ -11,7 +11,7 @@ const assets=path.resolve(__dirname,"../ui");
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="settings.invalid"||!["/index.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="settings.invalid"||!["/index.html","/app.js","/style.css","/mark.png","/wechat-feedback-qr.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.join(assets,u.pathname)});
   });
   await page.addInitScript(()=>{
@@ -28,9 +28,13 @@ const assets=path.resolve(__dirname,"../ui");
         {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}],
       speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
     })});
-    window.__TAURI__={event:{listen(){}},core:{invoke:async(name,{req}={})=>{
+    window.__TAURI__={event:{listen(){}},core:{invoke:async(name,args={})=>{
+      const {req}=args||{};
       if(name==="official_build")return localStorage.edition!=="opensource";
-      if(name==="confirmation_default")return true;
+      if(name==="confirmation_default")return false;
+      if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
+      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
+      if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -91,6 +95,7 @@ const assets=path.resolve(__dirname,"../ui");
         window.versionInfo={version:"0.0.12.1",bundled_version:"0.0.12",patch_version:"0.0.12.1",patch_healthy:false};
         return {status:"applied",version:"0.0.12.1",current:"0.0.12",files:42};
       }
+      if(req.op==="feedback_qr")return window.feedbackQrResp||{ok:true,source:"remote",dataUrl:""};
       throw new Error("unexpected command: "+req.op);
     }}};
   });
@@ -100,6 +105,14 @@ const assets=path.resolve(__dirname,"../ui");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
   assert.match(await page.innerText("#modelSummary"),/星图锐识/);
+  assert.match(await page.innerText("#speechSummary"),/连续语音.*星图锐识/);
+  assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
+  assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
+  assert.equal(await page.inputValue("#pace"),"1");
+  assert.equal(await page.isChecked("#drive"),true);
+  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.inputValue("#tolerance"),"standard");
+  assert.equal(await page.textContent("#countdownValue"),"5 秒");
   await snap("general");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
@@ -177,7 +190,9 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#tabs button:last-child");
   assert.match(await page.innerText("#liveDisclosure"),/锐识.*阿里云千问.*音频.*所选画面.*停止.*Esc/);
   await snap("voice-qwen");
-  assert.equal(await page.inputValue("#speaker"),"session");
+  assert.equal(await page.inputValue("#speaker"),"off");
+  assert.match(await page.innerText("#speakerHint"),/不区分说话人/);
+  await page.selectOption("#speaker","session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
   // Unified personalVoice is visible in BOTH live and single modes (no duplicate 6s setup).
@@ -187,7 +202,6 @@ const assets=path.resolve(__dirname,"../ui");
   await page.waitForSelector("#voiceWizardModal:not([hidden])");
   await page.click("#vwCancel");
   assert.equal(await page.inputValue("#speaker"),"off");
-  await page.selectOption("#speaker","session");
   assert.equal(await page.locator("#gatewaySpeak").count(),0);
   assert.equal(await page.locator("#realtime").count(),0);
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
@@ -237,6 +251,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.waitForFunction(()=>owner.enrolled&&owner.enabled);
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
+  assert.equal(await page.inputValue("#speaker"),"saved");
   await snap("voice-profile");
   await page.click("#voiceDelete");
   await page.click("#voiceCancel");
@@ -244,13 +259,16 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#voiceDelete");
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
+  assert.equal(await page.inputValue("#speaker"),"off");
   // 3-step onboarding modal: Step 1 -> Step 2 (voiceprint prompt -> skip/close) -> Step 3
+  await page.click('[data-page="3"]');
   await page.click("#openOnboarding");
   await page.waitForSelector("#onboardingModal:not([hidden])");
   assert.match(await page.innerText("#obStepTag"),/第 1 步 \/ 共 3 步/);
   await page.click("#obNext");
   assert.match(await page.innerText("#obStepTag"),/第 2 步 \/ 共 3 步/);
   await page.click("#obClose");
+  assert.equal(await page.inputValue("#speaker"),"off");
   assert.match(await page.innerText("#obStepTag"),/第 3 步 \/ 共 3 步/);
   await page.click("#obNext");
   assert.equal(await page.isVisible("#onboardingModal"),false);
@@ -262,6 +280,31 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-jump="2"]');
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
+  await page.click('[data-page="0"]');
+  await page.click("#tabs button:last-child");
+  assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
+  await page.click("#voiceShortcutCap");
+  assert.equal(await page.innerText("#voiceShortcutCap"),"请按键…");
+  assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),true);
+  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyV",ctrlKey:true,altKey:true,bubbles:true,cancelable:true})));
+  await page.waitForFunction(()=>document.querySelector("#voiceShortcutCap").textContent==="Ctrl + Alt + V");
+  assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+  assert.equal(await page.evaluate(()=>window.shortcutCalls.at(-1)),"Ctrl+Alt+V");
+  // Blocking system shortcut must be refused without overwriting saved shortcut.
+  await page.click("#voiceShortcutCap");
+  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyC",ctrlKey:true,bubbles:true,cancelable:true})));
+  await page.waitForFunction(()=>!document.querySelector("#voiceShortcutNote").hidden);
+  assert.equal(await page.innerText("#voiceShortcutCap"),"Ctrl + Alt + V");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+  // Re-record default Left Shift + Z by clicking the keycap again.
+  await page.click("#voiceShortcutCap");
+  await page.evaluate(()=>{
+    window.dispatchEvent(new KeyboardEvent("keydown",{code:"ShiftLeft",shiftKey:true,bubbles:true,cancelable:true}));
+    window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyZ",shiftKey:true,bubbles:true,cancelable:true}));
+  });
+  await page.waitForFunction(()=>document.querySelector("#voiceShortcutCap").textContent==="左 Shift + Z");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"LeftShift+Z");
   await page.setViewportSize({width:750,height:550});
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
@@ -272,11 +315,25 @@ const assets=path.resolve(__dirname,"../ui");
     }
   }
   await page.click('[data-page="2"]');
+  assert.equal(await page.isChecked("#overlayVisible"),false);
+  await page.check("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
+  await page.uncheck("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),true);
   await page.uncheck("#memoryOn");
   await page.click('[data-page="0"]');
   await page.click('[data-page="2"]');
+  assert.equal(await page.isChecked("#overlayVisible"),false);
+  await page.check("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
+  await page.uncheck("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),false);
   await page.check("#memoryOn");
@@ -308,6 +365,20 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.inputValue("#memoryText"),"");
   await page.click('[data-page="3"]');
   assert.equal(await page.textContent("#appVersion"),"0.0.12");
+  assert.equal(await page.isVisible("#openWeChatQr"),true);
+  assert.equal(await page.isVisible("#officialFeedbackCard"),true);
+  assert.equal(await page.isVisible("#ossFeedbackCard"),false);
+  assert.equal(await page.evaluate(()=>document.querySelector("#feedbackQrImg").complete&&document.querySelector("#feedbackQrImg").naturalWidth>0),true);
+  await page.waitForFunction(()=>document.querySelector("#feedbackQrStatus").textContent.includes("云端最新群码"));
+  await page.setViewportSize({width:900,height:650});
+  await page.locator("#officialFeedbackCard").scrollIntoViewIfNeeded();
+  await snap("about-feedback");
+  await page.click("#openWeChatQr");
+  await page.waitForSelector("#feedbackQrModal:not([hidden])");
+  await snap("about-feedback-modal");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  await page.setViewportSize({width:750,height:550});
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   await page.click("#applyUpdate");
@@ -378,6 +449,12 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('#connectionMode [data-provider="raixis"]');
   assert.equal(await page.isVisible("#raixisPanel"),true);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
+  await page.click('[data-page="3"]');
+  assert.equal(await page.isVisible("#openWeChatQr"),false);
+  assert.equal(await page.isVisible("#officialFeedbackCard"),false);
+  assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  assert.equal(await page.evaluate(()=>calls.includes("feedback_qr")),false);
+  await snap("source-about-feedback");
   assert.deepEqual(errors,[]);
   console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
  }finally{await browser.close()}

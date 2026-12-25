@@ -24,7 +24,9 @@ import Testing
         config.ownerToken = own.token
         config.sharedDisplayID = selection.foreground
         config.linkedDisplays = selection
-        config.mode = .dryRun
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.confirmations = false
         config.inputTap = false
         config.sendsMicrophone = false
         let s = ClientSession(config: config)

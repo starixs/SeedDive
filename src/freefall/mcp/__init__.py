@@ -27,7 +27,7 @@ from freefall import raixis_auth
 from freefall.config import load_config
 from freefall.server import Session, _task_id_start, active_control_path, socket_path
 
-Mode = Literal["dry-run", "background", "drive", "guide"]
+Mode = Literal["drive", "background"]
 QUERY_TIMEOUT_S = 10.0
 
 # freefall_wait_task: how often it asks the brain, and the longest one call waits.
@@ -339,9 +339,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         provider: str | None = None,
         decider: str | None = None,
     ) -> dict:
-        """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Use an allowed model from freefall_status. Official builds use
-        Raixis credits. Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        """Start a task in `mode` (`drive` or `background`), or in the app's current mode
+        (drive by default). Use an allowed model from freefall_status. Official builds use
+        Raixis credits. Poll freefall_task_status with task_id."""
         await _check_raixis_login(provider, decider)
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 

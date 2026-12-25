@@ -125,7 +125,6 @@ struct HighRiskKeyboardAndTimeoutTests {
         ] {
             var config = SessionConfig()
             config.mode = .drive
-            config.driveConsent = true
             config.captureEnabled = false
             config.inputTap = false
             let poster = RecordingPoster()
@@ -258,7 +257,6 @@ struct HighRiskKeyboardAndTimeoutTests {
         for tc in cases {
             var config = SessionConfig()
             config.mode = .drive
-            config.driveConsent = true
             config.captureEnabled = false
             config.inputTap = false
             let poster = RecordingPoster()

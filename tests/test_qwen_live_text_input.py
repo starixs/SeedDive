@@ -95,8 +95,7 @@ def _make_session(monkeypatch, *, mode: str = "drive") -> tuple[Session, _FakeWS
     holder[0] = s
     s.owner = True
     s.mode = mode
-    s.modes.update({"dry-run", "guide", "drive"})
-    s.consent = True
+    s.modes.update({"drive", "background"})
     s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
     return s, ws
 

@@ -4,8 +4,8 @@ import FreefallCore
 
 // stardive-client: headless StarDive client. Same stack as the app, no menu-bar UI.
 //
-//   stardive-client connect [--brain URL] [--mode background|dry-run|drive|guide] [--target-app NAME] [--capture screen|app]
-//               [--confirmations on|off] [--fps 4] [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
+//   stardive-client connect [--brain URL] [--mode drive|background] [--target-app NAME] [--capture screen|app]
+//               [--confirmations on|off] [--fps 4] [--text "task"] [--overlay] [--once SECONDS]
 //               [--tts system|openai|off]
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
 //   stardive-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
@@ -25,7 +25,7 @@ struct Args {
 
     init(_ argv: [String]) {
         var i = 0
-        let flagNames: Set<String> = ["overlay", "drive-consent", "json", "no-capture", "help", "no-ax", "sheet", "in-app-frame", "full-display", "live", "speak", "rect"]
+        let flagNames: Set<String> = ["overlay", "json", "no-capture", "help", "no-ax", "sheet", "in-app-frame", "full-display", "live", "speak", "rect"]
         while i < argv.count {
             let a = argv[i]
             if a.hasPrefix("--") {
@@ -47,9 +47,9 @@ struct Args {
         }
     }
 
-    func mode(default d: InputMode = .dryRun) -> InputMode {
+    func mode(default d: InputMode = .defaultMode) -> InputMode {
         guard let m = options["mode"] else { return d }
-        guard let mode = InputMode(rawValue: m) else { fail("unknown mode '\(m)' (dry-run|background|drive|guide)") }
+        guard let mode = InputMode(rawValue: m) else { fail("unknown mode '\(m)' (drive|background)") }
         return mode
     }
 
@@ -97,8 +97,7 @@ case "read":
     print(Probe.read(app: app, id: id))
 case "act":
     if args.positional.isEmpty { fail("act needs at least one command line") }
-    let mode = args.mode()
-    if mode == .drive { fail("act refuses drive mode; use the app with explicit consent") }
+    let mode = args.mode(default: .background)
     Probe.act(lines: args.positional, mode: mode, app: args.app, preferAX: !args.flags.contains("no-ax"))
 case "hit":
     // stardive-client hit --app NAME X Y (frame pixels): what AX sees at a point.
@@ -114,10 +113,9 @@ case "hit":
         print("refined:  \(n.description) actions=\(n.actions) focusSettable=\(n.isSettable(kAXFocusedAttribute))")
     }
 case "elements":
-    // stardive-client elements --app NAME [--mode dry-run|background] ['press #2' ...]
+    // stardive-client elements --app NAME [--mode drive|background] ['press #2' ...]
     guard let app = args.app else { fail("elements needs --app") }
-    let mode = args.mode()
-    if mode == .drive { fail("elements refuses drive mode") }
+    let mode = args.mode(default: .background)
     Probe.elements(app: app, lines: args.positional, mode: mode)
 case "doctor":
     Doctor.run()

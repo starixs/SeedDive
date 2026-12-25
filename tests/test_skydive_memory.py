@@ -348,7 +348,6 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         AppNotes.in_data_dir(tmp_path).add("Mail", "签名统一写 Best, Xinlei")
         s.set_memory("Stated preferences: 默认用中文简洁回复")
         s.state["frontmost_app"] = "Mail"
@@ -371,8 +370,9 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
 
             # 1b. Updating preference on a warm WS delivers the new preference on the next turn.
             s.set_memory("Stated preferences: 偏好乙-仅要点列表")
-            # 2. Completing a user task emits task.updated (origin="user", active -> done) for client Memory write-back.
-            await agent._run_utterance(bytes(640))
+            # 2. Completing a typed user task emits task.updated (origin="user", active -> done) for client Memory write-back,
+            #    while pure native voice turns never emit user transcripts.
+            await agent._run_utterance(None, "帮我回复老板邮件", text_input=True)
             await agent._write_queue.join()
             sent_texts = "\n".join(
                 p["text"]
@@ -699,7 +699,7 @@ def test_200_turn_agent_soak_bounded_ttfts_and_rss_under_30mib():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
-        s.mode = "guide"
+        s.mode = "drive"
         adapter = _StubAdapter(["done ok\n"] * 220)
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=adapter, max_steps=1, heartbeat_s=0.05, idle_disconnect_s=None, db_path=":memory:"

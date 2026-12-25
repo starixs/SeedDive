@@ -79,9 +79,9 @@ async def _feed_vad_speech(session, *, voiced_ms: int = 160, silence_ms: int = 0
     return seq
 
 
-async def _create_scope(session, *, mode: str = "drive", consent: bool = True, **extra) -> None:
+async def _create_scope(session, *, mode: str = "drive", **extra) -> None:
     session.owner = True
-    await session.create({"modes": ["drive", "guide"], "mode": mode, "drive_consent": consent, **extra})
+    await session.create({"modes": ["drive", "background"], "mode": mode, **extra})
 
 
 def _ws_reply(text: str) -> list[dict]:
@@ -176,7 +176,7 @@ def test_sharing_disabled_or_guard_tripped_fails_immediately_without_leaking(cas
                 s.owner = True
                 client.frame(1)
                 assert s.ring.newest() is not None and agent._latest_frame is not None
-                await s.create({"modes": ["drive"], "mode": "drive", "drive_consent": True, "capture": "app"})
+                await s.create({"modes": ["drive"], "mode": "drive", "capture": "app"})
             else:
                 client.frame(1)
                 s.frame_guard = SimpleNamespace(tripped=secret)
@@ -244,16 +244,14 @@ def test_online_and_same_scope_temporary_recovery_preserve_valid_tasks():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["mode", "consent", "capture_mode", "target_app", "display", "displays"])
+@pytest.mark.parametrize("change", ["mode", "capture_mode", "target_app", "display", "displays"])
 def test_scope_change_during_recovery_blocks_old_request_in_new_scope(change):
     async def run():
         client = Client("success")
         s = client.session
-        s.modes = {"drive", "guide", "dry-run"}
+        s.modes = {"drive", "background"}
         if change == "mode":
-            s.mode = "guide"
-        elif change == "consent":
-            s.consent = False
+            s.mode = "background"
         elif change in ("capture_mode", "target_app"):
             s.capture_mode = "app"
             s.target_app = "Notes"
@@ -273,8 +271,6 @@ def test_scope_change_during_recovery_blocks_old_request_in_new_scope(change):
                 await asyncio.sleep(0.02)
                 if change == "mode":
                     s.mode = "drive"
-                elif change == "consent":
-                    s.consent = True
                 elif change == "capture_mode":
                     s.capture_mode = "screen"
                     s.target_app = None
@@ -405,7 +401,7 @@ def test_hold_or_scope_change_between_steps_stops_immediately_without_resending(
     async def run():
         client = Client("success")
         s = client.session
-        s.modes = {"drive", "guide", "dry-run"}
+        s.modes = {"drive", "background"}
         first_reply = "inspect\n" if step1_inspect else "click 500 500\n"
         adapter = _CountingRealtimeAdapter([first_reply, "click 250 500\ndone bad\n"])
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5)
@@ -420,7 +416,7 @@ def test_hold_or_scope_change_between_steps_stops_immediately_without_resending(
                 if event == "hold":
                     s.note_frames_held(secret)
                 elif event == "scope_change":
-                    s.mode = "guide"
+                    s.mode = "background"
                 else:
                     await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": secret}}))
                     await s.receive(json.dumps({"type": "client.state", "data": {}}))
@@ -453,16 +449,14 @@ def test_hold_or_scope_change_between_steps_stops_immediately_without_resending(
 
 @pytest.mark.parametrize(
     "change",
-    ["mode", "consent", "capture_mode", "target_app", "display", "displays", "new_generation"],
+    ["mode", "capture_mode", "target_app", "display", "displays", "new_generation"],
 )
 def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change):
     async def run():
         client = Client("success")
         s = client.session
         if change == "mode":
-            await _create_scope(s, mode="guide")
-        elif change == "consent":
-            await _create_scope(s, mode="guide", consent=False)
+            await _create_scope(s, mode="background")
         elif change in ("capture_mode", "target_app"):
             await _create_scope(s, capture="app", target_app="Notes")
         elif change in ("display", "displays"):
@@ -485,8 +479,6 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
             # Mutate scope / generation AFTER speech onset via real Session messages.
             if change == "mode":
                 await s.call("set_mode", mode="drive")
-            elif change == "consent":
-                await s.receive(json.dumps({"type": "client.state", "data": {"drive_consent": True}}))
             elif change == "capture_mode":
                 await _create_scope(s, capture="screen")
             elif change == "target_app":
@@ -601,12 +593,12 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["guide_to_drive", "new_generation", "sharing_disabled", "before_live_act_send"])
+@pytest.mark.parametrize("case", ["background_to_drive", "new_generation", "sharing_disabled", "before_live_act_send"])
 def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, monkeypatch):
     async def run():
         client = Client("success")
         s = client.session
-        await _create_scope(s, mode="guide" if case == "guide_to_drive" else "drive")
+        await _create_scope(s, mode="background" if case == "background_to_drive" else "drive")
         mutated = False
 
         async def mutate_mid_stream(ev: dict) -> None:
@@ -614,7 +606,7 @@ def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, mon
             if mutated or ev.get("type") != "response.text.delta":
                 return
             mutated = True
-            if case == "guide_to_drive":
+            if case == "background_to_drive":
                 s.mode = "drive"
             elif case == "new_generation":
                 await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "secure"}}))
@@ -628,7 +620,7 @@ def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, mon
 
             async def mutate_during_fresh():
                 await orig_fresh()
-                s.mode = "guide"
+                s.mode = "background"
 
             monkeypatch.setattr(s, "fresh", mutate_during_fresh)
 

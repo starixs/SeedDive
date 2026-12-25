@@ -199,7 +199,7 @@ def test_refused_command_does_not_wait_for_another_token(monkeypatch, error, sta
 @pytest.mark.parametrize("reason", ["takeover", "stop", "slow_stop", "cancel"])
 def test_silent_turn_releases_shift_before_the_reader_finishes_closing(reason, monkeypatch, make):
     async def run():
-        brain, provider, backend, _ = make("", max_seconds=5)
+        brain, provider, backend, _ = make("", max_seconds=5, early_done_threshold=None)
         closing, finish, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
         post = backend.post
 
@@ -351,9 +351,9 @@ def test_waiting_for_a_click_response_cannot_extend_the_task(monkeypatch, make):
     async def run():
         brain, provider, backend, _ = make(
             ["hold shift\nclick 10 10\n", 'click 54 21\ndone "selected"\n'],
-            dry_run=False,  # exercise response observation with the fixture's DryRunBackend
             replan_check=False,
             early_done_threshold=None,
+            app_response_timeout_s=1.5,
             max_seconds=0.25,
         )
         assert not brain.executor.live and brain.cfg.app_response_timeout_s == 1.5

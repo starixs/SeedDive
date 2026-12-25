@@ -13,19 +13,15 @@ from test_routines import App
 from test_server import frame
 
 
-@pytest.mark.parametrize("case", ["no-action", "one-click", "failed-first", "dry-run"])
+@pytest.mark.parametrize("case", ["no-action", "one-click", "failed-first"])
 def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatch, case):
     as_brain_host(monkeypatch, "windows")
     prose = "The page is still loading.\n"
-    mode = "dry-run" if case == "dry-run" else "background"
+    mode = "background"
     if case == "failed-first":
         # Both lines arrive together. The client refuses the first and never receives the second.
         script = ["click 20 10\nclick 10 10\n", prose, prose, prose]
         expected = ["click 20 10"]
-    elif case == "dry-run":
-        # Stall without planning any more input.
-        script = ["click 10 10\n", prose, prose, prose]
-        expected = ["click 10 10"]
     else:
         # The refused shortcut counts as a command, but never reaches the app.
         first = ["click 10 10\n"] if case == "one-click" else []
@@ -39,9 +35,6 @@ def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatc
         app.approve = False
         if case == "failed-first":
             app.reply = {"ok": False, "error": "no_target_app"}
-        elif case == "dry-run":
-            # The client acknowledges a plan. Nothing reached the desktop.
-            app.reply = {"ok": True, "observed": {"via": "dry-run"}}
         app.session.cfg.max_turns = 8
         async with create_connected_server_and_client_session(build(app.session)) as mcp:
             await app.session.create(dict(mode=mode, modes=[mode], platform="windows", target_app="FixtureApp"))
@@ -52,12 +45,10 @@ def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatc
             assert app.lines == expected
             assert all(c["mode"] == mode for c in app.commands)
             replies = [e["data"]["results"][0] for e in app.sent if e["type"] == "computer.command.results"]
-            ok = case in ("one-click", "dry-run")
+            ok = case == "one-click"
             assert [(r["cmd_id"], r["ok"]) for r in replies] == [(c["cmd_id"], ok) for c in app.commands]
             if case == "failed-first":
                 assert replies[0]["error"] == "no_target_app"
-            elif case == "dry-run":
-                assert replies[0]["observed"]["via"] == "dry-run"
 
             key = final["task_id"]
             assert key == app.data("task.updated")[0]["task_id"]
@@ -74,7 +65,7 @@ def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatc
             assert error["code"] == "stuck" and error["message"] == note
             # Task-list edits can succeed without a desktop action.
             ending = "so nothing ran on the desktop"
-            if case in ("failed-first", "dry-run"):
+            if case == "failed-first":
                 assert "no line" in note and ending in note and "earlier" not in note
             else:
                 assert "refused" in note and "could not be read" in note

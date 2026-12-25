@@ -36,7 +36,7 @@ def bench():
 @pytest.mark.parametrize("x, expected", [(20, "archived"), (100, "unexpected")])
 def test_menu_advances_only_on_a_click_in_the_right_place(bench, x, expected):
     menu = bench.Menu(bench.SessionClock())
-    assert not menu.live and isinstance(menu.backend, bench.DryRunBackend)
+    assert not menu.live and isinstance(menu.backend, bench.RecordingBackend)
     for line, state, clicks in [
         ("move 20 15", "closed", 0),
         ("click 20 15", "menu_open", 1),

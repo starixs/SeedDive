@@ -34,7 +34,8 @@ struct AudioStopDecouplingTests {
         state.startAudioWatch = { _ in { } }
 
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.captureEnabled = false
         cfg.inputTap = false
         let client = ClientSession(config: cfg, overlay: state.overlay)
@@ -66,7 +67,7 @@ struct AudioStopDecouplingTests {
         // Brain enters Working and dispatches an in-flight command.
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         client.handle(Envelope(type: EventType.commands, ts: 2.1, data: [
-            "cmds": [["cmd_id": "c_1", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_1", "line": "wait 500", "mode": "drive"]]
         ]))
         island.refresh()
         #expect(client.inputUnfinished)
@@ -94,7 +95,7 @@ struct AudioStopDecouplingTests {
 
         // Subsequent command from the continuing task is accepted (not rejected stale_target).
         client.handle(Envelope(type: EventType.commands, ts: 2.3, data: [
-            "cmds": [["cmd_id": "c_2", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_2", "line": "wait 500", "mode": "drive"]]
         ]))
         #expect(client.queue.count == 1)
 
@@ -192,7 +193,7 @@ struct AudioStopDecouplingTests {
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         client.handle(Envelope(type: EventType.commands, ts: 2.1, data: [
-            "cmds": [["cmd_id": "c_drain", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_drain", "line": "wait 500", "mode": "drive"]]
         ]))
 
         // Pause listening while task is running -> draining mode active.
@@ -272,7 +273,7 @@ struct AudioStopDecouplingTests {
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 3.1, data: ["label": "Working"]))
         client.handle(Envelope(type: EventType.commands, ts: 3.2, data: [
-            "cmds": [["cmd_id": "c_disc", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_disc", "line": "wait 500", "mode": "drive"]]
         ]))
         island.toggleLive()
         client.handle(Envelope(type: EventType.liveState, ts: 3.3, data: [
@@ -333,7 +334,7 @@ struct AudioStopDecouplingTests {
         // Intermediate Listening between Step 1 and Step 2 halts local one-shot state
         // WITHOUT clearing drainingLiveProvider, drainingLiveTask, or firing skydiveStopped.
         client.handle(Envelope(type: EventType.commands, ts: 2.2, data: [
-            "cmds": [["cmd_id": "c_step1", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_step1", "line": "wait 500", "mode": "drive"]]
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2.3, data: ["label": "Listening"]))
         island.refresh()
@@ -347,7 +348,7 @@ struct AudioStopDecouplingTests {
 
         // Step 2 command still accepted, followed by final answer and explicit task_active=false retirement.
         client.handle(Envelope(type: EventType.commands, ts: 2.4, data: [
-            "cmds": [["cmd_id": "c_step2", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "c_step2", "line": "wait 500", "mode": "drive"]]
         ]))
         #expect(client.inFlight?.cmd_id == "c_step2" && client.inputUnfinished)
         client.handle(Envelope(type: EventType.liveTranscript, ts: 2.5, data: [

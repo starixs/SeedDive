@@ -45,7 +45,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     #expect(!s.needsDisclosure)
     #expect(specs() == ["fake:demo"], "the brain runs the scripted Demo model, not OpenAI")
     #expect(s.brainAccounts.isEmpty, "no Keychain key is read for it")
-    #expect(s.effectiveMode == .dryRun)
+    #expect(s.firstLook)
     #expect(s.pendingText.map(\.text) == ["scroll down"])
     #expect(s.firstLookState == .running)
     #expect(s.provider == "OpenAI", "the user's choice is untouched")
@@ -70,6 +70,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     base.speechKey = { "not-a-key" }
     let look = AppState.withoutCapture(base, drawOnScreen: true)
     #expect(!look.captureEnabled)
+    #expect(look.recordInputOnly, "recording poster: nothing reaches the OS")
     #expect(look.blankFrames, "plain gray frames: no screen and no Screen Recording permission")
     #expect(!look.inputTap, "no Input Monitoring")
     #expect(!look.speakLive)
@@ -93,8 +94,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     #expect(s.firstLookMS == 84)
     #expect(!s.firstLook)
     #expect(s.session == nil)
-    #expect(s.forcedMode == nil)
-    #expect(s.demo == .idle, "the practice page's own dry run is untouched")
+    #expect(s.demo == .idle, "the practice page's own demo is untouched")
     #expect(s.brainProviderSpec == "openai:gpt-6-luna", "the next connect restarts the brain with the chosen model")
     #expect(!s.brainAccounts.isEmpty)
 }
@@ -109,7 +109,6 @@ private func firstRunState() -> (AppState, () -> [String]) {
     #expect(s.firstLookState == .failed(BrainLaunch.notInstalledMessage))
     #expect(!s.firstLook)
     #expect(s.pendingText.isEmpty)
-    #expect(s.forcedMode == nil)
 }
 
 @MainActor @Test func setupNeverStartsOrOffersTheOldPracticeTask() async {
@@ -151,13 +150,12 @@ private func firstRunState() -> (AppState, () -> [String]) {
     s.runFirstLook()
     s.stop()
     #expect(!s.firstLook)
-    #expect(s.forcedMode == nil)
     #expect(s.firstLookState == .failed(tr("任务在完成前已停止。", "Stopped before it finished.")))
 
     s.runFirstLook()
     #expect(s.firstLook)
     s.session = ClientSession(config: SessionConfig())
-    s.mode = s.mode == .guide ? .background : .guide
+    s.mode = s.mode == .drive ? .background : .drive
     #expect(!s.firstLook)
     #expect(s.session == nil)
     #expect(s.firstLookState == .failed(tr("已停止：操作模式已切换。", "Stopped: the mode changed.")))

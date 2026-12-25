@@ -12,7 +12,6 @@ struct OnboardingView: View {
     @ViewState var keyCheck: KeyCheckPhase = .idle
     @ViewState var manualOpen: Bool?
     @ViewState var showAccounts = false
-    @ViewState var showPointingTip = false
     @ViewState var lastOpenSourceProvider: String?
     @ViewState var apps: [String] = []
     @ViewState var openedPanes: Set<String> = []
@@ -24,7 +23,7 @@ struct OnboardingView: View {
     var finish: () -> Void
 
     static let size = CGSize(width: 852, height: 640)
-    init(state: AppState, flow: OnboardingFlow = OnboardingFlow(), guide: GuidePhase = .idle,
+    init(state: AppState, flow: OnboardingFlow = OnboardingFlow(),
          previewGrants: [Bool]? = nil, speechPreview: SpeechInstall? = nil, keyCheck: KeyCheckPhase = .idle,
          manualOpen: Bool? = nil, openedPanes: Set<String> = [], finish: @escaping () -> Void = {}) {
         self.state = state
@@ -211,25 +210,6 @@ struct OnboardingView: View {
             Spacer()
             if let note = footerNote {
                 Text(note).font(T.callout).foregroundStyle(P.ink2)
-            } else if flow.step == .share && showPointingExample {
-                Button {
-                    guard !isStatic else { return }
-                    showPointingTip.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "scope").font(.system(size: 11.5, weight: .medium))
-                        Text(tr("指向提问技巧…", "Point-and-ask tip…"))
-                    }
-                }
-                .buttonStyle(SetupTextButton())
-                .obControl(tr("指向提问技巧", "Point-and-ask tip"),
-                           hint: tr("查看如何在指导模式下指两处对比提问。", "See how to point to two places in Guide mode."))
-                .popover(isPresented: $showPointingTip, arrowEdge: .top) {
-                    pointingExample
-                        .padding(16)
-                        .frame(width: 380, alignment: .leading)
-                        .background(P.elevated)
-                }
             }
             let promotePrimary = flow.step == .agent || grantedCount == 3
             if promotePrimary {
@@ -281,7 +261,6 @@ struct OnboardingView: View {
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
-        if showPointingExample { return nil }
         if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingPrimaryVoiceShortcut {
                 return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")
@@ -609,11 +588,6 @@ struct OnboardingView: View {
         }
     }
 
-}
-
-/// Retained for callers that construct older offline previews.
-enum GuidePhase: Int, CaseIterable {
-    case idle, asked, clickField, typing, pressSearch, done
 }
 
 // MARK: - Environment

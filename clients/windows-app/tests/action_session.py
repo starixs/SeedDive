@@ -58,9 +58,8 @@ async def run(home):
                 await send(
                     "session.create",
                     platform="windows",
-                    drive_consent=True,
                     mode="drive",
-                    modes=["drive", "dry-run"],
+                    modes=["drive"],
                     capture="app",
                     target_app="Sample",
                     **owner_fields(),

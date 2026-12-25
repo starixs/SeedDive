@@ -745,7 +745,7 @@ def test_a_full_cli_run_types_into_the_target_or_nothing(monkeypatch, ok):
 
     no_wait(monkeypatch)
     brain, _, backend, _ = make(
-        'type "sample"\n', decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
+        'type "sample"\n', decider=FakeDecider({"risk": 4}), max_turns=1, app_response_timeout_s=0.01
     )
     front = FakeFront(obeys=ok)
 

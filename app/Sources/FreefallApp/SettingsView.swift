@@ -84,7 +84,6 @@ struct SettingsView: View {
     @ViewState var showSharingDetails = false
     @ViewState var showDiagnosticDetails = false
     @ViewState var showOptionalKeys = false
-    @ViewState var showLocalSpeech = false
     @ViewState var updateSpeaker = false
     @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?
@@ -379,9 +378,8 @@ struct SettingsView: View {
 
     @ViewBuilder var general: some View {
         PreferenceGroup(tr("操作模式", "Input mode"), icon: "cursorarrow") {
-            ModeRail(mode: $state.mode, driveAllowed: state.driveConsent,
-                     lockedAction: { state.settingsPane = .safety })
-            PreferenceHint(state.effectiveMode.note)
+            ModeRail(mode: $state.mode)
+            PreferenceHint(state.mode.note)
             PreferenceRow(tr("执行速度", "Speed")) {
                 Text(tr("稳妥", "Careful")).font(T.caption).foregroundStyle(P.ink3)
                 SeedRange(value: $state.speed, ticks: 3).frame(width: 142, height: 28)
@@ -401,7 +399,7 @@ struct SettingsView: View {
             }
         }
         PreferenceGroup(tr("桌面指示器", "Desktop pointer"), icon: "scope") {
-            Toggle(tr("指导和预览时显示指针", "Show pointer for guidance and previews"), isOn: $state.showBuddy)
+            Toggle(tr("操作和标注时显示指针", "Show pointer for actions and annotations"), isOn: $state.showBuddy)
         }
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
@@ -442,9 +440,6 @@ struct SettingsView: View {
                 if state.directRealtimeActions {
                     PreferenceHint(tr("本机 Seed-Realtime 直接执行桌面动作，连按两次 Esc 可立即停止。", "Local Seed-Realtime acts directly. Press Esc twice to stop."))
                 }
-                PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
-                                 tr("允许操控真实键鼠", "Control real mouse and keyboard"),
-                                 $state.driveConsent)
                 PreferenceRow(tr("暂停与紧急停止", "Pause & emergency stop")) {
                     StopShortcutHint()
                 }

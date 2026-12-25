@@ -13,12 +13,12 @@ from contextlib import asynccontextmanager
 import pytest
 
 from freefall import draw
-from freefall.brain.prompt import DRAW_SECTION, DRAW_VISIBLE_NOTE, GUIDE_PROMPT, GUIDE_PROMPT_V1, system_prompt
+from freefall.brain.prompt import DRAW_SECTION, DRAW_VISIBLE_NOTE, system_prompt
 from freefall.commands import (
     ELEMENT_REF_VERBS,
-    GUIDE_VERBS,
     MUTATING,
     NORM1000,
+    SHOW_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -144,7 +144,7 @@ def test_draw_lines_show_and_never_act():
     lines = ["box 1 1 5 5", "pen 1 1 2 2", 'answer "x"', "erase @a", 'step 1 5 5 "a"', "clear", "marker 1 1 3 0"]
     for line in lines:
         p = cmd(line)
-        assert p.verb in GUIDE_VERBS and p.verb not in MUTATING, line
+        assert p.verb in SHOW_VERBS and p.verb not in MUTATING, line
     assert not draw.ALL_DRAW_VERBS & MUTATING
 
 
@@ -281,27 +281,21 @@ def test_repeated_draw_feedback_is_dropped():
 # ----------------------------------------------------------------- prompts
 def test_prompts_offer_drawing_only_to_clients_that_draw():
     assert DRAW_SECTION in system_prompt() and DRAW_SECTION not in system_prompt(draw=False)
-    # The Mac wording: the guide prompts name the client's OS (None: the brain's own).
-    guide = system_prompt(guide=True, platform="macos")
-    assert guide == GUIDE_PROMPT and 'answer "text"' in guide and "Start with answer" in guide
-    assert system_prompt(guide=True, draw=False, platform="macos") == GUIDE_PROMPT_V1
     assert DRAW_VISIBLE_NOTE in system_prompt(draw_visible=True) and DRAW_VISIBLE_NOTE not in system_prompt()
     assert DRAW_VISIBLE_NOTE not in system_prompt(draw=False, draw_visible=True)
-    assert "box #N" in system_prompt(guide=True, elements=True) and "box #N" not in system_prompt(
-        guide=True, draw=False, elements=True
-    )
+    assert "box #N" in system_prompt(elements=True) and "box #N" not in system_prompt(draw=False, elements=True)
 
 
 # ----------------------------------------------------------------- server
 @asynccontextmanager
-async def client(mode="guide", capabilities=("ax.query", "ax.elements", "draw", "draw.visible"), target="FixtureApp"):
+async def client(mode="drive", capabilities=("ax.query", "ax.elements", "draw", "draw.visible"), target="FixtureApp"):
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             # A Mac client: drawing is not in the Windows and Linux clients yet.
             create = dict(
                 mode=mode,
-                modes=["dry-run", "background", mode],
+                modes=["drive", "background"],
                 capabilities=list(capabilities),
                 platform="macos",
             )
@@ -352,7 +346,7 @@ def test_guide_delivers_the_answer_with_apostrophes_before_done(monkeypatch, rep
                     data = event["data"]
                     if event["type"] == "computer.commands":
                         (cmd,) = data["cmds"]
-                        assert cmd["mode"] == "guide"
+                        assert cmd["mode"] == "drive"
                         lines.append(cmd["line"])
                         await ack(ws, cmd)
                     elif event["type"] == "task.updated" and data["state"] in ("done", "stopped"):
@@ -366,12 +360,12 @@ def test_guide_delivers_the_answer_with_apostrophes_before_done(monkeypatch, rep
     asyncio.run(run())
 
 
-def test_guide_answers_in_writing_and_draws(monkeypatch):
+def test_answers_in_writing_and_draws(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(
         script=[
-            'answer "## Search\\n1. Type in the field\\n2. Click Search"\nstep 1 #1 "Type"\nbox #2 "Then this" @go\nclick 30 20\n'
-            "pen 10 40 30 0 speed=fast\n",
+            'answer "## Search\\n1. Type in the field\\n2. Click Search"\nstep 1 #1 "Type"\nbox #2 "Then this" @go\n'
+            'pen 10 40 30 0 speed=fast\ndone "explained"\n',
         ]
     )
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
@@ -381,84 +375,64 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
             await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT))
             await asyncio.sleep(0.05)
             await send(ws, "input.text.append", text="how do I search")
-            lines = await answer_all(ws, 4)
+            lines = await answer_all(ws, 5)
             await until(ws, "task.updated", state="done")
             assert lines == [
                 'answer "## Search\\n1. Type in the field\\n2. Click Search"',
                 'step 1 #1 "Type"',
                 'box #2 "Then this" @go',
                 "pen 10 40 30 0 speed=1600",
+                'done "explained"',
             ]
-            assert not s.acted  # the click was refused in Guide, nothing acted
             prompt = planner.calls[0]["messages"][0].content
-            assert "Start with answer" in prompt and DRAW_VISIBLE_NOTE in prompt
-            # The written answer is the guide history's answer.
-            assert "Type in the field" in s.guide_history[-1][1]
-
-    asyncio.run(run())
-
-
-def test_guide_retries_a_refused_answer_before_reporting_done(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=['answer "Use Search."\ndone "explained"\n', 'say "Use Search."\n'])
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-
-    async def run():
-        async with client(capabilities=(), target=None) as (ws, s):
-            await send(ws, "input.text.append", text="where do I search")
-            lines = await answer_all(ws, 1)
-            await until(ws, "task.updated", state="done")
-            assert lines == ['say "Use Search."']
-            assert len(planner.calls) == 2
-            assert "cannot draw" in planner.calls[1]["messages"][1].content
-            assert "Use Search." in s.guide_history[-1][1]
+            assert DRAW_SECTION in prompt and DRAW_VISIBLE_NOTE in prompt
 
     asyncio.run(run())
 
 
 def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=['box 4 10 80 16 "Here"\ncircle 40 18 12\nsay "done"\n'])
+    planner = FakeProvider(script=['box 4 10 80 16 "Here"\ncircle 40 18 12\nsay "done"\ndone "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
         async with client(capabilities=("ax.query",), target=None) as (ws, s):
             await send(ws, "input.text.append", text="where is it")
-            lines = await answer_all(ws, 2)
+            lines = await answer_all(ws, 3)
             await until(ws, "task.updated", state="done")
-            assert lines == ["circle 40 18 12", 'say "done"']
+            assert lines == ["circle 40 18 12", 'say "done"', 'done "ok"']
             prompt = planner.calls[0]["messages"][0].content
-            assert prompt == GUIDE_PROMPT_V1 or prompt.startswith(GUIDE_PROMPT_V1[:200])
+            assert DRAW_SECTION not in prompt
 
     asyncio.run(run())
 
 
 def test_a_refused_drawing_does_not_stop_the_run(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=['box 4 10 80 16 "Password"\nbox 4 40 20 20\nsay "ok"\n'])
+    planner = FakeProvider(script=['box 4 10 80 16 "Password"\nbox 4 40 20 20\nsay "ok"\ndone "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
         async with client(target=None) as (ws, s):
             await send(ws, "input.text.append", text="show me")
             lines = await answer_all(
-                ws, 3, results={'box 4 10 80 16 "Password"': "draw_secure_field: never drawn over a password field"}
+                ws, 4, results={'box 4 10 80 16 "Password"': "draw_secure_field: never drawn over a password field"}
             )
             await until(ws, "task.updated", state="done")
-            assert lines == ['box 4 10 80 16 "Password"', "box 4 40 20 20", 'say "ok"']
+            assert lines == ['box 4 10 80 16 "Password"', "box 4 40 20 20", 'say "ok"', 'done "ok"']
 
     asyncio.run(run())
 
 
 def test_over_the_limit_lines_never_reach_the_client(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=["".join(f"box 1 1 5 5 @k{i} keep\n" for i in range(10)) + 'say "ok"\n'])
+    planner = FakeProvider(script=["".join(f"box 1 1 5 5 @k{i} keep\n" for i in range(10)) + 'say "ok"\ndone "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
         async with client(target=None) as (ws, s):
             await send(ws, "input.text.append", text="mark them")
-            lines = await answer_all(ws, 9)  # 8 kept boxes, then say
+            lines = await answer_all(ws, 10)  # 8 kept boxes, say, done
             await until(ws, "task.updated", state="done")
             assert lines[:8] == [f"box 1 1 5 5 @k{i} keep" for i in range(8)] and lines[8] == 'say "ok"'
 
@@ -471,7 +445,7 @@ async def draw_event(ws, **data):
 
 def test_draw_events_become_feedback(monkeypatch):
     as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=["box 4 10 80 16 @a keep\ninspect 0 0 10 10\n", 'say "ok"\n'])
+    planner = FakeProvider(script=["box 4 10 80 16 @a keep\ninspect 0 0 10 10\n", 'say "ok"\ndone "ok"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
@@ -480,7 +454,7 @@ def test_draw_events_become_feedback(monkeypatch):
             await answer_all(ws, 1)
             await draw_event(ws, kind="cleared", ids=["a"], by="user")
             await draw_event(ws, kind="moved", ids=["a"], by="client")
-            await answer_all(ws, 2)  # inspect (local) is not sent; the next turn says ok
+            await answer_all(ws, 3)  # inspect (local) is not sent; the next turn says ok + done
             await until(ws, "task.updated", state="done")
             second = planner.calls[1]["messages"][1].content
             assert "The user cleared your drawings" in second and "@a moved" in second

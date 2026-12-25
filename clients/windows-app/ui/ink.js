@@ -192,7 +192,7 @@ listen("cancel",reset);
 listen("reset-ink",reset);
 
 // Foreground input is driven by Rust. Animate only sampled Windows pixels.
-// Background/guide projections still use their own visual travel.
+// Background projections still use their own visual travel.
 function trace(serial,stage){
   if(Number.isSafeInteger(serial))Promise.resolve(invoke("ink_trace",{serial,stage})).catch(()=>{});
 }

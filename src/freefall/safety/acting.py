@@ -1,7 +1,7 @@
 """One agent acts on this computer at a time.
 
-A run that moves the pointer or types (CLI `run --live`, and any app or
-`connect` session outside Dry-run and Guide) holds an exclusive lock on a
+Any active session (CLI `run` or app/client `connect` session in drive or
+background mode) holds an exclusive lock on a
 file at a fixed path in the user's home, whatever `data_dir` says. Another
 run that would act while it is held refuses to start: two agents typing into
 the same screen fight over it, and a model that types a StarDive command into

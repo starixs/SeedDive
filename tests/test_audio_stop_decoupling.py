@@ -76,8 +76,8 @@ def _make_qwen_session(adapter: ModelSessionAdapter) -> tuple[Session, _Capturin
     ws = _CapturingWS()
     s = Session(Config(provider="fake:demo", decider="fake", stt="fake:off"), ws)
     s.owner = True
-    s.mode = "dry-run"
-    s.modes = {"dry-run", "background", "drive", "guide"}
+    s.mode = "drive"
+    s.modes = {"drive", "background"}
     s.ring.push(_frame(1), seq=1)
     agent = QwenDirectLiveAgent(s, spec="qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter)
     s.live = agent
@@ -585,7 +585,7 @@ def test_qwen_pause_preserves_queued_text_and_retiring_submit_text_falls_back():
             agent._queue.put_nowait(("utterance", (bytes(640), False)))
             await asyncio.wait_for(started.wait(), 2)
             # Queue a typed text turn behind active turn, then pause audio -> text turn stays queued!
-            agent._queue.put_nowait(("text", ("继续下一步", None, None, agent._capture_authority())))
+            agent._queue.put_nowait(("text", ("继续下一步", None, agent._capture_authority())))
             assert agent.pause_audio() is True
             assert agent._has_queued_task() is True
 

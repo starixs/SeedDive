@@ -714,6 +714,7 @@ def test_late_disconnect_cleanup_does_not_turn_off_replacement():
 
 def test_live_agent_end_to_end_with_fake_backend():
     async def check(s, seen):
+        s.confirmations = False
         await s.live_start()
         assert isinstance(s.live.backend, FakeLiveBackend)
         # utterance 1, pause, utterance 2, pause: sent like a client mic
@@ -928,23 +929,11 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
     assert not any("rm -rf" in json.dumps(e) for e in events if e["type"] != "live.transcript")
 
 
-def test_scripted_models_need_dry_run_or_a_declared_target_app():
-    async def check(s, _):
-        s.local = False
-        s.modes = {"dry-run", "background", "drive"}
-        s.mode = "background"
-        out = {"dry": s.scripted_ok("dry-run"), "bg_no_target": s.scripted_ok("background")}
-        await s.live_start()
-        out["live_act_no_target"] = await s.live_act(["press enter"])
-        s.target_app = "FixtureApp"
-        out["bg_target"] = s.scripted_ok("background")
-        s.consent = True
-        out["drive_target"] = s.scripted_ok("drive")
-        return out
+def test_scripted_models_refused_by_cli_run(capsys):
+    from freefall.cli import main
 
-    out = run_with_session(check)
-    assert out["dry"] and not out["bg_no_target"] and out["bg_target"] and not out["drive_target"]
-    assert out["live_act_no_target"][0].startswith("denied")
+    assert main(["run", "--yes-live", "--provider", "fake:demo", "--text", "hi"]) == 2
+    assert "scripted model" in capsys.readouterr().out
 
 
 def test_grounder_follows_the_provider_coordinate_space():
@@ -1165,7 +1154,7 @@ def live_confirm_session(monkeypatch):
     monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set())
     s, _ = local_session()
     s.local, s.target_app, s.capture_mode = False, "FixtureApp", "app"
-    s.modes, s.mode = {"dry-run", "background"}, "background"
+    s.modes, s.mode = {"drive", "background"}, "background"
     sent = asyncio.Queue()
 
     async def emit(kind, **data):
@@ -1215,7 +1204,7 @@ def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_i
                 with pytest.raises(ValueError, match="busy"):
                     await s.call("act", lines=["press return"])
                 with pytest.raises(ValueError, match="busy"):
-                    await s.call("set_mode", mode="dry-run")
+                    await s.call("set_mode", mode="drive")
                 await s.stop()
                 # Stop waited for the Live batch: the turn is free and the question is gone.
                 assert act.done() and drawing.done() and not s.acting and ask["confirm_id"] not in s.pending
@@ -1636,8 +1625,6 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     [
         ("macos", "drive", "screen", None, False, True),
         ("macos", "background", "screen", None, False, True),
-        ("macos", "guide", "screen", None, False, False),
-        ("macos", "dry-run", "screen", None, False, False),
         ("macos", "drive", "app", "Fixture", False, False),
         ("macos", "background", "app", None, False, False),
         ("macos", "drive", "screen", None, True, False),
@@ -1703,7 +1690,7 @@ def test_live_keyboard_hint_never_changes_session_authority(client, platform, ke
             assert f"press {key}" in backend.system
             assert ('open "Name"' in backend.system) == opens
             assert s.platform == platform
-            assert s.confirmations and not s.owner and not s.consent and not s.pending
+            assert s.confirmations and not s.owner and not s.pending
         finally:
             await agent.close()
             await s.close()

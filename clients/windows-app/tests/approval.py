@@ -99,7 +99,6 @@ def test_island_bridge():
     )
     for mode, result, option in [
         ("drive", "wrong_provider", False),
-        ("drive", "disabled", False),
         ("drive", "manual", False),
         ("drive", "done", True),
         ("drive", "done", "false"),
@@ -141,13 +140,11 @@ def test_island_bridge():
             sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
             try:
                 prefs = {} if option is None else {"confirmRisky": option}
-                task.run({**req, **prefs, "mode": mode, "drive": result != "disabled"})
+                task.run({**req, **prefs, "mode": mode})
                 assert result == "done"
             except bridge.Failure as e:
                 assert result != "done"
-                assert {"manual": "已停止", "wrong_provider": "接收方不符", "disabled": "开启前台控制"}[result] in str(
-                    e
-                )
+                assert {"manual": "已停止", "wrong_provider": "接收方不符"}[result] in str(e)
             modal.assert_not_called()
             if result != "done":
                 assert spawn.call_count == (1 if result == "wrong_provider" else 0)
@@ -377,9 +374,9 @@ async def test():
     await approval_loop()
     test_island_bridge()
     args = bridge.task_args("drive", "Sample", "test", island=True)
-    assert args == ["--island-task", "--private", "Sample", "--mode", "dry-run", "--seconds", "150", "--yes"]
+    assert args == ["--island-task", "--private", "Sample", "--mode", "drive", "--seconds", "150", "--yes"]
     assert "--private" not in bridge.task_args("drive", None, "test", island=True)
-    for mode, text in (("drive", ""), ("background", "  "), ("guide", "bad\nline"), ("dry-run", "x\ty")):
+    for mode, text in (("drive", ""), ("background", "  "), ("guide", "test"), ("dry-run", "test"), ("drive", "bad\nline"), ("background", "x\ty")):
         try:
             bridge.task_args(mode, "Sample", text, island=True)
         except bridge.Failure:

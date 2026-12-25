@@ -45,12 +45,6 @@ def test_the_overlay_section_is_not_mistaken_for_the_way_to_draw():
     assert "Drawing on the user's screen" not in prompt
 
 
-@pytest.mark.parametrize("draw", [True, False])
-def test_guide_mode_never_acts_so_it_gets_no_mouse_drawing(draw):
-    prompt = system_prompt(guide=True, platform="macos", draw=draw)
-    assert "You can draw." not in prompt and "hold mouse left" not in prompt
-
-
 def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
     """The lines the prompt teaches post a press, moves with the button down,
     and one release."""
@@ -66,18 +60,17 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_ten_turns_and_other_modes_keep_six():
+def test_drive_gets_ten_turns_and_background_keeps_six():
     cfg = Config()
     assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 10)
     assert cfg.turns_for("drive") == 10
-    for mode in ("dry-run", "background", "guide"):
-        assert cfg.turns_for(mode) == 6
+    assert cfg.turns_for("background") == 6
 
 
 @pytest.mark.parametrize("turns", [1, 4, 6, 25])
 def test_the_users_own_max_turns_wins_in_every_mode(turns):
     cfg = Config(max_turns=turns)
-    for mode in ("drive", "dry-run", "background", "guide"):
+    for mode in ("drive", "background"):
         assert cfg.turns_for(mode) == turns
 
 
@@ -101,7 +94,7 @@ def test_a_negative_max_turns_is_refused(tmp_path):
 def _session(mode, **cfg):
     s = Session(Config(provider="fake", decider="fake", **cfg))
     s.local = False
-    s.mode, s.consent, s.modes = mode, True, {"dry-run", "background", "drive"}
+    s.mode, s.modes = mode, {"background", "drive"}
     s.ring.push(Frame(b"test", 80, 60, 0))
     return s
 
@@ -111,7 +104,6 @@ def _session(mode, **cfg):
     [
         ("drive", {}, 10),
         ("background", {}, 6),
-        ("dry-run", {}, 6),
         ("drive", {"max_turns": 5}, 5),
         ("background", {"max_turns": 12}, 12),
     ],

@@ -142,7 +142,6 @@ def test_qwen_inter_step_window_blocks_concurrent_session_work():
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         adapter = TwoStepAdapter()
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=adapter, max_steps=4, heartbeat_s=0.3, idle_disconnect_s=None, db_path=":memory:"
@@ -182,8 +181,8 @@ def test_start_qwen_text_rechecks_idle_after_closing_previous_agent():
         holder: list[Session | None] = [None]
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS(holder))
         s.owner = True
-        s.mode = "guide"
-        s.modes.add("guide")
+        s.mode = "background"
+        s.modes.add("background")
 
         closing_entered = asyncio.Event()
         release_close = asyncio.Event()
@@ -225,8 +224,8 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
             Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws
         )
         s.owner = True
-        s.mode = "guide"
-        s.modes.add("guide")
+        s.mode = "background"
+        s.modes.add("background")
 
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=_StubAdapter(["done first\n", "done second\n"]), idle_disconnect_s=None
@@ -335,8 +334,8 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
             Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws
         )
         s.owner = True
-        s.mode = "guide"
-        s.modes.add("guide")
+        s.mode = "background"
+        s.modes.add("background")
         s.set_memory("旧偏好")
 
         in_stream = asyncio.Event()
@@ -468,9 +467,9 @@ def test_discard_queued_turns_keeps_shutdown_in_order():
     holder: list[Session | None] = [None]
     s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS(holder))
     agent = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), db_path=":memory:", idle_disconnect_s=None)
-    agent._queue.put_nowait(("text", ("first", None, None, None)))
+    agent._queue.put_nowait(("text", ("first", None, None)))
     agent._queue.put_nowait(("shutdown", None))
-    agent._queue.put_nowait(("text", ("after_shutdown", None, None, None)))
+    agent._queue.put_nowait(("text", ("after_shutdown", None, None)))
 
     agent._discard_queued_turns("cancelled", keep_text=True)
     drained = []
@@ -534,8 +533,8 @@ def test_qwen_paused_queued_turn_skips_intermediate_listening_and_emits_explicit
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
         s.owner = True
-        s.mode = "guide"
-        s.modes.add("guide")
+        s.mode = "background"
+        s.modes.add("background")
 
         t1_entered = asyncio.Event()
         t1_release = asyncio.Event()
@@ -585,7 +584,7 @@ def test_qwen_paused_queued_turn_skips_intermediate_listening_and_emits_explicit
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg(320, 200))
             agent._queue.put_nowait(("utterance", (bytes(640), False, 1, None, None, agent._capture_authority())))
             await asyncio.wait_for(t1_entered.wait(), timeout=2.0)
-            agent._queue.put_nowait(("text", ("second turn", None, None, agent._capture_authority())))
+            agent._queue.put_nowait(("text", ("second turn", None, agent._capture_authority())))
             await s.live_stop(keep_task=True, explicit=True)
             t1_release.set()
             async with asyncio.timeout(2.0):
@@ -617,9 +616,10 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
         s.owner = True
         s.platform = "macos"
-        s.modes.update({"guide", "drive"})
-        s.mode = "guide"
-        s.consent = True
+        s.capture_mode = "app"
+        s.target_app = "Notes"
+        s.modes.update({"drive", "background"})
+        s.mode = "background"
         prompts: list[str] = []
 
         class PromptTrackingAdapter(_StubAdapter):
@@ -637,6 +637,8 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
         await agent.start()
         try:
             assert agent._can_open() is False
+            s.capture_mode = "screen"
+            s.target_app = None
             await s.call("set_mode", mode="drive")
             assert s.mode == "drive"
             assert agent._can_open() is True
@@ -668,7 +670,6 @@ def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monke
         s.platform = "macos"
         s.modes.update({"drive"})
         s.mode = "drive"
-        s.consent = True
         s.display_inbox = DisplayInbox(
             [
                 {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [0, 0]},
@@ -701,32 +702,22 @@ def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monke
         finally:
             await agent.close()
 
-        # Case 2: Voice utterance whose transcript arrives from provider ASR targeting read-only Screen 2.
+        # Case 2: Voice utterance with local fastbrain transcript targeting read-only Screen 2.
         ws.messages.clear()
 
-        class TranscriptAdapter(_StubAdapter):
-            async def stream_turn(self, **kwargs):
-                self.last_telemetry = SimpleNamespace(
-                    error="",
-                    cancelled=False,
-                    transcript="帮我点一下2号屏的确定",
-                    input_tokens=1,
-                    output_tokens=1,
-                    audio_tokens=1,
-                    image_tokens=1,
-                    cached_tokens=0,
-                    ttft_ms=1.0,
-                    extra={},
-                )
-                yield "click 500 500\n"
-
         agent2 = s.live = QwenDirectLiveAgent(
-            s, adapter=TranscriptAdapter([]), max_steps=1, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
+            s,
+            adapter=_StubAdapter(["click 500 500\n"]),
+            max_steps=1,
+            heartbeat_s=0.1,
+            idle_disconnect_s=None,
+            db_path=":memory:",
         )
         await agent2.start()
         try:
-            await agent2._run_utterance(bytes(640), "", text_input=False)
+            await agent2._run_utterance(bytes(640), "", text_input=False, local_transcript="帮我点一下2号屏的确定")
             assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
+            assert not [m for m in ws.messages if m["type"] == "live.transcript" and m["data"].get("role") == "user"]
             assert any(
                 "只读参考屏" in m["data"].get("text", "")
                 for m in ws.messages

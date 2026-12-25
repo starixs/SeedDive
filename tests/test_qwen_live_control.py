@@ -28,9 +28,8 @@ class Client:
         self.answers = []
         self.states = []
         self.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), self)
-        self.session.modes = {"drive", "guide", "dry-run"}
+        self.session.modes = {"drive", "background"}
         self.session.mode = "drive"
-        self.session.consent = outcome != "no_consent"
 
     def frame(self, seq):
         self.session.media(HEADER.pack(1, float(seq), seq) + _jpeg(640, 400, (seq * 20, 20, 20)))
@@ -61,13 +60,11 @@ class Client:
                 asyncio.get_running_loop().call_soon(self.frame, len(self.commands) + 1)
 
 
-@pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen", "no_consent", "dry-run"])
+@pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen"])
 def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
     async def run():
         client = Client(outcome)
         s = client.session
-        if outcome == "dry-run":
-            s.mode = outcome
         replies = ["click 500 500\ntype wrong\nkey Enter\ndone false"]
         if outcome == "success":
             replies = ["click 500 500\n", "type correct\n", "done verified\n"]
@@ -105,7 +102,7 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
                 assert client.commands == ["click 320 200", 'type "correct"']
                 assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
             else:
-                assert client.commands == ([] if outcome in {"no_consent", "dry-run"} else ["click 320 200"])
+                assert client.commands == ["click 320 200"]
                 assert "false" not in client.answers
         finally:
             await agent.close()
@@ -115,9 +112,6 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
-        if outcome == "no_consent":
-            assert agent.stats["last_error"] == "drive_consent_required"
-            assert any("drive_consent_required" in r["payload"]["receipt"] for r in rows if r["kind"] == "dsl")
 
     asyncio.run(run())
 
@@ -701,39 +695,6 @@ def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio(wi
             await agent.close()
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize("tail", ["done clicked", "draw_circle 500 500 60 target\ndone clicked", "", "wait 50"])
-def test_guide_keeps_marks_without_claiming_blocked_input(tmp_path, tail, capsys):
-    from freefall.skydive.replay import replay
-
-    async def run():
-        client = Client("success")
-        s = client.session
-        s.mode = "guide"
-        model = _StubAdapter([f"click 500 500\n{tail}", "done clicked"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=model, flywheel_dir=tmp_path)
-        await agent.start()
-        try:
-            client.frame(1)
-            frame = s.ring.newest()
-            cursor = (frame.meta.get("display"), None, (500, 500))
-            await agent._run_utterance(bytes(640), speech_cursor=cursor)
-            assert not client.commands
-            assert agent.stats["draws_emitted"] == int("draw_circle" in tail)
-            assert len(model.turn_texts) == (2 if tail.startswith("wait") else 1)
-            assert "指导模式" in model.turn_texts[0]
-            assert "cursor=(500,500)" in model.turn_texts[0] and "用 click" not in model.turn_texts[0]
-            assert len(client.answers) == 1 and "未执行" in client.answers[0]
-            return agent.flywheel.dir
-        finally:
-            await agent.close()
-
-    assert replay(asyncio.run(run())) == 0
-    out = capsys.readouterr().out
-    assert "receipt turn=1 step=1 status=blocked" in out
-    assert "turn_end turn=1 status=blocked" in out
-    assert "status=done" not in out
 
 
 @pytest.mark.parametrize("case", ["ready", "late", "takeover", "stop", "reject", "hold", "stalled_hold"])
@@ -1743,9 +1704,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 
 
 @pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.parametrize("transcript", ["嗯", "", "改点这里", None])
-@pytest.mark.parametrize("late", [False, True])
-def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending, transcript, late):
+def test_barge_in_streams_directly_without_waiting_for_upstream_asr(without_local_asr, pending):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -1754,24 +1713,13 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
         ready, finished = asyncio.Event(), asyncio.Event()
         click = dict(type="response.text.delta", delta="click 500 500\n")
         correction = dict(type="response.text.delta", delta="click 250 500\n")
-        event = "conversation.item.input_audio_transcription.completed"
-        text = [] if transcript is None else [dict(type=event, item_id="new", transcript=transcript)]
-        # To exercise takeover *during* an input, make the old utterance
-        # eligible for dispatch. The new utterance may still have no ASR.
-        old_input = [
-            dict(type="input_audio_buffer.committed", item_id="old"),
-            dict(type=event, item_id="old", transcript="点一下这里"),
-            click,
-        ]
+        old_input = [dict(type="input_audio_buffer.committed", item_id="old"), click]
         batches = iter(
             [
                 old_input if pending else [],
                 [
                     dict(type="conversation.item.created", item=dict(id="new", role="user")),
-                    *([] if late else text),
                     correction,
-                    *(text if late else []),
-                    dict(type=event, item_id="old", transcript="嗯" if transcript else "改点这里"),
                     dict(type="response.done"),
                 ],
             ]
@@ -1818,9 +1766,7 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
                 agent.flush_audio()
                 await finished.wait()
                 await agent.turn
-                expected = ["click 320 200"] if pending else []
-                if transcript in (None, "改点这里"):
-                    expected.append("click 160 200")
+                expected = ["click 320 200", "click 160 200"] if pending else ["click 160 200"]
                 assert client.commands == expected
                 assert agent.stats["commands_dispatched"] == len(expected)
                 assert not s.pending
@@ -1897,12 +1843,19 @@ def test_local_barge_in_holds_unsent_input_and_preserves_receipt(monkeypatch, te
                     assert client.commands == ["click 320 200"]
                     assert agent.stats["last_error"] == "no_ack"
                     assert len(turns) == 1
+                elif text == "停止":
+                    await asyncio.gather(old, return_exceptions=True)
+                    while agent.turn is old or agent._busy:
+                        await asyncio.sleep(0)
+                    await agent.turn
+                    assert old.cancelled() and len(turns) == 1
+                    assert client.commands == received
                 else:
                     await corrected.wait()
                     await agent.turn
                     assert old.cancelled() and len(turns) == 2
                     assert "VOICE BARGE-IN" in turns[1][0] and turns[1][1] == expected
-                    if not pending and text != "停止":
+                    if not pending:
                         received.append("click 160 200")
                     assert client.commands == received
                 assert not s.pending and not s.acting
@@ -1974,15 +1927,17 @@ def test_pending_local_speech_cannot_resume_superseded_input(monkeypatch, interr
                     if interrupt == "second_filler":
                         assert s.pending and not agent.turn.cancelling()
                         release.set()
-                    await received.wait()
+                        await received.wait()
+                    else:
+                        while agent._busy or not agent._queue.empty():
+                            await asyncio.sleep(0)
                     await agent.turn
                 await retired.wait()
                 assert not s.pending and not s.acting
                 assert agent._worker.done() if interrupt == "close" else agent._queue.empty()
                 expected = [bytes(640)]
-                if interrupt.startswith("second"):
-                    accepted = first if interrupt == "second_filler" else last
-                    expected.append(resample_pcm16(accepted, 24000, 16000))
+                if interrupt == "second_filler":
+                    expected.append(resample_pcm16(first, 24000, 16000))
                 assert turns == expected
                 assert client.commands == ["click 320 200"] + (
                     ["click 160 200"] if interrupt == "second_filler" else []

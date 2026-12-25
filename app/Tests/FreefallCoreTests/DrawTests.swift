@@ -108,7 +108,7 @@ import Testing
         let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 128, heightPt: 96, scale: 1))
         for line in ["box 1 1 5 5", "pen 1 1 2 2", #"answer "x""#, "erase @a", #"step 1 5 5 "a""#, "clear"] {
             let c = try #require(CommandParser.parse(line, width: 128, height: 96)?.command, "\(line)")
-            #expect(c.isGuideSafe && c.isShow && !c.isMutating, "\(line)")
+            #expect(c.isShow && !c.isMutating, "\(line)")
             #expect(try EventPlanner.plan(c, mapping: m, held: &held).isEmpty)
         }
     }

@@ -129,7 +129,7 @@ def test_tld_list_is_the_iana_root_zone():
 
 
 def test_url_is_not_compared_to_the_frontmost_app_name():
-    brain, _, backend, _ = make('open "https://example.org"\ndone "opened"\n', dry_run=False, verify_done=False)
+    brain, _, backend, _ = make('open "https://example.org"\ndone "opened"\n', verify_done=False)
     brain.frontmost_app = lambda: "Safari"
     result = asyncio.run(brain.run("show the site"))
     assert result.timings[0].command == 'open "https://example.org"'
@@ -138,28 +138,26 @@ def test_url_is_not_compared_to_the_frontmost_app_name():
     assert not backend.posted
 
 
-@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize(
-    "address, kind, changed, dry, hint",
+    "address, kind, changed, hint",
     [
-        ("https://example.org/page", "url", False, False, True),
-        ("HTTP://example.org/page", "url", False, False, True),
-        ("https://example.org/page", "url", True, False, False),
-        ("https://example.org/page", "url", False, True, False),
-        ("https://example.org/page", None, False, False, False),
-        ("https://example.org/page", "app", False, False, False),
-        ("mailto:info@example.org", "url", False, False, False),
+        ("https://example.org/page", "url", False, True),
+        ("HTTP://example.org/page", "url", False, True),
+        ("https://example.org/page", "url", True, False),
+        ("https://example.org/page", None, False, False),
+        ("https://example.org/page", "app", False, False),
+        ("mailto:info@example.org", "url", False, False),
     ],
 )
-def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, address, kind, changed, dry, hint):
+def test_open_link_feedback_needs_an_ack_and_no_visible_change(mode, address, kind, changed, hint):
     from freefall.types import Frame
 
     brain, provider, backend, _ = make(
         [f'open "{address}"\n', 'say "Where is the page?"\n'],
         platform="macos",
         app_client=True,
-        background=background,
-        dry_run=dry,
+        mode=mode,
         app_response_timeout_s=0,
         early_done_threshold=None,
     )
@@ -185,10 +183,10 @@ def test_open_link_feedback_needs_an_ack_and_no_visible_change(background, addre
 
 def test_wire_opens_without_planner_and_refuses_unknown_scheme():
     async def run():
-        async with client("dry-run", decider="local") as (ws, session):
+        async with client("drive", decider="local") as (ws, session):
             await send(ws, "input.text.append", text="open example.com")
             command = (await until(ws, "computer.commands"))["cmds"][0]
-            assert command["line"] == 'open "https://example.com"' and command["mode"] == "dry-run"
+            assert command["line"] == 'open "https://example.com"' and command["mode"] == "drive"
             await ack(ws, command)
             await asyncio.wait_for(session.job, 2)
             await send(ws, "input.text.append", text="open custom:unknown")

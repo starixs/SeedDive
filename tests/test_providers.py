@@ -1012,10 +1012,10 @@ def test_ark_stt_skips_invalid_clips(mock, monkeypatch):
     assert not seen
 
 
-def test_ark_planner_uses_its_own_guidance_in_guide_mode(mock, monkeypatch):
+def test_ark_planner_uses_its_own_guidance(mock, monkeypatch):
     from test_brain import make
 
-    brain, _, backend, _ = make("", guide=True, verify_done=False, max_turns=1)
+    brain, _, backend, _ = make("", verify_done=False, max_turns=1)
     brain.provider = get_provider("ark:seed", cfg_with(monkeypatch, ARK_API_KEY="test"))
     seen = mock(
         lambda _: sse(
@@ -1028,7 +1028,7 @@ def test_ark_planner_uses_its_own_guidance_in_guide_mode(mock, monkeypatch):
     with closing(brain.tasks):
         asyncio.run(brain.run("搜索框在哪里？"))
     system = json.loads(seen[0].content)["input"][0]["content"]
-    assert "Guide mode" in system and brain.provider.planner_note in system
+    assert brain.provider.planner_note in system
     assert not backend.posted
 
 

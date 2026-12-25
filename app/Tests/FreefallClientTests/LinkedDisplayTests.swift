@@ -388,7 +388,8 @@ import Testing
     @MainActor @Test func fastInputCannotBeatAmbiguityAndAnExplicitNewRequestCanResume() async throws {
         var cfg = SessionConfig()
         cfg.captureMode = .screen
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.sharedDisplayID = 7
         cfg.linkedDisplays = Self.selection
         cfg.ownerToken = BrainLaunch.newOwnerToken()
@@ -417,7 +418,7 @@ import Testing
         func ask(_ id: String, _ text: String) throws {
             let task = TaskUpdated(taskID: id, state: "active", title: text, origin: "user")
             s.handle(Envelope(type: EventType.taskUpdated, ts: s.clock.now(), data: try JSONValue.from(task)))
-            let command = WireCommand(cmdID: id, line: "click 10 20", frameSeq: s.lastFrameSeq, mode: "dry-run")
+            let command = WireCommand(cmdID: id, line: "click 10 20", frameSeq: s.lastFrameSeq, mode: "drive")
             let payload = try JSONValue.from(CommandsEvent(cmds: [command]))
             s.handle(Envelope(type: EventType.commands, ts: s.clock.now(), data: payload))
         }
@@ -442,7 +443,8 @@ import Testing
 
     @MainActor @Test func unanchoredAnswerIsShownWhileReferenceInputIsBlocked() throws {
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.sharedDisplayID = 7
         cfg.linkedDisplays = Self.selection
         cfg.ownerToken = BrainLaunch.newOwnerToken()
@@ -459,7 +461,7 @@ import Testing
         s.events.commandDone = { _, out in replies.append(out) }
         let lines = ["answer \"Title\"", "answer 0 0 \"Here\"", "point 0 0", "click 0 0"]
         for (index, line) in lines.enumerated() {
-            let command = WireCommand(cmdID: String(index), line: line, frameSeq: 1, mode: "dry-run")
+            let command = WireCommand(cmdID: String(index), line: line, frameSeq: 1, mode: "drive")
             let payload = try JSONValue.from(CommandsEvent(cmds: [command]))
             s.handle(Envelope(type: EventType.commands, ts: s.clock.now(), data: payload))
             let result = try #require(replies.last)

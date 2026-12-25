@@ -259,7 +259,7 @@ def test_media_header_and_modes_match_the_brain():
     assert media["header_struct"] == HEADER.format
     assert media["header_bytes"] == HEADER.size
     assert set(SPEC["x-modes"]) == MODES
-    assert SPEC["x-default-mode"] == "dry-run"
+    assert SPEC["x-default-mode"] == "drive"
 
 
 # ------------------------------------------------------------------ Python brain (static)
@@ -349,14 +349,14 @@ async def client_says(s: Session, kind: str, sent: list, **data):
 
 
 async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
-    """Answer the brain like a dry-run client until `done(event)`."""
+    """Answer the brain like a fake client until `done(event)`."""
     async with asyncio.timeout(15):
         while True:
             ev = await ws.queue.get()
             d = ev["data"]
             if ev["type"] == "computer.commands":
                 results = [
-                    dict(cmd_id=c["cmd_id"], ok=True, at=1.0, observed={"via": "dry-run", "planned": []})
+                    dict(cmd_id=c["cmd_id"], ok=True, at=1.0, observed={"via": "hid-events", "planned": []})
                     for c in d["cmds"]
                 ]
                 await client_says(s, "computer.command.results", sent, results=results)
@@ -387,7 +387,7 @@ def confirmed_combo(session) -> str:
 
 
 @pytest.mark.parametrize("brain_os", ["darwin", "win32"])
-def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
+def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
     # Both key-name rules run on every host: the Windows one as a brain on
     # Windows sees it (key names and the gate follow the brain's OS when the
     # client names no platform).
@@ -395,6 +395,7 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
 
     from freefall import platforms
     from freefall.act import keys
+    from freefall.modes import ExecutionMode
 
     for module in (keys, platforms):
         monkeypatch.setattr(module, "sys", SimpleNamespace(platform=brain_os))
@@ -412,11 +413,11 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
             s, "media.frame.meta", sent, seq=17, width=128, height=96, display=1, scale=2.0, changed_rect=[]
         )
         await client_says(s, "client.state", sent, held=[], frontmost_app=None, pointer={"x": 10, "y": 10})
-        await client_says(s, "input.text.append", sent, text="show me a dry run")
+        await client_says(s, "input.text.append", sent, text="find the search button")
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
         # A gated action in background mode for a target-bound client: confirm.request, then denial.
         # (Deleting asks; holding keys no longer does.)
-        s.mode, s.modes, s.target_app = "background", {"dry-run", "background"}, "FixtureApp"
+        s.mode, s.modes, s.target_app = ExecutionMode.BACKGROUND, {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND}, "FixtureApp"
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
@@ -435,7 +436,7 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
         return ws.text
 
     frames = asyncio.run(run())
-    assert next(f["data"] for f in frames if f["type"] == "session.created")["guide_points"] is True
+    assert "guide_points" not in next(f["data"] for f in frames if f["type"] == "session.created")
     kinds = {f["type"] for f in frames}
     assert {
         "session.created",

@@ -222,7 +222,7 @@ fn xvfb_end_to_end() {
             .read_line(&mut line)
             .unwrap();
         let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
-        let real = freefall_linux::real_backends(Mode::DryRun, Some("stardive-fixture")).unwrap_or_else(|err| {
+        let real = freefall_linux::real_backends(Mode::Background, Some("stardive-fixture")).unwrap_or_else(|err| {
             let x11 = X11::connect().unwrap().candidates(&ProcProbe);
             let atspi = DbusSource::connect().map(|mut d| d.app_names()).unwrap_or_default();
             panic!("{err}\nX11 candidates: {x11:?}\nAT-SPI apps: {atspi:?}")
@@ -230,8 +230,8 @@ fn xvfb_end_to_end() {
         assert_eq!(real.target, Some(target), "--private resolved to the fixture");
         let args = Args {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
-            text: Some("show me a dry run".into()),
-            mode: Mode::DryRun,
+            text: Some("find the search button".into()),
+            mode: Mode::Background,
             private: Some("stardive-fixture".into()),
             fake: false,
             seconds: 20,
@@ -239,7 +239,7 @@ fn xvfb_end_to_end() {
             yes: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
-        let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
+        let monitor = freefall_linux::require_monitor(Mode::Background, real.monitor).unwrap();
         let hooks = RunHooks {
             target: real.target.unwrap_or(FAKE_TARGET),
             user_events: freefall_linux::user_monitor(monitor),

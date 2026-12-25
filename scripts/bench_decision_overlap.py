@@ -25,7 +25,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 
 from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.brain import Brain, BrainConfig
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
@@ -80,7 +80,7 @@ class Menu(Executor):
     """Score the state reached by recorded pointer releases, independent of the judge."""
 
     def __init__(self, clock: SessionClock):
-        super().__init__(DryRunBackend(), clock, live=False)
+        super().__init__(RecordingBackend(), clock, live=False)
         self.state = "closed"
         self.clicks = 0
         self.ring = FrameRing()
@@ -167,8 +167,7 @@ async def trial(case: str, prefill_ms: int, delay_ms: int) -> dict:
     planner, judge = Planner(prefill_ms), Judge(spec.score, delay_ms)
     clock = SessionClock()
     menu = Menu(clock)
-    # The dry-run scheduling path never starts the overlapping check. The
-    # executor is unconditionally a recorder, without a live input backend.
+    # The executor is unconditionally a recording backend without live OS input.
     brain = Brain(
         provider=planner,
         decider=judge,
@@ -176,7 +175,7 @@ async def trial(case: str, prefill_ms: int, delay_ms: int) -> dict:
         executor=menu,
         gate=SafetyGate(judge, live=True),
         clock=clock,
-        config=BrainConfig(dry_run=False, max_turns=2),
+        config=BrainConfig(max_turns=2),
         printer=lambda _: None,
     )
     request = "Open the actions menu" if spec.goal == "menu_open" else "Archive the item"

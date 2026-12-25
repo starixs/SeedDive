@@ -43,7 +43,7 @@ def run_with_the_cli_monitor(brain, task, setup=None):
 
 def test_user_takeover_during_typing_stops_the_line_and_queued_enter():
     script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
-    brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, app_response_timeout_s=0.01)
     provider.chunk = len(script)
     brain.executor.live = True
     output = []
@@ -67,7 +67,7 @@ def test_esc_twice_during_typing_still_stops_the_run_with_its_own_reason():
     from freefall.act.interrupt import ESC_KEYCODE
 
     script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
-    brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, app_response_timeout_s=0.01)
     provider.chunk = len(script)
     brain.executor.live = True
     post = backend.post
@@ -90,7 +90,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
     Its timestamp is delay_s after confirmation, even if the thread runs late."""
     script = 'type "' + "x" * 45 + '"\n'
     brain, provider, backend, _ = make(
-        script, decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
+        script, decider=FakeDecider({"risk": 4}), max_turns=1, app_response_timeout_s=0.01
     )
     brain.executor.live = True
     brain.gate.live = True
@@ -184,7 +184,7 @@ def test_another_key_just_after_the_prompt_still_interrupts_the_line(delay_s):
 
 def test_failed_cli_open_cannot_type_in_the_previous_app():
     script = 'open "Example"\ntype "sample"\npress return\ndone "filled"\n'
-    brain, provider, backend, _ = make(script, dry_run=False, max_turns=1, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, max_turns=1, app_response_timeout_s=0.01)
     # The CLI's real open refusal, still with the recording DryRunBackend.
     brain.executor.live = True
     provider.chunk = len(script)  # every line is already queued when open fails
@@ -204,7 +204,7 @@ def test_declined_step_does_not_run_following_keys_or_retry():
 
     script = 'type "sample"\npress tab\ndone "filled"\n'
     brain, provider, backend, _ = make(
-        script, decider=FakeDecider({"risk": 4}), dry_run=False, app_response_timeout_s=0.01
+        script, decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01
     )
     brain.gate.live = True
     brain.gate.confirm = decline
@@ -216,7 +216,7 @@ def test_declined_step_does_not_run_following_keys_or_retry():
 
 def test_typing_no_at_the_prompt_does_not_trigger_another_attempt():
     brain, provider, backend, _ = make(
-        'type "sample"\n', decider=FakeDecider({"risk": 4}), dry_run=False, app_response_timeout_s=0.01
+        'type "sample"\n', decider=FakeDecider({"risk": 4}), app_response_timeout_s=0.01
     )
 
     async def decline(cmd, verdict):
@@ -238,7 +238,7 @@ def test_a_declined_release_still_lets_go_where_the_mouse_went_down_before_the_r
         return False
 
     script = 'move 10 72\nhold mouse\nmove 70 74\nrelease mouse\npress tab\ndone "x"\n'
-    brain, provider, backend, _ = make(script, decider=ReleaseIsRisky(), dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, decider=ReleaseIsRisky(), app_response_timeout_s=0.01)
     brain.gate.live = True
     brain.gate.confirm = decline
     result = asyncio.run(brain.run("drag"))
@@ -286,7 +286,7 @@ def test_a_declined_line_mid_drag_stops_the_run_and_lets_go_where_the_mouse_went
         return False
 
     brain, provider, backend, _ = make(
-        DRAG + 'press a\ndone "x"\n', decider=PressIsRisky(), dry_run=False, app_response_timeout_s=0.01
+        DRAG + 'press a\ndone "x"\n', decider=PressIsRisky(), app_response_timeout_s=0.01
     )
     brain.gate.live = True
     brain.gate.confirm = decline
@@ -297,7 +297,7 @@ def test_a_declined_line_mid_drag_stops_the_run_and_lets_go_where_the_mouse_went
 
 def test_esc_twice_mid_drag_lets_go_where_the_mouse_went_down():
     script = DRAG + 'wait 200\nmove 90 74\ndone "x"\n'
-    brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, app_response_timeout_s=0.01)
     post = backend.post
 
     def post_then_esc(ev):
@@ -312,7 +312,7 @@ def test_esc_twice_mid_drag_lets_go_where_the_mouse_went_down():
 
 
 def test_release_all_after_a_stop_still_moves_back_first():
-    brain, provider, backend, _ = make('done "x"\n', dry_run=False)
+    brain, provider, backend, _ = make('done "x"\n')
     ex = brain.executor
     frame = brain.ring.newest()
 
@@ -329,7 +329,7 @@ def test_release_all_after_a_stop_still_moves_back_first():
 
 
 def test_a_release_all_line_still_lets_go_where_the_pointer_is():
-    brain, provider, backend, _ = make(DRAG + 'release all\ndone "x"\n', dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(DRAG + 'release all\ndone "x"\n', app_response_timeout_s=0.01)
     asyncio.run(brain.run("drag and drop"))
     kinds = [e.kind for e in backend.posted]
     assert kinds == ["mouse_move", "mouse_down", "mouse_drag", "mouse_up"], kinds
@@ -351,7 +351,7 @@ def test_takeover_while_the_gate_decides_skips_the_typing_line():
 
     decider = TakeoverDuringRisk({"risk": 0, "step_done": 0.9})
     script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
-    brain, provider, backend, _ = make(script, decider=decider, dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(script, decider=decider, app_response_timeout_s=0.01)
     decider.brain = brain
     provider.chunk = len(script)
     brain.executor.live = True

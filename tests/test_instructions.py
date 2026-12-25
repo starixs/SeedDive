@@ -73,11 +73,6 @@ def test_system_prompt_adds_the_instructions_with_the_safety_boundary():
     assert USER_INSTRUCTIONS_HEADER not in system_prompt(platform="macos")
 
 
-def test_guide_prompt_gets_instructions_too():
-    prompt = system_prompt(guide=True, platform="macos", user_instructions=["Use Chrome by default"])
-    assert "- Use Chrome by default" in prompt
-
-
 # ------------------------------------------------------------------- brain
 def test_instructions_reach_the_model_but_never_the_run_log():
     line = "My default browser is not Safari"
@@ -116,7 +111,7 @@ def test_a_client_can_turn_instructions_off_for_its_session(tmp_path):
     async def go(extra):
         s = session(tmp_path)
         try:
-            await s.create({"modes": ["dry-run"], "mode": "dry-run", **extra})
+            await s.create({"modes": ["drive"], "mode": "drive", **extra})
             return s.brain().instructions
         finally:
             s.tasks.close()

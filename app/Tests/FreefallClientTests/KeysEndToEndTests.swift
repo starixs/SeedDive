@@ -5,7 +5,7 @@ import Testing
 
 /// First run with a real provider, the way the app does it: the key sits in a
 /// throwaway Keychain item, the app-owned brain is started with no key in its
-/// inherited environment, so the Keychain is the only way in. A dry-run task
+/// inherited environment, so the Keychain is the only way in. A synthetic task
 /// goes through the reference client with a synthetic frame (no screen
 /// capture, nothing posted). Opt in, with OPENROUTER_API_KEY in the environment
 /// of the test run only (the test copies it into the throwaway Keychain item):
@@ -49,7 +49,7 @@ import Testing
     }
 
     /// Run the reference client until the task finishes; return its output.
-    func dryRun(port: Int, text: String, jpeg: URL, timeout: TimeInterval = 60) throws -> String {
+    func runClient(port: Int, text: String, jpeg: URL, timeout: TimeInterval = 60) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Self.python)
         p.arguments = [Self.root + "/scripts/ref_client.py", "--port", String(port), "--jpeg", jpeg.path, "--text", text]
@@ -90,11 +90,11 @@ import Testing
         let jpeg = try fixtureJPEG()
         let live = LiveProviders.appDefault
 
-        // 1. Keyless demo, as a new user's first dry run.
+        // 1. Keyless demo, as a new user's first run.
         let demo = BrainProcessTests().ensure(b, port: port, spec: BrainLaunch.spec(provider: "Demo", model: ""),
                                               keys: { KeychainStore.keys(for: BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: live)) })
         #expect(demo == .started, "log: \(b.logTail())")
-        let demoOut = try dryRun(port: port, text: "show me a dry run", jpeg: jpeg)
+        let demoOut = try runClient(port: port, text: "find the search button", jpeg: jpeg)
         #expect(demoOut.contains("'state': 'done'"), "demo client: \(demoOut.suffix(1500))")
 
         // 2. The user pastes a key (Onboarding/Settings: KeychainStore.save, then brainSettingsChanged).
@@ -104,7 +104,7 @@ import Testing
                                               keys: { KeychainStore.keys(for: BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: live)) })
         #expect(real == .started && b.spec == spec, "log: \(b.logTail())")
         #expect(b.logTail().contains("uses OPENROUTER_API_KEY, from StarDive.app (Keychain)"), "log: \(b.logTail())")
-        let realOut = try dryRun(port: port, text: "Find the blue Search button and say what it does. Dry run: change nothing.", jpeg: jpeg)
+        let realOut = try runClient(port: port, text: "Find the blue Search button and say what it does without clicking.", jpeg: jpeg)
         #expect(realOut.contains("'state': 'done'"), "real client: \(realOut.suffix(2000))")
         #expect(realOut.contains("say ") || realOut.contains("computer.commands"), "the model answered: \(realOut.suffix(2000))")
         #expect(!realOut.contains("HTTP 401") && !realOut.contains("needs OPENROUTER_API_KEY"))

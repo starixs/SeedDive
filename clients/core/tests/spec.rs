@@ -61,8 +61,7 @@ fn same_events_media_header_and_modes() {
     assert_eq!(b2c, events(&s, "brain-to-client"));
     assert_eq!(s["x-media"]["header_bytes"], json!(HEADER_BYTES));
     assert_eq!(s["x-default-mode"], json!(Mode::default().as_str()));
-    // Every mode of the spec, guide included (the client refuses to act in guide).
-    let modes: Vec<String> = [Mode::DryRun, Mode::Background, Mode::Drive, Mode::Guide]
+    let modes: Vec<String> = [Mode::Drive, Mode::Background]
         .iter()
         .map(|m| m.as_str().into())
         .collect();
@@ -90,13 +89,12 @@ fn client_payloads_fit_the_spec() {
         &SessionCreate {
             client: "stardive-windows/0.1".into(),
             displays: vec![display],
-            modes: vec![Mode::DryRun, Mode::Background],
+            modes: vec![Mode::Background],
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
             capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
-            drive_consent: None,
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
@@ -164,7 +162,6 @@ fn client_payloads_fit_the_spec() {
             held: vec![],
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
-            drive_consent: Some(false),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };

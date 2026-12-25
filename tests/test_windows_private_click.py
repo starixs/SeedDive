@@ -112,8 +112,7 @@ async def _make_session(
         "client": "stardive-windows",
         "platform": platform,
         "mode": mode,
-        "modes": ["dry-run", "background", "drive", "guide"],
-        "drive_consent": drive_consent,
+        "modes": ["background", "drive"],
         "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}],
         "capabilities": caps,
         "confirmations": confirmations,
@@ -1008,9 +1007,7 @@ def test_legacy_client_without_capability_is_rejected(monkeypatch):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"mode": "drive", "drive_consent": True},
-        {"mode": "dry-run"},
-        {"mode": "guide"},
+        {"mode": "drive"},
         {"capture": "screen", "target_app": None},
         {"capture": None, "target_app": "FixtureApp"},
         {"owner": False},
@@ -1341,7 +1338,6 @@ def test_gate_b_independently_rejects_even_if_gate_a_is_bypassed(monkeypatch, ga
             kwargs["capabilities"] = ["ax.elements"]
         elif gate_b_case == "drive_mode":
             kwargs["mode"] = "drive"
-            kwargs["drive_consent"] = True
         s, ws = await _make_session(monkeypatch, **kwargs)
         source = await _push_frame(s, 1, _frame_jpeg(badge=(10, 10, 10)), t=100.0, elements=[], table="t1")
         second = (

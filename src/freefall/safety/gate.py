@@ -46,9 +46,8 @@ which still ask; deny rules still apply.
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
 the risk check; the Windows shell deny rules apply to a Windows client.
 
-In dry-run nothing is injected, so `confirm` verdicts are reported as
-"would ask" and the run continues. In live mode the user is asked in the
-terminal and a missing answer counts as "no".
+In live sessions the user is asked in the terminal (or app overlay) and a
+missing answer counts as "no".
 """
 
 from __future__ import annotations

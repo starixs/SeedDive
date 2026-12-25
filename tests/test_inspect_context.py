@@ -6,7 +6,7 @@ import pytest
 
 from freefall.types import DisplayGeometry, Frame
 
-from test_guide import guide_brain
+from test_annotations import recording_brain
 from brain_host import as_brain_host
 
 
@@ -19,7 +19,7 @@ def _mac_brain(monkeypatch):
 
 def test_repeated_inspect_shares_one_zoom_in_a_request_only():
     a, b = "inspect 4 5 10 8", "inspect 40 20 30 22"
-    brain, recorder = guide_brain([f"{a}\n{b}\n{a}\n", f"{a}\n", 'say "OK"\n'])
+    brain, recorder = recording_brain([f"{a}\n{b}\n{a}\n", f"{a}\n", 'done "OK"\n'])
     asyncio.run(brain.run("Explain the fields"))
 
     assert recorder.seen[:4] == [a, b, a, a]
@@ -32,7 +32,7 @@ def test_repeated_inspect_shares_one_zoom_in_a_request_only():
 
 def test_equal_pixels_at_different_positions_keep_both_labels():
     # The fixture is a solid color, so these equal-sized zooms have identical JPEGs.
-    brain, _ = guide_brain(["inspect 4 5 10 8\ninspect 34 5 10 8\n", 'say "OK"\n'])
+    brain, _ = recording_brain(["inspect 4 5 10 8\ninspect 34 5 10 8\n", 'done "OK"\n'])
     asyncio.run(brain.run("Explain the two positions"))
 
     call = brain.provider.calls[1]
@@ -45,7 +45,7 @@ def test_retry_keeps_the_same_single_zoom_without_repeating_ax():
     from freefall.providers.base import ProviderError
 
     a = "inspect 4 5 10 8"
-    brain, _ = guide_brain([f"{a}\n{a}\n", 'say "OK"\n'])
+    brain, _ = recording_brain([f"{a}\n{a}\n", 'done "OK"\n'])
     brain.ring.newest().display = DisplayGeometry(1, 0, 0, 128, 96)
     seen, attempts = [], []
     brain.ax_chain = lambda x, y: seen.append((x, y)) or []
@@ -68,7 +68,7 @@ def test_retry_keeps_the_same_single_zoom_without_repeating_ax():
 
 def test_repeated_zoom_keeps_linked_references_and_numbers_the_crops_after_them():
     a, b = "inspect 4 5 10 8", "inspect 40 20 30 22"
-    brain, _ = guide_brain([f"{a}\n{b}\n{a}\n", 'say "OK"\n'])
+    brain, _ = recording_brain([f"{a}\n{b}\n{a}\n", 'done "OK"\n'])
     screen = brain.ring.newest()
     screen.meta.update(display=7, origin=[0, 0])
 
@@ -93,7 +93,7 @@ def test_repeated_zoom_keeps_linked_references_and_numbers_the_crops_after_them(
 
 @pytest.mark.parametrize("screens", [1, 2, 3])
 def test_inspect_numbers_crops_after_the_actual_screen_frames(screens):
-    brain, _ = guide_brain(["inspect 96 64 80 70\ninspect 4 5 10 8\n", 'say "OK"\n'])
+    brain, _ = recording_brain(["inspect 96 64 80 70\ninspect 4 5 10 8\n", 'done "OK"\n'])
     brain.cfg.frames_per_turn = 3
     frame = brain.ring.newest()
     for i in range(1, screens):
@@ -117,7 +117,7 @@ def test_inspect_numbers_crops_after_the_actual_screen_frames(screens):
     ],
 )
 def test_inspect_queries_the_center_of_the_visible_pixels(region, center):
-    brain, _ = guide_brain([f"inspect {region}\n", 'say "OK"\n'])
+    brain, _ = recording_brain([f"inspect {region}\n", 'done "OK"\n'])
     brain.ring.newest().display = DisplayGeometry(1, -300, -50, 256, 192)
     seen = []
     brain.ax_chain = lambda x, y: seen.append((x, y)) or []
@@ -127,7 +127,7 @@ def test_inspect_queries_the_center_of_the_visible_pixels(region, center):
 
 
 def test_outside_inspect_does_not_report_an_unrelated_edge_control():
-    brain, _ = guide_brain(["inspect 180 120 20 10\n", 'say "OK"\n'])
+    brain, _ = recording_brain(["inspect 180 120 20 10\n", 'done "OK"\n'])
     brain.ring.newest().display = DisplayGeometry(1, 0, 0, 128, 96)
     seen = []
     brain.ax_chain = lambda x, y: seen.append((x, y)) or []
@@ -142,7 +142,7 @@ def test_identical_zoom_encodes_once_per_turn_but_repeats_accessibility_reads(mo
     from PIL import Image
 
     a, b = "inspect 4 5 10 8", "inspect 40 20 30 22"
-    brain, recorder = guide_brain([f"{a}\n{b}\n{a}\n", f"{a}\n", 'say "OK"\n'])
+    brain, recorder = recording_brain([f"{a}\n{b}\n{a}\n", f"{a}\n", 'done "OK"\n'])
     brain.ring.newest().display = DisplayGeometry(1, 0, 0, 128, 96)
     opened, reads = [], []
     original = Image.open
@@ -169,7 +169,7 @@ def test_inspect_rechecks_changed_jpeg_with_the_same_bounds():
     from PIL import Image
 
     a = "inspect 4 5 10 8"
-    brain, recorder = guide_brain([f"{a}\n{a}\n", 'say "OK"\n'])
+    brain, recorder = recording_brain([f"{a}\n{a}\n", 'done "OK"\n'])
     send = recorder.execute
 
     async def replace_pixels(cmd, frame):

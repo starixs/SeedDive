@@ -45,7 +45,7 @@ def test_direct(words, expected):
     items = table(
         row(1, "下载"), row(2, "下载"), row(3, "设置"), row(4, "搜索", "AXSearchField"), row(5, "帮助", "AXLink")
     )
-    assert resolve(Request.parse(words), items).line(False) == expected
+    assert resolve(Request.parse(words), items).line() == expected
 
 
 @pytest.mark.parametrize(
@@ -66,7 +66,7 @@ def test_dialog_and_textarea_controls_do_not_collide_with_search_field(words, ex
         row(2, "发消息", "AXTextArea"),
         row(3, "发送", "AXButton"),
     )
-    assert resolve(Request.parse(words), items).line(False) == expected
+    assert resolve(Request.parse(words), items).line() == expected
     untypable = table(row(1, "搜索", "AXSearchField"), row(2, "发消息", "AXTextArea", can_type=False))
     if expected == 'type #2 "你好"':
         assert not resolve(Request.parse(words), untypable).options
@@ -95,18 +95,14 @@ def test_choices_use_stable_identity_not_position():
 
     request = Request.parse("点击下载")
     proposal = resolve(request, table(row(1, "下载"), row(2, "下载", "AXLink")))
-    assert not proposal.line(False)
+    assert not proposal.line()
     assert proposal.choose("对") is None
     chosen = proposal.choose("第二个")
     assert chosen and chosen.role == "AXLink"
     assert proposal.choose("第一个还是第二个") is None
     assert resolve(Request.parse("点击设置页"), table(row(1, "设置"))).choose("对").name == "设置"
-    assert (
-        not resolve(request, table(row(1, "下载"), row(2, "下载", "AXLink")), chosen=chosen)
-        .line(True)
-        .startswith("press")
-    )
-    assert not resolve(request, table(row(2, "下载")), chosen=chosen).line(False)
+    assert resolve(request, table(row(1, "下载"), row(2, "下载", "AXLink")), chosen=chosen).line().startswith("press")
+    assert not resolve(request, table(row(2, "下载")), chosen=chosen).line()
 
 
 def test_model_proposes_only_real_compatible_controls():
@@ -140,7 +136,7 @@ def test_choice_expires_and_does_not_cross_scope():
     )
     ask(s, resolve(Request.parse("点击帮助页"), table(row(1, "帮助"))))
     assert s.control_question.valid(s)
-    s.mode = "guide"
+    s.mode = "background"
     assert not s.control_question.valid(s)
     s.mode = "drive"
     s.clock.now = lambda: 60

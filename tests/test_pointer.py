@@ -14,7 +14,7 @@ from PIL import Image
 from ws_test_server import socket_dir, ws_connection, ws_endpoint
 
 from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.brain import Brain, BrainConfig
 from freefall.capture.ring import FrameRing
 from freefall.cli import pointer_check
@@ -355,7 +355,7 @@ def brain_with(pointer, script):
     ring = FrameRing()
     ring.push(Frame(masked_jpeg(), W, H, clock.now()))
     ks = KillSwitch()
-    backend = DryRunBackend()
+    backend = RecordingBackend()
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
     provider = FakeProvider(script=script)
     brain = Brain(
@@ -366,7 +366,7 @@ def brain_with(pointer, script):
         gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(max_turns=2),
+        config=BrainConfig(max_turns=2, app_response_timeout_s=0.01),
         printer=lambda m: None,
         pointer=pointer,
     )
@@ -376,9 +376,18 @@ def brain_with(pointer, script):
 def test_planner_point_line_runs_pointer_lines_through_the_gate():
     pointer = ScriptedPointer(["move 150 100", "click 200 150"])
     brain, backend, provider = brain_with(pointer, 'point "Click the Search button"\ndone "ok"\n')
+    orig = brain.executor.execute
+
+    async def execute(cmd, frame):
+        res = await orig(cmd, frame)
+        if cmd.verb == "click":
+            brain.ring.push(Frame(masked_jpeg(outside=True), W, H, brain.clock.now()))
+        return res
+
+    brain.executor.execute = execute
     result = asyncio.run(brain.run("search"))
     assert result.status == "done"
-    assert pointer.calls == [("Click the Search button", True)]  # dry-run: stop after the press
+    assert pointer.calls == [("Click the Search button", False)]
     gated = [t.command for t in result.timings]
     assert gated[:2] == ["move 150 100  [point 1]", "click 200 150  [point 2]"]
     assert all(t.extra["verdict"] in ("allow", "confirm") for t in result.timings)
@@ -418,7 +427,7 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
                 await send(
-                    ws, "session.create", mode="background", modes=["dry-run", "background"], target_app="FixtureApp"
+                    ws, "session.create", mode="background", modes=["drive", "background"], target_app="FixtureApp"
                 )
                 async with asyncio.timeout(3):
                     while json.loads(await ws.recv())["type"] != "session.created":
@@ -479,7 +488,7 @@ def test_dexter_config_names_the_client_platform(monkeypatch, client, host, expe
     async def run():
         session = Session(cfg, ws=AsyncMock())
         try:
-            data = {"mode": "dry-run", "target_app": "FixtureApp"}
+            data = {"mode": "drive", "target_app": "FixtureApp"}
             if client is not None:
                 data["platform"] = client
             await session.create(data)
@@ -514,7 +523,7 @@ def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
         s = Session(cfg, ws=None)
         s.ws = None
         s.local = False
-        await s.create({"modes": ["dry-run"], "target_app": target, **extra})
+        await s.create({"modes": ["drive"], "target_app": target, **extra})
         return s
 
     assert asyncio.run(create("FixtureApp")).target_app == "FixtureApp"

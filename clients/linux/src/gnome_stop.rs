@@ -126,9 +126,7 @@ mod tests {
         for setting in [None, Some(""), Some("0")] {
             assert!(!requested(Mode::Background, setting));
         }
-        for mode in [Mode::DryRun, Mode::Guide, Mode::Drive] {
-            assert!(!requested(mode, Some("1")));
-        }
+        assert!(!requested(Mode::Drive, Some("1")));
     }
 
     #[test]

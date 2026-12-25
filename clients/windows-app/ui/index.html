@@ -16,6 +16,7 @@
 <p id="memorySummary">本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
 <button class="row" data-jump="5">系统权限<span>查看授权　〉</span></button>
 <button class="row" data-jump="1">打开指令框<span>Ctrl Shift Space　〉</span></button>
+<button class="row" data-jump="1">连续语音开关<span id="voiceShortcutSummary">左 Shift + Z　〉</span></button>
 <h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
@@ -38,7 +39,8 @@
 <section hidden>
 <h3>唤起与输入</h3>
 <label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
-<label>按住说话<span class="badge muted">Windows目前未实现（请点小岛麦克风）</span></label>
+<label>连续语音开关<button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button></label>
+<p id="voiceShortcutNote" class="shortcutNote" role="status" hidden></p>
 <h3>中断与取消</h3>
 <label>立即停止所有任务<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
@@ -143,7 +145,8 @@
 <p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
 </div>
 <label>多屏联动<span class="badge muted">Windows目前未实现</span></label>
-<label>让模型看到 StarDive 浮层<span class="badge muted">Windows目前未实现</span></label>
+<label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
+<p>关闭后，系统截屏、录屏和模型抓屏均看不到小岛与标注浮层（设置页仍可截屏反馈）。</p>
 <h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
 <div id="memoryPanel">
@@ -172,14 +175,13 @@
 <label>等待确认倒计时<span class="stepper"><span id="countdownValue">5 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
 <p>超时自动拒绝（1–10 秒）。</p>
 <h3>接管与停止</h3>
-<label>启用前台控制<input id="drive" type="checkbox"></label>
-<p>回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
+<p>默认前台控制，回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
 <label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
 <label>紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
 </section>
 <section hidden>
-<div class="brandCard"><img src="mark.png" alt=""><div><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div></div>
+<div class="brandCard"><img src="mark.png" alt=""><div class="brandMeta"><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div><button class="wechatPill" id="openWeChatQr" type="button" hidden><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><span>微信反馈群</span></button></div>
 <h3>运行信息与更新</h3>
 <label>图形界面<span>Tauri 2 · WebView2</span></label>
 <label>桌面服务<span>Python · 仅本机回环</span></label>
@@ -192,6 +194,21 @@
 </div>
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>
+<h3>用户反馈</h3>
+<div id="officialFeedbackCard" class="feedbackQrCard">
+<button class="feedbackQrBox" id="feedbackQrBox" type="button" aria-label="放大查看 StarDive 反馈群微信二维码"><img id="feedbackQrImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></button>
+<div class="feedbackQrBody">
+<div class="feedbackQrHead"><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><strong>StarDive 微信反馈群</strong><span class="badge ok">扫码入群</span></div>
+<p>使用微信扫码加入官方反馈群，直接反馈问题、提建议或联系支持。群二维码支持云端自动更新，搭配下方「复制诊断报告」可更快定位问题。</p>
+<div class="inlineActions"><button class="regular" id="refreshFeedbackQr" type="button">刷新群码</button><button class="regular" id="zoomFeedbackQr" type="button">放大查看</button></div>
+<p id="feedbackQrStatus" class="feedbackQrStatus" role="status"></p>
+</div>
+</div>
+<div id="ossFeedbackCard" class="infoBox" hidden>
+<strong>开源版问题反馈</strong>
+<p>开源自编译版请前往 GitHub 提交 Issue，可附带下方「复制诊断报告」中的脱敏环境信息。</p>
+<div class="inlineActions"><button class="regular" id="linkFeedbackIssue" type="button">前往 GitHub 反馈</button></div>
+</div>
 <h3>许可与致谢</h3>
 <label>许可协议<span class="mono">PolyForm Noncommercial</span></label>
 <div class="inlineActions"><button class="linkBtn" id="linkProject" type="button">项目主页</button><button class="linkBtn" id="linkLicense" type="button">许可与来源</button></div>
@@ -236,6 +253,17 @@
 <div class="modalTop"><strong id="vwHeading">录制个人声纹向导</strong><span id="vwStageTag" class="badge">准备朗读</span></div>
 <div id="vwBody" class="modalBody"></div>
 <div id="vwFoot" class="modalFoot"></div>
+</div>
+</div>
+<div id="feedbackQrModal" class="modalBackdrop" hidden>
+<div class="modalCard feedbackModalCard" role="dialog" aria-modal="true" aria-labelledby="fqHeading">
+<div class="modalTop"><span class="feedbackQrHead"><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><strong id="fqHeading">StarDive 反馈群</strong></span><button class="regular feedbackModalClose" id="closeFeedbackQrModal" type="button" aria-label="关闭">关闭</button></div>
+<div class="feedbackModalBody">
+<div class="feedbackModalQrBox"><img id="feedbackQrModalImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></div>
+<p class="feedbackModalCaption">使用微信扫码入群</p>
+<p id="feedbackQrModalStatus" class="feedbackQrStatus" role="status"></p>
+</div>
+<div class="modalFoot"><button class="regular" id="refreshFeedbackQrModal" type="button">刷新群码</button></div>
 </div>
 </div>
 </body></html>

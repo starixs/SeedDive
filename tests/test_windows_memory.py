@@ -116,9 +116,9 @@ def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
             b = s.brain(planning=True)
             assert any(MEMORY_START in hint for hint in b.private_hints)
             assert any("result-42" in hint for hint in b.private_hints)
-            s.mode = "drive"
+            s.mode = "background"
             assert not s.history
-            s.mode = "dry-run"
+            s.mode = "drive"
             assert not s.history
             carried["tasks"][0][0] = time.monotonic() - HISTORY_TTL_S - 1
             ui.restore_context(s, carried)

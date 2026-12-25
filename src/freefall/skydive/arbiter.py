@@ -67,6 +67,11 @@ def _matches_option(words: str, options: Sequence[str]) -> bool:
     return False
 
 
+def matches_option(text: str, options: Sequence[str]) -> bool:
+    words = clean_transcript(text).casefold().replace("’", "'").strip(" ，。！？,.!?…")
+    return _matches_option(words, options)
+
+
 def _restricts_action(words: str) -> bool:
     # Planning treats both constraints and how-to questions as read-only.
     # Only constraints revoke permission for the step already in flight.

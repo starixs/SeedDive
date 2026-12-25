@@ -80,7 +80,7 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
 
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
 
-/// Background and dry-run input: posts nothing. Drive mode gets a real backend.
+/// Background input on Linux: acts on elements only via AT-SPI. Drive mode gets a real backend.
 pub struct ElementsOnly;
 
 impl Input for ElementsOnly {
@@ -96,7 +96,6 @@ impl Input for ElementsOnly {
         match mode {
             Mode::Background => Err(BACKGROUND_REFUSAL.into()),
             Mode::Drive => Err("bad_command: drive mode was not set up for this session".into()),
-            Mode::DryRun | Mode::Guide => Err("bad_command: this mode posts nothing".into()),
         }
     }
 }
@@ -190,6 +189,6 @@ mod tests {
         let mut i = ElementsOnly;
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
-        assert!(i.post(&[], Mode::Guide, None).is_err());
+        assert!(i.post(&[], Mode::Drive, None).is_err());
     }
 }

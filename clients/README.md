@@ -28,13 +28,10 @@ at a Python with the brain installed; `make test-clients` sets it.
 Try a client against a local brain, with the fakes:
 
 ```
-cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
+cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "find the search button"
 ```
 
-Modes: dry-run (the default), background (needs `--private`: it acts only on
-the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+Modes: `drive` (the default; foreground input) and `background` (needs `--private`: it acts only on the bound app). Use `--fake` for simulated capture/input without touching the real desktop.
 
 Both clients accept up to 256 Unicode characters for `--private`, the
 limit for `target_app` in `session.create`. A longer value fails before
@@ -61,7 +58,7 @@ again. The client never retries the edit with global keystrokes.
 
 ```
 stardive-linux [--brain URL] [--text TEXT | --stay SECONDS]
-               [--mode dry-run|background|guide] [--private NAME|pid:N] [--max-width N]
+               [--mode drive|background] [--private NAME|pid:N] [--max-width N]
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -74,7 +71,7 @@ names this flag.
 
 `--stay SECONDS` keeps the session open for an MCP driver
 (`freefall_observe`/`freefall_act`). A positive duration starts screen
-capture even in dry-run, unless you use `--fake`. See the Windows
+capture unless you use `--fake`. See the Windows
 client's README for details. Both binaries share the runner.
 
 | Part | X11 | Wayland |
@@ -86,8 +83,8 @@ client's README for details. Both binaries share the runner.
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound. [GNOME 46 option](#optional-stop-shortcut-on-gnome-shell-46) |
 
-Background mode needs a working stop monitor: without one (no XInput2, or a
-stop shortcut the compositor did not bind) only dry-run and guide run.
+Active sessions need a working stop monitor: without one (no XInput2, or a
+stop shortcut the compositor did not bind) the client refuses to start live input.
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding
 the shortcut to another key combination keeps the session alive.

@@ -377,6 +377,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if !tapBindings.isEmpty {
+            shortcutTap.onLazyModifierDown = { [weak self] in
+                self?.state.session?.noteExemptModifierPrefixDown()
+            }
+            shortcutTap.onSwallowedModifierRelease = { [weak self] in
+                self?.state.session?.noteExemptModifierReleased()
+            }
             shortcutTap.setBindings(tapBindings)
             if !shortcutTap.start() {
                 let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",

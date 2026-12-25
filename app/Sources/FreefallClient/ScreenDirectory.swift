@@ -111,11 +111,8 @@ final class ScreenDirectory {
     }
 
     static func permits(_ command: Command, mode: InputMode, gesture: String, selected: Bool) -> Bool {
+        _ = mode
         guard ["open", "double", "shortcut"].contains(gesture) else { return false }
-        if mode == .guide {
-            if case .pointAt = command { return true }
-            return false
-        }
         if gesture != "shortcut" { return Executor.isFolderGesture(command) }
         switch command {
         case .click(_, _, .left, 1): return !selected
@@ -487,9 +484,8 @@ final class ScreenDirectory {
               focusForDrive(), !backend.cancelled, backend.boundTarget() == target, sameDirectory(),
               Executor.folderReceiver(point, target: target.pid) == number, hit.stillMatches() else { return refused }
         consumed = true
-        if gesture == "shortcut", !selected, backend.mode != .guide {
-            let outcome = backend.mode == .dryRun ? backend.execute(command, mapping: mapping)
-                : backend.selectFileRow(hit, at: point, target: target, planned: [])
+        if gesture == "shortcut", !selected {
+            let outcome = backend.selectFileRow(hit, at: point, target: target, planned: [])
             selected = outcome.ok
             consumed = !selected
             return outcome

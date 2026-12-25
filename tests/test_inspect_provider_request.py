@@ -12,7 +12,7 @@ from brain_host import as_brain_host
 from freefall.capture.ring import FrameRing
 from freefall.providers.openai_responses import inputs
 from freefall.types import DisplayGeometry, Frame
-from test_guide import guide_brain
+from test_annotations import recording_brain
 
 
 def screen(t, gray, display=11, *, targets=False):
@@ -36,7 +36,7 @@ def jpeg(part):
 @pytest.mark.parametrize(("screens", "display"), [(1, 22), (4, 11)], ids=["switch-and-evict", "four-screens"])
 def test_inspect_pixels_follow_the_numbered_screens_in_the_responses_input(monkeypatch, screens, display):
     as_brain_host(monkeypatch, "macos")
-    brain, _ = guide_brain(["inspect 16 16 24 24\ninspect 80 16 24 24\n", 'say "OK"\n'])
+    brain, _ = recording_brain(["inspect 16 16 24 24\ninspect 80 16 24 24\n", 'done "OK"\n'])
     monkeypatch.setattr(brain.clock, "now", lambda: 0.5)
     brain.cfg.frames_per_turn = 4
     brain.ring = FrameRing(screens)

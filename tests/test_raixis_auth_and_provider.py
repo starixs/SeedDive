@@ -2417,7 +2417,7 @@ def test_session_require_key_checks_raixis_login_and_blocks_before_task_creation
     monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
 
     async def run():
-        async with _session(Config(provider=RAIXIS_SEED, decider="local"), "dry-run") as (ws, s):
+        async with _session(Config(provider=RAIXIS_SEED, decider="local"), "drive") as (ws, s):
             # Logged out -> require_key raises MissingKey with Raixis login message, before task starts.
             monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
             for spec in (RAIXIS_SEED, f"structured:{RAIXIS_SEED}"):
@@ -2843,7 +2843,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(official_bui
     monkeypatch.setattr(httpx, "Client", fail_network)
     monkeypatch.setattr(httpx, "AsyncClient", fail_network)
 
-    status_payload = {"mode": "dry-run", "label": "Listening", "busy": False, "provider": RAIXIS_SEED}
+    status_payload = {"mode": "drive", "label": "Listening", "busy": False, "provider": RAIXIS_SEED}
 
     class RecordingBridge:
         def __init__(self):
@@ -2855,7 +2855,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(official_bui
             if op == "status":
                 return status_payload
             if op == "observe":
-                return {"jpeg": base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii"), "seq": 1, "mode": "dry-run"}
+                return {"jpeg": base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii"), "seq": 1, "mode": "drive"}
             if op == "act":
                 return ["ok"]
             if op == "tasks":
@@ -2887,7 +2887,7 @@ def test_mcp_requires_raixis_login_and_enforces_raixis_only_surface(official_bui
         ("freefall_point", {"instruction": "Click Apply"}),
         ("freefall_decide", {"questions": [{"name": "ok", "kind": "predicate", "instructions": "Ready?"}]}),
         ("freefall_stop", {}),
-        ("freefall_set_mode", {"mode": "dry-run"}),
+        ("freefall_set_mode", {"mode": "drive"}),
     ]
 
     def result_text(res) -> str:

@@ -88,7 +88,7 @@ async def hold_mode_change(s, monkeypatch, mode):
 @pytest.mark.parametrize("refuse", [False, True])
 def test_live_restart_waits_for_the_mode_change_to_report_off(session, monkeypatch, refuse):
     async def run():
-        change, release = await hold_mode_change(session, monkeypatch, "guide")
+        change, release = await hold_mode_change(session, monkeypatch, "background")
         if refuse:
             monkeypatch.delenv("ARK_API_KEY")
         restarting = asyncio.Event()
@@ -107,26 +107,21 @@ def test_live_restart_waits_for_the_mode_change_to_report_off(session, monkeypat
         states = events(session, "live.state")
         assert [r["on"] for r in states] == [True, False, not refuse]
         assert not states[1].get("error") and bool(states[2].get("error")) == refuse
-        assert session.mode == "guide" and bool(session.live) != refuse
+        assert session.mode == "background" and bool(session.live) != refuse
         assert not events(session, "live.transcript") and not events(session, "computer.commands")
         await session.close()
 
     asyncio.run(asyncio.wait_for(run(), 3))
 
 
-@pytest.mark.parametrize("during", ["busy", "consent"])
-def test_mode_change_rechecks_the_session_after_speech_stops(session, monkeypatch, during):
+def test_mode_change_rechecks_the_session_after_speech_stops(session, monkeypatch):
     async def run():
-        session.consent = True
-        change, release = await hold_mode_change(session, monkeypatch, "drive")
-        if during == "busy":
-            session.acting = True
-        else:
-            session.consent = False
+        change, release = await hold_mode_change(session, monkeypatch, "background")
+        session.acting = True
         release.set()
-        with pytest.raises(ValueError, match=during):
+        with pytest.raises(ValueError, match="busy"):
             await change
-        assert session.mode == "dry-run" and session.live is None
+        assert session.mode == "drive" and session.live is None
         session.acting = False
         await session.close()
 
@@ -218,7 +213,7 @@ def test_only_an_addressed_utterance_reaches_the_planner_on_the_current_frame(se
             assert all(not body["store"] and body["model"] == ARK_SEED.split(":")[1] for body in requests)
             newest = requests[2]["input"][-1]["content"][-1]["image_url"]
             assert base64.b64decode(newest.split(",")[1]) == s.ring.newest().jpeg
-            assert all(cmd["mode"] == "dry-run" for batch in events(s, "computer.commands") for cmd in batch["cmds"])
+            assert all(cmd["mode"] == "drive" for batch in events(s, "computer.commands") for cmd in batch["cmds"])
             assert events(s, "say") == [{"text": "在左边"}]
             await s.close()
 
@@ -369,8 +364,8 @@ def test_late_reply_is_not_an_instruction_after_context_changes(session, monkeyp
         microphone(s)
         await asyncio.wait_for(started.wait(), 1)
         if during == "mode":
-            s.modes.add("guide")
-            await s.call("set_mode", mode="guide")
+            s.modes.add("background")
+            await s.call("set_mode", mode="background")
             assert not s.live
         elif during == "share":
             s.target_app = "Different window"
@@ -703,8 +698,6 @@ def test_bench_rejects_a_clip_backend_before_starting_realtime_tools(capsys):
 @pytest.mark.parametrize(
     "mode, speech",
     [
-        ("guide", ""),
-        ("dry-run", ""),
         ("background", "允许"),
         ("drive", "好的"),
         ("drive", "停止。"),
@@ -721,7 +714,7 @@ def test_spoken_requests_keep_the_mode_and_its_confirmation_gate(session, monkey
     as_brain_host(monkeypatch, "macos")
     s = session
     s.platform = "macos"
-    s.mode, s.modes, s.consent = mode, {mode}, mode == "drive"
+    s.mode, s.modes = mode, {mode}
     if speech == "timeout":
         request = s.request
 
@@ -786,7 +779,7 @@ def test_spoken_requests_keep_the_mode_and_its_confirmation_gate(session, monkey
         await asyncio.wait_for(asyncio.gather(s.live.turn, return_exceptions=True), 3)
         assert planner.calls
         cmds = [c for batch in events(s, "computer.commands") for c in batch["cmds"]]
-        allowed = mode == "dry-run" or (mode == "drive" and speech not in ("停止。", "拒绝", "timeout"))
+        allowed = mode == "drive" and speech not in ("停止。", "拒绝", "timeout")
         assert [c["line"] for c in cmds] == ([DELETE] if allowed else [])
         assert all(c["mode"] == mode for c in cmds)
         await s.close()
@@ -802,7 +795,7 @@ def test_late_decisions_do_not_cross_consecutive_live_requests(session, monkeypa
     as_brain_host(monkeypatch, "macos")
     s = session
     s.platform = "macos"
-    s.mode, s.modes, s.consent = "drive", {"drive"}, True
+    s.mode, s.modes = "drive", {"drive"}
     planner = FakeProvider(script=(DELETE + "\n") * 2)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
@@ -895,7 +888,7 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
     async def run():
         s = session
         s.cfg.provider = RAIXIS_SEED
-        s.platform, s.mode, s.modes, s.consent, s.owner = "windows", "drive", {"drive"}, True, True
+        s.platform, s.mode, s.modes, s.owner = "windows", "drive", {"drive"}, True
         records, lines, reads = [], [], []
         s.capabilities = set(s.capabilities) | {"ax.query"}
 
@@ -969,7 +962,7 @@ def test_windows_live_route(session, monkeypatch, request_text, mode, private, o
     async def run():
         s = session
         s.cfg.provider = RAIXIS_SEED
-        s.platform, s.mode, s.modes, s.consent, s.owner = "windows", mode, {mode}, True, owner
+        s.platform, s.mode, s.modes, s.owner = "windows", mode, {mode}, owner
         s.desktop = SimpleNamespace()
         if private:
             s.target_app, s.capture_mode = "Sample", "app"
@@ -1268,7 +1261,7 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
     as_brain_host(monkeypatch, "macos")
     s = session
     s.platform = "macos"
-    s.mode, s.modes, s.consent = "drive", {"drive"}, True
+    s.mode, s.modes = "drive", {"drive"}
     planner = FakeProvider(script=DELETE + "\n")
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 

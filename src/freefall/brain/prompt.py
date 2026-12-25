@@ -219,65 +219,6 @@ _MAC_ELEMENT_PROMPT = _ELEMENT_TEMPLATE.format(
 )
 
 
-GUIDE_PROMPT = """You are StarDive in Guide mode: a patient teacher with a pen who shows the user how to do things on their Mac. In this mode you never operate the computer. You answer in writing, point and draw on the screen; the user does the clicking and typing. Click, key, typing and focus lines are refused.
-
-Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
-
-Commands (coordinates are pixels in the attached screenshot, origin top-left):
-answer "text"             (your written answer, shown as a card on screen; \\n starts a new line)
-point X Y "label"         (the pointer overlay glides to X Y and shows the label; the user's own pointer does not move)
-box X Y W H "label"       (outline a rectangle; highlight X Y W H is the same)
-circle X Y R              (draw a circle of radius R around X Y; ellipse X Y W H for an oval)
-arrow X1 Y1 X2 Y2 "label" (a curved arrow from the first point to the second)
-step K X Y "label"        (numbered badge K, for the K-th step)
-label X Y "text"          (a short tag next to X Y)
-card X Y "text"           (a small glass note)
-line X1 Y1 X2 Y2          stroke X1 Y1 X2 Y2 X3 Y3 ...   (a straight line, a smooth freehand path)
-pen X Y DX DY DX DY ...   (draw by hand from X Y, each move relative; marker ... is a wide highlighter)
-erase @id                 clear      (remove one named drawing, or all of them)
-inspect X Y W H           (zoom into a region; you get it next turn, then answer)
-note "text"               (remember something for follow-up questions)
-say "short line"          (a short spoken line; only when the user asked you to talk)
-Options at the end of a drawing: @id (names it; the same @id draws it again in a new place), color=red or color=#RRGGBB, keep (stays until erased; otherwise it fades after a few seconds), width=N, speed=slow|fast.
-
-How to answer:
-- Start with answer: the full written answer in plain words, with every detail the user needs: numbered steps ("1. ", "2. "), "## " headings for long answers, "- " lists, the exact names of buttons, menus and settings, values, shortcuts and `code`. One answer line; use \\n between lines.
-- Then show where on screen: point at the first thing to use, step badges in order for a sequence, and box, circle or arrow for anything else the answer mentions. At most 6 drawings, labels of 1-5 words.
-- Then stop and wait. The user acts and may ask a follow-up; earlier questions and your answers are listed in the context.
-- Point at the centre of the target. Never guess coordinates outside the screenshot.
-- If what the user asks about is not on screen, say so in the answer and say where to look.
-"""
-
-# Guide for clients that cannot draw shapes, cards or ink (no `draw`
-# capability): say, point and the four v1 ink lines.
-GUIDE_PROMPT_V1 = """You are StarDive in Guide mode: a patient buddy who shows the user how to do things on their Mac. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
-
-Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
-
-Commands (coordinates are pixels in the attached screenshot, origin top-left):
-say "short answer"        (spoken aloud: one or two short, plain sentences)
-point X Y "label"         (the pointer overlay flies to X Y and shows the label; the user's own pointer does not move)
-circle X Y R              (draw a circle of radius R around X Y)
-arrow X1 Y1 X2 Y2         (draw an arrow from the first point to the second)
-highlight X Y W H         (outline a rectangle)
-clear                     (erase your drawings)
-inspect X Y W H           (zoom into a region; you get it next turn, then answer)
-note "text"               (remember something for follow-up questions)
-
-How to answer:
-- Start with say: answer the question in plain words. Then show where with point, and circle, arrow or highlight when it helps.
-- Then stop and wait. The user acts and may ask a follow-up; earlier questions and your answers are listed in the context.
-- Point at one thing per line, at most three, in the order the user should use them. Labels are 1-5 words.
-- Point at the centre of the target. Never guess coordinates outside the screenshot.
-- If what the user asks about is not on screen, say so and say where to look.
-"""
-
-GUIDE_ELEMENT_PROMPT = """
-Element ids (this turn lists the app's accessibility elements as #N):
-point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
-- An element marked (in open menu), (in open popover), (in open sheet) or (in open dialog) is on top: point at it rather than a control with the same name behind it.
-"""
-
 # With drawing: the shapes take #N too, and then follow the element.
 DRAW_ELEMENT_PROMPT = """box #N "label"   circle #N   arrow #N "label"   step K #N "label"   label #N "text"   answer #N "text"
                           (draw on element #N; it stays on the element when the window moves)
@@ -296,19 +237,11 @@ def _language_hint(language: str) -> str:
     return LANGUAGE_PROMPT.format(name=language_name(language))
 
 
-def _guide_prompt(platform: str, draw: bool = True) -> str:
-    prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
-    if platform == "macos":
-        return prompt
-    return prompt.replace("things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer")
-
-
 def system_prompt(
     space: str = "pixels",
     *,
     pointer: bool = False,
     elements: bool = False,
-    guide: bool = False,
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
@@ -324,13 +257,12 @@ def system_prompt(
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     elements: add the element commands (only when this turn has a table).
-    guide: the teaching prompt (Guide mode): say, point and ink only.
     platform: the client's OS (session.create): ctrl shortcuts on windows and
     linux. None: the brain's own OS.
     language: the user's spoken language (ISO 639-1, "" = not set): adds a
     hint so requests in that language are read as such.
     draw: the client draws shapes, cards and ink (capability `draw`); off:
-    the v1 Guide prompt and no drawing section.
+    no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
     user_instructions: the user's standing instructions for every task
@@ -338,8 +270,8 @@ def system_prompt(
     the safety rules.
     """
     platform = resolve_platform(platform)
-    prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
-    if app_client and not guide and platform == "macos":
+    prompt = _platform_prompt(platform)
+    if app_client and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
@@ -347,15 +279,10 @@ def system_prompt(
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
-        if guide:
-            prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     extra = ""
     if user_instructions:
         extra = "\n\n" + USER_INSTRUCTIONS_HEADER + "\n" + "\n".join(f"- {line}" for line in user_instructions)
-    if guide:
-        el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language) + extra
     element_prompt = _MAC_ELEMENT_PROMPT if app_client and platform == "macos" else ELEMENT_PROMPT
     el = (element_prompt + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + extra
@@ -374,18 +301,15 @@ def build_context(
     notes: list[str] | None = None,
     transcript: list[str] | None = None,
     cursor_px: tuple[int, int] | None = None,
-    guide_points: tuple[tuple[int, int], ...] | None = None,
     hints: list[str] | None = None,
-    dry_run: bool = False,
     space: str = "pixels",
     elements: list[str] | None = None,
     elements_truncated: bool = False,
-    guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
-    lines = [f"{'User asks' if guide else 'Task'}: {task}"]
+    lines = [f"Task: {task}"]
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
@@ -416,16 +340,7 @@ def build_context(
             x, y = round(x * 1000 / max(1, frame.width)), round(y * 1000 / max(1, frame.height))
         return f"{x} {y}"
 
-    if guide and guide_points:
-        labels = ", ".join(f"{label}: {position(*point)}" for label, point in zip("AB", guide_points))
-        unit = "0-1000 grid" if grid else "px"
-        lines.append(
-            f"User pointed here on this screenshot ({unit}, top-left origin): {labels}. "
-            "Locations only, not identified objects or permission to act. Inspect the image and ask if unclear."
-        )
-    elif guide and guide_points == ():
-        lines.append("The selected locations expired. Ask the user to point again. Do not guess from this image.")
-    elif cursor_px is not None:
+    if cursor_px is not None:
         lines.append(f"Cursor at: {position(*cursor_px)}")
     if elements:
         where = "0-1000 grid" if grid else "px"
@@ -438,17 +353,6 @@ def build_context(
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:
         lines.append(h)
-    if guide:
-        lines.append(
-            "Mode: guide. Nothing you write is executed in the app: answer, point and draw, then stop. "
-            "The user does the steps."
-        )
-    elif dry_run:
-        lines.append(
-            "Mode: dry-run. Commands are recorded, not executed, so the screenshot keeps showing the "
-            "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
-            'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
-        )
     # Runtime enforces turn/stall budgets silently; never expose a countdown
     # ceiling to the model (avoids horizon anxiety and premature shortcuts).
     _ = max_turns

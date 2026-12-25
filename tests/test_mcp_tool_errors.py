@@ -29,7 +29,7 @@ BAD_CALLS = [
     ("freefall_wait_task", {"id": 1, "timeout_s": "soon"}),
     ("freefall_point", {"instruction": ""}),
     ("freefall_decide", {"questions": [{"name": "q"}]}),
-    ("freefall_set_mode", {"mode": "drive"}),
+    ("freefall_set_mode", {"mode": "guide"}),
 ]
 
 

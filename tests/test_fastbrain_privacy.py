@@ -76,7 +76,7 @@ def test_memory_set_empty_revokes_qwen_direct_and_clears_four_sqlite_tables(tmp_
         db_path = tmp_path / "skydive_memory.sqlite"
         ws = _FakeWS()
         s = Session(Config(stt="none"), ws)
-        s.mode = "guide"
+        s.mode = "drive"
         s.set_memory("Stated preferences: use concise replies")
 
         # Seed a second independent session in the same SQLite file to verify prefix-scoped revocation.

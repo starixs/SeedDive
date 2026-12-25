@@ -99,20 +99,6 @@ def folder_shortcut(task: str) -> bool:
     return bool(re.match(r"(?:选中|选择|select\s+)", task.strip(), re.I))
 
 
-def folder_demo(row: int, point: tuple[int, int], *, guide: bool, shortcut: bool, chinese: bool) -> list[str]:
-    """Display a proven row without interpolating an untrusted filename into commands."""
-    if guide:
-        if shortcut:
-            label = "选中后按 ⌘O" if chinese else "Select, then press ⌘O"
-        else:
-            label = "双击此文件夹" if chinese else "Double-click this folder"
-        check = "打开后核对窗口标题。" if chinese else "Check the window title after opening."
-        return [f'point #{row} "{label}"', f'say "{label}。{check}"' if chinese else f'say "{label}. {check}"']
-    steps = [f"press #{row}", "press cmd+o"] if shortcut else [f"double {point[0]} {point[1]}"]
-    summary = "已预演打开步骤，未操作文件夹。" if chinese else "Preview only. The folder was not opened."
-    return [*steps, f'done "{summary}"']
-
-
 def _listing(table: ElementTable) -> tuple[list[dict], str]:
     elements = list(table.elements.values())
     # macOS reports the permanent window-sharing titlebar control in

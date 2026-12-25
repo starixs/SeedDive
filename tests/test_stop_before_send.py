@@ -20,7 +20,7 @@ import time
 import pytest
 
 from freefall.act.executor import Executor, ExecResult
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.brain import Brain, BrainConfig
 from freefall.brain.loop import ANSWER_GRACE_S, RETURN_KEYCODES, ActionTiming
 from freefall.capture.ring import FrameRing
@@ -81,7 +81,7 @@ def build(hook=None, risk=0, confirm=None, app_client=False):
     ks = KillSwitch()
     decider = FakeDecider({"risk": risk, "step_done": 0.9})
     gate = Gate(decider, platform="macos", hook=hook, confirm=confirm, live=confirm is not None)
-    sink = Sink(DryRunBackend(), clock, ks)
+    sink = Sink(RecordingBackend(), clock, ks)
     brain = Brain(
         provider=FakeProvider(script='done "x"\n'),
         decider=decider,
@@ -363,7 +363,7 @@ def test_a_typed_yes_at_the_prompt_types_the_line_in_a_full_run(stop):
     from test_brain import make
 
     brain, _, backend, _ = make(
-        'type "sample"\n', decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
+        'type "sample"\n', decider=FakeDecider({"risk": 4}), max_turns=1, app_response_timeout_s=0.01
     )
 
     async def confirm(cmd, verdict):
@@ -410,7 +410,7 @@ def test_a_skipped_click_is_not_the_turns_click_for_the_no_change_done_check():
     # A click that changes nothing refuses a done in the same turn. A click a
     # stop skipped never reached the screen, so it is not that click.
     brain, gate, sink, _ = build()
-    brain.cfg.dry_run, brain.cfg.app_response_timeout_s = False, 0.01  # the ring never changes
+    brain.cfg.app_response_timeout_s = 0.01  # the ring never changes
     gate.hook = lambda kw: stop_on(brain, "interrupt")
     t = dispatch(brain, "click 20 20")
     assert t.extra["skipped"] == "interrupted" and sink.sent == []
@@ -449,7 +449,6 @@ def test_a_run_whose_only_click_was_skipped_finishes_on_a_later_done():
     brain, provider, backend, _ = make(
         ["click 746 519\n", 'done "opened"\n'],
         decider=FakeDecider({"risk": 4, "step_done": 0.9}),
-        dry_run=False,
         max_turns=3,
         app_response_timeout_s=0.01,
         early_done_threshold=None,

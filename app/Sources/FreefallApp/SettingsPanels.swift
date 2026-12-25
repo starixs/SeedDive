@@ -52,8 +52,8 @@ extension SettingsView {
                     }
                 }
                 if let note = state.voiceShortcutNote { PreferenceHint(note, color: P.danger) }
-                PreferenceHint(tr("待命按一次开麦；收音中只关麦（不中断任务，空闲说到一半只保留草稿不提交）；静音中只开麦。打开 StarDive 时优先覆盖其他应用，右 Shift 仍可正常输入大写字母。",
-                                  "Press while idle to open the mic, while listening to mute without interrupting tasks (mid-sentence idle speech is kept as an unsubmitted draft), or while muted to unmute. Takes priority while StarDive is open; Right Shift still types capitals."))
+                PreferenceHint(tr("待命按一次开麦；收音中只关麦（不中断任务，空闲未说完的音频直接丢弃）；静音中只开麦。打开 StarDive 时优先覆盖其他应用，右 Shift 仍可正常输入大写字母。",
+                                  "Press while idle to open the mic, while listening to mute without interrupting tasks (unfinished idle speech is discarded), or while muted to unmute. Takes priority while StarDive is open; Right Shift still types capitals."))
                 PreferenceRow(tr("停止任务（不影响收音）", "Stop task (keeps mic state)")) {
                     ShortcutRecorder(current: state.companion.taskToggle, others: [state.companion.voiceToggle], clearable: true, allowLeftShiftOnly: true) {
                         state.companion.taskToggle = $0
@@ -656,7 +656,7 @@ private struct SkydiveReplayTools: View {
         } else {
             PreferenceHint(tr("开始录制会同时开启监听，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
                               "Recording starts live voice. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
-            PreferenceRow("\(state.effectiveMode.title) · \(state.sharingScope)") {
+            PreferenceRow("\(state.mode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil
                     state.recordSkydive()

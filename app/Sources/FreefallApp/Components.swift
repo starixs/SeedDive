@@ -24,68 +24,50 @@ struct SeedKeycap: View {
 }
 
 extension InputMode {
-    static var lockedDriveAction: String {
-        tr("打开“安全”设置，不会切换模式", "Opens Safety settings without switching modes")
-    }
-
     var title: String {
         switch self {
-        case .dryRun: return tr("预演", "Dry run")
-        case .background: return tr("后台", "Background")
         case .drive: return tr("前台", "Drive")
-        case .guide: return tr("指导", "Guide")
+        case .background: return tr("后台", "Background")
         }
     }
     var note: String {
         switch self {
-        case .dryRun: return tr("先看模拟步骤，不会实际点击或输入。", "Preview the steps without sending input.")
-        case .background: return tr("在共享应用内操作，鼠标留给你。", "Acts in the shared app without moving your pointer.")
         case .drive: return tr("使用实际键鼠，你可以随时移动鼠标接管。", "Uses real input. Move the pointer to take over.")
-        case .guide: return tr("只做说明和标注，点击由你完成。", "Shows where to go. You do the clicking.")
+        case .background: return tr("在共享应用内操作，鼠标留给你。", "Acts in the shared app without moving your pointer.")
         }
     }
     var icon: String {
         switch self {
-        case .dryRun: return "play.rectangle"
-        case .background: return "square.on.square"
         case .drive: return "cursorarrow"
-        case .guide: return "scope"
+        case .background: return "square.on.square"
         }
     }
 }
 
-/// The same four modes appear on the floating command strip, popover and Settings.
+/// The two execution modes (Drive / Background) shared across island and Settings.
 struct ModeRail: View {
     @Binding var mode: InputMode
-    var driveAllowed: Bool
-    var lockedAction: (() -> Void)? = nil
     var compact = false
     @ViewState private var hovered: InputMode?
-
-    private var lockedDriveHelp: String {
-        lockedAction == nil ? tr("请先在安全设置中允许前台控制", "Enable Drive in Safety settings first") : InputMode.lockedDriveAction
-    }
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(InputMode.allCases, id: \.self) { m in
-                let locked = m == .drive && !driveAllowed
-                let active = mode == m && !locked
+                let active = mode == m
                 Button {
-                    if locked { lockedAction?() }
-                    else if mode != m { mode = m }
+                    if mode != m { mode = m }
                 } label: {
                     HStack(spacing: compact ? 4 : 6) {
-                        if SeedLanguage.chinese || !compact || locked {
-                            Image(systemName: locked ? "lock" : m.icon)
+                        if SeedLanguage.chinese || !compact {
+                            Image(systemName: m.icon)
                                 .font(.system(size: compact ? 11 : 12, weight: .medium))
-                                .foregroundStyle(active ? P.accent : locked ? P.ink3 : P.ink2)
+                                .foregroundStyle(active ? P.accent : P.ink2)
                         }
                         Text(m.title).font(.system(size: compact ? 12 : 12.5, weight: active ? .semibold : .medium))
                             .lineLimit(1).minimumScaleFactor(0.84)
                     }
                     .frame(maxWidth: .infinity, minHeight: compact ? 28 : 32)
-                    .foregroundStyle(active ? P.ink : locked ? P.ink3 : P.ink2)
+                    .foregroundStyle(active ? P.ink : P.ink2)
                     .background {
                         let shape = RoundedRectangle(cornerRadius: Theme.Radius.segment, style: .continuous)
                         if active {
@@ -99,11 +81,10 @@ struct ModeRail: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(locked && lockedAction == nil)
                 .onHover { hovered = $0 ? m : nil }
-                .help(locked ? lockedDriveHelp : m.note)
-                .accessibilityLabel(locked ? tr("前台已锁定", "Drive is locked") : m.title)
-                .accessibilityHint(locked ? lockedDriveHelp : m.note)
+                .help(m.note)
+                .accessibilityLabel(m.title)
+                .accessibilityHint(m.note)
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }

@@ -40,20 +40,19 @@ final class FakeInputs: AudioInputListing {
     @Test func privateModeInsertRule() {
         // Whole screen: no restriction.
         #expect(ClientSession.insertRefusal(mode: .drive, targetApp: nil, targetFrontmost: false) == nil)
-        // Private mode: Background types into the shared app's process; Dry run types nothing.
+        // Private mode: Background types into the shared app's process.
         #expect(ClientSession.insertRefusal(mode: .background, targetApp: "Notes", targetFrontmost: false) == nil)
-        #expect(ClientSession.insertRefusal(mode: .dryRun, targetApp: "Notes", targetFrontmost: false) == nil)
         // Drive types into the frontmost app: only when that is the shared app.
         #expect(ClientSession.insertRefusal(mode: .drive, targetApp: "Notes", targetFrontmost: true) == nil)
         #expect(ClientSession.insertRefusal(mode: .drive, targetApp: "Notes", targetFrontmost: false)?.hasPrefix("off_target_app") == true)
     }
 
-    /// Drive without consent: if the Insert guard ever failed, the backend
-    /// would refuse (`mode_unavailable`), so this test can never type.
+    /// Drive with RecordingPoster: verifies the Insert guard off-target vs frontmost without posting to OS.
+    @MainActor
     @Test func privateModeInsertInDriveIsRefusedOffTheSharedApp() async throws {
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = false
+        config.recordInputOnly = true
         config.targetApp = "NoSuchApp-FreefallTests"
         config.previewTargets = false
         let s = ClientSession(config: config)
@@ -76,10 +75,10 @@ final class FakeInputs: AudioInputListing {
         #expect(!refused.ok && refused.error?.hasPrefix("off_target_app") == true && refused.via == "none")
         #expect(!s.insertPending)
 
-        // Shared app frontmost: the guard lets it through (here the backend then refuses: no consent).
+        // Shared app frontmost: the guard lets it through to the recording executor.
         frontmost = true
         let passed = try await runInsert()
-        #expect(passed.error == "mode_unavailable")
+        #expect(passed.ok && passed.via == "hid-events")
 
         // A model's own `type` line (no Insert pending) is not the Insert's: the guard stays out.
         frontmost = false
@@ -87,7 +86,7 @@ final class FakeInputs: AudioInputListing {
         s.queue = [WireCommand(cmdID: "c_model", line: #"type "x""#, frameSeq: nil, mode: "drive")]
         s.pump()
         for _ in 0..<100 where done.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
-        #expect(done.first?.error == "mode_unavailable")
+        #expect(done.first?.ok == true)
     }
 
     @Test func copyKeepsTheExactAnswer() {
@@ -99,9 +98,10 @@ final class FakeInputs: AudioInputListing {
     }
 
     @MainActor
-    @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
+    @Test func insertGoesToTheBrainThenRunsInTheRecordingExecutor() async throws {
         var config = SessionConfig()
-        config.mode = .dryRun
+        config.mode = .drive
+        config.recordInputOnly = true
         config.previewTargets = false
         let s = ClientSession(config: config)
         var sent: [Envelope] = []
@@ -114,17 +114,17 @@ final class FakeInputs: AudioInputListing {
         #expect(env.type == EventType.answerInsert)
         #expect(env.data["text"]?.string == "Meet at 3 pm. Bring slides.")
 
-        // 2. The brain sends the gated line back as a dry-run command.
+        // 2. The brain sends the gated line back as a drive command.
         var done: [(WireCommand, ExecOutcome)] = []
         s.events.commandDone = { done.append(($0, $1)) }
         let line = try #require(AnswerText.typeLine("Meet at 3 pm.\nBring slides."))
-        s.queue = [WireCommand(cmdID: "c_insert", line: line, frameSeq: nil, mode: "dry-run")]
+        s.queue = [WireCommand(cmdID: "c_insert", line: line, frameSeq: nil, mode: "drive")]
         s.pump()
         for _ in 0..<100 where done.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         let (cmd, out) = try #require(done.first)
         #expect(cmd.cmd_id == "c_insert")
-        #expect(out.ok && out.via == "dry-run")
-        #expect(!out.planned.isEmpty)  // the keys it would type; dry run posts none
+        #expect(out.ok && out.via == "hid-events")
+        #expect(!out.planned.isEmpty)  // the keys recorded by RecordingPoster without posting to OS
         let result = try #require(sent.last { $0.type == EventType.commandResults })
         #expect(result.data["results"]?.array?.first?["ok"]?.bool == true)
     }

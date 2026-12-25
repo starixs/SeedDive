@@ -1,4 +1,4 @@
-"""Executor: runs validated commands as OS input (live) or prints them (dry-run)."""
+"""Executor: runs validated commands as OS input (live) or records them offline."""
 
 from __future__ import annotations
 

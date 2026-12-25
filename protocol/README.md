@@ -13,7 +13,7 @@ validates against the schema; binary frames carry media with a 13-byte header
 - One `$defs` entry per payload, with `x-events` (the event names that use it),
   `x-direction` (`client-to-brain` or `brain-to-client`), `x-swift` (the
   Swift type) and `examples`.
-- `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
+- `x-media`, `x-modes` (`drive` is the default; only `drive` and `background` exist), `x-capabilities`,
   `x-client-errors` and `x-observed-via`: the enumerations clients share.
 - `x-draw`: drawing on screen (shapes, ink, the answer card): the lines, options,
   limits and user controls. The macOS client implements it; Windows and Linux
@@ -127,7 +127,7 @@ releases held input. An unrelated stop must discard any new recording too.
 
 | Implementation | Test |
 |---|---|
-| Python brain | `tests/test_protocol_spec.py`: the events the brain receives and emits match the spec, emitted keyword fields are known, every frame of a fake dry-run session validates, the media header and modes match |
+| Python brain | `tests/test_protocol_spec.py`: the events the brain receives and emits match the spec, emitted keyword fields are known, every frame of a fake session validates, the media header and modes match |
 | Swift client | `tests/test_protocol_spec.py` reads `Protocol.swift` (events, fields, JSON types, what may be null); `ProtocolSpecTests.swift` decodes every example into the Swift types |
 | Rust clients | `clients/core/tests/spec.rs`: events, media header, modes, client payload keys, brain examples parse |
 | Rust brain | `clients/protocol/tests/spec.rs`: every client example decodes for each of its events, every payload accepts all of its schema's properties and rejects unknown ones |
@@ -144,9 +144,10 @@ releases held input. An unrelated stop must discard any new recording too.
 
 ## Rules every client keeps
 
-- Dry-run is the default mode: plan every event, post nothing.
-- Guide mode never acts: the client itself refuses every input-posting line
-  (click, press, type, element lines) in a guide session, whatever the brain sends.
+- Only two execution modes exist: `drive` (foreground, the default) and
+  `background` (acts on the bound target app without moving the user's pointer).
+  Read-only questions still carry `readonly_mode: true` on the wire so clients
+  refuse mutating input while allowing screen annotations (`ink.draw` / `draw`).
 - `session.create.platform` (`macos`, `windows`, `linux`; absent: the brain
   assumes its own OS) tells the brain which keyboard to plan for: ctrl
   shortcuts on Windows and Linux, where `cmd` is the Windows or Super key.
@@ -184,7 +185,7 @@ instead of treating the stale name as a new request. A unique,
 enabled target in the current table goes through normal safety checks,
 confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
-or an uncertain acknowledgment ends the run. Guide never acts. Clients
+or an uncertain acknowledgment ends the run. Clients
 without this capability keep the ordinary task flow.
 
 ### Scoped directory lookup (macOS, ax.directory)
@@ -208,7 +209,7 @@ Only for a user-started task, Drive may first activate the matched window.
 Background can open that local folder without activation for an open gesture.
 A newly opened window must be on the input display and in the bound process,
 with matching directory evidence. Explicit double-clicks stay double-clicks.
-Use open_folder {table: token, n: 1} on the corresponding point, preview, double,
+Use open_folder {table: token, n: 1} on the corresponding point, double,
 or select then Command-O. The client checks the process instance, window, row,
 frame and gesture again. Never replay an uncertain input. Other clients never
 advertise this capability and receive only ordinary queries.

@@ -156,7 +156,6 @@ def test_fastbrain_zero_pixel_dimensions_sent_to_model(monkeypatch):
         s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
         adapter = qwen_realtime.QwenRealtimeAdapter("offline-key", max_hot_ws_turns=2)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=6)
@@ -216,7 +215,6 @@ def test_fastbrain_wire_commands_carry_frame_ts_epoch_and_elapsed_credit_ms(monk
         s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         adapter = _StubAdapter(["click 500 500\n", "done ok\n"])
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=3)
@@ -277,7 +275,7 @@ def test_fastbrain_ink_draw_converges_to_norm1000_with_capability_and_keeps_lega
         holder: list[Session | None] = [None]
         ws = _RecordingWS(holder, frame_size=size)
         s = holder[0] = Session(Config(stt="none"), ws)
-        s.mode = "guide"
+        s.mode = "drive"
         s.platform = "macos"
         if with_cap:
             s.capabilities.add("ink.norm1000")
@@ -482,7 +480,6 @@ def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkey
         s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         adapter = _StubAdapter(["click 500 500\n", "click 500 500\n", "done 已点击\n"])
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=4, stream_dsl_deltas=False, heartbeat_s=0.1)
@@ -516,7 +513,6 @@ def test_fastbrain_qwen_text_agent_preserves_monotonic_epoch_across_scope_recrea
         s = holder[0] = Session(Config(provider=RAIXIS_SEED, stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         spec = "qwen-direct:qwen3.8-omni-flash-realtime"
 
         # Seed initial text agent and simulate two interrupts advancing epoch to 2.
@@ -565,7 +561,7 @@ def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch, pause_f
         holder = [None]
         ws = _RecordingWS(holder, frame_size=(1280, 800))
         s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
-        s.owner = s.consent = True
+        s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
         s.media(HEADER.pack(1, 10.0, 1) + _jpeg(1280, 800))

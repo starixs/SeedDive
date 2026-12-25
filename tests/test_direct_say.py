@@ -20,12 +20,12 @@ async def connected():
         events.append((kind, data))
         if kind == "computer.commands":
             for cmd in data["cmds"]:
-                assert cmd["mode"] == "dry-run"
+                assert cmd["mode"] == "drive"
                 s.resolve(cmd["cmd_id"], {"ok": True})
 
     s.emit = emit
     try:
-        await s.create({"mode": "dry-run", "target_app": "fixture.editor"})
+        await s.create({"mode": "drive", "target_app": "fixture.editor"})
         s.ring.push(Frame(b"jpeg", 100, 100, s.clock.now()), seq=2)
         s.elements.receive({"table": "previous", "frame_seq": 1, "frame": [100, 100], "elements": []})
         events.clear()

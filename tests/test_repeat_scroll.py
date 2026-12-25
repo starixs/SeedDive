@@ -34,8 +34,12 @@ def test_again_in_a_live_delegate(planner, tab):
 
             async def accept(line):
                 (cmd,) = (await until(ws, "computer.commands"))["cmds"]
-                assert cmd["mode"] == "dry-run" and cmd["line"] == line
+                assert cmd["mode"] == "drive" and cmd["line"] == line
                 await ack(ws, cmd)
+                if line.startswith("scroll"):
+                    from test_server import frame
+                    seq = s.ring.seq + 1
+                    await ws.send(frame(seq, color="gray" if seq % 2 else "silver"))
 
             async def delegate(text, line):
                 started = await s.live.tool_task("delegate", text)
@@ -61,15 +65,21 @@ def test_again_in_a_live_delegate(planner, tab):
 
 
 @pytest.mark.parametrize("tab", [True, False], ids=["tab", "reply"])
-def test_again_in_a_local_mcp_dry_run(planner, tab):
+def test_again_in_a_local_mcp_run(planner, tab):
     async def run():
         s = local_session(Config(provider="fake", decider="fake"))
+        s.cfg.app_response_timeout_s = 0.01
+        orig_screen_moved = None
         async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
 
             async def task(text):
-                started = await mcp.call_tool("freefall_run_task", {"text": text, "mode": "dry-run"})
+                started = await mcp.call_tool("freefall_run_task", {"text": text, "mode": "drive"})
                 assert not started.isError
                 task_id = json.loads(started.content[0].text)["task_id"]
+                if text in ("scroll down", "again"):
+                    from freefall.types import Frame
+                    await asyncio.sleep(0.005)
+                    s.ring.push(Frame(b"changed-" + str(s.ring.seq + 1).encode(), 64, 40, s.clock.now()))
                 await s.job
                 result = await mcp.call_tool("freefall_task_status", {"id": task_id})
                 assert not result.isError
@@ -79,11 +89,11 @@ def test_again_in_a_local_mcp_dry_run(planner, tab):
                 return status["notes"]
 
             first = await task("scroll down")
-            assert first == ["instant: scroll 32 20 0 360 (ok, simulated)"]
+            assert first == ["instant: scroll 32 20 0 360 (ok)"]
             assert not planner.calls
             if tab:
                 result = await mcp.call_tool("freefall_act", {"lines": ["press tab"]})
-                assert not result.isError and result.content[0].text == "press tab (ok, simulated)"
+                assert not result.isError and result.content[0].text == "press tab (ok)"
             else:
                 assert await task("Describe this page") == ["planned"]
 

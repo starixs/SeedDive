@@ -36,7 +36,7 @@ def test_text_and_voice_requests_reach_session_setup_unchanged(monkeypatch, args
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
     monkeypatch.setattr(cli, "_run_async", start)
 
-    assert cli.main(["run", *args]) == 0
+    assert cli.main(["run", "--yes-live", *args]) == 0
     start.assert_awaited_once()
     request, _ = start.await_args.args
     assert request.text == ("  keep spaces  " if "--text" in args else None)

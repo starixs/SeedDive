@@ -338,7 +338,7 @@ func endingPushToTalkResetsOnlyItsMeter(discard: Bool) async {
 // MARK: - Live
 
 @MainActor @Test(arguments: [false, true])
-func endingLiveDismissesItsLastCaptionEvenWhenTheStopReplyIsLate(stopLocally: Bool) throws {
+func userTranscriptNeverDisplaysOnOverlay(stopLocally: Bool) {
     let mic = FakeMic()
     let state = watchState(mic)
     let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
@@ -347,11 +347,9 @@ func endingLiveDismissesItsLastCaptionEvenWhenTheStopReplyIsLate(stopLocally: Bo
     state.live = true
     client.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true]))
     client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123", "final": true]))
-    let bubble = try #require(state.overlay.model.bubble)
-    #expect(bubble.style == .transcript && bubble.text == "123")
+    #expect(state.overlay.model.bubble == nil)
     if stopLocally {
         state.endLive(notify: false)
-        #expect(state.overlay.model.bubble == nil)
         client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: ["role": "user", "text": "456"]))
     }
     client.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": false]))
@@ -359,26 +357,23 @@ func endingLiveDismissesItsLastCaptionEvenWhenTheStopReplyIsLate(stopLocally: Bo
     #expect(!state.live && mic.stops == 1)
 }
 
-@MainActor @Test(arguments: [false, true])
-func endingLivePreservesAReplyOrAnOnDeviceTranscript(onDevice: Bool) throws {
+@MainActor @Test func endingLivePreservesAgentReplyBubble() throws {
     let state = watchState(FakeMic())
     let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
     state.session = client
     state.wire(client)
     state.live = true
     client.handle(Envelope(type: EventType.liveTranscript, ts: 0, data: ["role": "user", "text": "123"]))
-    if onDevice {
-        state.overlay.model.transcript("456")
-    } else {
-        client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "agent", "text": "456"]))
-    }
+    #expect(state.overlay.model.bubble == nil)
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "agent", "text": "456"]))
     let replacement = try #require(state.overlay.model.bubble)
+    #expect(replacement.style == .say && replacement.text == "456")
     client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false]))
     #expect(state.overlay.model.bubble == replacement)
 }
 
-@MainActor @Test(arguments: [false, true], [false, true])
-func lateLiveInputLeavesTheReplacementAlone(retired: Bool, reply: Bool) throws {
+@MainActor @Test(arguments: [false, true])
+func lateLiveUserTranscriptLeavesAgentReplyAlone(retired: Bool) throws {
     let app = watchState(FakeMic())
     let old = ClientSession(config: SessionConfig(), overlay: app.overlay)
     app.session = old
@@ -391,14 +386,13 @@ func lateLiveInputLeavesTheReplacementAlone(retired: Bool, reply: Bool) throws {
         app.wire(current)
         app.live = true
     }
-    if reply { app.overlay.model.say("answer") } else { app.overlay.model.transcript("456") }
+    app.overlay.model.say("answer")
     let before = try #require(app.overlay.model.bubble)
     old.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123"]))
     #expect(app.overlay.model.bubble == before)
 }
 
-@MainActor @Test(arguments: [false, true])
-func liveCaptionIsTrackedBeforeObserversCanEndLiveOrReplaceIt(endInCallback: Bool) {
+@MainActor @Test func liveUserTranscriptForwardsToObserversWithoutShowingBubble() {
     let mic = FakeMic()
     let app = watchState(mic)
     let client = ClientSession(config: SessionConfig(), overlay: app.overlay)
@@ -410,15 +404,13 @@ func liveCaptionIsTrackedBeforeObserversCanEndLiveOrReplaceIt(endInCallback: Boo
     let forward = client.events.liveTranscript
     defer { client.events.liveTranscript = forward }
     client.events.liveTranscript = { line in
-        seen.append(model.bubble?.text ?? "")
+        seen.append(line.text)
         forward(line)
-        if endInCallback { app.endLive(notify: false) }
-        else { model.transcript("456") }
+        app.endLive(notify: false)
     }
     client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: ["role": "user", "text": "123"]))
     #expect(seen == ["123"])
-    if !endInCallback { app.endLive(notify: false) }
-    #expect(model.bubble?.text == (endInCallback ? nil : "456"))
+    #expect(model.bubble == nil)
     #expect(!app.live && mic.stops == 1)
 }
 
@@ -466,7 +458,7 @@ func liveCaptionIsTrackedBeforeObserversCanEndLiveOrReplaceIt(endInCallback: Boo
     state.setLive(true)
     #expect(state.live && mic.starts == 1)
 
-    state.mode = .guide  // closes the session and reconnects; the brain fails
+    state.mode = state.mode == .drive ? .background : .drive  // closes the session and reconnects; the brain fails
     #expect(!state.live && mic.stops == 1)
 
     now += 5
@@ -1200,9 +1192,9 @@ func skydiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
 func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
     let mic = FakeMic()
     let state = watchState(mic)
-    state.provider = fromArk ? Doubao.name : Bailian.name
-    state.skydiveForArk = true
-    state.model = fromArk ? Doubao.model : "qwen3-vl-plus"
+    state.provider = fromArk ? Doubao.name : "Local"
+    if fromArk { state.skydiveForArk = true } else { state.liveProvider = LiveProviders.qwenDirect }
+    state.model = fromArk ? Doubao.model : "qwen3-vl:4b-instruct"
     state.applyBrainSettings = {}
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
     let client = try #require(state.session)
@@ -1214,7 +1206,7 @@ func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
     try #require(state.liveReady && state.live && mic.starts == 1)
     state.chooseModel(state.provider)
     #expect(state.liveReady && state.live && mic.stops == 0)
-    state.chooseModel(fromArk ? Bailian.name : Doubao.name)
+    state.chooseModel(fromArk ? "Local" : Doubao.name)
     #expect(state.selectedLiveProvider != source)
     #expect(!state.live && !state.liveReady && mic.stops == 1)
     client.handle(Envelope(type: EventType.liveState, ts: 2, data: ["provider": .string(source), "on": true]))
@@ -1225,7 +1217,7 @@ func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
 func aPendingSkydiveStartBelongsToTheSelectedEngine(changeProvider: Bool) throws {
     let mic = FakeMic()
     let state = watchState(mic)
-    state.provider = changeProvider ? Doubao.name : Bailian.name
+    state.provider = changeProvider ? Doubao.name : "Local"
     state.applyBrainSettings = {}
     state.showDisclosure = {}
     state.ensureBrain = { _, _ in }
@@ -1360,7 +1352,7 @@ func islandWakeRejectsLateFrames(reason: String) throws {
     case "edit": island.send(.edit)
     case "mode":
         state.quietSessions = true
-        state.mode = state.mode == .guide ? .background : .guide
+        state.mode = state.mode == .drive ? .background : .drive
     case "approval":
         state.overlay.model.requestConfirm(id: "wake", summary: "Confirm", countdown: 5)
         island.send(.invoke)

@@ -102,7 +102,7 @@ struct AgentIsland: View {
                                     lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
-            if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
+            if phase != .hidden && !inPlaceTyping {
                 IslandMark(signal: session.signal, level: state.micBars,
                            background: isCompactPill ? P.midnight : P.surface,
                            ink: isCompactPill ? .white : P.ink,
@@ -182,7 +182,7 @@ struct AgentIsland: View {
     }
 
     private var inPlaceTyping: Bool {
-        phase == .typing && session.pointCount == 0 && isListeningBarContext
+        phase == .typing && isListeningBarContext
     }
 
     @MainActor static func showsTaskStop(phase: IslandPhase, state: AppState) -> Bool {
@@ -210,20 +210,8 @@ struct AgentIsland: View {
         }
     }
 
-    private func pointKey(_ index: Int) -> some View {
-        Text(index == 0 ? "A" : "B").font(.system(size: 12, weight: .bold, design: .rounded))
-            .foregroundStyle(P.midnight).frame(width: 20, height: 20)
-            .background(index == 0 ? P.signal : Color.white, in: Circle())
-    }
-
     private var placeholder: String {
-        if session.outside { return tr("请拖到共享范围内", "Drop inside the shared view") }
-        switch session.pointCount {
-        case 1: return tr("想问什么？再拖一次可加 B", "Ask here, or drag again for B")
-        case 2: return tr("想比较什么？", "What would you like to compare?")
-        default: return session.canPoint ? tr("输入问题，或拖出左侧的翼来指位置", "Ask, or drag the wing to point")
-                : tr("输入指令", "Type a command")
-        }
+        tr("输入指令", "Type a command")
     }
 
     private var listeningPrompt: String {
@@ -235,57 +223,41 @@ struct AgentIsland: View {
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
             return tr("正在聆听", "Listening")
         }
-        if session.outside { return tr("移回共享范围再松开", "Return to the shared view") }
-        if session.pointCount == 2 { return tr("已指两处，松开提问", "Release to ask") }
-        if session.pointCount == 1 { return tr("松开提问，或移向第二处", "Release or move to B") }
         if session.heldToTalk && state.listening {
-            return state.effectiveMode == .guide ? tr("未指位置，松开发送语音", "Voice only · Release to ask") : tr("松开发送", "Release to send")
+            return tr("松开发送", "Release to send")
         }
         return tr("正在听", "Listening")
-    }
-
-    @ViewBuilder private var wing: some View {
-        if session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready) {
-            SeedWing(size: 25, onInk: true)
-                .frame(width: 28, height: 32).contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
-                    .onChanged { _ in session.dragWing(to: session.pointer(), ended: false) }
-                    .onEnded { _ in session.dragWing(to: session.pointer(), ended: true) })
-                .help(tr("把翼尖拖到画面上，指一处。再拖一次，比较两处。", "Drag to point. Drag again to compare two places."))
-        } else {
-            markSlot
-        }
     }
 
     private var message: String {
         switch session.content {
         case .text(let line): return line
         case .annotations(let ids): return tr("已标出 \(ids.count) 处", "\(ids.count) places marked")
-        default: return state.current?.title ?? state.barDetail
+        default: return state.barDetail
         }
     }
 
     private var shortcut: some View {
         HStack(spacing: 6) {
             if phase == .invitation || !SeedLanguage.chinese {
-                Text(phase == .ready && session.canPoint ? tr("按住", "Point + hold") : tr("按住", "Hold")).fixedSize()
+                Text(tr("按住", "Hold")).fixedSize()
             }
             SeedKeycap(text: state.companion.talk.display, lit: phase == .invitation)
             if phase == .invitation {
                 Text(tr("说话", "to talk")).fixedSize()
             } else if SeedLanguage.chinese {
-                Text(session.canPoint ? "指着问" : "按住说话").fixedSize()
+                Text("按住说话").fixedSize()
             }
         }.font(.system(size: 14, weight: .medium))
          .fixedSize().layoutPriority(1)
-         .help(session.canPoint ? tr("按住说话键，移向第二处，松开提问。", "Hold the talk key and move to a second spot. Release to ask.") : state.effectiveMode.note)
+         .help(state.mode.note)
          .accessibilityElement(children: .ignore)
          .accessibilityLabel(tr("按住 \(state.companion.talk.words) 说话", "Hold \(state.companion.talk.words) to talk"))
     }
 
     private var headline: some View {
         HStack(spacing: 9) {
-            if !inPlaceTyping { wing }
+            if !inPlaceTyping { markSlot }
             switch phase {
             case .typing:
                 if inPlaceTyping {
@@ -315,16 +287,6 @@ struct AgentIsland: View {
                     typeButton
                     more
                 } else {
-                    if session.pointCount > 0 {
-                        Button { session.removePoint() } label: {
-                            HStack(spacing: 4) {
-                                pointKey(0)
-                                if session.pointCount == 2 { pointKey(1) }
-                                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                            }
-                        }.buttonStyle(.plain).accessibilityLabel(tr("移除最后一个位置", "Remove last point"))
-                            .help(tr("移除最后一个位置", "Remove last point"))
-                    }
                     TextField(placeholder, text: $state.draft, axis: .vertical)
                         .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
                         .focused($typing).onSubmit { session.submit() }
@@ -368,17 +330,10 @@ struct AgentIsland: View {
                              ? signalDescription
                              : state.liveConfirmationNote ?? ListeningGuidance.listeningCaption)
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
-                    } else if !state.live && !session.transcript.isEmpty {
-                        Text(session.transcript).font(T.caption).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)
-                if session.pointCount > 0 {
-                    HStack(spacing: 4) {
-                        pointKey(0)
-                        if session.pointCount == 2 { pointKey(1) }
-                    }
-                } else if state.live || paused {
+                if state.live || paused {
                     typeButton
                     more
                 } else if state.listening && !session.heldToTalk {
@@ -445,17 +400,16 @@ struct AgentIsland: View {
                         Text(state.waitingForDecision ? tr("等待确认", "Waiting for confirmation")
                             : session.signal == .error || session.signal == .done ? signalDescription
                             : session.signal == .waiting ? tr("等待就绪", "Waiting")
-                            : session.signal == .thinking ? tr("正在理解", "Processing") : state.effectiveMode == .guide
-                            ? tr("正在指给你看", "Guiding") : state.effectiveMode == .dryRun
-                            ? tr("正在预演", "Previewing") : tr("正在执行", "Working")).font(T.title)
+                            : session.signal == .thinking ? tr("正在理解", "Processing")
+                            : tr("正在执行", "Working")).font(T.title)
                         if state.live && state.liveReady && state.menuBarMicWarning == nil {
                             VoiceprintWave(active: true, level: state.micBars, onDark: isCompactPill, still: still)
                         } else if isPausedListening {
                             VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
                         }
                     }
-                    if !message.isEmpty || !session.transcript.isEmpty {
-                        Text(message.isEmpty ? session.transcript : message)
+                    if !message.isEmpty {
+                        Text(message)
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
                     }
                 }
@@ -495,8 +449,8 @@ struct AgentIsland: View {
             : runningTask
             ? tr("暂停收音\(keyHint)，不影响正在执行的任务（点右侧停止按钮\(taskKeyHint)可终止任务）",
                  "Mute microphone\(keyHintEn); the running task keeps going (click Stop\(taskKeyHintEn) to end the task)")
-            : tr("暂停收音\(keyHint)；说到一半关麦仅保留草稿不提交，不说话时静音可省 Token",
-                 "Mute microphone\(keyHintEn); mid-sentence speech stays as an unsubmitted draft")
+            : tr("暂停收音\(keyHint)，不说话时静音可省 Token",
+                 "Mute microphone\(keyHintEn) while silent")
         return Button {
             if state.live { session.toggleLive() }
         } label: {
@@ -723,7 +677,7 @@ struct AgentIsland: View {
                             source: .problem,
                             prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
                             prefilledProblem: state.answerIsProblem ? state.answer : nil,
-                            prefilledMode: state.effectiveMode.rawValue
+                            prefilledMode: state.mode.rawValue
                         ))
                     }
                     .buttonStyle(SeedActionLink())
@@ -742,9 +696,9 @@ struct AgentIsland: View {
                  verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
             if phase == .ready || (phase == .typing && !inPlaceTyping) {
                 HStack(spacing: 3) {
-                    Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
+                    Text(state.mode.title).font(.system(size: 12, weight: .medium))
                     Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                }.foregroundStyle(state.effectiveMode == .drive ? P.hold : P.ink2)
+                }.foregroundStyle(state.mode == .drive ? P.hold : P.ink2)
                     .frame(minHeight: 28)
             } else {
                 Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
@@ -752,23 +706,20 @@ struct AgentIsland: View {
             }
         }
         .fixedSize()
-        .accessibilityLabel(tr("\(state.effectiveMode.title) · 更多操作", "\(state.effectiveMode.title) · More actions"))
-        .help(state.effectiveMode.note)
+        .accessibilityLabel(tr("\(state.mode.title) · 更多操作", "\(state.mode.title) · More actions"))
+        .help(state.mode.note)
     }
 
     private var moreMenuSections: [SeedMenuSection] {
         let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
-            let locked = item == .drive && !state.driveConsent
-            let note = item == .guide ? tr("指着问，只解释和标注", "Point and ask · No actions") : item.note
-            return SeedMenuItem(
+            SeedMenuItem(
                 id: "mode-\(item.rawValue)",
                 title: item.title,
-                detail: locked ? InputMode.lockedDriveAction : note,
-                symbol: locked ? "lock" : item.icon,
-                isSelected: !locked && item == state.effectiveMode
+                detail: item.note,
+                symbol: item.icon,
+                isSelected: item == state.mode
             ) {
-                if locked { state.showSettings(.safety) }
-                else if state.mode != item { state.mode = item }
+                if state.mode != item { state.mode = item }
             }
         }
         let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
@@ -806,7 +757,7 @@ struct AgentIsland: View {
                     source: .problem,
                     prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
                     prefilledProblem: state.answer,
-                    prefilledMode: state.effectiveMode.rawValue
+                    prefilledMode: state.mode.rawValue
                 ))
             })
             actionItems.append(SeedMenuItem(id: "report", title: tr("复制诊断报告", "Copy diagnostic report"), symbol: "doc.on.doc") {

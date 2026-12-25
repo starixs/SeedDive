@@ -122,9 +122,9 @@ private func step(_ id: String, _ line: String) -> Step {
     defer { try? FileManager.default.removeItem(at: url) }
     let start = Date(timeIntervalSince1970: 1000)
     let done = TaskRecord(id: "done", title: "Finished", state: "done", started: start, ended: start.addingTimeInterval(5), mode: "guide")
-    let old = TaskRecord(id: "active", title: "Interrupted", state: "active", started: start, mode: "guide",
+    let old = TaskRecord(id: "active", title: "Interrupted", state: "active", started: start, mode: "drive",
                          notes: ["Partial result"], steps: [step("1", "say Hello")])
-    let queued = TaskRecord(id: "queued", title: "Queued", state: "queued", started: start, mode: "guide")
+    let queued = TaskRecord(id: "queued", title: "Queued", state: "queued", started: start, mode: "drive")
     try JSONEncoder().encode([old, queued, done]).write(to: url)
 
     let tasks = HistoryStore(url: url).loadForLaunch()
@@ -138,7 +138,7 @@ private func step(_ id: String, _ line: String) -> Step {
         var items: [TaskRecord] = []
         for (i, pair) in [("s1", "active"), ("s1", "queued"), ("s1", "done"), ("s10", "active")].enumerated() {
             items.append(TaskRecord(id: String(i), run: TaskBook.run(session: pair.0, task: String(i)),
-                                    title: "Test", state: pair.1, started: now, mode: "dry-run"))
+                                    title: "Test", state: pair.1, started: now, mode: "drive"))
         }
         #expect(!TaskBook.retire(session: nil, in: &items, now: now))
         #expect(TaskBook.retire(session: "s1", in: &items, now: now))

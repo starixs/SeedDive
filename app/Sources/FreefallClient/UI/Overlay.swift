@@ -139,15 +139,6 @@ struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
-            if model.islandMode && !model.questionPoints.isEmpty {
-                ForEach(Array(model.questionPoints.enumerated()), id: \.offset) { index, location in
-                    let point = local(location)
-                    if screen.contains(point) {
-                        QuestionMarkView(index: index, point: point, bounds: screen)
-                    }
-                }
-                .allowsHitTesting(false)
-            }
             if model.showsPointer && screen.insetBy(dx: -30, dy: -30).contains(tip) {
                 Group {
                     if model.islandMode {
@@ -467,7 +458,6 @@ public final class OverlayController {
     /// The drawing layer: shapes, ink and the answer card (DrawOverlay.swift).
     public let drawing = DrawOverlayController()
 
-    public var followQuestion: ((CGPoint) -> Void)?
     public var islandMode: Bool = false {
         didSet {
             guard oldValue != islandMode else { return }
@@ -558,7 +548,6 @@ public final class OverlayController {
     func step() {
         let now = BuddyModel.now
         let pointer = Displays.pointer
-        followQuestion?(pointer)
         let idle = model.isIdleStatic && drawing.store.items.isEmpty && model.pillRect == nil
         let tracksPointer = !islandMode && model.showsPointer && model.followPointer
         let pointerMoved = tracksPointer && (abs(pointer.x - lastPointer.x) > 0.5 || abs(pointer.y - lastPointer.y) > 0.5)

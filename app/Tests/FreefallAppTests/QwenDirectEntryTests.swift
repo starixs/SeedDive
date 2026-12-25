@@ -12,8 +12,9 @@ struct QwenDirectEntryTests {
         defer { store.removePersistentDomain(forName: suite) }
         store.set(provider, forKey: "provider")
         let initial = AppState(store: store, edition: .openSource)
-        let fallback = provider == Bailian.name ? Bailian.live : LiveProviders.appDefault
-        #expect(initial.selectedLiveProvider == fallback)
+        let expectedInitial = provider == Bailian.name ? LiveProviders.qwenDirect : LiveProviders.appDefault
+        #expect(initial.selectedLiveProvider == expectedInitial)
+        #expect(initial.usesSkydive == (provider == Bailian.name))
         initial.liveProvider = LiveProviders.qwenDirect
         initial.realtimeOnWake = initial.liveProvider
 
@@ -37,12 +38,11 @@ struct QwenDirectEntryTests {
         #expect(official.brainAccounts.isEmpty)
     }
 
-    @Test(arguments: ["Local", Bailian.name])
-    func switchingEnginesPreservesWakeChoice(provider: String) {
+    @Test func switchingEnginesPreservesWakeChoice() {
         let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
-        store.set(provider, forKey: "provider")
+        store.set("Local", forKey: "provider")
         let state = AppState(store: store, edition: .openSource)
         let settings = SettingsView(state: state)
         state.realtimeOnWake = nil
@@ -54,9 +54,9 @@ struct QwenDirectEntryTests {
         state.realtimeOnWake = state.selectedLiveProvider
         settings.liveEnginePicker.selection = LiveProviders.appDefault
         let restored = AppState(store: store, edition: .openSource)
-        #expect(restored.selectedLiveProvider == (provider == Bailian.name ? Bailian.live : LiveProviders.appDefault))
+        #expect(restored.selectedLiveProvider == LiveProviders.appDefault)
         #expect(restored.automaticIslandVoice)
-        #expect(settings.liveStreamNote.contains(provider == Bailian.name ? qwen : "Google"))
+        #expect(settings.liveStreamNote.contains("Google"))
         #expect(state.brainEnvironment["FREEFALL_BAILIAN_PLATFORM"] == nil)
         #expect(settings.liveEnginePicker.options.first?.title == tr("标准", "Standard"))
         #expect(settings.liveEnginePicker.options.last?.title == tr("多步任务", "Multi-step tasks"))
@@ -88,15 +88,41 @@ struct QwenDirectEntryTests {
         open.needsDisclosure = false
 
         open.provider = Bailian.name
-        open.liveProvider = LiveProviders.qwenDirect
+        open.liveProvider = LiveProviders.appDefault
+        #expect(open.usesSkydive)
+        #expect(!open.usesPushToTalkShortcut)
+        #expect(open.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)
 
+        // Turning on local transcription restores push-to-talk and refreshes global shortcuts immediately.
+        var shortcutRefreshes = 0
+        open.shortcutsChanged = { shortcutRefreshes += 1 }
+        open.voiceLocal = true
+        #expect(!open.usesSkydive)
+        #expect(open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 1)
+        open.voiceLocal = false
+        #expect(shortcutRefreshes == 2)
+        open.speechModel = "sensevoice:small"
+        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 3)
+        open.speechModel = ""
+        #expect(shortcutRefreshes == 4)
+        open.brainReportsVoiceLocal = true
+        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 5)
+        open.brainReportsVoiceLocal = nil
+        #expect(shortcutRefreshes == 6)
+        open.shortcutsChanged = nil
+
+        open.provider = "Local"
         open.liveProvider = LiveProviders.appDefault
         #expect(open.textLiveProvider == nil)
 
         open.liveProvider = LiveProviders.qwenDirect
-        open.forcedMode = .dryRun
+        open.firstLook = true
         #expect(open.textLiveProvider == nil)
+        open.firstLook = false
 
         var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisSkydive)
         let data = try JSONEncoder().encode(payload)

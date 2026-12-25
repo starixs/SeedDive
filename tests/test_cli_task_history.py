@@ -9,18 +9,21 @@ from test_voice_local import _fake_capture
 
 
 def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
+    from freefall.act.quartz import RecordingBackend
+
     _fake_capture(monkeypatch)
     planner = script if isinstance(script, FakeProvider) else FakeProvider(script=script)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: RecordingBackend())
     cfg = cli.Config(
-        provider="fake:scripted",
+        provider="ollama:scripted",
         decider="fake",
         data_dir=str(tmp_path),
         runs_dir=str(tmp_path / "runs"),
         max_turns=max_turns,
     )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    assert cli.main(["run", "--text", title, "--no-tap"]) == 0
+    assert cli.main(["run", "--yes-live", "--text", title, "--no-tap"]) == 0
     return [call["messages"][-1].content for call in planner.calls]
 
 

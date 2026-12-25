@@ -102,15 +102,6 @@ def test_element_geometry_without_accessible_text(monkeypatch):
         assert asyncio.run(ui.show(None, cmd, frame))
 
 
-def test_screen_to_frame_for_two_anchors(monkeypatch):
-    frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
-    session = SimpleNamespace(mode="guide", ring=SimpleNamespace(newest=lambda: frame), _guide_selection=lambda d: d)
-    monkeypatch.setenv("STARDIVE_GUIDE_POINTS", "[[0,0],[100,200]]")
-    assert ui.selection(session) == {"seq": 7, "points": [{"x": 50, "y": 0}, {"x": 100, "y": 100}]}
-    session.mode = "background"
-    assert ui.selection(session) is None
-
-
 def test_transcription_uses_ark_24khz(monkeypatch):
     from freefall.audio.stt import ArkTranscription
 

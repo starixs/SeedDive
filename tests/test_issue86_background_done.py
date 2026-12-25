@@ -40,13 +40,12 @@ def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
     scripts = ['press alt+tab\ndone "switched"\n', 'click 10 10\ndone "ok"\n']
     brain, provider, backend, _ = make(
         scripts,
-        background=True,
+        mode="background",
         platform="windows",
         app_client=True,
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     asyncio.run(brain.run("switch to Notepad"))
     ctx2 = provider.calls[1]["messages"][1].content
     refusal = next(line for line in ctx2.splitlines() if "refused: in Background mode" in line)
@@ -61,13 +60,12 @@ def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch
     ]
     brain, provider, backend, _ = make(
         scripts,
-        background=True,
+        mode="background",
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Google Chrome"
     result = asyncio.run(brain.run("Can you open up Google Chrome?"))
     # Nothing from the Spotlight turn reached the app, and its done was not taken.
@@ -100,7 +98,6 @@ def test_done_after_open_is_refused_while_another_app_is_in_front():
     brain, provider, backend, _ = make(
         scripts, decider=decider, max_turns=2, app_response_timeout_s=0.05, early_done_threshold=None
     )
-    brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Safari"
     result = asyncio.run(brain.run("open Google Chrome"))
     assert result.status == "unverified" and result.verified_p == 0.0
@@ -116,14 +113,13 @@ def test_background_done_after_open_is_not_checked_against_the_front_app(monkeyp
     brain, provider, backend, _ = make(
         ['open "Google Chrome"\ndone "Opened Google Chrome."\n'],
         decider=decider,
-        background=True,
+        mode="background",
         platform="macos",
         app_client=True,
         max_turns=3,
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Safari"
     result = asyncio.run(brain.run("open Google Chrome"))
     assert result.status == "done" and result.turns == 1
@@ -133,19 +129,16 @@ def test_background_done_after_open_is_not_checked_against_the_front_app(monkeyp
 
 def test_done_after_open_passes_when_the_app_is_in_front():
     brain, provider, backend, _ = make(['open "Chrome"\ndone "Opened Chrome."\n'], app_response_timeout_s=0.05)
-    brain.cfg.dry_run = False
     brain.frontmost_app = lambda: "Google Chrome"
     result = asyncio.run(brain.run("open Chrome"))
     assert result.status == "done" and result.turns == 1
 
 
-def test_done_check_is_skipped_when_the_front_app_is_unknown_or_dry_run():
-    for dry, front in ((False, None), (True, "Safari")):
-        brain, provider, backend, _ = make(['open "Google Chrome"\ndone "ok"\n'], app_response_timeout_s=0.05)
-        brain.cfg.dry_run = dry
-        brain.frontmost_app = lambda front=front: front
-        result = asyncio.run(brain.run("open Google Chrome"))
-        assert result.status == "done"
+def test_done_check_is_skipped_when_the_front_app_is_unknown():
+    brain, provider, backend, _ = make(['open "Google Chrome"\ndone "ok"\n'], app_response_timeout_s=0.05)
+    brain.frontmost_app = lambda: None
+    result = asyncio.run(brain.run("open Google Chrome"))
+    assert result.status == "done"
 
 
 def test_session_brain_knows_background_mode_and_the_reported_front_app():
@@ -156,10 +149,10 @@ def test_session_brain_knows_background_mode_and_the_reported_front_app():
     try:
         s.mode = "background"
         b = s.brain()
-        assert b.cfg.background and b.frontmost_app() is None
+        assert b.cfg.mode.is_background and b.frontmost_app() is None
         s.state["frontmost_app"] = "Google Chrome"
         assert b.frontmost_app() == "Google Chrome"
         s.mode = "drive"
-        assert not s.brain().cfg.background
+        assert not s.brain().cfg.mode.is_background
     finally:
         s.tasks.close()

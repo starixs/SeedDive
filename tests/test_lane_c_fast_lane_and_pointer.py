@@ -180,7 +180,6 @@ def test_qwen_direct_foreground_click_isolates_ai_cursor_from_next_disambiguatio
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = mode
         s.modes.add(mode)
-        s.consent = True
         s.platform = "macos"
         s.displays = {7: {"id": 7, "origin": [0, 0], "width_pt": 1280, "height_pt": 800, "scale": 1}}
         f1 = _frame(seq=1, t=10.0, w=1280, h=800, display=7)
@@ -276,13 +275,10 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
     )
     assert intent_non_browser is None
 
-    # Guide/dry-run mode, readonly intent, guide selection, pending ask option, and complex tasks must fall through!
+    # Readonly intent, pending ask option, and complex tasks must fall through!
     for kw in [
-        dict(text="往下滑", mode="guide"),
-        dict(text="往下滑", mode="dry-run"),
         dict(text="往下滑", readonly=True),
         dict(text="只看不要点", mode="drive"),
-        dict(text="往下滑", has_selection=True),
         dict(text="微信", pending_ask_options=["微信", "飞书"]),
         dict(text="打开飞书给张三发周报", mode="drive"),
         dict(text="打开飞书", capture_mode="app", allow_open=False),
@@ -323,7 +319,6 @@ def test_qwen_direct_fast_lane_runs_typed_and_voice_local_commands_with_zero_clo
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.displays = {1: {"id": 1, "origin": [0, 0], "width_pt": 1280, "height_pt": 800, "scale": 1}}
         s.state["frontmost_app"] = "Safari"
@@ -385,7 +380,6 @@ def test_fast_lane_click_never_uses_ai_contaminated_pointer(monkeypatch):
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.displays = {1: {"id": 1, "origin": [0, 0], "width_pt": 1280, "height_pt": 800, "scale": 1}}
         s.ring.push(_frame(seq=1, t=10.0, display=1))
@@ -429,7 +423,6 @@ def test_fast_lane_routes_strictly_through_safety_gate_and_denies_dangerous_comm
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.ring.push(_frame(seq=1, t=10.0, display=1))
 

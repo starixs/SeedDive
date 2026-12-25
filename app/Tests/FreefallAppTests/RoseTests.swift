@@ -115,7 +115,7 @@ struct RoseTests {
         #expect(signal() == .listening)
         task("1", "active")
         #expect(signal() == .thinking)
-        let command = WireCommand(cmdID: "cmd", line: "click 1 1", mode: "dry-run")
+        let command = WireCommand(cmdID: "cmd", line: "click 1 1", mode: "drive")
         client.events.commandBegan(command)
         #expect(signal() == .working)
         state.overlay.model.requestConfirm(id: "test", summary: "Allow?", countdown: 10)

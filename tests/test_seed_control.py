@@ -79,7 +79,7 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=(), spoken=True, platform=None):
+async def desktop(monkeypatch, mode="drive", target_app=None, *, capabilities=(), spoken=True, platform=None):
     d = Desktop()
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
@@ -88,7 +88,6 @@ async def desktop(monkeypatch, mode="dry-run", target_app=None, *, capabilities=
     d.s.platform = platform
     d.s.target_app = target_app
     d.s.modes.add(mode)
-    d.s.consent = mode == "drive"
     d.s.capabilities.add("draw")
     d.s.capabilities.update(capabilities)
     d.peer.push("session.created")
@@ -242,23 +241,15 @@ def test_canvas_without_ax_checks_the_target_not_the_whole_image(monkeypatch, li
     asyncio.run(run())
 
 
-def test_guide_can_annotate_but_cannot_click(monkeypatch):
+def test_drive_can_annotate_and_act(monkeypatch):
     async def run():
-        async with desktop(monkeypatch, "guide") as d:
-            assert {t["name"] for t in d.peer.sent[0]["session"]["tools"]} == {
-                "inspect",
-                "draw",
-                "find",
-                "say",
-                "check",
-            }
-            d.call("open", view=1, lines=['open "飞书"'])
-            assert not (await d.result("open"))["ok"]
+        async with desktop(monkeypatch, "drive") as d:
+            assert {"inspect", "cua_run_code", "draw"} <= {t["name"] for t in d.peer.sent[0]["session"]["tools"]}
             d.call("ink", "draw", view=1, line="circle 30 30 10")
             assert (await d.result("ink"))["ok"]
             d.call("click", view=1, line="click 30 30")
-            assert not (await d.result("click"))["ok"]
-            assert [c["line"] for c in d.commands] == ["circle 30 30 10"]
+            assert (await d.result("click"))["ok"]
+            assert [c["line"] for c in d.commands] == ["circle 30 30 10", "click 30 30 left"]
 
     asyncio.run(run())
 
@@ -1060,15 +1051,13 @@ def test_pixel_batch_refuses_malformed_or_oversized_input_before_posting(monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 def test_movement_does_not_wait_for_the_app_element_table(monkeypatch, mode):
     async def run():
         async with desktop(monkeypatch, mode, target_app="Canvas") as d:
             d.s.elements.receive(dict(table="old", frame_seq=0, frame=[128, 96], elements=[]))
             d.s.elements.wait_for = AsyncMock(side_effect=AssertionError("No element table for this view"))
             lines = ["move 20 20", "move 80 60"]
-            if mode == "dry-run":
-                lines += ["click 20 20", "drag 80 60 40 30"]
             d.call("fast", view=1, lines=lines)
             assert (await d.result("fast"))["ok"]
             assert [c["line"].split()[0] for c in d.commands] == [line.split()[0] for line in lines]
@@ -1720,7 +1709,7 @@ def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, ha
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "background", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize("change", ["stable", "gap", "focus", "reverted", "expired", "stalled", "missing_meta"])
 def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode, change):
     async def run():
@@ -1763,7 +1752,6 @@ def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode
     [
         ("macos", "drive", None, True),
         ("macos", "background", "Fixture", False),
-        ("macos", "dry-run", None, False),
         (None, "background", None, False),
         ("windows", "drive", None, False),
         ("linux", "background", None, False),
@@ -1778,7 +1766,6 @@ def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, targe
             monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
             d.s.mode, d.s.platform, d.s.target_app = mode, platform, target
             d.s.modes.add(mode)
-            d.s.consent = mode == "drive"
             d.s.capabilities.add("draw")
             d.peer.push("session.created")
             await d.s.receive(control("live.start", provider=SEED_REALTIME))

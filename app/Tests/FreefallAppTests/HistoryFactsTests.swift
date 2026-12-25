@@ -31,7 +31,7 @@ import Testing
     let opened = Step.executed(command, ExecOutcome(ok: true, via: "workspace", observed: observation))
     #expect(opened.applicationName == "Observed")
     #expect(Step.executed(command, ExecOutcome(ok: false, via: "workspace", observed: observation)).applicationName == nil)
-    #expect(Step.executed(command, ExecOutcome(ok: true, via: "dry-run", observed: observation)).applicationName == nil)
+    #expect(Step.executed(command, ExecOutcome(ok: true, via: "noop", observed: observation)).applicationName == nil)
     #expect(Step.executed(command, ExecOutcome(ok: true, via: "workspace")).applicationName == nil)
     let typed = Step.executed(WireCommand(cmdID: "d", line: #"type #1 "private-input""#),
                               ExecOutcome(ok: true, via: "ax-value", observed: observation))

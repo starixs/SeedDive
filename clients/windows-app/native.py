@@ -872,7 +872,7 @@ def _identity_matches(actual, name, key):
 def prepare_bound_app(name, key, mode="background", display=None):
     """Restore a minimized or tray-hidden bound app before launching stardive-windows.
 
-    In background/dry-run/guide modes, restores with SW_SHOWNOACTIVATE so the user's
+    In background mode, restores with SW_SHOWNOACTIVATE so the user's
     foreground window focus is never stolen.
     """
     actual_name, (binding, handle) = _lookup_app_window(name)

@@ -162,14 +162,40 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .unimplCard p{margin-top:4px;color:#66737a}
 .inlineActions{display:flex;align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap}
 .linkBtn{color:var(--accent);padding:4px 6px;font-size:13px;text-decoration:underline;border:0}
+.shortcutCapBtn{border:1px solid #d6d5d1;border-radius:5px;padding:4px 7px;color:#48565a;background:transparent;font:12px Consolas;font-weight:400;line-height:normal;cursor:pointer;transition:border-color .15s,background .15s,color .15s}
+.shortcutCapBtn:hover{border-color:#9bbac2;background:#f2f7f8;color:#1b242a}
+.shortcutCapBtn.recording{border-color:var(--accent);background:var(--wash);color:var(--accent)}
+.shortcutNote{margin-top:4px;font-size:12px;line-height:1.5}
+.shortcutNote.blocking{color:#ae1733}
+.shortcutNote.warning{color:#8a4c00}
 .infoBox{margin-top:10px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f7f6f3;font-size:13px}
 .infoBox p{margin-top:6px}
 .stepper{display:inline-flex;align-items:center;gap:6px}
 .stepper button{padding:4px 10px;min-width:30px}
-.brandCard{display:flex;align-items:center;gap:14px;padding:16px;border:1px solid var(--line);border-radius:14px;background:#fff;margin-bottom:8px}
+.brandCard{display:flex;align-items:center;gap:14px;padding:16px;border:1px solid var(--line);border-radius:14px;background:#fff;margin-bottom:8px;flex-wrap:wrap}
 .brandCard img{width:48px;height:48px;border-radius:12px}
+.brandMeta{flex:1;min-width:180px}
 .brandCard strong{font-size:18px;display:block}
 .brandCard p{margin-top:4px}
+.wechatIcon{width:17px;height:17px;flex:none;stroke:none!important;fill:none}
+.wechatPill{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid #bfe6cf;background:#f0fbf5;color:#146c3e;font-size:13px;font-weight:550;white-space:nowrap}
+.wechatPill:hover{background:#e2f6eb;border-color:#9cdbb6}
+.feedbackQrCard{display:flex;align-items:center;gap:18px;padding:16px;border:1px solid #d5e6dc;border-radius:14px;background:#fff;margin-top:8px;flex-wrap:wrap}
+.feedbackQrBox{flex:none;padding:10px;border-radius:12px;border:1px solid #e6e3df;background:#ffffff;display:grid;place-items:center;transition:transform .14s ease,box-shadow .14s ease}
+.feedbackQrBox:hover{background:#ffffff;box-shadow:0 4px 14px #1021321a;transform:translateY(-1px)}
+.feedbackQrBox img{width:132px;height:132px;border-radius:4px;display:block;object-fit:contain}
+.feedbackQrBody{flex:1;min-width:200px}
+.feedbackQrHead{display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap}
+.feedbackQrHead strong{font-size:15px;color:#1b242a}
+.feedbackQrBody p{margin-top:8px}
+.feedbackQrStatus{margin-top:6px!important;font-size:12px!important;color:#006983!important;min-height:18px}
+.feedbackQrStatus:empty{display:none}
+.modalCard.feedbackModalCard{width:min(360px,100%);text-align:center}
+.feedbackModalClose{padding:4px 10px;font-size:12px}
+.feedbackModalBody{display:flex;flex-direction:column;align-items:center;padding:18px 0 10px}
+.feedbackModalQrBox{padding:14px;border-radius:14px;border:1px solid #e6e3df;background:#ffffff;box-shadow:0 4px 16px #10213212}
+.feedbackModalQrBox img{width:220px;height:220px;display:block;border-radius:4px;object-fit:contain}
+.feedbackModalCaption{margin-top:12px;font-size:13px;color:#49585e;font-weight:500}
 .mono{font-family:Consolas,monospace;font-size:12px;color:#505e65}
 .progressRow{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;color:#505e65}
 .progressRow progress{flex:1;height:10px;accent-color:var(--accent)}
@@ -224,15 +250,6 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .obAlertBanner{padding:10px 14px;border:1px solid #e7c995;border-radius:12px;background:#fff7e6;color:#704617;font-size:12px;margin-top:10px}
 .badge.ok{background:#e5f7f0;color:#006d53}
 @media (max-width:560px){.obStepBar,.obChoiceGrid{grid-template-columns:1fr}}
-.quickMenu{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
-.quickModes{display:flex;align-items:center;gap:4px;flex:1;min-width:0}
-.quickMenu button{padding:5px 8px;font-size:12px;border-radius:8px;white-space:nowrap}
-#quickClose{display:inline-flex;align-items:center;justify-content:center;padding:5px 7px}
-#quickClose svg{width:16px;height:16px;stroke-width:2}
-.quickModes button.active{background:#0d92b055;color:#fff;border:1px solid #78e1ff80}
-#island .pill.quick-open .island-tools{display:none}
-#island .pill.quick-open{grid-template-columns:minmax(0,1fr)}
-#island .pill.quick-open #choices{display:none}
 #island .pill.has-choices{
   grid-template-columns:minmax(0,1fr) auto;
   grid-template-rows:26px 32px;

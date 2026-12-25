@@ -17,9 +17,7 @@ enum Connect {
             guard let u = URL(string: s) else { fail("bad --brain URL") }
             cfg.brainURL = u
         }
-        cfg.mode = args.mode(default: .background)
-        cfg.driveConsent = args.flags.contains("drive-consent")
-        if cfg.mode == .drive && !cfg.driveConsent { fail("drive mode needs --drive-consent (it moves your real pointer)") }
+        cfg.mode = args.mode(default: .defaultMode)
         cfg.targetApp = args.app
         guard let capture = CaptureMode.resolve(args.options["capture"], targetApp: args.app) else {
             fail("unknown capture '\(args.options["capture"] ?? "")' (screen|app)")
@@ -87,14 +85,13 @@ enum Connect {
         s.events.disconnected = { why in log("disconnected: \(why)"); exit(why.contains("1000") ? 0 : 3) }
         s.events.label = { l in log("label \(l.label)\(l.detail.map { " (\($0))" } ?? "")") }
         s.events.say = { log("say \"\($0)\"") }
-        s.events.guide = { m in
+        s.events.overlayMark = { m in
             func f(_ v: CGFloat) -> String { String(format: "%.1f", Double(v)) }
-            var line = "guide \(m.kind)"
+            var line = "overlay \(m.kind)"
             if let p = m.point { line += " at \(f(p.x)),\(f(p.y))" }
             if let r = m.rect { line += " rect \(f(r.minX)),\(f(r.minY)),\(f(r.width)),\(f(r.height))" }
             if let l = m.label { line += " label \"\(l)\"" }
             log(line)
-            // Guide callbacks precede the synchronous overlay update.
             if m.kind == "point", let o = overlay {
                 DispatchQueue.main.async {
                     let tip = o.model.pose.tip

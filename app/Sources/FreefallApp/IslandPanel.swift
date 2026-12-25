@@ -8,8 +8,6 @@ import SwiftUI
 extension InputMode {
     var arkTitle: String {
         switch self {
-        case .guide: return tr("指导", "Guide")
-        case .dryRun: return tr("预演", "Dry run")
         case .drive: return tr("前台", "Drive")
         case .background: return tr("后台", "Background")
         }
@@ -17,8 +15,6 @@ extension InputMode {
 
     var arkHint: String {
         switch self {
-        case .guide: return tr("指给你看，由你操作。", "Shows where to go. You do the clicking.")
-        case .dryRun: return tr("模拟操作，不实际点击。移动鼠标可接管。", "Previews steps without clicking. Move the pointer to take over.")
         case .drive: return tr("实际操作你的键鼠，移动鼠标可接管。", "Uses real input. Move the pointer to take over.")
         case .background: return tr("实际操作目标应用，鼠标保持原位。", "Acts inside the shared app while your pointer stays put.")
         }

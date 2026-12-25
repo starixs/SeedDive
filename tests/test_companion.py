@@ -74,7 +74,7 @@ def test_memory_hint_is_capped_and_marked():
 FIELD_FOCUS = dict(held=[], frontmost_app=None, pointer=dict(x=1, y=1), ax_focus=dict(role="AXTextArea", title="Notes"))
 
 
-def test_insert_types_through_the_gate_in_dry_run():
+def test_insert_types_through_the_gate():
     async def run(focus):
         async with client() as (ws, s):
             if focus:
@@ -82,8 +82,11 @@ def test_insert_types_through_the_gate_in_dry_run():
             await send(ws, "answer.insert", text="The meeting is at 3 pm.\nBring the slides.")
             await until(ws, "computer.safety.started")
             await until(ws, "computer.safety.finished")
+            if not focus:
+                q = await until(ws, "confirm.request")
+                await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             c = (await until(ws, "computer.commands"))["cmds"][0]
-            assert c["mode"] == "dry-run"
+            assert c["mode"] == "drive"
             assert c["line"] == 'type "The meeting is at 3 pm. Bring the slides."'
             await ack(ws, c)
             return await s.job, c["line"]
@@ -91,9 +94,9 @@ def test_insert_types_through_the_gate_in_dry_run():
     job, line = asyncio.run(run(focus=True))
     assert job == [line + " (ok)"]
     # With no focus report the spaces could press a focused button, so the
-    # gate would ask (tests/test_gate_round3.py, F4).
+    # gate asks for confirmation before typing (tests/test_gate_round3.py, F4).
     job, line = asyncio.run(run(focus=False))
-    assert job == [line + " (ok, would ask user)"]
+    assert job == [line + " (ok)"]
 
 
 def test_insert_dangerous_text_is_blocked_by_the_gate():
@@ -228,7 +231,7 @@ def test_private_mode_insert_types_only_into_the_shared_app():
     async def run():
         async with client("background") as (ws, s):
             # Private mode in Drive (as session.create with target_app and consent would set).
-            s.target_app, s.mode, s.modes, s.consent = "Notes", "drive", s.modes | {"drive"}, True
+            s.target_app, s.mode, s.modes = "Notes", "drive", s.modes | {"drive"}
             # Another app is frontmost (the client reports null then): refused,
             # and `until` fails if any computer.commands is sent.
             await send(ws, "client.state", held=[], frontmost_app=None)

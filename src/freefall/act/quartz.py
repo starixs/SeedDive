@@ -171,10 +171,10 @@ class QuartzBackend:
         raise ValueError(f"unknown event kind {e.kind}")
 
 
-class DryRunBackend:
-    """Records events instead of posting them. Injects nothing."""
+class RecordingBackend:
+    """In-memory event recorder for offline tests and wire sinks. Injects nothing."""
 
-    name = "dry-run"
+    name = "recording"
 
     def __init__(self) -> None:
         self.posted: list[OSEvent] = []

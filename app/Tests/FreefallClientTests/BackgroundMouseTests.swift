@@ -22,7 +22,6 @@ import FreefallCore
 
         var config = SessionConfig()
         config.mode = mode
-        config.driveConsent = true
         config.captureEnabled = false
         let poster = RecordingPoster()
         let session = ClientSession(config: config, overlay: nil, poster: poster)

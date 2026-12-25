@@ -23,7 +23,8 @@ import Testing
     @Test(arguments: [false, true])
     func changingOnlyTruncationPublishesANewTable(initiallyCut: Bool) throws {
         var config = SessionConfig()
-        config.mode = .dryRun
+        config.mode = .drive
+        config.recordInputOnly = true
         config.inputTap = false
         config.captureEnabled = false
         let client = ClientSession(config: config)

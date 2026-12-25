@@ -91,7 +91,7 @@ async def conversation():
         turn_busy=lambda: bool(s.job and not s.job.done()),
         stopping=False,
         acting=False,
-        mode="guide",
+        mode="drive",
         target_app=None,
         capture_mode="screen",
         display=1,

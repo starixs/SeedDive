@@ -69,7 +69,7 @@ def test_cleanup_timeout_and_a_previously_handled_cancel_are_not_a_new_stop(monk
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.sleep(0)
-            assert await session.live_act(["press tab"]) == ["press tab (ok, simulated)"]
+            assert await session.live_act(["press tab"]) == ["press tab (ok)"]
             release.assert_awaited_once()
         finally:
             await session.close()

@@ -26,7 +26,7 @@ from freefall.config import Config
 from freefall.providers import get_provider
 from freefall.providers.fake import DEMO_SCRIPT
 from freefall.server import Hub
-from freefall.server.dispatch import DryRunOnly, WireSink
+from freefall.server.dispatch import WireSink
 from freefall.server.session import HEADER, Session
 
 FAKE_OR_KEY = "sk-or-v1-" + "x" * 24  # synthetic, built at runtime
@@ -307,17 +307,18 @@ async def _send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 
 
-def test_demo_runs_end_to_end_in_dry_run():
-    """What the app's "Try a dry run" button does, with no key and no network."""
+def test_demo_runs_end_to_end():
+    """What the app's first-look demo does, with no key and no network."""
 
     async def run():
-        hub = Hub(Config(provider="fake:demo", decider="local"))
+        hub = Hub(Config(provider="fake:demo", decider="local", confirmations=False))
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-                await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+                await _send(ws, "session.create", mode="drive", modes=["drive"])
                 await ws.send(_frame())
-                await _send(ws, "input.text.append", text="show me a dry run")
+                await _send(ws, "input.text.append", text="find the search button")
                 lines, said = [], []
+                seq = 18
                 async with asyncio.timeout(10):
                     while True:
                         ev = json.loads(await ws.recv())
@@ -328,6 +329,8 @@ def test_demo_runs_end_to_end_in_dry_run():
                                 await _send(
                                     ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)]
                                 )
+                                seq += 1
+                                await ws.send(_frame(seq))
                         elif ev["type"] == "say":
                             said.append(d["text"])
                         elif ev["type"] == "error":
@@ -351,8 +354,7 @@ async def _session(cfg, mode):
                 ws,
                 "session.create",
                 mode=mode,
-                modes=["dry-run", "background", "drive"],
-                drive_consent=True,
+                modes=["drive", "background"],
                 **owner_fields(),
             )
             await ws.send(_frame())
@@ -362,46 +364,10 @@ async def _session(cfg, mode):
             yield ws, next(iter(hub.sessions))
 
 
-@pytest.mark.parametrize("mode", ["background", "drive"])
-def test_scripted_model_never_acts_outside_dry_run(mode):
-    """Demo picked, Drive allowed: the scripted click and typing must not reach a real app."""
-
-    async def run():
-        async with _session(Config(provider="fake:demo", decider="local"), mode) as (ws, s):
-            await _send(ws, "input.text.append", text="hi")
-            async with asyncio.timeout(5):
-                while True:
-                    ev = json.loads(await ws.recv())
-                    assert ev["type"] != "computer.commands", ev
-                    if ev["type"] == "error":
-                        assert ev["data"]["code"] == "dry_run_only", ev
-                        assert "dry-run only" in ev["data"]["message"]
-                        break
-            # The MCP/control path and a per-task provider override are refused too.
-            with pytest.raises(DryRunOnly):
-                await s.call("run_task", text="hi", mode=mode)
-            assert s.job is None and s.mode == mode
-
-    asyncio.run(run())
-
-
-def test_per_task_scripted_provider_refused_outside_dry_run():
-    async def run():
-        async with _session(Config(provider="openrouter:some/model", decider="local"), "background") as (_, s):
-            with pytest.raises(DryRunOnly):
-                await s.call("run_task", text="hi", provider="fake:demo")
-            assert s.job is None
-
-    asyncio.run(run())
-
-
-def test_scripted_sink_refuses_each_line_outside_dry_run():
-    """Defence in depth: even if the mode changed mid-task, scripted lines stay unsent."""
-    s = Session(Config())
-    s.mode = "background"
-    res = asyncio.run(WireSink(s, scripted=True).execute(parse_line("click 640 360"), None))
-    assert res.error == "dry_run_only"
-    s.tasks.close()
+def test_scripted_model_refused_by_cli_run(capsys):
+    """A scripted provider replays fixed clicks and keys and must never drive a local desktop via CLI."""
+    assert main(["run", "--yes-live", "--provider", "fake:demo", "--text", "hi"]) == 2
+    assert "scripted model" in capsys.readouterr().out
 
 
 def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):

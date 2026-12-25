@@ -434,7 +434,7 @@ async def replay(p, path):
         return [(t, e) for t, e in messages if e["type"] == kind]
 
     d = Desktop()
-    d.s.mode = "dry-run"
+    d.s.mode = "drive"
     d.s.modes.add(d.s.mode)
     p.setenv("SEED_REALTIME_API_KEY", "offline")
     p.setenv("ARK_API_KEY", "offline")

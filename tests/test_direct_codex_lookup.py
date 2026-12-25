@@ -25,7 +25,7 @@ def test_direct_commands_do_not_look_for_codex(monkeypatch, spec):
         async def emit(kind, **data):
             if kind == "computer.commands":
                 for cmd in data["cmds"]:
-                    assert cmd["mode"] == "dry-run"
+                    assert cmd["mode"] == "drive"
                     sent.append(cmd["line"])
                     session.resolve(cmd["cmd_id"], {"ok": True, "at": 1})
 

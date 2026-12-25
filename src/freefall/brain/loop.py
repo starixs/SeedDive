@@ -13,7 +13,7 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, TextIO, Protocol
 
@@ -26,14 +26,12 @@ from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
-    GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MAX_STROKE_POINTS,
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
     PIXELS,
-    SHOW_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -43,6 +41,7 @@ from ..commands import (
     parse_line,
     quote,
 )
+from ..modes import DEFAULT_MODE, ExecutionMode, parse_mode
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
@@ -63,7 +62,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, explorer_target, folder_demo, folder_shortcut, navigation_target, unresolved_folder
+from .completion import FolderGoal, explorer_target, folder_shortcut, navigation_target, unresolved_folder
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -207,9 +206,9 @@ def sends_keys(cmd: Command) -> bool:
 @dataclass
 class BrainConfig:
     max_turns: int = 6
-    # Optional hard ceiling above max_turns. When set higher than max_turns
-    # (and not in guide or dry-run mode), turns that make verified local
-    # progress may extend one turn at a time up to this hard cap.
+    # Optional hard ceiling above max_turns. When set higher than max_turns,
+    # turns that make verified local progress may extend one turn at a time
+    # up to this hard cap.
     max_turns_hard: int | None = None
     # Early A -> B -> A oscillation breaker for long-horizon runs (when
     # max_turns exceeds the short default budget). 0 disables early halt.
@@ -219,14 +218,15 @@ class BrainConfig:
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
-    dry_run: bool = True
+    # Single domain mode: foreground ("drive", default) or "background".
+    mode: ExecutionMode = DEFAULT_MODE
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
     # After a turn that acted but did not say done, ask step_done about the
     # whole task while the next planner turn starts; at or above this the task
     # ends verified and that turn's commands never run. None disables it.
     early_done_threshold: float | None = 0.8
-    replan_check: bool | None = None  # default: on in live mode only
+    replan_check: bool | None = None  # default: on
     replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
     show_events: bool = True
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
@@ -235,10 +235,6 @@ class BrainConfig:
     # The user's spoken language (ISO 639-1, "" = not set): a hint in the
     # planner prompt. Command words stay English whatever it is.
     language: str = ""
-    # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
-    # refused here before the safety gate or the client sees it. A turn that
-    # does not ask to inspect ends the run: the user acts next.
-    guide: bool = False
     # The client's OS from session.create: macos, windows or linux. The
     # planner prompt names ctrl shortcuts instead of cmd off macOS.
     platform: str | None = None  # None: the brain's own OS (platforms.py)
@@ -251,11 +247,6 @@ class BrainConfig:
     draw_visible: bool = False
     # The StarDive app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
-    # Background mode: input goes to one app's pid, so global shortcuts
-    # (Spotlight, Start, the app switcher) never reach the system. They are
-    # refused here with feedback, and the rest of that turn is skipped: its
-    # typing would land in the target app instead.
-    background: bool = False
     # The longest a run waits while the client holds screen frames (it
     # cannot hide a password field, or Accessibility is off) before it stops
     # and names the cause.
@@ -266,6 +257,9 @@ class BrainConfig:
     # like Background's, with the rest of that turn.
     private_drive: bool = False
     private_capture: bool = False
+
+    def __post_init__(self) -> None:
+        self.mode = parse_mode(self.mode)
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -461,7 +455,6 @@ class Brain:
         self.completion_trace: Callable[[str], None] | None = None
         self._trace_start = 0.0
         self._trace_turn = 0
-        self._demo_lines: list[str] = []
         self._directory_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
         self._folder_issue = ""
@@ -535,6 +528,7 @@ class Brain:
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
         self.cfg = config or BrainConfig()
+        self.cfg.mode = parse_mode(self.cfg.mode)
         self.print = printer or Printer(clock)
         self.cursor = cursor
         self.ax_chain = ax_chain
@@ -542,7 +536,6 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.transcript: list[str] = []
-        self.guide_selection: Callable[[], tuple[Frame, tuple[tuple[int, int], ...]] | None] | None = None
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
@@ -580,10 +573,7 @@ class Brain:
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
         self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
         self.last_point = None  # PointResult of the last `point` line
-        self._inspected = False  # guide: this turn asked to inspect, so another turn follows
-        self._answer_refused = self._guide_reply = False
-        self._showed = False  # guide: this turn had a line that was not refused
-        self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
+        self._refused_turn = False  # background/private: a disallowed shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
         # strokes started, move points in the stroke held now, and whether a
         # line went past a limit (the rest of the turn is skipped).
@@ -591,7 +581,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
-        self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        self.said: list[str] = []  # say lines, in order (follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
@@ -767,16 +757,16 @@ class Brain:
 
     # ---------------------------------------------------------------- dispatch
     def refuses(self, cmd: Command) -> bool:
-        """Guide mode never acts: True for every line it does not allow.
-        Background mode: True for global shortcuts and the rest of their turn,
-        but never for the move back and release that let go of the mouse.
-        After a refusal skips the rest of a turn, a release line still runs:
-        letting go of what is held always does (as `_stroke_limit`), so a
-        `hold shift` before the refused line is not left down."""
-        if self._refused_turn and not self.cfg.guide and self._lets_go(cmd):
+        """Background / Private mode: True for global shortcuts and the rest of
+        their turn, and for oversized type lines, but never for the move back
+        and release that let go of the mouse. After a refusal skips the rest of
+        a turn, a release line still runs: letting go of what is held always
+        does (as `_stroke_limit`), so a `hold shift` before the refused line is
+        not left down."""
+        if self._refused_turn and self._lets_go(cmd):
             return False
         if (
-            self.cfg.background
+            self.cfg.mode.is_background
             and not self._releasing
             and (self._refused_turn or global_shortcut(cmd, self.cfg.platform))
         ):
@@ -787,13 +777,9 @@ class Brain:
             and (self._refused_turn or private_drive_shortcut(cmd, self.cfg.platform))
         ):
             return True
-        if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
+        if not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
-        # A done after a refused answer would mark an empty Guide turn as
-        # shown. Let the planner see the refusal and try a supported reply.
-        if self.cfg.guide and cmd.verb == "done" and self._answer_refused and not self._guide_reply:
-            return True
-        return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+        return False
 
     def _lets_go(self, cmd: Command) -> bool:
         """A release that lets go of something: any key, or the mouse while it is held."""
@@ -822,63 +808,49 @@ class Brain:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "deny"
-        if not self.cfg.guide:
-            # Background: never a `done` from a turn whose plan could not run.
-            if self._refused_turn:
-                self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was refused)")
-            else:
-                self._refused_turn = True
-                if (why := self._type_too_long(cmd)) is not None:
-                    n = len(cmd.args.get("text", ""))
-                    self.confirmed.append(f"type ({n} characters) (refused: too long for one type line)")
-                    self.feedback.append(f"{why} The rest of that turn was skipped.")
-                    self.print(f"  REFUSED type of {n} characters: too long for one type line")
-                    self._log("type_too_long", chars=n)
-                    self._finish_timing(timing)
-                    return
-                if self.cfg.private_drive:
-                    self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
-                    if resolve_platform(self.cfg.platform) == "macos":
-                        why = (
-                            "in Private mode keys go only to the shared app, so system shortcuts (app search, "
-                            "the app switcher) and screenshots do nothing"
-                        )
-                    else:
-                        why = "in Private mode system shortcuts and screenshots are not sent"
-                    self.feedback.append(
-                        f"{cmd.as_written} refused: {why}. Work inside the shared app. "
-                        "The rest of that turn was skipped."
+        # Never accept a `done` from a turn whose plan could not run.
+        if self._refused_turn:
+            self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was refused)")
+        else:
+            self._refused_turn = True
+            if (why := self._type_too_long(cmd)) is not None:
+                n = len(cmd.args.get("text", ""))
+                self.confirmed.append(f"type ({n} characters) (refused: too long for one type line)")
+                self.feedback.append(f"{why} The rest of that turn was skipped.")
+                self.print(f"  REFUSED type of {n} characters: too long for one type line")
+                self._log("type_too_long", chars=n)
+                self._finish_timing(timing)
+                return
+            if self.cfg.private_drive:
+                self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
+                if resolve_platform(self.cfg.platform) == "macos":
+                    why = (
+                        "in Private mode keys go only to the shared app, so system shortcuts (app search, "
+                        "the app switcher) and screenshots do nothing"
                     )
-                    self.print(f"  REFUSED {cmd.raw}: private mode")
-                    self._log("private_refused", line=cmd.raw)
-                    self._finish_timing(timing)
-                    return
-                self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
-                how = (
-                    'To launch or switch to an app write open "App Name".'
-                    if can_open
-                    else "Work inside the app you are given, or click inside one of its windows."
-                )
+                else:
+                    why = "in Private mode system shortcuts and screenshots are not sent"
                 self.feedback.append(
-                    f"{cmd.as_written} refused: in Background mode keys reach only the app in front, so system "
-                    f"shortcuts (app search, the app switcher) do nothing. {how} The rest of that turn was skipped."
+                    f"{cmd.as_written} refused: {why}. Work inside the shared app. "
+                    "The rest of that turn was skipped."
                 )
-                self.print(f"  REFUSED {cmd.raw}: background mode")
-                self._log("background_refused", line=cmd.raw)
-            self._finish_timing(timing)
-            return
-        if cmd.verb == "done":
-            self.confirmed.append(f"{cmd.as_written} (skipped: the answer was not shown)")
-            self._finish_timing(timing)
-            return
-        self.confirmed.append(f"{cmd.as_written} (refused: guide mode never acts)")
-        self.feedback.append(
-            f"{cmd.as_written} refused: Guide mode never acts. Show it with point, circle or arrow "
-            "and let the user do it."
-        )
-        self.print(f"  REFUSED {cmd.raw}: guide mode")
-        self._log("guide_refused", line=cmd.raw)
+                self.print(f"  REFUSED {cmd.raw}: private mode")
+                self._log("private_refused", line=cmd.raw)
+                self._finish_timing(timing)
+                return
+            self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
+            can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+            how = (
+                'To launch or switch to an app write open "App Name".'
+                if can_open
+                else "Work inside the app you are given, or click inside one of its windows."
+            )
+            self.feedback.append(
+                f"{cmd.as_written} refused: in Background mode keys reach only the app in front, so system "
+                f"shortcuts (app search, the app switcher) do nothing. {how} The rest of that turn was skipped."
+            )
+            self.print(f"  REFUSED {cmd.raw}: background mode")
+            self._log("background_refused", line=cmd.raw)
         self._finish_timing(timing)
 
     def refuses_draw(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> bool:
@@ -895,8 +867,6 @@ class Brain:
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "deny"
         timing.extra["soft"] = True
-        if cmd.verb in ("answer", "el_answer"):
-            self._answer_refused = True
         self.confirmed.append(f"{cmd.as_written} (not drawn: {why})")
         self.feedback.append(f"{cmd.as_written} not drawn: {why}")
         self.print(f"  NOT DRAWN {cmd.raw}: {why}")
@@ -1485,11 +1455,6 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
-        self._showed = True
-        if self.cfg.guide and (cmd.verb == "say" or (cmd.verb in SHOW_VERBS and cmd.verb != "clear")):
-            self._guide_reply = True
-        if cmd.verb == "inspect":
-            self._inspected = True
         cmd = self._snap(cmd)
         if cmd.verb == "point":
             if assessment is not None:
@@ -1618,11 +1583,9 @@ class Brain:
                     self._skip_stopped(cmd, timing, held)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
-        if res.error is None and cmd.verb in MUTATING and not self.cfg.dry_run:
+        if res.error is None and cmd.verb in MUTATING:
             # Sent, and the client or the OS took it. A line dropped before
-            # this point (after an interrupt, a refused draw, a skip) never ran,
-            # and in dry-run nothing reaches the desktop (the app's Dry-run
-            # client answers ok with no input posted).
+            # this point (after an interrupt, a refused draw, a skip) never ran.
             self._actions_run += 1
             safe_line = "type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written
             self._progress_actions = (self._progress_actions + [safe_line])[-12:]
@@ -1646,7 +1609,7 @@ class Brain:
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
-                self._copied_this_turn |= cmd.verb == "copy" and not self.cfg.dry_run
+                self._copied_this_turn |= cmd.verb == "copy"
             # A clipboard write cannot confirm an earlier click.
             navigation = self._navigation and (
                 opens_by_double_click(cmd) or (cmd.verb == "press" and chord_keys(cmd.args["keys"]) == {"cmd", "o"})
@@ -1684,10 +1647,6 @@ class Brain:
                     self._finish_timing(timing)
                     return
         status = "ok" if res.error is None else f"error: {res.error}"
-        if self.cfg.dry_run and res.events:
-            status = "ok, simulated"
-        if verdict.action == "confirm":
-            status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
@@ -1698,7 +1657,7 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
-            if self.cfg.background and res.opened_kind == "app" and self._opened is not None:
+            if self.cfg.mode.is_background and res.opened_kind == "app" and self._opened is not None:
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
                 # model opened the app again and again ("switch to safari"
@@ -1768,7 +1727,7 @@ class Brain:
             frames=self.ring,
             dispatch=dispatch,
             should_stop=lambda: self.killswitch.stopped or self.interrupted.is_set(),
-            stop_after_press=self.cfg.dry_run,
+            stop_after_press=False,
         )
         timing.dispatched_t = self.clock.now()
         summary = result.summary()
@@ -1801,8 +1760,7 @@ class Brain:
             gate += f" [{verdict.reason}]"
         evs = " ".join(e.describe() for e in events if e.kind != "sleep")
         if self.cfg.show_events and evs:
-            prefix = "would post" if self.cfg.dry_run else "posted"
-            self.print(f"  {prefix}: {evs}")
+            self.print(f"  posted: {evs}")
         self.print(f"  gate: {gate} | {timing.format()}")
 
     def _finish_timing(self, timing: ActionTiming) -> None:
@@ -1975,18 +1933,6 @@ class Brain:
             self.extra_images = [f for f in self.extra_images if ready(f)]
             if self.table is not None and self.table.frame_seq < frame.meta.get("tables_from", 0):
                 self.table = None
-        points = None
-        if self.cfg.guide and self.guide_selection:
-            selection = self.guide_selection()
-            self.guide_selection = None
-            if selection:
-                selected, points = selection
-                if selected is not frame:
-                    self.table = None  # the current AX table may describe different content
-                frame = selected
-                frames = [frame]
-            else:
-                points = ()
         self.table, local_lines = await self._visible_plan(frame, turn)
         table = self.table
         request_t = self.clock.now()
@@ -2060,15 +2006,12 @@ class Brain:
             transcript=self.transcript,
             cursor_px=cursor_px,
             hints=[*self.hints, *landmarks],
-            dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
-            guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
-        context = build_context(**parts, guide_points=points)
-        self._demo_lines = []
+        context = build_context(**parts)
         self._folder_issue = ""
         if (
             self._folder_request
@@ -2089,17 +2032,8 @@ class Brain:
                 shortcut = folder_shortcut(self.task)
                 self._planned_folder = goal
                 point = table.center(row, self.space)
-                if self.cfg.guide or self.cfg.dry_run:
-                    self._demo_lines = folder_demo(
-                        row,
-                        point,
-                        guide=self.cfg.guide,
-                        shortcut=shortcut,
-                        chinese=self.cfg.language.startswith("zh") or bool(re.search(r"[一-鿿]", self.task)),
-                    )
-                else:
-                    hint = folder_hint(row, shortcut, point)
-                    context = build_context(**{**parts, "hints": [*self.hints, hint]}, guide_points=points)
+                hint = folder_hint(row, shortcut, point)
+                context = build_context(**{**parts, "hints": [*self.hints, hint]})
                 self._progress(hint="shortcut" if shortcut else "folder", row=row)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2111,9 +2045,8 @@ class Brain:
         self.extra_images = []
         prompt = system_prompt(
             self.space,
-            pointer=self.pointer is not None and not self.cfg.guide,
+            pointer=self.pointer is not None,
             elements=bool(table),
-            guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
@@ -2123,7 +2056,7 @@ class Brain:
         )
         if note := getattr(self.provider, "planner_note", ""):
             prompt += "\n" + note
-        if self.display_context and not self.cfg.guide and not self.cfg.draw:
+        if self.display_context and not self.cfg.draw:
             prompt += (
                 '\nFor a screen-reading question, put the complete answer in one done "answer" line. '
                 'Use say "question" if you need clarification. Do not act to answer a read-only question.'
@@ -2213,26 +2146,26 @@ class Brain:
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 # A clipboard preview can matter to verification, but is not an app response.
-                if not self.cfg.dry_run and cmd.verb in MUTATING and cmd.verb != "copy":
+                if cmd.verb in MUTATING and cmd.verb != "copy":
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)
 
         assessments = []
 
-        # Local demonstrations still pass the ordinary parser, gate, mode
-        # restrictions and client receipts. No simulated step may run live.
-        async def demonstration():
-            yield "\n".join(local_lines or self._directory_lines or self._demo_lines) + "\n"
+        # Local resolved lines still pass the ordinary parser, gate, mode
+        # restrictions and client receipts.
+        async def local_stream():
+            yield "\n".join(local_lines or self._directory_lines) + "\n"
 
         stream = (
-            demonstration()
-            if local_lines or self._directory_lines or self._demo_lines
+            local_stream()
+            if local_lines or self._directory_lines
             else self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         )
         replan_task = None
-        replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
-        if replan and not self.cfg.guide:
+        replan = self.cfg.replan_check if self.cfg.replan_check is not None else True
+        if replan:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         text_parts: list[str] = []
 
@@ -2286,13 +2219,9 @@ class Brain:
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
                 plan = self._plan(p)
-                assessment = None
-                # Guide still reports the refusal in _dispatch. By then a speculative
-                # risk check could already have sent the screenshot to a decider.
-                if not self.cfg.guide or p.verb in GUIDE_VERBS:
-                    context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-                    assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                    assessments.append(assessment)
+                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+                assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
                 if p.verb == "done":
                     done_queued = True
@@ -2449,11 +2378,7 @@ class Brain:
         if self.agent_trace_sink is not None:
             from ..agent_trace import emit_agent_trace, format_dim
 
-            mode = (
-                "guide"
-                if self.cfg.guide
-                else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
-            )
+            mode = self.cfg.mode.value
             step_fields: dict[str, object] = {
                 "agent": "planner",
                 "task": self._trace_task_id or None,
@@ -2529,7 +2454,7 @@ class Brain:
             # every turn and end as max_turns with nothing sent (public #1226).
             # A reply whose every line was rejected, or that was prose only,
             # did the same in every mode (#1226 follow-up).
-            refused = self._refused_turn and not self.cfg.guide
+            refused = self._refused_turn
             if refused or self._no_line_turn:
                 self._refused_streak += 1
                 self._unread_streak += not refused
@@ -2974,8 +2899,6 @@ class Brain:
     ) -> tuple[bool, str]:
         """Decide locally (0 model cost) whether this turn demonstrated genuine,
         safe forward progress that warrants one extra turn."""
-        if self.cfg.dry_run or self.cfg.guide:
-            return False, "mode_fixed"
         if self._stopping():
             return False, "stopped"
         if self._deadline is not None and (self._deadline - self.clock.now()) < self.cfg.extend_min_remaining_s:
@@ -3108,7 +3031,7 @@ class Brain:
         acknowledgement; when the client says when it posted the input and
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
-        if not self.cfg.dry_run and self._last_dispatch_t is not None:
+        if self._last_dispatch_t is not None:
             changed = await self.ring.wait_change_after(
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
@@ -3263,7 +3186,7 @@ class Brain:
         Unknown (no report, dry run) is None: step_done still judges the frame.
         Only where `open` activates the app (Drive). Background opens it
         without bringing it forward, so another app in front is normal there."""
-        if self._opened is None or self.cfg.dry_run or self.cfg.background:
+        if self._opened is None or self.cfg.mode.is_background:
             return None
         front = self.frontmost_app()
         if not front or same_app(self._opened, front):
@@ -3517,11 +3440,7 @@ class Brain:
             if self.agent_trace_sink is not None:
                 from ..agent_trace import emit_agent_trace
 
-                mode = (
-                    "guide"
-                    if self.cfg.guide
-                    else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
-                )
+                mode = self.cfg.mode.value
                 end_fields: dict[str, object] = {
                     "agent": "planner",
                     "task": self._trace_task_id or None,
@@ -3540,9 +3459,8 @@ class Brain:
             return result
 
     def acting(self):
-        """The acting lock when this brain posts real input (not Dry-run or
-        Guide); AgentActing when another run holds it."""
-        return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
+        """The acting lock for this brain run; raises AgentActing when another run holds it."""
+        return acting()
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
@@ -3567,11 +3485,8 @@ class Brain:
             and requested_target.endswith("文件夹")
             and requested_target != "文件夹"
         )
-        self._navigation = (
-            self._folder_request
-            and (self.cfg.background or self.cfg.private_drive or self._named_folder)
-            and not self.cfg.dry_run
-            and not self.cfg.guide
+        self._navigation = self._folder_request and (
+            self.cfg.mode.is_background or self.cfg.private_drive or self._named_folder
         )
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -3587,18 +3502,9 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
-        hard_limit = (
-            self.cfg.max_turns
-            if self.cfg.guide or self.cfg.dry_run
-            else max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
-        )
+        hard_limit = max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
         can_auto_extend = hard_limit > self.cfg.max_turns
-        early_osc_enabled = (
-            not self.cfg.guide
-            and not self.cfg.dry_run
-            and self.cfg.early_oscillation_limit > 0
-            and self.cfg.max_turns > 10
-        )
+        early_osc_enabled = self.cfg.early_oscillation_limit > 0 and self.cfg.max_turns > 10
         track_state_history = can_auto_extend or early_osc_enabled
         self._turn_budget = self.cfg.max_turns
         result.base_max_turns = self.cfg.max_turns
@@ -3656,7 +3562,6 @@ class Brain:
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
-                and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
                 # judges it; the planner's commands wait for the answer.
@@ -3665,8 +3570,7 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             self._copied_this_turn = False
             self._turn_mutated = False
-            self._inspected = self._showed = self._refused_turn = False
-            self._answer_refused = self._guide_reply = False
+            self._refused_turn = False
             self._turn_had_error = False
             self._turn_high_risk = False
             self._turn_strokes = self._stroke_points = 0
@@ -3804,23 +3708,20 @@ class Brain:
             if self._directory_lines and self._navigation and not self._observing:
                 result.status, result.error = "unverified", "Could not confirm the directory gesture."
                 break
-            if self._demo_lines or (self._directory_lines and not self._navigation and not self._asked()):
-                # A preview is verified by acknowledgement, never by waiting
-                # for a change to an app we deliberately did not operate.
+            if self._directory_lines and not self._navigation and not self._asked():
                 steps = [t for t in self.timings if t.turn == turn]
                 if (
                     self._stopping()
-                    or len(steps) != len(self._directory_lines or self._demo_lines)
+                    or len(steps) != len(self._directory_lines)
                     or any(
                         t.extra.get("error") or t.extra.get("skipped") or t.extra.get("verdict") == "deny"
                         for t in steps
                     )
                 ):
-                    result.status, result.error = "unverified", "Could not confirm the folder demonstration."
+                    result.status, result.error = "unverified", "Could not confirm the directory action."
                 else:
                     result.status = "done"
                     result.summary = self._done_summary or " ".join(self.said[-1:])
-                    self._progress(check="folder_guide" if self.cfg.guide else "folder_preview")
                 break
             if self._verify_only:
                 # Never ask the planner to replay an input whose effect is unknown.
@@ -3829,16 +3730,6 @@ class Brain:
                         result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
                     else:
                         result.status, result.error = "unverified", "Could not verify the requested directory."
-                break
-            # A note, wait or clear may run even when the answer cannot be shown.
-            showed = self._guide_reply if self._answer_refused else self._showed
-            if self.cfg.guide and showed and (self._done_summary is not None or not self._inspected):
-                # Answered (or nothing more to look at): the user acts next.
-                # Nothing changed on screen, so there is nothing to verify.
-                # A turn whose lines were all refused gets another turn, with
-                # the refusals as feedback.
-                result.status = "done"
-                result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
@@ -3887,7 +3778,7 @@ class Brain:
                     p = await self._verify_done(summary)
                     self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
                 result.verified_p = p
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                if self.cfg.verify_done and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = (
@@ -3904,21 +3795,20 @@ class Brain:
                         break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
-                    if not self.cfg.dry_run and self._after_repeat(changes0, result):
+                    if self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self._turn_budget:
+                    if turn < self._turn_budget:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
                         )
                         self._done_summary = None
                         continue
-                    why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
                     result.status = "unverified"
                     result.summary = summary
                     result.error = (
                         f"model said done but step_done p={p:.2f} < {self.cfg.done_threshold} "
-                        f"(the latest screenshot does not show the claimed effect; {why})"
+                        "(the latest screenshot does not show the claimed effect; no turns left)"
                     )
                     break
                 result.status, result.summary = "done", summary
@@ -3987,8 +3877,6 @@ class Brain:
                     and not self._out_of_time()
                     and self.cfg.early_done_threshold is not None
                     and self.decider is not None
-                    and not self.cfg.dry_run
-                    and not self.cfg.guide
                 ):
                     self._app_state_wait_s = 0.0 if can_auto_extend else 0.2
                     try:

@@ -102,7 +102,6 @@ pub struct Real {
 pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<ChannelMonitor, String> {
     match monitor {
         Some(m) => Ok(m),
-        None if mode.posts_nothing() => Ok(ChannelMonitor::idle()),
         None => Err(format!(
             "{} mode needs a way to stop the agent (Esc twice on X11, a bound stop shortcut on Wayland), and none is available",
             mode.as_str()
@@ -441,8 +440,8 @@ mod tests {
     #[test]
     fn max_width_is_taken_out_before_the_shared_parser() {
         // public #1225: a slow local model answers with smaller screenshots.
-        let (rest, width) = take_max_width(s(&["--mode", "guide", "--max-width", "1280", "--text", "hi"])).unwrap();
-        assert_eq!(rest, s(&["--mode", "guide", "--text", "hi"]));
+        let (rest, width) = take_max_width(s(&["--mode", "drive", "--max-width", "1280", "--text", "hi"])).unwrap();
+        assert_eq!(rest, s(&["--mode", "drive", "--text", "hi"]));
         assert_eq!(width, Some(1280));
         assert!(runner::parse_args(&rest).is_ok(), "the shared parser never sees it");
         let (rest, width) = take_max_width(s(&["--fake"])).unwrap();
@@ -489,8 +488,11 @@ mod tests {
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
-        assert!(require_monitor(Mode::DryRun, None).is_ok());
-        assert!(require_monitor(Mode::Guide, None).is_ok());
+        assert!(
+            require_monitor(Mode::Drive, None)
+                .unwrap_err()
+                .contains("stop the agent")
+        );
         assert!(
             require_monitor(Mode::Background, None)
                 .unwrap_err()
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
-        assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+        assert!(real_backends(Mode::Drive, None).err().unwrap().contains("Linux only"));
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -522,21 +524,21 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_without_a_stop_monitor_keeps_running() {
+    fn a_session_with_a_stop_monitor_keeps_running() {
         use freefall_client_core::safety::Decision;
         use freefall_client_core::transport::{Transport, mem_pair};
         use freefall_client_core::{Client, ClientConfig};
         use std::time::Duration;
 
-        // Wayland without GlobalShortcuts, or a cancelled bind dialog: no monitor.
-        for mode in [Mode::DryRun, Mode::Guide] {
+        for mode in [Mode::Drive, Mode::Background] {
             let (client_end, mut brain) = mem_pair();
             let created = r#"{"type":"session.created","id":"e","session":"s_1","ts":1.0,"data":{"session":"s_1","brain":"freefall/0.2"}}"#;
             brain.send_text(created.into()).unwrap();
             let mut cfg = ClientConfig::new(CLIENT_NAME);
             cfg.mode = mode;
             let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
-            c.set_user_monitor(user_monitor(require_monitor(mode, None).unwrap()));
+            let (m, _tx) = ChannelMonitor::new();
+            c.set_user_monitor(user_monitor(require_monitor(mode, Some(m)).unwrap()));
             c.start(Duration::from_secs(1)).unwrap();
             for frame in 1..=3 {
                 assert_eq!(

@@ -38,12 +38,13 @@ def test_unsupported_client_never_falls_back_to_coordinate_input():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from freefall.modes import ExecutionMode
     from freefall.server.screen_directory import ScreenDirectory
 
     async def run():
         route = object.__new__(ScreenDirectory)
         route.s = SimpleNamespace(capabilities={"ax.directory"})
-        route.brain = SimpleNamespace(task="打开左边窗口里的夏季文件夹", cfg=SimpleNamespace(background=False))
+        route.brain = SimpleNamespace(task="打开左边窗口里的夏季文件夹", cfg=SimpleNamespace(mode=ExecutionMode.DRIVE))
         route.query = AsyncMock()
         await route.prepare(None, ["夏季"])
         route.query.assert_not_called()

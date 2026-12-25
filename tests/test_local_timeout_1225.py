@@ -80,7 +80,7 @@ def test_a_local_model_read_timeout_tells_the_linux_client_what_helps(monkeypatc
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Slow())
 
     async def run():
-        async with client("dry-run", platform="linux") as (ws, s):
+        async with client("drive", platform="linux") as (ws, s):
             s.cfg.provider = "ollama:qwen2.5vl:3b"
             await send(ws, "input.text.append", text="What app is open on my screen?")
             return await until(ws, "error")

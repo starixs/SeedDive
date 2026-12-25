@@ -133,7 +133,6 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
-        "drive_allowed",
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
@@ -244,7 +243,6 @@ class Config:
     # A source checkout never picks a remote company just because its key is set.
     provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else f"ollama:{LOCAL_DEFAULT}")
     decider: str = field(default_factory=lambda: f"structured:{RAIXIS_SEED}" if is_official_build() else "local")
-    dry_run: bool = True
 
     # capture
     max_edge: int = 1280
@@ -288,10 +286,6 @@ class Config:
     # model ("openrouter") allows any model of that vendor.
     allowed_providers: list[str] = field(default_factory=list)
     allowed_deciders: list[str] = field(default_factory=list)
-    # Drive mode (real mouse and keyboard) for clients other than the app
-    # that started this brain. Off: their drive_consent is ignored. The app
-    # that started the brain sets it per session (public #958).
-    drive_allowed: bool = False
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
@@ -482,17 +476,15 @@ class Config:
         envs.insert(0, env_name)
 
     def turn_limits_for(self, mode: str) -> tuple[int, int]:
-        """The (soft, hard) turn limits for a run in `mode` (dry-run,
-        background, drive, guide). The user's own max_turns caps both limits;
-        otherwise Drive and Background may extend on verified local progress
-        up to their hard limits while Guide and Dry-run stay fixed."""
+        """The (soft, hard) turn limits for a run in `mode` (drive or
+        background). The user's own max_turns caps both limits; otherwise
+        Drive and Background may extend on verified local progress up to
+        their hard limits."""
         if self.max_turns > 0:
             return (self.max_turns, self.max_turns)
-        if mode == "drive":
-            return (DRIVE_MAX_TURNS, DRIVE_MAX_TURNS_HARD)
         if mode == "background":
             return (DEFAULT_MAX_TURNS, BACKGROUND_MAX_TURNS_HARD)
-        return (DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS)
+        return (DRIVE_MAX_TURNS, DRIVE_MAX_TURNS_HARD)
 
     def turns_for(self, mode: str) -> int:
         """The default/soft turn limit for a run in `mode`."""

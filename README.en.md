@@ -1,147 +1,282 @@
-<h1 align="center"><img src="assets/stardive-og.jpg" width="100%" alt="StarDive · Mandarin voice control for Mac and Windows"></h1>
+<p align="center">
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/stardive-og.jpg" width="100%" alt="StarDive · Mandarin voice control for Mac and Windows" />
+</p>
 
-<p align="center"><strong>Control your Mac or Windows PC in Mandarin.</strong> Ask for a pointer, preview the steps, or let StarDive click and type.</p>
-<p align="center"><a href="README.md">中文</a> · <a href="https://www.starixs.com/downloads/stardive/en">Download</a> · <a href="#community">Community</a> · <a href="#contribute">Contribute</a> · <a href="MCP-CLIENTS.md">MCP clients</a> · <a href="docs/design/README.md">Design</a> · <a href="NOTICE.md">License and credits</a></p>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">简体中文</a> · <b>English</b></p>
 
-<p align="center"><img width="348" src="assets/stardive-island-en.png" alt="Agent Island on macOS listening, with a Stop button"></p>
+<p align="center">Native Mandarin voice desktop control framework for <b>macOS · Windows</b><br />Open-source build runs with BYOK &amp; local models without sign-in · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
 
-[Starixs](https://github.com/starixs/StarDive) built **StarDive** on [Freefall](https://github.com/walidboulanouar/freefall) and optimized it for Mandarin voice control on macOS and Windows. Speak or type a request to find a button, preview the steps or authorize a click or keystroke.
+<p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
-> **Editions and sign-in**
-> - **Source-built open edition**: supports all sign-in and model options — your own API keys (all built-in cloud providers with optional custom Base URLs), local models, any custom OpenAI-compatible endpoint (API key optional), and **optional Raixis sign-in**.
-> - **Official release**: uses Raixis account sign-in billed in credits, routing screen interpretation and planning to ByteDance’s Doubao Seed 2.2 Turbo (with Alibaba’s Qwen3-ASR available for on-device speech transcription).
->
-> **License and history**: the full commit history and [MIT license](LICENSES/Freefall-MIT.txt) of upstream [Freefall](https://github.com/walidboulanouar/freefall) are preserved in full; StarDive additions and modifications by Starixs are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). See [License and credits](NOTICE.md).
+<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.22-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.22" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
 
-<a id="contribute"></a>
+<p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-## An invitation to developers
+<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
-We started by [contributing to Freefall’s Doubao integration](https://github.com/walidboulanouar/freefall/pull/396). We launched StarDive to help models developed in China understand spoken Mandarin, interpret what’s on screen and carry out everyday tasks with the user’s permission.
+<br />
 
-At Starixs, we make four commitments to everyone who contributes.
+<h3 align="center">Floating Agent Island, natural interruption, 2 control modes</h3>
 
-1. **All StarDive source code will always be public.**
-2. We’ll dedicate people and resources to maintaining, updating and improving StarDive for the long term.
-3. We’ll review every pull request, give timely feedback and merge valuable improvements.
-4. We’ll keep integrating models developed in China and make speech recognition, screen understanding and desktop actions more reliable.
+<p align="center">Speak directly after a shortcut for immediate execution; switch cleanly between <b>Background</b> and <b>Drive</b>.<br />Includes <b>10s voiceprint enrollment</b>, dual-platform disambiguation picker, auto-pause on lock/idle, and double-<code>Esc</code> instant stop.</p>
 
-We’ll also share our techniques, algorithms and engineering experience with all developers and offer technical support.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
+  </picture>
+</p>
 
-Got stuck during setup? Clarifying that step makes a great first pull request. You could also add an offline test for a command StarDive often mishears, integrate a model you use, or join our upcoming **Intel Mac (macOS 14+) adaptation plan**.
+<br />
 
-**We believe good technology should serve society.** Come build StarDive with us!
+<h3 align="center">Full action audit trail, client-enforced privacy boundaries</h3>
 
-[Read the contributing guide](CONTRIBUTING.md) · [Pick an issue](https://github.com/starixs/StarDive/issues) · **[Open a pull request](https://github.com/starixs/StarDive/compare)**
+<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-app sharing.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive task history in light and dark modes" />
+  </picture>
+</p>
+
+<br />
+
+<h3 align="center">FastBrain local perception × zero model lock-in</h3>
+
+<p align="center">macOS <b>Swift Metal 32×32</b> tile diffing + Windows <b>30fps</b> local sampling, on-demand 2048px frames, and 16px anti-loop memory.<br />Source builds work without sign-in across cloud BYOK (with custom Base URLs), local Ollama/vLLM, and Codex CLI.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-light.webp" width="100%" alt="FastBrain local perception and multi-model settings" />
+  </picture>
+</p>
+
+---
+
+<a id="editions"></a>
+
+## Open-Source Build vs Official Release
+
+Both editions share the public core source code. Pick **BYOK / local freedom** or **one-click hosted setup**:
+
+| Dimension | Open-Source Build (From Source) | Official Release (Installer) |
+|---|---|---|
+| **Sign-in** | **No mandatory sign-in**; Raixis account is optional | Uses **Raixis** account sign-in |
+| **Cloud models** | Defaults to BYOK / Local / Custom: Ark, Qwen, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter (custom model ID &amp; Base URL) | Built-in **Doubao Seed 2.2 Turbo** screen interpretation &amp; planning via Raixis |
+| **Local &amp; custom** | Native **Ollama / LM Studio / llama-server / vLLM**, any OpenAI-compatible `/v1` endpoint, and **ChatGPT via Codex CLI** | Fixed Raixis planner without local server setup |
+| **Billing** | Billed directly by your chosen provider (local models are free) | Billed in Raixis credits |
+| **Voice options** | BYOK clip mode, on-device **Qwen3-ASR / SenseVoice / local Whisper**, text, or optional Raixis live voice | **Doubao Live A/V** and **Qwen Live Voice**, with optional on-device **Qwen3-ASR / SenseVoice** |
+| **How to get** | `git clone` then `make app-adhoc` (Mac) or [Windows desktop build](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · [Windows EXE](https://www.starixs.com/downloads/stardive/en) |
+| **Best for** | Developers, BYOK / Ollama users, custom endpoints &amp; contributors | Everyday users who want Mandarin voice desktop control out of the box |
+
+---
+
+<a id="modes"></a>
+
+## Operating Modes
+
+| Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
+|---|---|---|---|---|
+| **Background** | “Type apple in Search and submit.” | Executes via native AX / process controls | **Background only** | Keeps your cursor free; stops on focus/scope mismatch |
+| **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
+
+> [!TIP]
+> **First safe trial**: share one non-sensitive window → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+
+---
+
+## Models, Voice &amp; Integrations
+
+<p>
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="15" height="15" valign="middle" alt="" /> Doubao Seed 2.2 Turbo</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-qwen.svg" width="15" height="15" valign="middle" alt="" /> Qwen / Qwen Live</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-deepseek.svg" width="15" height="15" valign="middle" alt="" /> DeepSeek</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-ollama.svg" width="15" height="15" valign="middle" alt="" /> Ollama</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-local.svg" width="15" height="15" valign="middle" alt="" /> LM Studio / vLLM</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openai.svg" width="15" height="15" valign="middle" alt="" /> OpenAI / Codex CLI</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-claude.svg" width="15" height="15" valign="middle" alt="" /> Anthropic Claude</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-gemini.svg" width="15" height="15" valign="middle" alt="" /> Google Gemini</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openrouter.svg" width="15" height="15" valign="middle" alt="" /> OpenRouter</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="15" height="15" valign="middle" alt="" /> Qwen3-ASR / SenseVoice / Whisper</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="15" height="15" valign="middle" alt="" /> MCP Clients</kbd>
+</p>
+
+---
+
+<a id="architecture"></a>
+
+## Architecture
+
+---
 
 <a id="install"></a>
 
-## Download and get started
+## Download, Install &amp; Deep-Dive Guides
 
-**Official releases** use Raixis account sign-in and credits. **Source builds** default to “API key / Local model / Custom” and support all built-in cloud providers with custom model IDs and optional custom Base URLs, local servers (Ollama / LM Studio / llama-server / vLLM), and any OpenAI-compatible endpoint (API key optional); **Raixis sign-in is optional**. See [Mac setup](DOUBAO.zh-CN.md) and [Windows desktop guide](clients/windows-app/README.md).
+### Cross-Platform Support
 
-| Platform | Download | Raixis sign-in |
+| Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
-| macOS 14 or later, Apple silicon | [Download for Mac (DMG)](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | Sign in with a Raixis account. Usage is billed in credits. Allow screen recording, Accessibility and microphone access as needed. |
-| Windows 10 or 11, x64 | [Windows desktop app (EXE)](https://www.starixs.com/downloads/stardive/en) | The [desktop build from main](clients/windows-app/README.md) supports Raixis. Check the version before downloading. The older 0.0.6 installer lacks Raixis sign-in. |
+| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
+| **Windows 10 / 11 x64** | [Windows Desktop EXE](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
+| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
 
-> **macOS compatibility notice & adaptation plan**
-> - **Current support**: StarDive for Mac currently supports **macOS 14 or later on Apple silicon (M-series) only**. Earlier macOS versions and Intel-based Macs are not supported yet.
-> - **Upcoming adaptation plan**: We plan to start working on **Intel Mac (macOS 14+)** support next month (starting January 2027).
-> - **Join the adaptation plan**: If you have an Intel Mac or experience with macOS `x86_64` builds, packaging, or compatibility testing, we warmly invite you to join our adaptation plan via [GitHub Issues](https://github.com/starixs/StarDive/issues) or [Pull Requests](https://github.com/starixs/StarDive/compare).
+<details open>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
 
-On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.22 for Mac, press Esc twice within one second to stop the task and end voice transmission.
+<blockquote>
 
-Share one app without sensitive content. In Guide, ask **“搜索框在哪儿？指给我看。”** (“Where’s the search box? Point it out.”) Switch to Dry run and ask it to type “apple” and search. Both modes can send real screen data to the model. Neither clicks or types.
+- **Official DMG**: drag **StarDive** to Applications, grant Screen Recording, Accessibility, and Microphone access as prompted.
+- **Source build** (Xcode CLT + Python 3.12 or 3.13, builds `app/build/StarDive.app` from `main`):
 
-**Press Esc twice to stop the task and voice transmission.** In hands-free mode on Mac, Stop Task keeps the mic on. Choose Stop Listening to end voice transmission. If you started a local recording in the open-source Mac app, click the red menu bar timer to end it. Stopping cannot undo actions already sent. On Windows, an elevated window may block the shortcut, so use Stop in the floating panel. [Privacy and safety](SECURITY.md)
+```sh
+git clone https://github.com/starixs/StarDive.git && cd StarDive
+make app-adhoc && make open
+```
+
+- **Safe sandbox &amp; shortcuts**: run `open -g app/build/FixtureApp.app` to test in an isolated fixture window; press `⇧⌘Space` to invoke Agent Island (`^Space` for push-to-talk).
+- **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Full guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
+
+</blockquote>
+
+</details>
+
+<details>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/windows.svg" width="17" height="17" valign="middle" alt="" /> &nbsp;<strong>Windows (10 / 11 x64) 3-Step Setup &amp; Release Notes</strong></summary>
+
+<blockquote>
+
+1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) default to BYOK / Ollama / custom OpenAI-compatible endpoints with optional Raixis sign-in.
+2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before starting in Background mode.
+3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
+
+*Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
+
+</blockquote>
+
+</details>
+
+<details>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Linked Displays</strong></summary>
+
+<blockquote>
+
+- **Qwen Live Voice (macOS / Windows)**: interrupt mid-task, mix typed instructions into the live session, with automatic reconnect backoff.
+- **Doubao Live A/V (macOS)**: connects on local speech detection, forwards the selected view and audio, disconnects cloud streaming after ~5 quiet seconds, or freezes immediately via the snowflake control.
+- **On-device ASR &amp; auto-pause**: switch to **SenseVoice / Qwen3-ASR / local Whisper** to keep audio local; auto-pauses on screen lock, display sleep, user switch, or 5 minutes of silence.
+- **Linked displays (macOS)**: pair one active input display with read-only reference displays ([docs/linked-displays.md](docs/linked-displays.md)).
+
+</blockquote>
+
+</details>
+
+<details>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>End-to-End Demo: Playing 2048 on macOS by Voice</strong></summary>
+
+<blockquote>
+
+Open [2048 Classic](https://classic.play2048.co/) in a single browser window, select **Single App** + **Background** mode, click the board, and say **“帮我玩到 2048”** (“Play to 2048”). StarDive verifies board state step by step via pixels and Accessibility readouts and stops immediately on scope change, focus drift, or double-`Esc`. See [verified local strategies](docs/adr/0001-native-input.md#逐步验证的本机策略).
+
+</blockquote>
+
+</details>
+
+<a id="use-it-from-other-agents-mcp"></a>
+
+<details>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Connect External Coding Agents (MCP · 11 Tools)</strong></summary>
+
+<blockquote>
+
+Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
+
+```sh
+FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
+```
+
+Starts with `freefall_status` (no frame capture), then `freefall_observe` after consent; always inspect task status before retrying timeouts. Client configs and benchmarks: [MCP-CLIENTS.md](MCP-CLIENTS.md) · [first-click bench](scripts/bench_click.md) · [tool trajectory bench](scripts/bench_tools.md) · [regression guide](scripts/bench_regressions.md).
+
+</blockquote>
+
+</details>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux.svg" width="17" height="17" valign="middle" alt="" /></picture> &nbsp;<strong>Developer Diagnostics &amp; Offline UI Verification</strong></summary>
+
+<blockquote>
+
+Run `make venv` once, then use offline checks: `make ui-check` (mock window capture), `app/scripts/ui-shots.sh check privacy dark` (theme inspection), `make ui-log` (macOS window lifecycle events), `app/scripts/render-stardive.sh` (bilingual layout render without Screen Recording), and `make seed-trace` / `make test-seed-trace` (synthetic voice trace replay).
+
+</blockquote>
+
+</details>
+
+---
+
+<a id="contribute"></a>
+
+## Four Commitments to Developers
+
+1. **All StarDive source code will always remain public.**
+2. We dedicate ongoing engineering resources to maintain and improve StarDive for the long term.
+3. We review every pull request carefully, respond promptly, and merge valuable community improvements.
+4. We continue advancing domestic model integration, speech recognition, screen understanding, and reliable desktop execution.
+
+[Contributing guide](CONTRIBUTING.md) · [Pick an issue](https://github.com/starixs/StarDive/issues) · **[Open a pull request](https://github.com/starixs/StarDive/compare)**
+
+---
 
 <a id="community"></a>
 
-## 💬 Community and feedback
+## Community &amp; Contributors
 
-Running into trouble with StarDive? Join the StarDive QQ group to share tips, report issues, and suggest features.
+<table>
+<tr>
+<td align="center" width="34%" valign="middle">
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stardive-qq-qr.png" width="182" height="182" alt="StarDive QQ Community QR Code" /><br /><br />
+  <strong>StarDive QQ Group</strong><br />
+  <sub>Scan to join tips &amp; feedback</sub>
+</td>
+<td align="center" width="66%" valign="middle">
+  <p><strong>Contributors</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <sub>Thank you to every contributor · <a href="https://github.com/starixs/StarDive/graphs/contributors">All contributors</a> · <a href="CONTRIBUTING.md">Contribute</a></sub>
+</td>
+</tr>
+</table>
 
-Scan the QR code below with QQ to join the group.
+### Star History
 
-<p align="center"><img width="280" src="assets/stardive-qq-group.jpg" alt="StarDive QQ group QR code"></p>
+<p align="center">
+  <a href="https://www.star-history.com/?repos=starixs%2FStarDive&type=date&legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" width="800" />
+    </picture>
+  </a>
+</p>
 
-You are also welcome to submit bug reports and feature requests on [GitHub Issues](https://github.com/starixs/StarDive/issues).
+---
 
-## Work by voice or text
+<a id="credits"></a>
 
-| Mode | What happens |
-|---|---|
-| Guide | Get an explanation, pointer or annotation. You click. |
-| Dry run | Preview the plan without posting input. |
-| Background | Use controls in the selected app, subject to its Accessibility support. |
-| Drive | Use real mouse and keyboard input after separately allowing and selecting Drive. Move the pointer to take over. |
+## License &amp; Attribution
 
-## Get started on Windows
+StarDive additions and modifications by Starixs are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE); existing prior commits remain under the [MIT License](LICENSES/Freefall-MIT.txt). Details and commercial scope: [NOTICE.md](NOTICE.md).
 
-1. **Choose a model.** Make sure WebView2 is installed. Open 模型与语音 and sign in to Raixis for an official release. [Build from source](clients/windows-app/README.md) to use local/remote Ollama, any custom OpenAI-compatible endpoint (API key optional), or your own API key for Ark, DeepSeek, Qwen, OpenAI, Anthropic, Gemini, or OpenRouter (all with custom model IDs and optional custom Base URLs); Raixis sign-in is optional.
-2. **Choose what to share.** Select one visible app under 隐私与安全. Check the recipient and sharing scope, then try Guide or Dry run.
-3. **Speak a command.** Click the microphone to record, click again to finish, then review the transcript and press Enter. With Ollama or your own key, use local transcription for single recordings or type your request. Continuous speech requires Raixis and works in Guide, Dry run and Drive.
+<details>
+<summary><strong>Branches, Design Docs &amp; Credits</strong></summary>
 
-The [older 0.0.6 release](windows-ui/README.md) has different settings. The [command-line installer (MSI)](clients/windows/README.md) has no voice panel.
+<blockquote>
 
-## Build and try the Mac app
+- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.22; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
+- **[base](https://github.com/starixs/StarDive/tree/base)** preserves the pre-redesign `0.6.0` baseline; see the [integration ledger](docs/base/upstream.md) and [original benchmarks](BENCHMARKS.md) for historical records.
+- Initiated by [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) and independently maintained by Starixs and the community. Brand names indicate compatibility only.
 
-Currently requires an Apple silicon Mac with macOS 14 or later (Intel Mac support on macOS 14+ is planned starting January 2027), along with Xcode or Command Line Tools and Python 3.12 or 3.13. From a new checkout, run
+</blockquote>
 
-```sh
-git clone https://github.com/starixs/StarDive.git
-cd StarDive
-make app-adhoc
-open -g app/build/FixtureApp.app
-make open
-```
-
-The build creates `app/build/StarDive.app`. The ad hoc signature can require new permissions on each rebuild. For recurring local builds, `make app` uses the stable-signing flow and can create a dedicated local signing keychain.
-
-1. **Choose a model.** Source builds default to “API key / Local model”. Use your own API key (OpenAI, Anthropic, Gemini, OpenRouter, Ark, Qwen, DeepSeek — each with optional custom Base URL), any custom OpenAI-compatible endpoint (API key optional), a local model (Ollama / LM Studio / llama-server / vLLM), or a ChatGPT plan via Codex CLI. “Raixis account (optional)” is also available if you prefer credit-based sign-in.
-2. **Share one app.** Choose FixtureApp, read the recipient list, then confirm. With full-screen sharing, the model may receive any visible window. Guide and Dry run can also use real screen data.
-3. **Check permissions.** Grant screen recording, Accessibility and microphone access to StarDive as needed. Follow the macOS relaunch request if one appears.
-4. **Find the search field.** In Guide, ask “Where is Search? Point to it.” Then try “Type apple and search” in Background. The test window should show `Results for apple`. Verify the result before retrying a task.
-
-Choose System, 简体中文 or English in Settings → General → Interface language. The choice applies at next launch. Speech recognition has a separate language setting.
-
-With Raixis hands-free voice enabled, press Shift + Command + Space to open Agent Island and wait for **Listening**. In clip mode, audio goes to Raixis after a pause. You can ask follow-up questions or interrupt a reply without pressing Send. For an accepted task it uses a fresh frame and app text. To keep audio on-device, enable a local speech model (SenseVoice / Qwen3-ASR) or local Whisper server in Settings → Voice (this keeps hands-free voice off). Spoken replies use the system voice. For a single question, hold Control + Space and release to send.
-
-Voice recognition does not identify the speaker. On macOS, Stop cancels the current task and keeps hands-free voice on. Use Stop Listening or Freeze Listening to end transmission. Press Esc twice to stop both.
-
-**Linked displays on macOS.** Open Settings → Privacy → Linked displays. Choose one input display and optional read-only views. Mirrors share a single capture. Try “Compare the totals on screen 1 and screen 2.” Review the selection after a layout change. [Sharing and verification](docs/linked-displays.md)
-
-**Live voice with Raixis on macOS.** Open Account & Voice → Voice in the official app or Models & Voice → Voice in a self-built app. If you see Qwen Live, Raixis forwards your voice and shared view to Alibaba Cloud Qwen once you confirm sharing and start listening. You can interrupt a task to correct it. Replies appear in Agent Island. Available voice services depend on your account.
-
-**Raixis live audio and video with Doubao on macOS.** For eligible accounts, after you confirm sharing, local speech detection connects to Raixis. Raixis forwards the selected view and audio to Doubao, including up to half a second of preceding audio. Calls are billed by duration. After work and replies finish, StarDive tries to disconnect after about five quiet seconds while keeping the desktop session open. Click the snowflake to freeze listening and stop streaming immediately.
-
-## Playing 2048 on a Mac with Raixis
-
-Open [2048 Classic](https://classic.play2048.co/) in a single browser window. Dismiss dialogs and keep the address, scores and full board visible. Choose private app sharing and Background mode, select the browser, focus the board and say or type **“Win 2048”**. Raixis classifies the request once. StarDive chooses moves locally and verifies the result of each arrow key. The default limit is 20 minutes and 1,300 moves. You can stop at any time by pressing Esc twice. A win is not guaranteed.
-
-## Other platforms and integrations
-
-- The [Linux x86_64 CLI](clients/README.md) ships as an AppImage with X11, Wayland and AT-SPI support. Both the Linux and Windows CLIs accept `--fake` to use synthetic backends.
-- To run the local MCP server from source, use `make venv` and run `.venv/bin/stardive mcp`. For standalone use, set `FREEFALL_PROVIDER` to your local model or a service with your own API key. Run `.venv/bin/stardive login` if you choose Raixis. There are 11 tools. Existing `freefall_*` identifiers are retained. Official builds expose only `freefall_status` while signed out. Check the session with `freefall_status` before requesting a frame, then pair `freefall_run_task` with `freefall_wait_task`. See [client setups](MCP-CLIENTS.md).
-- To build and verify a self-contained macOS image on Apple silicon, use `make dmg` then `make dmg-check`. Without a developer certificate and notarization, macOS may prevent launch. Check the origin and checksum before installing.
-
-## Upgrading and attribution
-
-The main branch contains StarDive 0.0.22. To keep using your own keys or local models, rebuild from source when updating.
-
-StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain service are `com.starixs.StarDive`. Configure permissions and credentials for this app. Prior SeedDive or Freefall keys, history and approvals are left in their original locations. Close any service using the same port. The shared input lock prevents two versions from controlling the desktop concurrently.
-
-The [base branch](https://github.com/starixs/StarDive/tree/base) preserves the pre-redesign source based on [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0), six subsequent mainline commits and selected contributions. Consult the [integration ledger](docs/base/upstream.md) for pinned sources and author credits. The [original benchmarks](BENCHMARKS.md) and [earlier album demonstration](docs/seeddive/DEMO.md) describe their own builds.
-
-This is an independent community project. Starixs additions are subject to [PolyForm Noncommercial 1.0.0](LICENSE) where applicable. Existing [MIT grants](LICENSES/Freefall-MIT.txt) remain in force. See [NOTICE](NOTICE.md).
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=starixs%2FStarDive&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
- </picture>
-</a>
+</details>

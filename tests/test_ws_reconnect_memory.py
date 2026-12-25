@@ -18,9 +18,9 @@ from test_skydive_ws_window import _Peer, _Turn, _created, _frame, _step
 _AUDIO = b"\x01\x00" * (CHUNK_BYTES // 2)
 
 
-def test_session_update_enables_input_audio_transcription(monkeypatch):
-    """QwenRealtimeAdapter explicitly enables input_audio_transcription on handshake."""
-    peer = _Peer([_Turn(reply="done ok", transcript="打开设置")])
+def test_session_update_omits_input_audio_transcription(monkeypatch):
+    """QwenRealtimeAdapter uses native audio-in / text-out without upstream ASR transcription."""
+    peer = _Peer([_Turn(reply="done ok")])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
 
     async def run():
@@ -28,11 +28,15 @@ def test_session_update_enables_input_audio_transcription(monkeypatch):
         ctx = ContextManager("sys")
         try:
             await _step(adapter, ctx, 1, audio=True)
+            await adapter.update_system_prompt("sys v2")
             updates = [ev for ev in peer.sent if ev.get("type") == "session.update"]
-            assert len(updates) == 1
-            session_cfg = updates[0]["session"]
-            assert session_cfg["modalities"] == ["text"]
-            assert session_cfg["input_audio_transcription"] == {"model": "gummy-realtime-v1"}
+            assert len(updates) == 2
+            for upd in updates:
+                session_cfg = upd["session"]
+                assert session_cfg["modalities"] == ["text"]
+                assert session_cfg["input_audio_format"] == "pcm16"
+                assert session_cfg["turn_detection"] is None
+                assert "input_audio_transcription" not in session_cfg
         finally:
             await adapter.close()
             ctx.store.close()
@@ -45,9 +49,9 @@ def test_ws_forced_drop_and_idle_disconnect_recover_full_context(monkeypatch):
     drop = ConnectionClosed(Close(1006, "network drop"), None)
     sock1 = _Peer(
         [
-            _Turn(transcript="帮我把飞书 Q4 报价表导出 PDF"),
+            _Turn(),
             _Turn(reply="click 300 400"),
-            _Turn(transcript="点上面那个", reply="click 300 320"),
+            _Turn(reply="click 300 320"),
             _Turn(reply="click 300 320", drop=drop, drop_after_delta=True),
         ]
     )
@@ -59,7 +63,9 @@ def test_ws_forced_drop_and_idle_disconnect_recover_full_context(monkeypatch):
         adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
         ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=1, max_turns_before_compact=2))
         try:
-            t1, _ = await _step(adapter, ctx, 1, audio=True)
+            ctx.record_user_intent("帮我把飞书 Q4 报价表导出 PDF", step_id=1, source="text")
+            adapter._active_voice_goal = ctx.active_primary_goal_text
+            t1, _ = await _step(adapter, ctx, 1, audio=False)
             ctx.remember_action("click 500 500", "dispatched_check_new_frame")
             ctx.finish_turn(t1, "click 500 500", "dispatched_check_new_frame")
 
@@ -68,7 +74,10 @@ def test_ws_forced_drop_and_idle_disconnect_recover_full_context(monkeypatch):
             ctx.finish_turn(t2, "click 300 400", "click->effect_unknown")
 
             # Mid-task steering must NOT overwrite the primary goal.
+            ctx.steering = True
+            ctx.record_user_intent("点上面那个", step_id=3, source="voice", force_steering=True)
             t3, _ = await _step(adapter, ctx, 3, audio=True, receipt="click->effect_unknown")
+            ctx.steering = False
             ctx.finish_turn(t3, "click 300 320", "dispatched_check_new_frame")
             assert ctx.compactions >= 1
 
@@ -83,7 +92,7 @@ def test_ws_forced_drop_and_idle_disconnect_recover_full_context(monkeypatch):
             t5, _ = await _step(adapter, ctx, 5, receipt="error:drop")
             ctx.finish_turn(t5, "click 420 500", "dispatched_check_new_frame")
             s2_texts = "\n".join(_created(sock2))
-            assert "[Active voice goal]: 帮我把飞书 Q4 报价表导出 PDF" in s2_texts
+            assert "[Active text goal]: 帮我把飞书 Q4 报价表导出 PDF" in s2_texts
             assert "点上面那个" in s2_texts
             assert "Compacted summary" in s2_texts
             assert "Failed actions & avoid zones" in s2_texts and "avoid=(300,400)" in s2_texts
@@ -97,7 +106,7 @@ def test_ws_forced_drop_and_idle_disconnect_recover_full_context(monkeypatch):
             _, reply = await _step(adapter, ctx, 6, receipt="dispatched_check_new_frame")
             assert reply == "done 已导出"
             s3_texts = "\n".join(_created(sock3))
-            assert "[Active voice goal]: 帮我把飞书 Q4 报价表导出 PDF" in s3_texts
+            assert "[Active text goal]: 帮我把飞书 Q4 报价表导出 PDF" in s3_texts
             assert "点上面那个" in s3_texts
             assert "Compacted summary" in s3_texts
             assert "avoid=(300,400)" in s3_texts
@@ -114,7 +123,7 @@ def test_process_restart_hydrates_sqlite_and_reinjects_on_first_ws_turn(monkeypa
     key = b"R" * 32
     scope = workspace_scope_key("restart-user")
 
-    sock1 = _Peer([_Turn(transcript="整理周报并发送给研发群"), _Turn(reply="click 200 200")])
+    sock1 = _Peer([_Turn(), _Turn(reply="click 200 200")])
     sock2 = _Peer([_Turn(reply="done 续接完成")])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[sock1, sock2]))
 
@@ -129,7 +138,9 @@ def test_process_restart_hydrates_sqlite_and_reinjects_on_first_ws_turn(monkeypa
             )
             ad1 = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
             try:
-                t1, _ = await _step(ad1, ctx1, 1, audio=True)
+                ctx1.record_user_intent("整理周报并发送给研发群", step_id=1, source="text")
+                ad1._active_voice_goal = ctx1.active_primary_goal_text
+                t1, _ = await _step(ad1, ctx1, 1, audio=False)
                 ctx1.add_note("目标群=研发周报群")
                 ctx1.remember_action("click 100 100", "dispatched_check_new_frame")
                 ctx1.finish_turn(t1, "click 100 100", "dispatched_check_new_frame")
@@ -147,7 +158,7 @@ def test_process_restart_hydrates_sqlite_and_reinjects_on_first_ws_turn(monkeypa
                 _, reply = await _step(ad2, ctx2, ctx2.step_count + 1, text="继续刚才的任务")
                 assert reply == "done 续接完成"
                 s2 = "\n".join(_created(sock2))
-                assert "[Active voice goal]: 整理周报并发送给研发群" in s2
+                assert "[Active text goal]: 整理周报并发送给研发群" in s2
                 assert "目标群=研发周报群" in s2
                 assert "stale_target" in s2 and "avoid=(200,200)" in s2
             finally:
@@ -159,7 +170,7 @@ def test_process_restart_hydrates_sqlite_and_reinjects_on_first_ws_turn(monkeypa
 def test_ten_step_ws_session_preserves_primary_goal_across_three_steering_utterances(monkeypatch):
     """10-step WS session with 3 steering voice phrases keeps step-1 PrimaryGoal intact at step 10."""
     steering = {3: "点上面那个", 6: "换左边", 8: "再往下滑一点"}
-    turns = [_Turn(transcript="打开报价表并导出十月汇总" if i == 0 else steering.get(i)) for i in range(10)]
+    turns = [_Turn() for _ in range(10)]
     peer = _Peer(turns)
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
 
@@ -167,8 +178,15 @@ def test_ten_step_ws_session_preserves_primary_goal_across_three_steering_uttera
         adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
         ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=5))
         try:
+            ctx.record_user_intent("打开报价表并导出十月汇总", step_id=1, source="text")
+            adapter._active_voice_goal = ctx.active_primary_goal_text
             for i in range(10):
-                t, _ = await _step(adapter, ctx, i + 1, audio=(i == 0 or i in steering), receipt=f"ok_{i}")
+                is_steer = i in steering
+                if is_steer:
+                    ctx.steering = True
+                    ctx.record_user_intent(steering[i], step_id=i + 1, source="voice", force_steering=True)
+                t, _ = await _step(adapter, ctx, i + 1, audio=is_steer, receipt=f"ok_{i}")
+                ctx.steering = False
                 ctx.finish_turn(t, "click 500 500", "ok")
             assert ctx.primary_goal is not None
             assert ctx.primary_goal.text == "打开报价表并导出十月汇总"
@@ -289,7 +307,7 @@ def test_qwen_direct_recoverable_error_and_idle_disconnect_preserve_goal(monkeyp
         client.frame(1)
         try:
             # 1. Turn 1 sets primary goal "导出财务明细", then step 2 drops with ConnectionClosed.
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "导出财务明细", text_input=True)
             assert agent.stats["last_error"] == "ConnectionClosed"
             assert adapter._active_voice_goal == "导出财务明细"
 
@@ -297,7 +315,7 @@ def test_qwen_direct_recoverable_error_and_idle_disconnect_preserve_goal(monkeyp
             #    Idle timer arms AUTOMATICALLY at end of turn (never manually triggered!).
             await agent._run_utterance(None, "继续刚才的导出", text_input=True)
             s2 = "\n".join(_created(sock2))
-            assert "[Active voice goal]: 导出财务明细" in s2
+            assert "[Active text goal]: 导出财务明细" in s2
             assert agent.context._observed_usage is not None
 
             # Wait deterministically on sock2's close event instead of blind sleeping.
@@ -307,45 +325,20 @@ def test_qwen_direct_recoverable_error_and_idle_disconnect_preserve_goal(monkeyp
             # 3. Resuming after automatic idle disconnect restores PrimaryGoal on sock3.
             await agent._run_utterance(None, "继续检查导出结果", text_input=True)
             s3 = "\n".join(_created(sock3))
-            assert "[Active voice goal]: 导出财务明细" in s3
+            assert "[Active text goal]: 导出财务明细" in s3
         finally:
             await agent.close()
 
     asyncio.run(run())
 
 
-def test_post_asr_pre_delta_drop_and_voice_barge_in_steering_preserve_primary_goal(monkeypatch):
-    """Confirmed ASR before drop is preserved; non-stop voice barge-in steering never erases PrimaryGoal."""
+def test_barge_in_steering_preserves_primary_goal(monkeypatch):
+    """Non-stop voice barge-in steering never erases an active PrimaryGoal."""
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_live_control import Client
 
-    # Case A: WS drops right after confirmed transcript, before any text delta.
-    drop = ConnectionClosed(Close(1006, "drop after asr"), None)
-    sock_a1 = _Peer([_Turn(reply="", transcript="导出十月明细", drop=drop, drop_after_delta=False)])
-    sock_a2 = _Peer([_Turn(reply="done 恢复成功")])
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[sock_a1, sock_a2]))
-
-    async def run_drop():
-        client = Client("success")
-        s = client.session
-        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
-        await agent.start()
-        client.frame(1)
-        try:
-            await agent._run_utterance(bytes(640))
-            assert agent.context.primary_goal is not None
-            assert agent.context.primary_goal.text == "导出十月明细"
-            await agent._run_utterance(None, "继续", text_input=True)
-            assert "[Active voice goal]: 导出十月明细" in "\n".join(_created(sock_a2))
-        finally:
-            await agent.close()
-
-    asyncio.run(run_drop())
-
-    # Case B: Active multi-step turn interrupted by voice barge-in saying "点上面那个" keeps PrimaryGoal.
-    sock_b1 = _Peer([_Turn(reply="click 500 500", transcript="帮我整理年度报表"), _Turn(reply="wait 500")])
-    sock_b2 = _Peer([_Turn(reply="done 已按微调完成", transcript="点上面那个")])
+    sock_b1 = _Peer([_Turn(reply="click 500 500"), _Turn(reply="wait 500")])
+    sock_b2 = _Peer([_Turn(reply="done 已按微调完成")])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[sock_b1, sock_b2]))
 
     async def run_barge():
@@ -356,7 +349,6 @@ def test_post_asr_pre_delta_drop_and_voice_barge_in_steering_preserve_primary_go
         await agent.start()
         client.frame(1)
         try:
-            # Start primary goal then simulate a non-stop voice barge-in cancelling step 2.
             orig_stream = adapter.stream_turn
             step_n = 0
 
@@ -369,14 +361,19 @@ def test_post_asr_pre_delta_drop_and_voice_barge_in_steering_preserve_primary_go
                     yield d
 
             monkeypatch.setattr(adapter, "stream_turn", interrupt_on_step2)
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "帮我整理年度报表", text_input=True)
             assert agent.context.primary_goal is not None
             assert agent.context.primary_goal.text == "帮我整理年度报表"
             assert agent.context.primary_goal.status == "paused"
 
-            # Next barge-in utterance says "点上面那个" -> classified as steering, keeps PrimaryGoal!
+            # Next barge-in steering keeps PrimaryGoal intact across WS reconnect.
             agent._cancel_event.clear()
-            await agent._run_utterance(bytes(640))
+            agent.context.steering = True
+            agent.context.record_user_intent("点上面那个", source="voice", force_steering=True, persist=False)
+            await agent._run_utterance(
+                bytes(640), "[语音纠正] 点上面那个", interrupted=True, local_transcript="点上面那个"
+            )
+            agent.context.steering = False
             assert agent.context.primary_goal.text == "帮我整理年度报表"
             assert [n.text for n in agent.context.steering_notes] == ["点上面那个"]
             assert "帮我整理年度报表" in "\n".join(_created(sock_b2))
@@ -384,3 +381,104 @@ def test_post_asr_pre_delta_drop_and_voice_barge_in_steering_preserve_primary_go
             await agent.close()
 
     asyncio.run(run_barge())
+
+
+def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monkeypatch):
+    """Starting a fresh voice turn clears any prior text goal (even with pending options) so choices never resume it."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    peer = _Peer(
+        [
+            _Turn(reply="ask 要发送哪份财务表格？ | Q3 | Q4"),
+            _Turn(reply="ask 要操作哪个窗口？ | 飞书 | 浏览器"),
+            _Turn(reply="done 已打开飞书"),
+        ]
+    )
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
+        try:
+            await agent._run_utterance(None, "整理旧的财务表格", text_input=True)
+            assert agent.context.primary_goal is not None
+            assert agent._pending_ask_options == ["Q3", "Q4"]
+            await agent._run_utterance(bytes(640))
+            assert agent.context.primary_goal is None
+            assert agent._pending_ask_options == ["飞书", "浏览器"]
+            before = len(peer.sent)
+            await agent._run_utterance(None, "飞书", text_input=True)
+            created_choice = "\n".join(_created(peer, before))
+            assert "整理旧的财务表格" not in created_choice
+            assert "[用户已选择目标: 飞书] 请直接继续完成刚才的请求。" in created_choice
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_new_voice_turn_mentioning_old_option_in_new_request_clears_stale_goal(monkeypatch):
+    """A new voice request mentioning an old option substring must not inherit the previous text goal."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    peer = _Peer(
+        [
+            _Turn(reply="ask 发给谁？ | 张三 | 李四"),
+            _Turn(reply="ask 选哪个窗口？ | 飞书 | 浏览器"),
+            _Turn(reply="done 好"),
+        ]
+    )
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
+        try:
+            await agent._run_utterance(None, "发送年度报表", text_input=True)
+            assert agent._pending_ask_options == ["张三", "李四"]
+            await agent._run_utterance(bytes(640), local_transcript="取消发送，帮我查张三的资料")
+            assert agent.context.primary_goal is None
+            assert agent._pending_ask_options == ["飞书", "浏览器"]
+            before = len(peer.sent)
+            await agent._run_utterance(None, "浏览器", text_input=True)
+            created_choice = "\n".join(_created(peer, before))
+            assert "发送年度报表" not in created_choice
+            assert "[用户已选择目标: 浏览器] 请直接继续完成刚才的请求。" in created_choice
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_clear_primary_goal_deletes_persisted_voice_goal_before_rehydration():
+    """Clearing primary_goal removes the SQLite voice_goal row so reload never resurrects the stale task."""
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.skydive.context import ColdMemoryStore
+
+    store = ColdMemoryStore()
+    store.path = "offline"
+    try:
+        ctx = _LiveContext(store=store, scope_key="demo")
+        ctx.queue_goal("整理旧的财务表格", "active", source="text")
+        ctx.queue_goal("整理旧的财务表格", "asked", source="text")
+        ctx.clear_primary_goal()
+        while not ctx.writes.empty():
+            ctx.writes.get_nowait()[2]()
+        assert ctx.primary_goal is None
+
+        reloaded = _LiveContext(store=store, scope_key="demo")
+        assert reloaded.primary_goal is None
+        assert reloaded.active_primary_goal_text == ""
+        assert "整理旧的财务表格" not in reloaded.build_recovery_packet()
+    finally:
+        store.close()

@@ -556,8 +556,8 @@ import Testing
         #expect(coordinator.isOpen)
         #expect(state.mode == .background)
 
-        // A real user click on the top row ("预演" / Dry run) commits and closes.
+        // A real user click on the top row ("前台" / Drive) commits and closes.
         Self.sendClick(in: menuPanel, at: topRowPoint)
-        #expect(Self.waitUntil { !coordinator.isOpen && state.mode == .dryRun })
+        #expect(Self.waitUntil { !coordinator.isOpen && state.mode == .drive })
     }
 }

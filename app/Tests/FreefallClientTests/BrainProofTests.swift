@@ -22,7 +22,8 @@ import Testing
 
     func session(owner: Bool) -> (ClientSession, Box<[Envelope]>) {
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.captureEnabled = false
         cfg.inputTap = false
         cfg.ownerToken = owner ? Self.token : nil
@@ -39,7 +40,7 @@ import Testing
     }
 
     let commands = Envelope(type: EventType.commands, ts: 0,
-                            data: ["cmds": [["cmd_id": "c1", "line": "type \"rm -rf ~\"", "mode": "dry-run"]]])
+                            data: ["cmds": [["cmd_id": "c1", "line": "type \"rm -rf ~\"", "mode": "drive"]]])
 
     /// A frame hold forces a state report, but never past the owner proof.
     @Test func aFrameHoldIsNotReportedBeforeTheProof() {

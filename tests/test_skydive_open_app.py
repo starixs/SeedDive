@@ -52,10 +52,7 @@ def test_application_name_only():
     [
         "drive",
         "background",
-        "guide",
-        "dry-run",
         "private",
-        "no_consent",
         "local",
         "windows",
         "linux",
@@ -68,7 +65,6 @@ def test_application_name_only():
         "folder",
         "frozen",
         "takeover",
-        "revoked",
         "invalid",
         "late",
         "lost",
@@ -83,13 +79,11 @@ def test_open_wire(case, monkeypatch):
             s.platform, s.live_mac_client = None, True
         if case == "unknown":
             s.platform = None
-        if case in ("background", "guide", "dry-run"):
+        if case == "background":
             s.mode = case
             s.modes.add(case)
         if case == "private":
             s.capture_mode, s.target_app = "app", "org.test.Other"
-        if case == "no_consent":
-            s.consent = False
         if case == "local":
             s.local = True
         peer.answers = iter(["open Quartz Finch\nclick 900 900\ndone stale", "click 500 500", "done checked"])
@@ -160,11 +154,7 @@ def test_open_wire(case, monkeypatch):
         try:
             # The first request, not start(), sends session.update.
             assert not peer.sent
-            if case == "revoked":
-                assert "- open " in agent.context.system_prompt
             frame(1)
-            if case == "revoked":
-                s.consent = False
             async with asyncio.timeout(3):
                 agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
                 while agent.turn is None:
@@ -397,7 +387,10 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
             transcripts = [
                 m["data"] for m in app.messages if m.get("type") == "live.transcript" and m["data"]["role"] == "user"
             ]
-            assert transcripts and transcripts[0].get("acting") is True
+            assert transcripts == []
+            assert any(
+                m.get("type") == "live.activity" and m["data"] == {"who": "user", "active": False} for m in app.messages
+            )
             assert ("status", {"label": "Listening"}) in sent_ui
         finally:
             await agent.close()

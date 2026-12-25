@@ -11,7 +11,6 @@ public enum Doubao {
 public enum Bailian {
     public static let key = "DASHSCOPE_API_KEY"
     public static let name = "Qwen (China)"
-    public static let live = "qwen:qwen3.8-omni-flash-realtime"
 }
 
 public enum OpenAICompatible {
@@ -61,15 +60,6 @@ public enum BrainLaunch {
     public static func settingsChange(brainRunning: Bool, sessionOpen: Bool) -> SettingsChange {
         if brainRunning { return .restart }
         return sessionOpen ? .reconnect : .nothing
-    }
-
-    /// The mode a session really gets. The Demo model is always a dry run (its
-    /// script would click and type blindly) or Guide (which never acts), and
-    /// Drive needs consent.
-    public static func effectiveMode(requested: InputMode, provider name: String, driveConsent: Bool) -> InputMode {
-        if provider(named: name).scripted { return requested == .guide ? .guide : .dryRun }
-        if requested == .drive && !driveConsent { return .background }
-        return requested
     }
 
     public static let providers: [Provider] = [

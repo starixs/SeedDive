@@ -195,14 +195,8 @@ enum CatalogRender {
                 state.captureMode = .app
                 state.privateApp = "Safari"
                 state.draft = tr("帮我找到上次会议的纪要", "Find the notes from our last meeting")
-                state.mode = .guide
-                try save("command-guide", AgentIsland(state: state, preview: .typing))
-                state.listening = true
-                state.micBars = 4
-                let pair = IslandSession(state: state, preview: .listening, previewPoints: 2)
-                try save("pointing", AgentIsland(session: pair))
-                state.micBars = nil
-                state.listening = false
+                state.mode = .drive
+                try save("command-typing", AgentIsland(state: state, preview: .typing))
                 state.privateApp = tr("本机演示用的一个非常长的应用窗口名称", "An application with a very long window name")
                 state.live = true
                 state.arkFrameReady = true
@@ -345,10 +339,10 @@ private struct PointingPoster: View {
                 Spacer()
                 Rectangle().fill(ink.opacity(0.3)).frame(height: 1)
                 HStack(spacing: 18) {
-                    Text(tr("指导模式", "Guide mode")).fontWeight(.bold)
-                    Text(tr("在同一画面上，指向第一处按住说话键，移到第二处松开。", "In one shared view, hold the talk key at A. Move to B and release."))
+                    Text(tr("前台模式", "Drive mode")).fontWeight(.bold)
+                    Text(tr("唤起小岛说出需求，或切至后台仅操作共享应用。", "Summon the island and speak, or switch to Background for the shared app."))
                     Spacer()
-                    Text(tr("只指认，不点击。", "No clicks.")).foregroundStyle(accent).fontWeight(.semibold)
+                    Text(tr("随时接管。", "Take over anytime.")).foregroundStyle(accent).fontWeight(.semibold)
                 }
                 .font(.system(size: 20, weight: .regular)).padding(.top, 24)
             }

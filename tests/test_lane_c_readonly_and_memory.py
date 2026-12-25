@@ -124,7 +124,7 @@ def _table_counts(db_path: Path) -> dict[str, int]:
 
 
 def test_readonly_dispatch_policy_blocks_mutating_and_propagates_wire_flag_for_non_mutating():
-    d_mut = evaluate_readonly_dispatch("click", readonly=True, mode="drive")
+    d_mut = evaluate_readonly_dispatch("click", readonly=True)
     assert isinstance(d_mut, ReadonlyDecision)
     assert d_mut.blocked is True
     assert d_mut.receipt == "blocked_readonly"
@@ -132,28 +132,17 @@ def test_readonly_dispatch_policy_blocks_mutating_and_propagates_wire_flag_for_n
     assert d_mut.wire_readonly_mode is True
 
     for verb in ("move", "release"):
-        d_input = evaluate_readonly_dispatch(verb, readonly=True, mode="drive")
+        d_input = evaluate_readonly_dispatch(verb, readonly=True)
         assert d_input.blocked is True
         assert d_input.receipt == "blocked_readonly"
         assert d_input.control == "blocked"
         assert d_input.wire_readonly_mode is True
 
-    d_non_mut = evaluate_readonly_dispatch("wait", readonly=True, mode="drive")
+    d_non_mut = evaluate_readonly_dispatch("wait", readonly=True)
     assert d_non_mut.blocked is False
     assert d_non_mut.wire_readonly_mode is True
 
-    d_guide = evaluate_readonly_dispatch("click", readonly=False, mode="guide")
-    assert d_guide.blocked is True
-    assert d_guide.receipt == "blocked_mode:guide"
-    assert d_guide.control == "blocked"
-    assert d_guide.wire_readonly_mode is True
-
-    d_dry = evaluate_readonly_dispatch("click", readonly=False, mode="dry-run")
-    assert d_dry.blocked is True
-    assert d_dry.receipt == "blocked_mode:dry-run"
-    assert d_dry.control == "failed"
-
-    d_normal = evaluate_readonly_dispatch("click", readonly=False, mode="drive")
+    d_normal = evaluate_readonly_dispatch("click", readonly=False)
     assert d_normal.blocked is False
     assert d_normal.wire_readonly_mode is None
 
@@ -165,7 +154,6 @@ def test_qwen_direct_readonly_blocks_all_mutating_verbs_and_counts_blocks(bypass
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         f = _frame(seq=1, t=10.0)
         s.ring.push(f)
@@ -209,7 +197,6 @@ def test_readonly_dual_defense_wire_flag_active_and_client_veto_blocks_mutating(
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         f = _frame(seq=1, t=10.0)
         s.ring.push(f)

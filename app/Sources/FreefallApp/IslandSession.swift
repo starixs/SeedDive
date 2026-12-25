@@ -82,123 +82,18 @@ enum IslandPhase: String {
     }
 }
 
-/// Keep A anchored while you speak. A little hand movement should not
-/// create a comparison. Returning near A deliberately retracts B.
-struct QuestionGesture {
-    let anchor: CGPoint
-    private(set) var comparing = false
-
-    mutating func positions(at point: CGPoint) -> [CGPoint] {
-        let d = hypot(point.x - anchor.x, point.y - anchor.y)
-        comparing = d >= (comparing ? 22 : 36)
-        return comparing ? [anchor, point] : [anchor]
-    }
-}
-
 /// One lifetime for the menu item, hotkeys, microphone and session callbacks.
 /// Listening, queued work and approvals stay visible even without keyboard focus.
 final class IslandSession: ObservableObject {
     let state: AppState
     @Published private(set) var phase: IslandPhase = .hidden
     @Published private(set) var content: IslandContent?
-    @Published private(set) var transcript = ""
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
     @Published private(set) var decisionBias: DecisionBias = .none
     var overIsland: (CGPoint) -> Bool = { _ in false }
     var pointer: () -> CGPoint = { Displays.pointer }
-    @Published private(set) var pointCount = 0
-    @Published private(set) var outside = false
-    private var origin: ClientSession.GuideSurface?
-    private var gesture: QuestionGesture?
-    private var dragging = false
-    private var pinned: [CGPoint] = []
-
-    var canPoint: Bool {
-        state.status == .connected && state.effectiveMode == .guide && state.disclosureAccepted
-            && !state.live && state.pendingDecision == nil && state.current == nil
-            && state.session?.guideFrameReady == true
-    }
-
-    private var surface: ClientSession.GuideSurface? { canPoint ? state.session?.guideSurface : nil }
-
-    private func display(_ points: [CGPoint], outside invalid: Bool = false) {
-        let model = state.overlay.model
-        if model.questionPoints != points { model.questionPoints = points }
-        if pointCount != points.count { pointCount = points.count }
-        if outside != invalid { outside = invalid }
-    }
-
-    private func clearPoints() {
-        origin = nil
-        gesture = nil
-        pinned = []
-        dragging = false
-        display([])
-    }
-
-    func trackSpeech(from point: CGPoint, on initial: ClientSession.GuideSurface?) {
-        guard state.listening, canPoint, let initial, initial.contains(point) else { return }
-        origin = initial
-        gesture = QuestionGesture(anchor: point)
-        follow(point)
-    }
-
-    private func follow(_ point: CGPoint) {
-        guard gesture != nil, let origin, state.listening else { return }
-        guard origin.contains(point), !overIsland(point) else {
-            display([], outside: true)
-            return
-        }
-        if let points = gesture?.positions(at: point) { display(points) }
-    }
-
-    /// The drag starts on our own window. The target never receives a click.
-    func dragWing(to point: CGPoint, ended: Bool) {
-        guard phase == .typing || phase == .ready, canPoint else { return }
-        if !dragging {
-            dragging = true
-            timer?.cancel()
-            if pinned.isEmpty { origin = surface }
-        }
-        let allowed = !overIsland(point) && origin?.contains(point) == true
-        let proposed = allowed ? Array(pinned.prefix(1)) + [point] : pinned
-        if !ended {
-            display(proposed, outside: !allowed && !overIsland(point))
-            return
-        }
-        dragging = false
-        guard allowed, let origin, let now = surface,
-              now.references(proposed, startingOn: origin, anchored: min(1, pinned.count)) != nil else {
-            if overIsland(point) {
-                display(pinned)
-                if pinned.isEmpty { self.origin = nil }
-                armTimeout()
-            } else { failPointing() }
-            return
-        }
-        self.origin = now
-        pinned = proposed
-        display(pinned)
-        send(.edit)
-    }
-
-    func removePoint() {
-        guard !pinned.isEmpty else { return }
-        pinned.removeLast()
-        if pinned.isEmpty { clearPoints() } else { display(pinned) }
-    }
-
-    private func failPointing() {
-        clearPoints()
-        editing = false
-        finishEditing()
-        presented = true
-        if state.listening { state.stop() }
-        state.showProblem(AppState.pointingExpired)
-        refresh()
-    }
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
@@ -218,10 +113,10 @@ final class IslandSession: ObservableObject {
         if phase == .ready && !state.automaticIslandVoice {
             // Account for longer mode names and custom shortcuts in the same row.
             let key = (state.companion.talk.display as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)]).width
-            let mode = (state.effectiveMode.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
-            let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
+            let mode = (state.mode.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
+            let hint = (tr("按住说话", "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
-        } else if (phase == .listening || (phase == .typing && pointCount == 0))
+        } else if (phase == .listening || phase == .typing)
             && (state.live || state.usesUnifiedIsland) {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
@@ -282,16 +177,14 @@ final class IslandSession: ObservableObject {
     @Published private(set) var decisionFocusRequest = 0
     var didChange: (IslandPhase) -> Void = { _ in }
 
-    init(state: AppState, preview: IslandPhase? = nil, previewPoints: Int = 0) {
+    init(state: AppState, preview: IslandPhase? = nil) {
         self.state = state
         if let preview {
             phase = preview
-            pointCount = previewPoints
             if preview == .approval, let c = state.pendingDecision { content = .approval(c) }
             else if let text = state.answer { content = .text(text) }
             return
         }
-        state.overlay.followQuestion = { [weak self] in self?.follow($0) }
         state.fallbackToTypingForMissingMicrophone = { [weak self] in
             guard let self else { return }
             self.presented = true
@@ -301,7 +194,6 @@ final class IslandSession: ObservableObject {
         }
         state.onEscapePause = { [weak self] in
             guard let self else { return }
-            self.clearPoints()
             if self.editing {
                 self.editing = false
                 self.finishEditing()
@@ -310,22 +202,9 @@ final class IslandSession: ObservableObject {
             self.cancelWait()
             self.schedule()
         }
-        state.onVoiceDraftCaptured = { [weak self] _ in
-            guard let self else { return }
-            self.presented = true
-            self.invitation = false
-            self.editing = true
-            self.refresh()
-        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
-        model.$bubble.sink { [weak self] bubble in
-            if let bubble, bubble.style == .transcript {
-                self?.transcript = bubble.text
-                self?.schedule()
-            }
-        }.store(in: &observations)
         // DrawingStore also publishes a 60 Hz clock. Only real board changes
         // are relevant to the island. Placement and erasure stay in the store.
         state.overlay.drawing.store.$board.sink { [weak self] board in
@@ -345,7 +224,6 @@ final class IslandSession: ObservableObject {
 
     func send(_ input: IslandInput) {
         if input == .endSpeech && (!state.onboarded || state.pendingDecision != nil) {
-            clearPoints()
             state.discardListening()
             refresh()
             return
@@ -383,7 +261,7 @@ final class IslandSession: ObservableObject {
                 completion = ""
                 latestAnswer = state.answer
             }
-            if !editing, !dragging, !awaitingSpeech {
+            if !editing, !awaitingSpeech {
                 if state.listeningPaused && state.canResumeFromInvoke {
                     state.clearListeningPause()
                 }
@@ -413,30 +291,17 @@ final class IslandSession: ObservableObject {
                 return
             }
             guard state.usesPushToTalkShortcut, !state.listening else { return }
-            clearPoints()
             heldToTalk = input == .beginSpeech
-            let start = pointer()
-            let initial = heldToTalk && !overIsland(start) ? surface : nil
             prepareRequest()
             state.startListening()
-            trackSpeech(from: start, on: initial)
             if !state.listening && !state.live && !state.barDetail.isEmpty && state.answer == nil {
                 state.showProblem(state.barDetail)
             }
         case .endSpeech:
             guard state.listening else { return }
-            var references: GuidePoints?
-            if gesture != nil, let origin {
-                follow(pointer())
-                let points = state.overlay.model.questionPoints
-                guard let valid = surface?.references(points, startingOn: origin, anchored: 1) else { failPointing(); return }
-                references = valid
-            }
-            if gesture != nil { clearPoints() }
-            state.stopListening(references: references)
+            state.stopListening()
             if !state.answerIsProblem { waitForSpeech() }
         case .stop:
-            clearPoints()
             state.stop()
             cancelWait()
             editing = false
@@ -452,7 +317,6 @@ final class IslandSession: ObservableObject {
         case .dismiss:
             state.cancelLiveStart()
             guard !state.canStop, !state.waitingForDecision else { return }
-            clearPoints()
             editing = false
             finishEditing()
             cancelWait()
@@ -480,11 +344,11 @@ final class IslandSession: ObservableObject {
 
     /// Unified voice toggle (Left Shift + Z or mic button):
     /// - idle/hidden -> summon island & open mic
-    /// - active voice -> mute mic only (keeps running task; idle mid-sentence preserves draft)
+    /// - active voice -> mute mic only (keeps running task; discards unfinished idle audio)
     /// - muted -> unmute mic only (never interrupts or restarts a running task)
     func wakeOrToggleVoice() {
         if state.live || state.awaitingLiveStart {
-            state.pauseListening(keepTask: true, preserveDraft: !state.hasActiveTask)
+            state.pauseListening(keepTask: true)
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true
@@ -492,7 +356,6 @@ final class IslandSession: ObservableObject {
             finishEditing()
         } else {
             guard state.onboarded, !state.listening, !state.waitingForDecision, !state.wantsLive else { return }
-            clearPoints()
             heldToTalk = false
             if !state.hasActiveTask { prepareRequest() }
             state.setLive(true)
@@ -504,15 +367,8 @@ final class IslandSession: ObservableObject {
         let request = state.draft
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               state.pendingDecision == nil else { return }
-        guard !dragging else { return }
-        var references: GuidePoints?
-        if !pinned.isEmpty {
-            guard let origin, let valid = surface?.references(pinned, startingOn: origin) else { failPointing(); return }
-            references = valid
-            clearPoints()
-        }
         prepareRequest()
-        state.ask(request, references: references)
+        state.ask(request)
         if state.draft.isEmpty { waitForSpeech() }
         else if state.answer == nil { editing = true }
         refresh()
@@ -525,7 +381,6 @@ final class IslandSession: ObservableObject {
         invitation = false
         finishEditing()
         cancelWait()
-        transcript = ""
         completion = ""
         latestAnswer = nil
         lastProblem = nil
@@ -580,7 +435,7 @@ final class IslandSession: ObservableObject {
         timeoutSuppressed = shouldSuppressTimeout
         let delay = currentTimeout
         armedTimeout = delay
-        guard !hovering, !dragging, let delay, !timeoutSuppressed else { return }
+        guard !hovering, let delay, !timeoutSuppressed else { return }
         let timeout = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if self.isMenuOpen() {
@@ -613,7 +468,6 @@ final class IslandSession: ObservableObject {
         let oldSize = size
         if replaced { content = payload }
         if changed {
-            if next != .typing && next != .ready && next != .listening { clearPoints() }
             phase = next
             state.setIslandTyping(next == .typing)
             if next != .approval { decisionBias = .none }
@@ -626,15 +480,6 @@ final class IslandSession: ObservableObject {
     /// Resolve the real session after a batch of Published changes. No elapsed
     /// timer, transcript, prior task or view model can manufacture a success.
     func refresh() {
-        if gesture != nil && !state.listening { clearPoints() }
-        if (!pinned.isEmpty || dragging) && !canPoint {
-            clearPoints()
-            if state.pendingDecision == nil {
-                editing = false
-                finishEditing()
-                state.showProblem(AppState.pointingExpired)
-            }
-        }
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
             if lastDecision != decision.start { finishEditing(); lastDecision = decision.start; decisionBias = .none }
@@ -674,7 +519,7 @@ final class IslandSession: ObservableObject {
         if wasBusy && !running && !thinking, let id = latestTask,
            let task = state.tasks.first(where: { $0.id == id }), task.state != "active" {
             completionSignal = task.historySignal
-            completion = speech ? "" : "\(task.statusTitle)：\(task.title)"
+            completion = speech ? "" : task.statusTitle
             latestTask = nil
         }
         wasBusy = busy
@@ -712,13 +557,13 @@ final class IslandSession: ObservableObject {
         if let error, !error.isEmpty { set(.problem, .text(error)); return }
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
-                set(.processing, current.map { .text($0.title) })
+                set(.processing)
             } else if let step = current?.steps.last(where: { $0.status != .todo }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))
             } else {
-                set(running ? .working : .processing, current.map { .text($0.title) })
+                set(running ? .working : .processing)
             }
             return
         }

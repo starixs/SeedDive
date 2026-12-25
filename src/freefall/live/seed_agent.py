@@ -71,7 +71,7 @@ READ ONLY 标记的是其他共享屏的只读参考图，禁止使用其编号�
 点击输入框后可紧接 await cua.type("文字"); 客户端核对焦点。若已点击但输入未执行，等新画面确认光标后只继续输入。等待用户新指令时保持安静，屏幕变化和自己的语音不构成请求。
 回执只代表已派发，核对画面效果再报完成。单步简单点击完成且画面正常时直接简短回复用户，无需额外检查。失败时不要重放已执行的步骤。用户接管或纠正时放弃过期动作。
 存在歧义时问用户。对名字简称先按原词搜索，再匹配当前可见的完整姓名。多个同名候选不得猜测。
-不要读出坐标或内部步骤。指导模式只讲解和标注，预演模式没有真实点击。"""
+不要读出坐标或内部步骤。"""
 
 
 def _command_tool(name: str, description: str) -> ToolSpec:
@@ -484,26 +484,24 @@ class SeedRealtimeAgent(LiveAgent):
         ]
         tools += [t for t in TOOLS if t.name in ("find", "say", "check")]
         allow_open = offers_open(self.s)
-        if self._mode != "guide":
-            spec = replace(SPEC, description=tool_description(allow_open, live_platform(self.s)))
-            if self._jev:
-                props = dict(SPEC.parameters["properties"])
-                props["target"] = {
-                    "type": "string",
-                    "maxLength": 120,
-                    "description": "若首句是数字单击，描述唯一可见的按钮或图标，用于精确定位。纯画布坐标留空。",
-                }
-                spec = replace(spec, parameters=dict(spec.parameters, properties=props))
-            tools.append(spec)
+        spec = replace(SPEC, description=tool_description(allow_open, live_platform(self.s)))
+        if self._jev:
+            props = dict(SPEC.parameters["properties"])
+            props["target"] = {
+                "type": "string",
+                "maxLength": 120,
+                "description": "若首句是数字单击，描述唯一可见的按钮或图标，用于精确定位。纯画布坐标留空。",
+            }
+            spec = replace(spec, parameters=dict(spec.parameters, properties=props))
+        tools.append(spec)
         instructions = _INSTRUCTIONS + "\n" + session_context(self.s)
         if allow_open:
             instructions += '\n跨应用先单独执行 await cua.open("应用名"); 使用用户说出的本机应用名称，等新画面确认。'
-        if self._mode != "guide":
-            instructions += (
-                "\n只描述目标和动作，客户端选择输入方式。不要猜图标或用系统搜索。"
-                "发消息时先核对会话对象，定位输入框，输入后核对草稿，再按用户要求发送。"
-                '选择联系人用 await cua.click("联系人:名字"); 核对聊天标题后再写。未看到发送结果不能报已发送，也不能重发。'
-            )
+        instructions += (
+            "\n只描述目标和动作，客户端选择输入方式。不要猜图标或用系统搜索。"
+            "发消息时先核对会话对象，定位输入框，输入后核对草稿，再按用户要求发送。"
+            '选择联系人用 await cua.click("联系人:名字"); 核对聊天标题后再写。未看到发送结果不能报已发送，也不能重发。'
+        )
         inbox = getattr(self.s, "display_inbox", None)
         if inbox:
             locations = "、".join(
@@ -515,7 +513,7 @@ class SeedRealtimeAgent(LiveAgent):
                 "根据屏号、左右位置、指针和可见文字辨认来源，比较时注明屏号。不同屏可能并非同时采集。"
                 "重名、看不清或缺少该屏画面时先询问。目标在只读屏时请用户先将其选为操作屏，禁止照搬坐标。"
             )
-        if self._jev and self._mode != "guide":
+        if self._jev:
             instructions += (
                 "\n数字单击可见控件时填写 target，保留坐标作为附近位置提示。"
                 "仅在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面，简单单击可留空。"
@@ -1271,8 +1269,6 @@ class SeedRealtimeAgent(LiveAgent):
         text = self._feedback.unconfirmed(result)
         if not text or self._superseded:
             return
-        if self._mode == "guide":
-            text = "指导模式只提供讲解和标注，未执行桌面操作。"
         try:
             if self._native and self.playing_until > self.s.clock.now():
                 self.playing_until = NOT_PLAYING
@@ -1448,10 +1444,6 @@ class SeedRealtimeAgent(LiveAgent):
                 self._feedback.pending.add(ev.call_id)
             if self._superseded:
                 await self._reply(ev, {"ok": False, "error": "superseded_by_user"})
-                return
-            if self._mode == "guide" and ev.name in ("act", RUN, "task"):
-                self.timing.count("blocked")
-                await self._reply(ev, {"ok": False, "error": "Guide only explains and draws"})
                 return
             if self._feedback.wait_for_user and ev.name == "task" and ev.args.get("op") == "delegate":
                 await self._reply(ev, {"ok": False, "error": _WAIT_FOR_USER})

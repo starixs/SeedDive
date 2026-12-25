@@ -39,7 +39,7 @@ def _brain(script, lines, decline=True):
         return not decline
 
     brain, provider, backend, _ = make(
-        script, decider=get_decider("local", Config()), dry_run=False, app_response_timeout_s=0.01, max_turns=1
+        script, decider=get_decider("local", Config()), app_response_timeout_s=0.01, max_turns=1
     )
     brain.pointer = ScriptedPointer(lines)
     brain.gate.live = True

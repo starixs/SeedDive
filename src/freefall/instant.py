@@ -19,7 +19,7 @@
     another page | one more page -> the same scroll again within 15 s, else one page down
 
 A match becomes ordinary command lines. The session runs them through the
-safety gate and its mode (dry-run, background, drive) exactly like lines a
+safety gate and its mode (drive, background) exactly like lines a
 model wrote. Anything else, including a phrase that only looks like one of
 these ("open the settings and turn on dark mode", "type a reply to Anna"),
 returns None and goes to the model as before. No model, network or key is

@@ -6,8 +6,62 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,...options},op) {return {...options,op};}
-const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,overlayVisible,voiceShortcut,...options},op) {return {...options,op};}
+const DEFAULT_VOICE_SHORTCUT="LeftShift+Z";
+const SHORTCUT_KEY_NAMES={
+  Space:"Space",Enter:"Enter",Tab:"Tab",Backspace:"Backspace",Delete:"Delete",
+  Home:"Home",End:"End",PageUp:"PageUp",PageDown:"PageDown",
+  Up:"↑",Down:"↓",Left:"←",Right:"→",
+  Backquote:"`",Minus:"-",Equal:"=",BracketLeft:"[",BracketRight:"]",
+  Backslash:"\\",Semicolon:";",Quote:"'",Comma:",",Period:".",Slash:"/"
+};
+const BLOCKED_WIN_SHORTCUTS=new Set([
+  "Ctrl+Shift+Space","Ctrl+C","Ctrl+V","Ctrl+X","Ctrl+Z","Ctrl+Y","Ctrl+A","Ctrl+S",
+  "Ctrl+P","Ctrl+N","Ctrl+O","Ctrl+F","Ctrl+W","Ctrl+T","Ctrl+Tab","Ctrl+Shift+Z",
+  "Ctrl+Shift+Esc","Ctrl+Alt+Delete","Alt+F4","Alt+Tab","Win+L","Win+D","Win+E",
+  "Win+R","Win+Tab","Win+V","Win+Shift+S","Win+Space"
+]);
+function voiceShortcutDisplay(spec){
+  if(!spec)return "未设置";
+  return spec.split("+").map(part=>part==="LeftShift"?"左 Shift":(SHORTCUT_KEY_NAMES[part]||part)).join(" + ");
+}
+function codeToShortcutKey(code){
+  if(!code)return "";
+  if(/^Key[A-Z]$/.test(code))return code.slice(3);
+  if(/^Digit[0-9]$/.test(code))return code.slice(5);
+  if(/^F([1-9]|1[0-2])$/.test(code))return code;
+  if(/^Arrow(Up|Down|Left|Right)$/.test(code))return code.slice(5);
+  if(Object.hasOwn(SHORTCUT_KEY_NAMES,code))return code;
+  return "";
+}
+function voiceShortcutConflict(spec){
+  if(!spec)return null;
+  const parts=spec.split("+");
+  const key=parts[parts.length-1];
+  const mods=new Set(parts.slice(0,-1));
+  if(key==="Escape"||key==="Esc")return {blocking:true,message:"Esc 固定用于急停（双击停止所有任务）。"};
+  if(spec==="Ctrl+Shift+Space")return {blocking:true,message:"与「打开指令框（Ctrl + Shift + Space）」冲突，请更换组合键。"};
+  const isFn=/^F([1-9]|1[0-2])$/.test(key);
+  const hasStrong=mods.has("Ctrl")||mods.has("Alt")||mods.has("Win")||mods.has("LeftShift");
+  if(!hasStrong&&!isFn){
+    return {blocking:true,message:"请加上 Ctrl、Alt、Win 或使用左 Shift（也支持 F1–F12），避免正常打字时误触。"};
+  }
+  if(BLOCKED_WIN_SHORTCUTS.has(spec)){
+    return {blocking:true,message:voiceShortcutDisplay(spec)+" 已被系统或常用应用占用，请更换组合键。"};
+  }
+  if(spec==="Ctrl+Space"){
+    return {blocking:false,message:"Ctrl + Space 也可能用于切换输入法，如有冲突可更换其他组合键。"};
+  }
+  return null;
+}
+function normalizeVoiceShortcut(value){
+  if(typeof value!=="string")return DEFAULT_VOICE_SHORTCUT;
+  const trimmed=value.trim();
+  if(!trimmed)return "";
+  const conflict=voiceShortcutConflict(trimmed);
+  return conflict?.blocking?DEFAULT_VOICE_SHORTCUT:trimmed;
+}
+const names = {drive:"前台",background:"后台"};
 const providers = {
   ollama:"本机 Ollama",
   "openai-compatible":"自定义（OpenAI 兼容）",
@@ -63,12 +117,16 @@ function cleanStringMap(value){
 let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
-const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false};
+const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
+  confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
+  if(!["drive","background"].includes(p.mode))p.mode="drive";
+  delete p.drive;
   p.read=p.read===true;
   p.dailyUpdates=p.dailyUpdates===true;
+  p.overlayVisible=p.overlayVisible===true;
+  p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut);
   p.confirmTimeout=Number.isFinite(Number(p.confirmTimeout))?Math.max(1,Math.min(10,Math.round(Number(p.confirmTimeout)))):5;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -183,6 +241,8 @@ function voiceProfile(hooks={}){
       }else if(action==="toggle"){
         if(status.enabled)hooks.onEnabled?.();
         else hooks.onDisabled?.();
+      }else if(action==="status"){
+        hooks.onStatus?.(status);
       }
       render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
     }catch(e){
@@ -463,9 +523,14 @@ function settings(){
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
   const voiceCtrl=voiceProfile({
     onEnrolled:()=>{p.speaker="saved";save(p);render();},
-    onEnabled:()=>{if(p.speaker==="off"){p.speaker="saved";save(p);}render();},
+    onEnabled:()=>{if(p.speaker!=="saved"){p.speaker="saved";save(p);}render();},
     onDisabled:()=>{p.speaker="off";save(p);render();},
-    onStatus:()=>{},
+    onStatus:st=>{
+      const savedPref=JSON.parse(localStorage.getItem(prefKey())||"{}");
+      if(st.enrolled&&st.enabled&&st.speakerSaved&&!savedPref.speaker&&p.speaker!=="saved"){
+        p.speaker="saved";save(p);render();
+      }
+    },
   });
   let deviceVersion=0;
   async function listInputs(){
@@ -534,6 +599,7 @@ function settings(){
   function page(i){
     stopPreview();
     voiceCtrl.stop();
+    stopShortcutRecord?.();
     if(!official)clearKey();
     voiceCtrl.refresh(i===3);
     if(i===3)updateModel();
@@ -552,7 +618,7 @@ function settings(){
     resetNotes();
     if(i===2&&!official&&isDirect(p.provider))keyAction("status");
     if(i===4){refresh();memoryAction("read");notesAction("read");}
-    if(i===6){loadVersion();}
+    if(i===6){loadVersion();syncFeedbackQr(false);}
     if(i===7){loadHistory();}
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(groupStarts[j]);});
@@ -674,19 +740,22 @@ function settings(){
       "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，回复由本机朗读。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
-    $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
-      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",background:"在共享范围内操作，鼠标留给你。"}[p.mode];
+    $("hint").textContent={
+      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",
+      background:"在共享范围内操作，鼠标留给你。"}[p.mode];
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
     $("dailyUpdates").checked=!!p.dailyUpdates;
+    if($("overlayVisible"))$("overlayVisible").checked=!!p.overlayVisible;
+    renderShortcutUI?.();
   }
   for (const [mode,label] of Object.entries(names)){
     const b=document.createElement("button");
     b.textContent=label; b.dataset.mode=mode;
-    b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
+    b.onclick=()=>{p.mode=mode; save(p); render();};
     $("modes").append(b);
   }
   $("speech").onchange=$("speechMode").onchange=$("asrModel").onchange=()=>{
@@ -709,6 +778,120 @@ function settings(){
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10){p.confirmTimeout++;save(p);render();}};
   $("sharingDetailsBtn").onclick=()=>{$("sharingDetails").hidden=!$("sharingDetails").hidden;};
   $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
+  if($("overlayVisible")){
+    $("overlayVisible").checked=!!p.overlayVisible;
+    Promise.resolve(invoke("set_overlay_visible",{visible:!!p.overlayVisible})).catch(()=>{});
+    $("overlayVisible").onchange=()=>{
+      p.overlayVisible=$("overlayVisible").checked;
+      save(p);
+      Promise.resolve(invoke("set_overlay_visible",{visible:p.overlayVisible})).catch(()=>{});
+    };
+  }
+  let recordingShortcut=false, shortcutProblem=null, recLeftShift=false, recRightShift=false;
+  function renderShortcutUI(previewText=""){
+    const display=voiceShortcutDisplay(p.voiceShortcut);
+    if($("voiceShortcutSummary"))$("voiceShortcutSummary").textContent=display+"　〉";
+    const cap=$("voiceShortcutCap"), note=$("voiceShortcutNote");
+    if(!cap)return;
+    cap.textContent=recordingShortcut?(previewText||"请按键…"):display;
+    cap.classList.toggle("recording",recordingShortcut);
+    if(note){
+      const shown=shortcutProblem||voiceShortcutConflict(p.voiceShortcut);
+      note.hidden=!shown;
+      note.textContent=shown?.message||"";
+      note.classList.toggle("blocking",Boolean(shown?.blocking));
+      note.classList.toggle("warning",Boolean(shown&&!shown.blocking));
+    }
+  }
+  async function applyVoiceShortcut(spec){
+    const normalized=await Promise.resolve(invoke("set_voice_shortcut",{spec})).catch(err=>{
+      shortcutProblem={blocking:true,message:String(err||"快捷键设置失败")};
+      renderShortcutUI();
+      return null;
+    });
+    if(normalized===null)return false;
+    p.voiceShortcut=typeof normalized==="string"?normalized:spec;
+    save(p);
+    renderShortcutUI();
+    return true;
+  }
+  function onShortcutKeyUp(e){
+    if(e.code==="ShiftLeft")recLeftShift=false;
+    if(e.code==="ShiftRight")recRightShift=false;
+  }
+  async function onShortcutKeyDown(e){
+    if(!recordingShortcut)return;
+    e.preventDefault();
+    e.stopPropagation();
+    if(e.code==="ShiftLeft")recLeftShift=true;
+    if(e.code==="ShiftRight")recRightShift=true;
+    if(["ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight","MetaLeft","MetaRight"].includes(e.code)){
+      const mods=[];
+      if(e.ctrlKey||e.code.startsWith("Control"))mods.push("Ctrl");
+      if(e.altKey||e.code.startsWith("Alt"))mods.push("Alt");
+      if(e.metaKey||e.code.startsWith("Meta"))mods.push("Win");
+      if(e.shiftKey||e.code.startsWith("Shift")){
+        mods.push(mods.length===0&&recLeftShift&&!recRightShift?"左 Shift":"Shift");
+      }
+      renderShortcutUI(mods.join(" + ")+" + …");
+      return;
+    }
+    if(e.code==="Escape"&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey){
+      stopShortcutRecord();
+      return;
+    }
+    const key=codeToShortcutKey(e.code);
+    if(!key){
+      shortcutProblem={blocking:true,message:"暂不支持该按键，请使用字母、数字、方向键或 F1–F12。"};
+      stopShortcutRecord(true);
+      return;
+    }
+    const mods=[];
+    if(e.ctrlKey)mods.push("Ctrl");
+    if(e.altKey)mods.push("Alt");
+    if(e.metaKey)mods.push("Win");
+    if(e.shiftKey){
+      mods.push(mods.length===0&&recLeftShift&&!recRightShift?"LeftShift":"Shift");
+    }
+    const candidate=[...mods,key].join("+");
+    const conflict=voiceShortcutConflict(candidate);
+    shortcutProblem=conflict;
+    stopShortcutRecord(true);
+    if(!conflict?.blocking){
+      await applyVoiceShortcut(candidate);
+    }
+  }
+  function stopShortcutRecord(keepProblem=false){
+    if(!recordingShortcut){
+      if(!keepProblem)shortcutProblem=null;
+      renderShortcutUI();
+      return;
+    }
+    recordingShortcut=false;
+    recLeftShift=recRightShift=false;
+    removeEventListener("keydown",onShortcutKeyDown,true);
+    removeEventListener("keyup",onShortcutKeyUp,true);
+    Promise.resolve(invoke("set_voice_shortcut_suspended",{suspended:false})).catch(()=>{});
+    if(!keepProblem)shortcutProblem=null;
+    renderShortcutUI();
+  }
+  function startShortcutRecord(){
+    stopPreview();
+    shortcutProblem=null;
+    recordingShortcut=true;
+    recLeftShift=recRightShift=false;
+    Promise.resolve(invoke("set_voice_shortcut_suspended",{suspended:true})).catch(()=>{});
+    addEventListener("keydown",onShortcutKeyDown,true);
+    addEventListener("keyup",onShortcutKeyUp,true);
+    renderShortcutUI();
+  }
+  if($("voiceShortcutCap")){
+    Promise.resolve(invoke("set_voice_shortcut",{spec:p.voiceShortcut})).catch(()=>{});
+    $("voiceShortcutCap").onclick=()=>recordingShortcut?stopShortcutRecord():startShortcutRecord();
+    addEventListener("blur",()=>stopShortcutRecord());
+    addEventListener("pagehide",()=>stopShortcutRecord());
+    renderShortcutUI();
+  }
   invoke("launch_at_login",{action:"get"}).then(on=>{if(typeof on==="boolean")$("launchAtLogin").checked=on;}).catch(()=>{});
   $("launchAtLogin").onchange=async()=>{
     const target=$("launchAtLogin").checked;
@@ -721,7 +904,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
       voiceCtrl.stop();
@@ -734,7 +917,6 @@ function settings(){
           onDone:()=>{p.speaker="saved";save(p);render();},
         });
       }
-      if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
   }
@@ -1158,6 +1340,65 @@ function settings(){
   };
   $("linkProject").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive"}).catch(()=>{});
   $("linkLicense").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
+  $("linkFeedbackIssue").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"}).catch(()=>{});
+  let feedbackQrSynced=false, feedbackQrBusy=false;
+  function setFeedbackQrStatus(text){
+    $("feedbackQrStatus").textContent=text;
+    $("feedbackQrModalStatus").textContent=text;
+  }
+  function updateFeedbackUiVisibility(){
+    $("openWeChatQr").hidden=!official;
+    $("officialFeedbackCard").hidden=!official;
+    $("ossFeedbackCard").hidden=official;
+    if(!official)$("feedbackQrModal").hidden=true;
+  }
+  async function syncFeedbackQr(force){
+    if(!official||feedbackQrBusy)return;
+    if(feedbackQrSynced&&!force)return;
+    feedbackQrBusy=true;
+    $("refreshFeedbackQr").disabled=$("refreshFeedbackQrModal").disabled=true;
+    if(force)setFeedbackQrStatus("正在同步最新群码…");
+    try{
+      const r=await request("feedback_qr",{remote:true});
+      if(r?.dataUrl&&/^data:image\/(png|jpeg|webp);base64,/.test(r.dataUrl)){
+        $("feedbackQrImg").src=r.dataUrl;
+        $("feedbackQrModalImg").src=r.dataUrl;
+      }
+      if(r?.source==="remote"){
+        feedbackQrSynced=true;
+        setFeedbackQrStatus("已同步云端最新群码");
+      }else if(r?.source==="cache"){
+        feedbackQrSynced=true;
+        setFeedbackQrStatus(force?"网络暂不可用，当前显示本地缓存群码":"当前显示本地缓存群码");
+      }else if(force){
+        setFeedbackQrStatus("网络暂不可用，当前显示内置群码");
+      }else{
+        setFeedbackQrStatus("");
+      }
+    }catch{
+      if(force)setFeedbackQrStatus("刷新失败，当前显示内置群码");
+    }finally{
+      feedbackQrBusy=false;
+      $("refreshFeedbackQr").disabled=$("refreshFeedbackQrModal").disabled=false;
+    }
+  }
+  function openFeedbackQrModal(){
+    if(!official)return;
+    $("feedbackQrModal").hidden=false;
+    syncFeedbackQr(false);
+  }
+  function closeFeedbackQrModal(){
+    $("feedbackQrModal").hidden=true;
+  }
+  $("openWeChatQr").onclick=openFeedbackQrModal;
+  $("feedbackQrBox").onclick=openFeedbackQrModal;
+  $("zoomFeedbackQr").onclick=openFeedbackQrModal;
+  $("closeFeedbackQrModal").onclick=closeFeedbackQrModal;
+  $("feedbackQrModal").onclick=e=>{if(e.target===$("feedbackQrModal"))closeFeedbackQrModal();};
+  $("refreshFeedbackQr").onclick=()=>syncFeedbackQr(true);
+  $("refreshFeedbackQrModal").onclick=()=>syncFeedbackQr(true);
+  document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("feedbackQrModal").hidden)closeFeedbackQrModal();});
+  updateFeedbackUiVisibility();
   $("diagDetailsBtn").onclick=()=>{$("diagDetails").hidden=!$("diagDetails").hidden;};
   $("copyDiagnostic").onclick=async()=>{
     $("diagNote").textContent="正在生成诊断报告…";
@@ -1313,7 +1554,10 @@ function settings(){
       nextBtn.onclick=()=>{obRecording=true;renderOnboarding();};
       if(voiceCtrl.isEnrolled()){
         const keepBtn=document.createElement("button");keepBtn.type="button";keepBtn.className="regular";keepBtn.textContent="保持现状并继续";
-        keepBtn.onclick=()=>{obStep=3;renderOnboarding();};
+        keepBtn.onclick=()=>{
+          if(voiceCtrl.isEnabled()&&p.speaker!=="saved"){p.speaker="saved";save(p);render();}
+          obStep=3;renderOnboarding();
+        };
         foot.insertBefore(keepBtn,nextBtn);
       }
     }else{
@@ -1520,8 +1764,8 @@ function island(){
       say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
     }
-    if(p.mode==="background"||!p.target){
-      say("无法开始语音","请选择共享范围和前台、指导或预演模式");return;
+    if(!p.target){
+      say("无法开始语音","请先选择共享范围");return;
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
@@ -1784,6 +2028,10 @@ function island(){
         clearChoices();
         stopSpeech();reply="";
         flush();if(!gateway)say("已打断","正在听");
+      }else if(m.kind==="user_turn"){
+        clearChoices();
+        stopSpeech();reply="";
+        live.stale=false;live.lastAnswer="";live.hasReply=false;
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.after_reply)return;
         if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}
@@ -1908,7 +2156,7 @@ function island(){
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
-    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])
+    if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>editing[k]!==p[k])
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
@@ -1930,6 +2178,25 @@ function island(){
       m.event==="answer"?"answer_visible":"action_visible");
   });
   listen("input",openInput);
+  listen("voice-toggle",async ()=>{
+    if(live){
+      panel("stop");
+      return;
+    }
+    if(recording){
+      if(!recording.recorder){generation++;recording.cancel();ready();}
+      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      return;
+    }
+    if(busy)return;
+    clearChoices();
+    stopSpeech();
+    const cur=prefs();
+    const livePrefs=continuous(cur)
+      ?cur
+      :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
+    await liveCall(livePrefs);
+  });
   listen("cancel",()=>{
     generation++;clearChoices();stopSpeech();
     live?.close();
@@ -1940,42 +2207,19 @@ function island(){
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
+    if(before.overlayVisible!==after.overlayVisible){
+      Promise.resolve(invoke("set_overlay_visible",{visible:!!after.overlayVisible})).catch(()=>{});
+    }
+    if(before.voiceShortcut!==after.voiceShortcut){
+      Promise.resolve(invoke("set_voice_shortcut",{spec:after.voiceShortcut})).catch(()=>{});
+    }
     if(!after.read)stopSpeech();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
-  let quickOpen=false;
-  function setQuickMenu(open){
-    const menu=$("quickMenu"), modesBox=$("quickModes");
-    if(!menu||!modesBox?.replaceChildren){if(open)panel("settings");return;}
-    quickOpen=Boolean(open);
-    menu.hidden=!quickOpen;
-    pill.classList?.toggle("quick-open",quickOpen);
-    if(quickOpen){
-      edit(false);
-      caption.hidden=true;
-      const cur=prefs();
-      modesBox.replaceChildren();
-      for(const [m,label] of Object.entries(names)){
-        const btn=document.createElement("button");
-        btn.type="button";btn.textContent=label;
-        if(cur.mode===m)btn.className="active";
-        btn.onclick=()=>{
-          if(m==="drive"&&!cur.drive){setQuickMenu(false);panel("settings");return;}
-          cur.mode=m;save(cur);setQuickMenu(false);ready();
-        };
-        modesBox.append(btn);
-      }
-    }else{
-      if(!editing)caption.hidden=false;
-    }
-  }
-  $("more").onclick=()=>{if(busy||recording)panel("settings");else setQuickMenu(!quickOpen);};
-  if($("quickClose"))$("quickClose").onclick=()=>setQuickMenu(false);
-  if($("quickSettings"))$("quickSettings").onclick=()=>{setQuickMenu(false);panel("settings");};
-  if($("quickHistory"))$("quickHistory").onclick=()=>{setQuickMenu(false);panel("history");};
-  caption.onclick=()=>{if(quickOpen)setQuickMenu(false);openInput();};
+  $("more").onclick=()=>panel("settings");
+  caption.onclick=()=>openInput();
   $("keyboard").onclick=e=>input.hidden?openInput():send(e);
   input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape")edit(false);};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
@@ -2041,7 +2285,7 @@ function island(){
         finally{state(false);}
         if(gen!==generation||!spokenText)return;
         const currentPrefs=prefs();
-        if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
+        if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
           || effectiveModel(recordingPrefs)!==effectiveModel(currentPrefs) || effectiveBaseUrl(recordingPrefs)!==effectiveBaseUrl(currentPrefs)){
           input.value=spokenText;
           say("设置已变化","指令已保留，请确认后再试");
@@ -2058,13 +2302,15 @@ function island(){
       say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
     }
   };
+  Promise.resolve(invoke("set_overlay_visible",{visible:!!prefs().overlayVisible})).catch(()=>{});
+  Promise.resolve(invoke("set_voice_shortcut",{spec:prefs().voiceShortcut})).catch(()=>{});
   ready();edit(false);
 }
 invoke("official_build").then(value=>{
   official=value!==false;
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-  invoke("confirmation_default").catch(()=>true).then(enabled=>{
-    defaults.confirmRisky=enabled!==false;
+  invoke("confirmation_default").catch(()=>false).then(enabled=>{
+    defaults.confirmRisky=enabled===true;
     if($("settings"))settings();else island();
   });
 });

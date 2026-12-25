@@ -921,8 +921,8 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
                     await send(
                         ws,
                         "session.create",
-                        mode="dry-run",
-                        modes=["dry-run", "background", "drive"],
+                        mode="drive",
+                        modes=["drive", "background"],
                         target_app="FixtureApp",
                     )
                     await ws.send(jpeg_frame())
@@ -955,7 +955,7 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     safety = [e["data"] for e in events if e["type"] == "computer.safety.finished"]
     assert safety and all(s["outcome"] == "allow" for s in safety)  # the same gate as every provider
     created = next(e["data"] for e in events if e["type"] == "session.created")
-    assert created.get("mode", "dry-run") == "dry-run"
+    assert created.get("mode", "drive") == "drive"
     sent = [e["in"] for e in codex.entries() if "in" in e]
     tool_answers = [m for m in sent if "result" in m and "contentItems" in m["result"]]
     assert len(tool_answers) == 1

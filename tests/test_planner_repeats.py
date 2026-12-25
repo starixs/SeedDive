@@ -90,6 +90,8 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
 
         async def request(key, kind, timeout, *, cmds):
             sent.append(cmds[0]["line"])
+            if cmds[0]["line"] == "click 30 10":
+                s.ring.push(Frame(b"changed", 80, 60, s.clock.now()))
             return {"ok": True}
 
         s.emit, s.request = emit, request

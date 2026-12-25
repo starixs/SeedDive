@@ -1057,7 +1057,6 @@ impl Input for WinInput {
                 Ok(result)
             }
             Mode::Drive => self.drive(events, target),
-            Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }
 

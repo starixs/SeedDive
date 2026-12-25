@@ -127,6 +127,7 @@ import FreefallCore
     @MainActor @Test(arguments: ["queued", "before", "permission", "focus", "scope", "layout", "expired", "process"])
     func anAdvancedFrameOnlyReturnsADistinctRefusalIfEveryOtherCheckPasses(_ change: String) async {
         var config = SessionConfig()
+        config.mode = .background
         config.captureMode = .app
         config.targetApp = "Fixture"
         let session = ClientSession(config: config)

@@ -230,7 +230,7 @@ def test_a_client_can_turn_notes_off_for_its_session(tmp_path):
     async def go(extra):
         s = session(tmp_path)
         try:
-            await s.create({"modes": ["dry-run"], "mode": "dry-run", **extra})
+            await s.create({"modes": ["drive"], "mode": "drive", **extra})
             return s.brain().app_notes
         finally:
             s.tasks.close()

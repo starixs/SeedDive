@@ -544,7 +544,7 @@ async def one_run(
             "session.create",
             client="bench-speed",
             displays=[],
-            modes=["dry-run", "background"],
+            modes=["drive", "background"],
             mode="background",
             input_backend="sim",
             target_app="FixtureSim",

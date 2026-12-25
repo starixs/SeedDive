@@ -30,7 +30,7 @@ BUTTON = dict(role="AXButton", title="保存文件", x=80, y=40, w=40, h=20)
 @pytest.fixture
 def client():
     s = Session(Config(provider="fake", decider="fake", log_sessions=False))
-    s.mode = "guide"
+    s.mode = "drive"
     s.capabilities.add("ax.query")
     s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800), 8: dict(origin=[8888, 0])}
     s.state = dict(
@@ -61,7 +61,7 @@ def test_inspect_chinese_and_layout(client):
     assert result["focus_role"] == "AXButton"
     assert result["display_pt"] == [-1600, 0, 1600, 800]
     assert "8888" not in str(result) and "PRIVATE" not in str(result)
-    assert "指导" in session_context(s) and "PRIVATE" not in session_context(s)
+    assert "drive" in session_context(s) and "PRIVATE" not in session_context(s)
 
 
 def test_private_crop_and_unsafe_fields(client):

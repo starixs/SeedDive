@@ -69,7 +69,7 @@ enum OverlayDemo {
 
         switch state {
         case "listening":
-            at(0.6) { m.setLabel("Listening"); m.transcript(tr("查找林小", "search for Je")) }
+            at(0.6) { m.setLabel("Listening") }
         case "thinking":
             at(0.6) { m.setLabel("Thinking"); m.say(tr("查找林小满", "search for Jev")) }
         case "working":
@@ -86,7 +86,7 @@ enum OverlayDemo {
             at(0.2) { m.point(to: button); card.query = tr("林小满", "Jev") }
             at(1.3) { card.result = tr("搜索结果：林小满", "Results for Jev"); m.set(state: .done); m.say(tr("找到一位联系人，林小满。", "Found Jev. One result.")) }
         default:  // the whole sequence
-            at(0.3) { m.setLabel("Listening"); m.transcript(tr("查找林小满", "search for Jev")) }
+            at(0.3) { m.setLabel("Listening") }
             at(2.0) { m.setLabel("Thinking") }
             at(3.0) { m.setLabel("Working", detail: tr("输入联系人姓名", "Typing in Search")) }
             at(4.4) { card.query = tr("林小满", "Jev") }

@@ -44,7 +44,6 @@ def _history(flow, turns):
                 feedback=[],
                 tasks_summary=store.summary(),
                 notes=store.notes(active.id),
-                dry_run=True,
             )
             sizes.append(len(text.encode()))
             visible.append("EARLY_FACT" in text)

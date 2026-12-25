@@ -212,18 +212,20 @@ async def _step(
 
 def test_long_session_320_steps_bounded_items_single_socket_and_compaction(monkeypatch):
     """320 steps on 1 WS: committed audio/image & output items stay bounded with zero leaks."""
-    peer = _Peer([_Turn(transcript="整理全部报价表" if i == 0 else None) for i in range(320)])
+    peer = _Peer([_Turn() for _ in range(320)])
     connect = AsyncMock(return_value=peer)
     monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
 
     async def run():
         adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
         ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12))
+        ctx.record_user_intent("整理全部报价表", step_id=1, source="text")
+        adapter._active_voice_goal = ctx.active_primary_goal_text
         ctx.set_task("t1", "整理报价")
         ctx.add_note("预算上限=4280")
         try:
             for step in range(320):
-                turn, reply = await _step(adapter, ctx, step + 1, audio=(step == 0), receipt=f"ok_{step}")
+                turn, reply = await _step(adapter, ctx, step + 1, audio=False, receipt=f"ok_{step}")
                 assert reply == "click 500 500"
                 ctx.remember_action("click 500 500", "ok")
                 ctx.finish_turn(turn, "click 500 500", "ok")
@@ -236,8 +238,8 @@ def test_long_session_320_steps_bounded_items_single_socket_and_compaction(monke
             assert any(i.startswith("aud_") for i in peer.deleted) and any(i.startswith("out_") for i in peer.deleted)
 
             created = _created(peer)
-            assert created.count("[Active voice goal]: 整理全部报价表") == 1
-            assert any("[Active voice goal]: 整理全部报价表" in str(v.get("content", "")) for v in peer.live.values())
+            assert created.count("[Active text goal]: 整理全部报价表") == 1
+            assert any("[Active text goal]: 整理全部报价表" in str(v.get("content", "")) for v in peer.live.values())
             snapshots = [t for t in created if "[MEMORY SNAPSHOT]" in t]
             assert 55 <= len(snapshots) <= 70 and all("预算上限=4280" in s for s in snapshots)
         finally:
@@ -248,59 +250,28 @@ def test_long_session_320_steps_bounded_items_single_socket_and_compaction(monke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("case", "turn", "emit_created", "mid", "end"),
-    [
-        ("committed_then_completed", _Turn(transcript="打开报表"), False, [("打开报表", True)], ("打开报表", True)),
-        (
-            "completed_then_committed",
-            _Turn(transcript="先到后确认", before_commit=True, delta_before_commit="wait 0\n"),
-            False,
-            [("", False), ("先到后确认", True)],
-            ("先到后确认", True),
-        ),
-        (
-            "old_and_new_before_commit",
-            _Turn(transcript="本轮目标", before_commit=True, extra=[_asr("aud_old", "上一句")]),
-            False,
-            [("本轮目标", True)],
-            ("本轮目标", True),
-        ),
-        ("empty_matched", _Turn(transcript="   "), False, [("", True)], ("", True)),
-        ("untagged_compat", _Turn(transcript="无ID兼容", transcript_id=""), False, [("", False)], ("无ID兼容", True)),
-        (
-            "created_only_compat",
-            _Turn(transcript="无commit兼容", omit_committed=True),
-            True,
-            [("", False)],
-            ("无commit兼容", True),
-        ),
-        (
-            "mismatched_old_id",
-            _Turn(transcript="上一句前", transcript_id="aud_old", before_commit=True, extra=[_asr("aud_prev", "后")]),
-            False,
-            [("", False)],
-            ("", False),
-        ),
-    ],
-)
-def test_committed_asr_available_midstream_and_unmatched_never_bleeds(monkeypatch, case, turn, emit_created, mid, end):
-    """Committed-matched ASR populates telemetry immediately; untagged/mismatched never release early or bleed."""
-    peer = _Peer([turn], emit_created_for_committed=emit_created)
+def test_unsolicited_upstream_asr_events_are_ignored(monkeypatch):
+    """Native Qwen Realtime disables upstream ASR and ignores any unsolicited transcription events."""
+    turns = [
+        _Turn(transcript="帮我导出月报", before_commit=True, delta_before_commit="wait 0\n"),
+        _Turn(extra=[_asr("aud_2", "静音幻觉"), _asr("", "无ID噪声")]),
+        _Turn(),
+        _Turn(),
+    ]
+    peer = _Peer(turns, emit_created_for_committed=True)
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
 
     async def run():
-        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
-        ctx = ContextManager("sys")
-        on_delta: list[tuple[str, bool]] = []
+        adapter, ctx = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2), ContextManager("sys")
         try:
-            ctx.start_turn(user_text="", frame=_frame(1))
-            async for _ in adapter.stream_turn(context=ctx, frame=_frame(1), user_text="", audio_pcm=_AUDIO):
-                tel = adapter.last_telemetry
-                on_delta.append((tel.transcript, bool(tel.extra.get("transcript_received"))))
-            tel = adapter.last_telemetry
-            assert on_delta == mid, case
-            assert (tel.transcript, bool(tel.extra.get("transcript_received"))) == end, case
+            for step in range(len(turns)):
+                await _step(adapter, ctx, step + 1, audio=(step == 0))
+                assert adapter.last_telemetry.transcript == ""
+                assert not adapter.last_telemetry.extra.get("transcript_received")
+            updates = [ev["session"] for ev in peer.sent if ev.get("type") == "session.update"]
+            assert len(updates) == 1 and "input_audio_transcription" not in updates[0]
+            assert not peer.bad_deletes
+            assert not any(t.startswith("[Active voice goal]:") for t in _created(peer))
         finally:
             await adapter.close()
             ctx.store.close()
@@ -308,57 +279,71 @@ def test_committed_asr_available_midstream_and_unmatched_never_bleeds(monkeypatc
     asyncio.run(run())
 
 
-def test_late_asr_pinning_correction_and_untagged_isolation(monkeypatch):
-    """Late ASR pins once (before or after eviction), corrections never bleed, untagged follow-up ASR ignored."""
-    turns = [
-        _Turn(transcript="帮我导出月报", delay=1),
-        _Turn(extra=[_asr("aud_2", "静音幻觉"), _asr("", "无ID噪声")]),
-        _Turn(),
-        _Turn(),
-        _Turn(transcript="不对，改成导出年报", delay=1, extra=[_asr("aud_1", "帮我导出月报")]),
-        _Turn(),
-        _Turn(),
-        _Turn(),
-        _Turn(transcript=None, omit_committed=True),
-        _Turn(extra=[_asr("", "绝不能污染当前轮")]),
-        _Turn(),
-        _Turn(),
-    ]
-    peer = _Peer(turns)
-    peer2 = _Peer([_Turn(transcript="帮我查航班号", delay=2)] + [_Turn() for _ in range(4)])
+def test_multistep_voice_task_pins_original_audio_across_pruning_until_new_voice_turn(monkeypatch):
+    """Without upstream ASR, the original voice audio item stays pinned across pruning and steering until replaced."""
+    peer = _Peer([_Turn() for _ in range(14)])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
 
     async def run():
-        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
         adapter, ctx = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2), ContextManager("sys")
         try:
-            seen = []
-            for step in range(len(turns)):
-                await _step(adapter, ctx, step + 1, audio=step in (0, 4, 8))
-                if adapter.last_telemetry.transcript:
-                    seen.append((step, adapter.last_telemetry.transcript))
-            assert seen == [(1, "帮我导出月报"), (5, "不对，改成导出年报")]
+            steer_aud = ""
+            for step in range(8):
+                is_steer = step == 2
+                if is_steer:
+                    ctx.steering = True
+                    ctx.record_user_intent("点上面那个", step_id=step + 1, source="voice", force_steering=True)
+                before_ids = set(peer.live)
+                turn, _ = await _step(adapter, ctx, step + 1, audio=(step == 0 or is_steer), receipt=f"ok_{step}")
+                if is_steer:
+                    steer_aud = next(k for k in set(peer.live) - before_ids if k.startswith("aud_"))
+                ctx.steering = False
+                ctx.finish_turn(turn, "click 500 500", "ok")
+            # Step 1 audio ("aud_1") remains pinned; steering audio and old outputs were pruned.
+            assert "aud_1" in peer.live
+            assert "aud_1" not in peer.deleted
+            assert steer_aud and steer_aud in peer.deleted and steer_aud not in peer.live
+            assert "out_2" in peer.deleted
             assert not peer.bad_deletes
-            assert [t for t in _created(peer) if t.startswith("[Active voice goal]:")] == [
-                "[Active voice goal]: 帮我导出月报",
-                "[Active voice goal]: 不对，改成导出年报",
-            ]
-            assert not any("[Active voice goal]:" in str(v.get("content", "")) for v in peer.live.values())
+
+            # A fresh non-steering voice turn replaces and deletes the old pinned audio item with zero leaks.
+            turn9, _ = await _step(adapter, ctx, 9, audio=True, receipt="ok_8")
+            ctx.finish_turn(turn9, "click 500 500", "ok")
+            assert "aud_1" in peer.deleted and "aud_1" not in peer.live
+            assert not peer.bad_deletes
         finally:
             await adapter.close()
             ctx.store.close()
 
-        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer2))
-        adapter2, ctx2 = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=1), ContextManager("sys")
+    asyncio.run(run())
+
+
+def test_voice_task_to_text_task_retires_pinned_audio_and_pins_new_text_goal(monkeypatch):
+    """Switching from a long voice task to a text task deletes the old pinned audio and pins the text goal."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    steps = ["wait 0", "inspect"] * 2 + ["wait 0"]
+    replies = steps + ["done 好"] + steps + ["ask 选哪个？ | 甲 | 乙"]
+    peer = _Peer([_Turn(reply=r) for r in replies])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
         try:
-            for step in range(5):
-                await _step(adapter2, ctx2, step + 1, audio=(step == 0))
-            assert [t for t in _created(peer2) if t.startswith("[Active voice goal]:")] == [
-                "[Active voice goal]: 帮我查航班号"
-            ]
-            assert not peer2.bad_deletes
+            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "整理年度报表", text_input=True)
+            assert agent.context.active_primary_goal_text == "整理年度报表"
+            assert "aud_1" in peer.deleted and "aud_1" not in peer.live
+            assert any("[Active text goal]: 整理年度报表" in str(v.get("content", "")) for v in peer.live.values())
+            assert not peer.bad_deletes
         finally:
-            await adapter2.close()
-            ctx2.store.close()
+            await agent.close()
 
     asyncio.run(run())
 
@@ -425,7 +410,9 @@ def test_connection_failure_and_drop_no_retry_no_resend_and_goal_recovery(monkey
         observed: list[tuple[int, str, str | bytes]] = []
         adapter.wire_observer = lambda o, d, raw: observed.append((o, d, raw))
         try:
-            await _step(adapter, ctx2, 1, audio=True)
+            ctx2.record_user_intent("导出季度汇总", step_id=1, source="text")
+            adapter._active_voice_goal = ctx2.active_primary_goal_text
+            await _step(adapter, ctx2, 1, audio=False)
             ctx2.add_note("sheet=Q4-final")
             with pytest.raises(ConnectionClosed):
                 await _step(adapter, ctx2, 2, text="dropped-step-2")
@@ -434,7 +421,7 @@ def test_connection_failure_and_drop_no_retry_no_resend_and_goal_recovery(monkey
             _, reply = await _step(adapter, ctx2, 3, text="step-3")
             assert reply == "done ok"
             s2 = _created(sock2)
-            assert [t for t in s2 if t.startswith("[Active voice goal]:")] == ["[Active voice goal]: 导出季度汇总"]
+            assert [t for t in s2 if t.startswith("[Active text goal]:")] == ["[Active text goal]: 导出季度汇总"]
             assert any("[MEMORY SNAPSHOT]" in t and "sheet=Q4-final" in t for t in s2)
             assert all("dropped-step-2" not in t for t in s2)
 

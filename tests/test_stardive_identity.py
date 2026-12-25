@@ -19,6 +19,11 @@ STAR_HISTORY_IMAGES = {
     "https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left",
     "https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left",
 }
+EXTERNAL_BADGE_PREFIXES = (
+    "https://img.shields.io/",
+    "https://contrib.rocks/image?repo=starixs/StarDive",
+)
+JSDELIVR_ASSET_PREFIX = "https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/"
 
 
 def read(path):
@@ -106,11 +111,14 @@ def test_current_readmes_use_the_new_previews_and_keep_source_attribution():
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md"):
         page = read(ROOT / name)
         for image in re.findall(r'(?:src|srcset)="([^"]+)"', page):
-            if image in STAR_HISTORY_IMAGES:
+            if image in STAR_HISTORY_IMAGES or image.startswith(EXTERNAL_BADGE_PREFIXES):
                 assert name in ("README.md", "README.en.md"), (name, image)
                 continue
-            assert (ROOT / image).is_file(), image
-            assert "freefall-" not in image.lower()
+            local_image = image
+            if name in ("README.md", "README.en.md"):
+                local_image = image.removeprefix(JSDELIVR_ASSET_PREFIX)
+            assert (ROOT / local_image).is_file(), image
+            assert "freefall-" not in local_image.lower()
     for name in ("README.md", "README.en.md"):
         page = read(ROOT / name)
         for image in STAR_HISTORY_IMAGES:

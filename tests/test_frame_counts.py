@@ -32,7 +32,7 @@ def test_invalid_count_stops_before_run(tmp_path, monkeypatch, capsys, name, val
     run = AsyncMock(return_value=0)
     monkeypatch.setattr(cli, "_run_async", run)
 
-    assert cli.main(["run", "--config", str(config), "--text", "test", "--dry-run"]) == 2
+    assert cli.main(["run", "--config", str(config), "--text", "test"]) == 2
     assert name in capsys.readouterr().err
     run.assert_not_called()
 
