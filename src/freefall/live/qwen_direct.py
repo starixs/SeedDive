@@ -72,6 +72,7 @@ from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
+    HOSTED_REALTIME_MAX_IMAGE_BYTES,
     INSPECT_TOKEN_BUDGET,
     ScaledFrame,
     TileDiffDetector,
@@ -1890,6 +1891,7 @@ class QwenDirectLiveAgent:
         self._stale_observe_count = 0
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
+        self._redundant_open_forgiven = False
         self._cancel_idle_timer()
         turn_gen = self.context.generation
         if self._managed_disk_db and not getattr(self.s, "memory_on", False):
@@ -1987,6 +1989,7 @@ class QwenDirectLiveAgent:
         blocked_by: str | None = None
         input_hint = ""
         unverified_typing = False
+        ws_retry_count = 0
 
         async def answer(text: str) -> None:
             # A fresh frame lets the model inspect the result. It does not
@@ -2116,6 +2119,7 @@ class QwenDirectLiveAgent:
                     seq=raw_frame.seq,
                     tier=next_tier,
                     budget_tokens=budget,
+                    max_bytes=HOSTED_REALTIME_MAX_IMAGE_BYTES if self._hosted else None,
                 )
                 step_tier = scaled.tier
                 step_src = format_dim(raw_frame.width, raw_frame.height)
@@ -2373,6 +2377,10 @@ class QwenDirectLiveAgent:
                                     "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
                                     "或换用准确的已安装应用名称/直接点击画面图标。"
                                 )
+                            elif rcpt in ("dispatched_check_new_frame", "already_open_foreground"):
+                                input_hint = (
+                                    "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
+                                )
                         elif ev.command.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
                             unverified_typing = True
@@ -2421,17 +2429,23 @@ class QwenDirectLiveAgent:
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
-                        elif control == "failed" or rcpt.startswith(
-                            (
-                                "effect_unknown",
-                                "skipped_roi_mutated",
-                                "stale_target",
-                                "no_ack",
-                                "rejected",
-                                "open_unavailable",
-                                "draw_failed",
-                                "frame_held",
-                                "loop_blocked_same_zone",
+                        elif (
+                            control == "failed"
+                            or (
+                                not (control == "observe" and rcpt == "stale_target")
+                                and rcpt.startswith(
+                                    (
+                                        "effect_unknown",
+                                        "skipped_roi_mutated",
+                                        "stale_target",
+                                        "no_ack",
+                                        "rejected",
+                                        "open_unavailable",
+                                        "draw_failed",
+                                        "frame_held",
+                                        "loop_blocked_same_zone",
+                                    )
+                                )
                             )
                         ):
                             raw_luma = frame_tile_grid_luma(raw_frame)
@@ -2626,6 +2640,24 @@ class QwenDirectLiveAgent:
                             self.replay.parsed(event)
                     raise
                 except Exception as exc:
+                    # Seamless single recovery if hosted realtime WS drops before
+                    # any OS action was dispatched in this visual follow-up step.
+                    if (
+                        self._hosted
+                        and isinstance(self.adapter, QwenRealtimeAdapter)
+                        and type(exc).__name__.startswith("ConnectionClosed")
+                        and not executed
+                        and not step_pcm
+                        and ws_retry_count < 1
+                        and not self._cancel_event.is_set()
+                        and not self._closed
+                        and not self._memory_revoked
+                    ):
+                        ws_retry_count += 1
+                        await self.adapter.retire_socket(preserve_goal=True)
+                        next_tier = "cruise"
+                        next_inspect_src = "none"
+                        continue
                     # A fault during dispatch does not imply that no input was posted.
                     outcome = "error"
                     turn_err = type(exc).__name__
@@ -3215,6 +3247,16 @@ class QwenDirectLiveAgent:
             self._clicked_field = None
             key = line.casefold() if parsed.verb == "open" else line
             if key in self._unknown_lines:
+                if (
+                    parsed.verb == "open"
+                    and windows_desktop_open(self.s)
+                    and self._opened
+                    and self._target_valid()
+                    and not self._unconfirmed
+                    and not getattr(self, "_redundant_open_forgiven", False)
+                ):
+                    self._redundant_open_forgiven = True
+                    return "already_open_foreground", "observe"
                 return "effect_unknown", "failed"
             try:
                 await self.s.live_act([line], step=step)
@@ -3330,16 +3372,31 @@ class QwenDirectLiveAgent:
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
                 # Only skip tiny unrelated noise or a reverted flash within the
-                # existing observation budget.
+                # existing observation budget; never discard a genuine small-area
+                # UI update (such as a single Calculator digit) into effect_unknown.
+                fallback_changed: Frame | None = None
                 while changed is not None:
                     latest = self.s.ring.newest()
                     if latest is not None and latest.jpeg == raw_frame.jpeg:
                         changed = await next_change(latest.seq, obs_deadline)
                         continue
                     if not _click_change_meaningful(changed):
+                        if self.diff_detector.frame_change_ratio(raw_frame, changed) >= 0.001:
+                            fallback_changed = changed
+                            small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
+                            nxt = await next_change(changed.seq, small_deadline)
+                            if nxt is None:
+                                changed = fallback_changed
+                                break
+                            changed = nxt
+                            continue
                         changed = await next_change(changed.seq, obs_deadline)
                         continue
                     break
+                if changed is None and fallback_changed is not None:
+                    latest = self.s.ring.newest()
+                    if latest is None or latest.jpeg != raw_frame.jpeg:
+                        changed = fallback_changed
             if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
                 ok, fg_key, changed = await self._verify_windows_open(
                     step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
@@ -3347,6 +3404,28 @@ class QwenDirectLiveAgent:
                 if not ok:
                     return "effect_unknown", "failed"
                 self._opened_windows_fg = fg_key
+                if changed is not None and self.heartbeat_s >= 1.0:
+                    # Let newly opened Windows UWP/WinUI windows finish their short fade-in
+                    # before Step 2 clicks, avoiding an avoidable pre-send stale_target.
+                    settle_cap = min(
+                        self.s.clock.now() + 0.55,
+                        acknowledged_at + self.heartbeat_s,
+                    )
+                    while self.s.clock.now() < settle_cap:
+                        rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
+                        if rem <= 0:
+                            break
+                        settled = await self.s.ring.wait_for(
+                            lambda f, prev=changed: (
+                                f.seq > prev.seq
+                                and f.jpeg != prev.jpeg
+                                and (step.client_at is None or f.meta.get("meta_received"))
+                            ),
+                            rem,
+                        )
+                        if settled is None:
+                            break
+                        changed = settled
             # The Mac reports frontmost identity independently of the JPEG.
             elif changed and parsed.verb == "open" and not self._target_valid():
                 first_seq = changed.seq

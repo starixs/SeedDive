@@ -1537,15 +1537,21 @@ class ContextManager:
                         if not (ttl > 0 and note.ts > 0 and (now - note.ts) > ttl):
                             self._steering_notes.append(note)
                             restored_any = True
-                for item in data.get("failures") or ():
-                    if isinstance(item, dict) and (fail := FailureRecord.from_dict(item)) is not None:
-                        if not (ttl > 0 and fail.ts > 0 and (now - fail.ts) > ttl):
-                            self._failures.append(fail)
+                keep_actions = self._primary_goal is None or self._primary_goal.status not in (
+                    "done",
+                    "cancelled",
+                    "error",
+                )
+                if keep_actions:
+                    for item in data.get("failures") or ():
+                        if isinstance(item, dict) and (fail := FailureRecord.from_dict(item)) is not None:
+                            if not (ttl > 0 and fail.ts > 0 and (now - fail.ts) > ttl):
+                                self._failures.append(fail)
+                                restored_any = True
+                    for act in data.get("live_actions") or ():
+                        if isinstance(act, str) and act.strip():
+                            self._live_actions.append(act.strip()[:220])
                             restored_any = True
-                for act in data.get("live_actions") or ():
-                    if isinstance(act, str) and act.strip():
-                        self._live_actions.append(act.strip()[:220])
-                        restored_any = True
 
         try:
             tasks = self.store.list_tasks(prefix=self._prefix)
@@ -1676,6 +1682,8 @@ class ContextManager:
             is_continuation = bool(_STEERING_SHORT_ACK.fullmatch(cleaned) or _STEERING_ZH_CONSTRAINT.match(cleaned))
             self._primary_goal = PrimaryGoal(text=cleaned, step_id=sid, status="active", updated_at=now, source=source)
             self._steering_notes.clear()
+            if kind == "new_goal":
+                self._live_actions.clear()
             if kind == "correction" or not is_continuation:
                 self._failures.clear()
             self._goal = (sid, cleaned, audio_wav)

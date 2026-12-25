@@ -181,3 +181,80 @@ def test_windows_live_open_and_drive_input_survive_pixel_blink(monkeypatch, line
             s.request.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_progress_cross_step_clicks_and_stale_recovery_do_not_false_stall():
+    from freefall.skydive.dsl import ActionCommand
+    from freefall.skydive.progress import TaskProgress
+
+    img_a = jpeg(10)
+    img_b = jpeg(11)
+    progress = TaskProgress()
+
+    click_1 = ActionCommand("click", {"x": 480, "y": 730}, raw="click 480 730")
+    click_5 = ActionCommand("click", {"x": 530, "y": 660}, raw="click 530 660")
+
+    # Transient pre-send stale_target followed by a successful click on the same key resets the streak.
+    progress.observe_click(click_1, frame_jpeg=img_a, frame_w=1920, frame_h=1080, receipt="stale_target", failed=True)
+    z = progress.observe_click(
+        click_1,
+        frame_jpeg=img_a,
+        frame_w=1920,
+        frame_h=1080,
+        receipt="dispatched_check_new_frame",
+        failed=False,
+        after_jpeg=img_b,
+    )
+    assert z is not None and z.hits == 1 and z.failed_hits == 0
+
+    # Clicking a different key clears prior non-failed zones so returning to key 1 later is never blocked.
+    progress.observe_click(
+        click_5,
+        frame_jpeg=img_b,
+        frame_w=1920,
+        frame_h=1080,
+        receipt="dispatched_check_new_frame",
+        failed=False,
+        after_jpeg=img_b,
+    )
+    assert progress.should_block_click(click_1, frame_jpeg=img_b, frame_w=1920, frame_h=1080) is None
+
+
+def test_scale_frame_hosted_max_bytes_caps_inspect_below_gateway_limit():
+    import random
+
+    from PIL import Image
+
+    from freefall.skydive.vision import HOSTED_REALTIME_MAX_IMAGE_BYTES, scale_frame
+
+    rng = random.Random(7)
+    raw = bytes(rng.getrandbits(8) for _ in range(1920 * 1080 * 3))
+    im = Image.frombytes("RGB", (1920, 1080), raw)
+    scaled = scale_frame(im, frame_ts=1.0, seq=1, tier="inspect", max_bytes=HOSTED_REALTIME_MAX_IMAGE_BYTES)
+    assert len(scaled.jpeg) <= HOSTED_REALTIME_MAX_IMAGE_BYTES
+
+
+def test_context_drops_stale_live_actions_and_failures_across_finished_or_new_goals(tmp_path):
+    from freefall.skydive.context import ColdMemoryStore, ContextManager
+
+    db = tmp_path / "mem.sqlite"
+    store1 = ColdMemoryStore(db)
+    ctx1 = ContextManager(store=store1, scope_key="win-test")
+    ctx1.record_user_intent("打开计算器计算15乘18", source="voice", force_new_goal=True)
+    ctx1.remember_action("click 480 730", "dispatched_check_new_frame")
+    ctx1.remember_failure("click", "click 480 730", "stale_target", x_norm=480, y_norm=730)
+    ctx1.set_primary_goal_status("done")
+    store1.close()
+
+    # Re-hydrating after a finished goal must drop old live_actions and avoid-zone failures.
+    store2 = ColdMemoryStore(db)
+    ctx2 = ContextManager(store=store2, scope_key="win-test")
+    assert list(ctx2._live_actions) == []
+    assert list(ctx2.failures) == []
+
+    # Starting a brand-new goal clears prior live_actions as well.
+    ctx2.record_user_intent("打开浏览器", source="voice", force_new_goal=True)
+    ctx2.remember_action("open 浏览器", "dispatched_check_new_frame")
+    ctx2.record_user_intent("打开记事本", source="voice", force_new_goal=True)
+    assert list(ctx2._live_actions) == []
+    store2.close()

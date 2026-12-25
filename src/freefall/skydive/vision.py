@@ -24,6 +24,10 @@ TILE_GRID_RGB_BYTES = TILE_GRID_TILES * 3
 TILE_GRID_LUMA_BYTES = TILE_GRID_TILES
 CRUISE_TOKEN_BUDGET = 768
 INSPECT_TOKEN_BUDGET = 2048
+# Raixis hosted realtime WebSocket gateway drops single messages > 256 KiB
+# (262,144 B) with close code 4503. 180,000 B JPEG -> ~240,054 B (~234.4 KiB)
+# JSON base64 payload, keeping full 1824x1024 inspect resolution safely under cap.
+HOSTED_REALTIME_MAX_IMAGE_BYTES = 180_000
 MIN_LIFT_RATIO = 0.41
 
 
@@ -222,6 +226,7 @@ def scale_frame(
     budget_tokens: int | None = None,
     quality: int | None = None,
     cursor_norm: tuple[int, int] | None = None,
+    max_bytes: int | None = None,
 ) -> ScaledFrame:
     """Scale a full-screen frame to 32x32-aligned cruise (768) or inspect (2048) budget."""
     budget = budget_tokens or (INSPECT_TOKEN_BUDGET if tier == "inspect" else CRUISE_TOKEN_BUDGET)
@@ -231,10 +236,11 @@ def scale_frame(
             src_w, src_h = im.size
             dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=budget)
             # Zero-copy fast path: already JPEG at exact 32x32-aligned dimensions.
+            fast_cap = 180_000 if max_bytes is None else min(180_000, max_bytes)
             if (
                 im.format == "JPEG"
                 and (dst_w, dst_h) == (src_w, src_h)
-                and len(image) <= 180_000
+                and len(image) <= fast_cap
             ):
                 return ScaledFrame(
                     jpeg=bytes(image),
@@ -258,12 +264,30 @@ def scale_frame(
     else:
         resized = rgb
 
-    out = BytesIO()
+    def _encode(img: Image.Image, q: int, subsampling: int) -> bytes:
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=q, subsampling=subsampling)
+        return buf.getvalue()
+
     # Keep pixels clean: pointer position is conveyed via text `cursor=(x,y)`
     # without painting a circle over small buttons or text.
-    resized.save(out, format="JPEG", quality=jpeg_quality, subsampling=0 if tier == "inspect" else 2)
+    data = _encode(resized, jpeg_quality, 0 if tier == "inspect" else 2)
+    if max_bytes is not None and len(data) > max_bytes:
+        # Preserve full inspect resolution first by relaxing chroma subsampling
+        # and JPEG quality before ever falling back to a lower tile budget.
+        for q in (min(jpeg_quality, 80), 75, 65, 55, 45):
+            data = _encode(resized, q, 2)
+            if len(data) <= max_bytes:
+                break
+        if len(data) > max_bytes and budget > CRUISE_TOKEN_BUDGET:
+            dst_w, dst_h, tiles = compute_tile_dimensions(src_w, src_h, budget_tokens=CRUISE_TOKEN_BUDGET)
+            resized = rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+            for q in (75, 65, 55, 45):
+                data = _encode(resized, q, 2)
+                if len(data) <= max_bytes:
+                    break
     return ScaledFrame(
-        jpeg=out.getvalue(),
+        jpeg=data,
         width=dst_w,
         height=dst_h,
         src_width=src_w,
