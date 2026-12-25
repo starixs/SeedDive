@@ -1,4 +1,4 @@
-"""Pinned CAM++ v1. Installation is explicit and never runs on the audio path."""
+"""Pinned ERes2NetV2. Installation is explicit and never runs on the audio path."""
 
 from __future__ import annotations
 
@@ -14,19 +14,24 @@ import numpy as np
 
 RATE = 16000
 DIM = 192
-THRESHOLD = 0.45
-CAM = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+THRESHOLD = 0.68
+SPEAKER = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
 VAD = "silero_vad.onnx"
-MODEL_SHA256 = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+MODEL_SHA256 = "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
+FIRERED = "firered_vad.onnx"
+CMVN = "cmvn.json"
+FIRERED_BASE = "https://huggingface.co/Mazino0/fire-red-streaming-vad-onnx/resolve/main/"
 MODELS = {
-    CAM: (
+    SPEAKER: (
         MODEL_SHA256,
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + CAM,
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + SPEAKER,
     ),
     VAD: (
         "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f",
         "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/" + VAD,
     ),
+    FIRERED: ("e91eb229a5f7c91d76976b186d89fa0798141abd473bcc06113a67ccfcf401f6", FIRERED_BASE + FIRERED),
+    CMVN: ("f3dabbc5d611fd2d73edadb0730909b4f03ac93538cff75c6a43c23f4cd771b4", FIRERED_BASE + CMVN),
 }
 MIRROR = "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker"
 
@@ -38,16 +43,22 @@ class SpeakerModelUnavailableError(RuntimeError):
 def model_urls(name: str) -> list[str]:
     base = os.getenv("FREEFALL_VOICE_MODEL_BASE", "").strip().rstrip("/")
     urls = [f"{base}/{name}"] if base else []
-    return list(dict.fromkeys([*urls, f"{MIRROR}/{name}", MODELS[name][1]]))
+    upstream = MODELS[name][1]
+    mirror = upstream.replace("huggingface.co", "hf-mirror.com") if name in (FIRERED, CMVN) else f"{MIRROR}/{name}"
+    return list(dict.fromkeys([*urls, mirror, upstream]))
 
 
 def model_dir(root: Path) -> Path:
-    return root / "speaker-cam-v1"
+    return root / "speaker-eres2netv2-v1"
 
 
 def checked(root: Path, name: str) -> Path:
+    return checked_file(model_dir(root), name)
+
+
+def checked_file(directory: Path, name: str) -> Path:
     digest, _ = MODELS[name]
-    path = model_dir(root) / name
+    path = directory / name
     try:
         with path.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() == digest:
@@ -66,7 +77,7 @@ def default_speaker_models_root() -> Path:
 
 def models_ready(root: Path) -> bool:
     try:
-        for name in MODELS:
+        for name in (SPEAKER, VAD):
             checked(root, name)
     except SpeakerModelUnavailableError:
         return False
@@ -105,6 +116,8 @@ def prepare_models(root: Path, progress: Callable[[float], None] | None = None) 
             except (OSError, ValueError, HTTPException):
                 continue
         else:
+            if name in (FIRERED, CMVN):
+                break  # Enrollment requires Silero, streaming can fall back to it.
             raise SpeakerModelUnavailableError(f"No verified download for {name}")
     if progress:
         progress(1.0)
@@ -152,7 +165,7 @@ class SpeakerEncoder:
         extractor: Extractor | None = None,
         voiced_samples: Callable[[np.ndarray], int] | None = None,
     ):
-        self.root = root or Path.home() / ".freefall" / "models"
+        self.root = root or default_speaker_models_root()
         self._extract = extractor or self._compute
         self._voiced = voiced_samples or self._count_speech
         self._engine = None
@@ -160,7 +173,7 @@ class SpeakerEncoder:
     def _compute(self, samples):
         if self._engine is None:
             sherpa = _sherpa()
-            model = str(checked(self.root, CAM))
+            model = str(checked(self.root, SPEAKER))
             self._engine = sherpa.SpeakerEmbeddingExtractor(
                 sherpa.SpeakerEmbeddingExtractorConfig(model=model, num_threads=2)
             )

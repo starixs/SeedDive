@@ -25,20 +25,21 @@ EXPECTED = dict(expected_model_sha256=MODEL_SHA256)
 
 
 def test_manifest_and_install(tmp_path, monkeypatch):
-    assert MODEL_SHA256 == "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+    assert MODEL_SHA256 == "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"
     assert emb.MODELS[emb.VAD][0] == "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
     monkeypatch.setenv("FREEFALL_VOICE_MODEL_BASE", "https://local.invalid/")
     calls = []
 
     def fetch(url, timeout):
         calls.append(url)
-        return io.BytesIO(b"ok" if "github" in url else b"wrong")
+        return io.BytesIO(b"ok" if url in {u for _, u in emb.MODELS.values()} else b"wrong")
 
     monkeypatch.setattr(emb, "urlopen", fetch)
     for name, (_, upstream) in emb.MODELS.items():
         assert emb.model_urls(name) == [
             f"https://local.invalid/{name}",
-            f"https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/{name}",
+            upstream.replace("huggingface.co", "hf-mirror.com") if name in (emb.FIRERED, emb.CMVN)
+            else f"https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/{name}",
             upstream,
         ]
         monkeypatch.setitem(emb.MODELS, name, (hashlib.sha256(b"ok").hexdigest(), upstream))
@@ -48,9 +49,9 @@ def test_manifest_and_install(tmp_path, monkeypatch):
     with pytest.raises(SpeakerModelUnavailableError):
         emb.checked(tmp_path, emb.VAD)
     emb.prepare_models(tmp_path)
-    assert calls == emb.model_urls(emb.CAM) + emb.model_urls(emb.VAD)
+    assert calls == [url for name in emb.MODELS for url in emb.model_urls(name)]
     path = emb.checked(tmp_path, emb.VAD)
-    assert path.parent == tmp_path / "speaker-cam-v1"
+    assert path.parent == tmp_path / "speaker-eres2netv2-v1"
     path.write_bytes(b"bad")
     with pytest.raises(SpeakerModelUnavailableError, match="SHA-256"):
         emb.checked(tmp_path, emb.VAD)
@@ -181,7 +182,7 @@ def test_upload_and_execution(policy):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("score,decision", [(0.44, "cancel_to_closed"), (0.46, "verified")])
+@pytest.mark.parametrize("score,decision", [(0.46, "cancel_to_closed"), (0.67, "cancel_to_closed"), (0.69, "verified")])
 def test_threshold(score, decision):
     lock = make_lock(lambda x: OWNER * score + OTHER * np.sqrt(1 - score**2), verify_window_s=0.85)
     lock.begin_utterance(*KEY)
