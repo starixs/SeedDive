@@ -1024,6 +1024,7 @@ final class AppState: ObservableObject {
         return tr("上一步未获确认", "Step not confirmed")
     }
     let speechModels = SpeechModels()
+    let speakerProfile = SpeakerProfileController()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
         didSet {

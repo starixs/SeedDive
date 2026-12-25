@@ -145,6 +145,13 @@ extension SettingsView {
                 microphonesLoaded = true
             }
         }
+        SpeakerProfileSection(controller: state.speakerProfile, expanded: $showSpeakerProfile,
+                              busy: voiceBusy, device: { state.chosenMicrophone })
+            .onAppear {
+                guard !preview else { return }
+                state.speakerProfile.changed = { [weak state] in state?.brainSettingsChanged() }
+                state.speakerProfile.refresh()
+            }
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
@@ -392,6 +399,106 @@ private struct SkydiveControls: View {
                              Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
                                      set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))
                 .disabled(busy)
+        }
+    }
+}
+
+private struct SpeakerProfileSection: View {
+    @ObservedObject var controller: SpeakerProfileController
+    @Binding var expanded: Bool
+    let busy: Bool
+    let device: () -> UInt32?
+    private var flow: SpeakerProfileFlow { controller.flow }
+
+    private var label: String {
+        if flow.phase == .preparing { return tr("准备中", "Preparing") }
+        if flow.phase == .recording { return tr("录制中", "Recording") }
+        if flow.phase == .enrolling { return tr("保存中", "Saving") }
+        guard let status = flow.status else { return tr("未知", "Unknown") }
+        if status.broken || (status.enabled && !status.available) { return tr("需修复", "Needs repair") }
+        if status.enabled { return tr("已开启", "On") }
+        return status.enrolled ? tr("已录入 · 未开启", "Enrolled · Off") : tr("未启用", "Off")
+    }
+
+    var body: some View {
+        SeedCard(padding: 16) {
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 12) {
+                    PreferenceHint(tr("默认关闭。开启后，快脑仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅存本机钥匙串，录入音频不上传。",
+                                      "Off by default. Fast Brain responds only to you, reducing interference from conversations and TV. The template stays in this Mac’s Keychain. Enrollment audio stays on this Mac."))
+                    if busy {
+                        PreferenceHint(tr("暂停聆听并结束当前任务后可调整声纹设置。",
+                                          "Pause listening and finish the current task to change your voiceprint."))
+                    }
+                    if let error = flow.error {
+                        PreferenceHint(error, color: P.danger)
+                        Button(tr("刷新状态", "Refresh status")) { controller.refresh() }
+                    }
+                    if flow.phase == .recording || flow.phase == .preparing {
+                        progress
+                    } else if let status = flow.status {
+                        controls(status).disabled(busy || flow.phase != .idle)
+                    } else if flow.phase == .checking {
+                        ProgressView().controlSize(.small)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+            } label: {
+                HStack {
+                    Text(tr("个人声纹（可选）", "Personal voiceprint (optional)"))
+                    Spacer()
+                    StatusTag(text: label, color: P.ink2, pillFill: P.quiet)
+                }
+            }
+        }
+        .onChange(of: busy) { _, active in if active { stopRecording() } }
+        .onChange(of: expanded) { _, open in if !open { stopRecording() } }
+        .onDisappear { stopRecording() }
+    }
+
+    private func stopRecording() {
+        if flow.phase == .recording { controller.cancel() }
+    }
+
+    @ViewBuilder private var progress: some View {
+        let recording = flow.phase == .recording
+        if recording {
+            PreferenceHint(tr("请自然朗读「今天的天气很好，我准备沿着河边散步，看看远处的山和水，再找一家安静的咖啡馆读书。」",
+                              "Read aloud at a natural pace. “Today I plan to walk along the river, watch the boats pass under the bridge, and find a quiet café to read a book.”"))
+        }
+        HStack {
+            ProgressView(value: flow.progress)
+            Text(recording ? "\(Int(ceil(10 * (1 - flow.progress)))) s" : "\(Int(flow.progress * 100))%")
+                .monospacedDigit()
+            Button(tr("取消", "Cancel")) { controller.cancel() }
+        }
+    }
+
+    @ViewBuilder private func controls(_ status: SpeakerProfileFlow.Status) -> some View {
+        if !status.runtime {
+            StatusTag(text: tr("需要本机声纹组件", "Voiceprint component required"), color: P.hold, pillFill: P.warning)
+            PreferenceHint(tr("请安装含 sherpa-onnx 的本机服务。", "Install the local service with sherpa-onnx."))
+        } else if !status.modelsReady {
+            Button(tr("准备声纹模型", "Prepare voiceprint models")) { controller.prepare() }
+        }
+        if status.broken {
+            PreferenceHint(status.error, color: P.danger)
+            Button(tr("删除并重录", "Delete and re-enroll"), role: .destructive) { controller.delete() }
+        } else {
+            if status.enrolled {
+                Toggle(tr("仅响应我的声音", "Respond only to my voice"),
+                       isOn: Binding(get: { status.enabled }, set: controller.toggle))
+                    .disabled(!status.enabled && !status.available)
+            }
+            HStack {
+                if status.available {
+                    Button(status.enrolled ? tr("重新录制", "Record again") : tr("录制 10 秒声纹", "Record 10 seconds")) {
+                        controller.record(device: device())
+                    }
+                }
+                if status.enrolled {
+                    Button(tr("删除声纹", "Delete voiceprint"), role: .destructive) { controller.delete() }
+                }
+            }
         }
     }
 }

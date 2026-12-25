@@ -11,6 +11,10 @@
 - **协议 v1 动作控制字段（向后兼容）**：`protocol/freefall-protocol.v1.json` 在 `Commands` 与 `WireCommand` 增补可选控制字段 `frame_ts`（源画面时间戳，用于本地 `frame_ts < last_interrupt_ts` 过期拦截）、`epoch`（单调递增仲裁代际，丢弃过时代际回包）、`elapsed_credit_ms`（`wait` 扣除已经过耗时）与 `readonly_mode`（只读能力锁，客户端硬拒绝可变键鼠动作）。旧客户端可忽略这些可选字段；严格守卫的 `private_click_seq`、`single_window` 与 Windows `after_click` 路径禁止混入上述字段，保留原有白名单与零降级约束。
 - **快脑链路 100% 收敛 `0..1000` 坐标系**：发往快脑模型的系统提示、每步元信息、指针坐标与历史回执严禁暴露物理像素宽高（如 `1088x704`），全程仅使用 `0..1000` 归一化网格。协议 `ink.draw` 增补可选 `coord_space`（`"pixels"` | `"norm_1000"`）、`frame_ts` 与 `epoch`，并新增能力位 `ink.norm1000`；声明该能力的客户端直接接收 `0..1000` 标注坐标并由客户端单次映射到全局显示坐标，旧客户端保留像素坐标回退。快脑向共享执行通道 `computer.commands` 下发动作时，仅在网关边界单次转换以兼容共享安全闸与跨端执行器，像素值不回流给模型。
 
+## 本机个人声纹
+
+开源版和官方版均在「设置 → 语音」提供可选声纹，不进入首次引导。仅用户点击准备时下载并校验两枚权重。10 秒录音经内存管道送到本机服务，模板只存本机专用钥匙串项。首次录入和重录后均关闭，用户须单独开启。Mac 所有者的快脑会话启动时读取开关。未录入或关闭时 Session 传入 `None`，快脑内部沿用停用态，不做声纹推理。开启后若组件、权重或模板不可用，停止启动并提示修复或关闭。
+
 ## 验收与尚未覆盖
 
 - 跨端协议契约：`make test-protocol`（[test_protocol_spec.py](../../tests/test_protocol_spec.py)、[ProtocolSpecTests.swift](../../app/Tests/FreefallCoreTests/ProtocolSpecTests.swift)、[core spec.rs](../../clients/core/tests/spec.rs)、[protocol spec.rs](../../clients/protocol/tests/spec.rs)）、`make test-lines-parity` 与 `make test-gate-parity`。
@@ -18,4 +22,5 @@
 - 快脑 `0..1000` 坐标收敛与控制字段透传：[test_fastbrain_f0_contract.py](../../tests/test_fastbrain_f0_contract.py)、[test_skydive_core.py](../../tests/test_skydive_core.py)、[test_qwen_direct_session.py](../../tests/test_qwen_direct_session.py) 与 [GuideTests.swift](../../app/Tests/FreefallClientTests/GuideTests.swift)。
 - Phase F1 的离线测试覆盖[音频门控与静默零上传](../../tests/test_fastbrain_audio_gate.py)、[按需连接与空闲释放](../../tests/test_lazy_transport.py)、[托管拨号和临时拒绝](../../tests/test_hosted_dial.py)及 [Mac 声纹执行锁](../../tests/test_mac_speaker_lock.py)。
 - Phase F2 的离线测试覆盖[动态语句结束判定](../../tests/test_fastbrain_eou.py)、[停止、纠正、追加与吸收四分支仲裁](../../tests/test_fastbrain_arbiter.py)和[全双工端到端行为](../../tests/test_fastbrain_full_duplex_e2e.py)。
-- 尚未覆盖 Mac 声纹设置 UI、DMG 权重打包、蓝牙 48 kHz A2DP 连续 30 分钟长稳测试、线上锐识网关只读探针及 10 分钟静默真实账单对账。Swift 侧完整 `frame_ts < last_interrupt_ts` 终审闸与 `sharingType = .none` 共享隐身仍归 Phase F3，会议软件共享真机实测归 Phase F4。
+- [本机命令与会话接入](../../tests/test_speaker_profile_cli.py)、[设置状态机](../../app/Tests/FreefallCoreTests/SpeakerProfileFlowTests.swift)与[模拟采麦和本机管道](../../app/Tests/FreefallAppTests/SpeakerProfileTests.swift)覆盖录入、开关、删除、取消与状态回读。
+- 尚未覆盖 DMG 权重打包、声纹真机标定、蓝牙 48 kHz A2DP 连续 30 分钟长稳测试、线上锐识网关只读探针及 10 分钟静默真实账单对账。Swift 侧完整 `frame_ts < last_interrupt_ts` 终审闸与 `sharingType = .none` 共享隐身仍归 Phase F3，会议软件共享真机实测归 Phase F4。
