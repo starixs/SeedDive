@@ -320,6 +320,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_turn_items: list[_WsTurn] = []
         self._goal_item_id: str | None = None
         self._pinned_audio_item_id: str | None = None
+        self._stale_pinned_ids: list[str] = []
         self._goal_pinned_text: str = ""
         self._active_voice_goal: str = ""
         self._active_voice_source_in_window: bool = False
@@ -337,11 +338,23 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_context = None
         self._goal_step = 0
 
+    def retire_active_goal(self) -> None:
+        self._clear_voice_goal()
+        for turn in self._ws_turn_items:
+            turn.is_voice_source = False
+        if self._pinned_audio_item_id:
+            self._stale_pinned_ids.append(self._pinned_audio_item_id)
+            self._pinned_audio_item_id = None
+        if self._goal_item_id:
+            self._stale_pinned_ids.append(self._goal_item_id)
+            self._goal_item_id = None
+
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
         self._ws_turn_items.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
+        self._stale_pinned_ids.clear()
         self._goal_pinned_text = ""
         self._active_voice_source_in_window = False
         self._prestreamed.clear()
@@ -648,6 +661,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             and self._recovery_allowed
             and ((ctx_step > 1 and (bool(self._active_voice_goal) or same_context)) or hydrated_recover)
         )
+        if window_enabled and self._stale_pinned_ids:
+            for stale_id in self._stale_pinned_ids:
+                await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                self._ws_pruned_items += 1
+            self._stale_pinned_ids.clear()
         if has_audio:
             if not getattr(context, "steering", False):
                 self._clear_voice_goal()
@@ -669,6 +687,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._active_voice_goal = recovered_goal
                 self._goal_context = weakref.ref(context)
                 self._goal_step = context.step_count
+        if not has_audio and self._active_voice_goal:
+            if self._active_voice_source_in_window or any(t.is_voice_source for t in self._ws_turn_items):
+                self._active_voice_source_in_window = False
+                for turn in self._ws_turn_items:
+                    turn.is_voice_source = False
+            if window_enabled and self._pinned_audio_item_id:
+                await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id}))
+                self._ws_pruned_items += 1
+                self._pinned_audio_item_id = None
 
         sent_snapshot_key = ""
         pending_pin_create = False

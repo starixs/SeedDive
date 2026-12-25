@@ -53,6 +53,7 @@ from ..skydive.audio import (
     is_filler_transcript,
 )
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
+from ..skydive.arbiter import matches_option
 from ..skydive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
@@ -322,11 +323,27 @@ class _LiveContext(ContextManager):
     def clear_primary_goal(self, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
+        if (
+            self._primary_goal is None
+            and self._goal is None
+            and self._header_goal is None
+            and not self._steering_notes
+            and not self._voice_goal
+            and "voice_goal" not in self._live_tasks
+        ):
+            return
         self._primary_goal = None
+        self._goal = None
+        self._header_goal = None
         self._steering_notes.clear()
         self._live_tasks.pop("voice_goal", None)
         self._voice_goal = ""
         self._durable_rev += 1
+        self._enqueue_write(
+            None,
+            partial(self.store.delete_task, self._prefix + "voice_goal"),
+            generation=generation,
+        )
         self._queue_checkpoint(generation=generation)
 
     def queue_failure(
@@ -2688,7 +2705,7 @@ class QwenDirectLiveAgent:
         elif audio_pcm:
             self._checkpoint_paused = False
             matched_voice_option = bool(
-                pending_options and local_transcript and _matches_pending_option(local_transcript, pending_options)
+                pending_options and local_transcript and matches_option(local_transcript, pending_options)
             )
             if not getattr(self.context, "steering", False) and not matched_voice_option:
                 self.context.clear_primary_goal(generation=turn_gen)
@@ -3585,7 +3602,7 @@ class QwenDirectLiveAgent:
             elif is_steering_barge and self.context.primary_goal is not None and not revoked_mid_turn:
                 self.context.set_primary_goal_status("paused", persist=False)
             if goal_status in ("done", "cancelled") and isinstance(self.adapter, QwenRealtimeAdapter):
-                self.adapter._active_voice_goal = ""
+                self.adapter.retire_active_goal()
             completed_goal = self.context.primary_goal
             completed_title = completed_goal.text if completed_goal is not None else voice_goal
             goal_key = (

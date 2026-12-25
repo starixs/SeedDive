@@ -318,6 +318,36 @@ def test_multistep_voice_task_pins_original_audio_across_pruning_until_new_voice
     asyncio.run(run())
 
 
+def test_voice_task_to_text_task_retires_pinned_audio_and_pins_new_text_goal(monkeypatch):
+    """Switching from a long voice task to a text task deletes the old pinned audio and pins the text goal."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    steps = ["wait 0", "inspect"] * 2 + ["wait 0"]
+    replies = steps + ["done 好"] + steps + ["ask 选哪个？ | 甲 | 乙"]
+    peer = _Peer([_Turn(reply=r) for r in replies])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
+        try:
+            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "整理年度报表", text_input=True)
+            assert agent.context.active_primary_goal_text == "整理年度报表"
+            assert "aud_1" in peer.deleted and "aud_1" not in peer.live
+            assert any("[Active text goal]: 整理年度报表" in str(v.get("content", "")) for v in peer.live.values())
+            assert not peer.bad_deletes
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_vfs_note_update_refreshes_snapshot_without_spam(monkeypatch):
     """Writing a newer VFS note refreshes snapshot immediately while avoiding redundant repeats."""
     peer = _Peer([_Turn() for _ in range(9)])

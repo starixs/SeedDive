@@ -420,3 +420,65 @@ def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monk
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_new_voice_turn_mentioning_old_option_in_new_request_clears_stale_goal(monkeypatch):
+    """A new voice request mentioning an old option substring must not inherit the previous text goal."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    peer = _Peer(
+        [
+            _Turn(reply="ask 发给谁？ | 张三 | 李四"),
+            _Turn(reply="ask 选哪个窗口？ | 飞书 | 浏览器"),
+            _Turn(reply="done 好"),
+        ]
+    )
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
+        try:
+            await agent._run_utterance(None, "发送年度报表", text_input=True)
+            assert agent._pending_ask_options == ["张三", "李四"]
+            await agent._run_utterance(bytes(640), local_transcript="取消发送，帮我查张三的资料")
+            assert agent.context.primary_goal is None
+            assert agent._pending_ask_options == ["飞书", "浏览器"]
+            before = len(peer.sent)
+            await agent._run_utterance(None, "浏览器", text_input=True)
+            created_choice = "\n".join(_created(peer, before))
+            assert "发送年度报表" not in created_choice
+            assert "[用户已选择目标: 浏览器] 请直接继续完成刚才的请求。" in created_choice
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_clear_primary_goal_deletes_persisted_voice_goal_before_rehydration():
+    """Clearing primary_goal removes the SQLite voice_goal row so reload never resurrects the stale task."""
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.skydive.context import ColdMemoryStore
+
+    store = ColdMemoryStore()
+    store.path = "offline"
+    try:
+        ctx = _LiveContext(store=store, scope_key="demo")
+        ctx.queue_goal("整理旧的财务表格", "active", source="text")
+        ctx.queue_goal("整理旧的财务表格", "asked", source="text")
+        ctx.clear_primary_goal()
+        while not ctx.writes.empty():
+            ctx.writes.get_nowait()[2]()
+        assert ctx.primary_goal is None
+
+        reloaded = _LiveContext(store=store, scope_key="demo")
+        assert reloaded.primary_goal is None
+        assert reloaded.active_primary_goal_text == ""
+        assert "整理旧的财务表格" not in reloaded.build_recovery_packet()
+    finally:
+        store.close()

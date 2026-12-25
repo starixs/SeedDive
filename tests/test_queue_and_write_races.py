@@ -701,32 +701,22 @@ def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monke
         finally:
             await agent.close()
 
-        # Case 2: Voice utterance whose transcript arrives from provider ASR targeting read-only Screen 2.
+        # Case 2: Voice utterance with local fastbrain transcript targeting read-only Screen 2.
         ws.messages.clear()
 
-        class TranscriptAdapter(_StubAdapter):
-            async def stream_turn(self, **kwargs):
-                self.last_telemetry = SimpleNamespace(
-                    error="",
-                    cancelled=False,
-                    transcript="帮我点一下2号屏的确定",
-                    input_tokens=1,
-                    output_tokens=1,
-                    audio_tokens=1,
-                    image_tokens=1,
-                    cached_tokens=0,
-                    ttft_ms=1.0,
-                    extra={},
-                )
-                yield "click 500 500\n"
-
         agent2 = s.live = QwenDirectLiveAgent(
-            s, adapter=TranscriptAdapter([]), max_steps=1, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
+            s,
+            adapter=_StubAdapter(["click 500 500\n"]),
+            max_steps=1,
+            heartbeat_s=0.1,
+            idle_disconnect_s=None,
+            db_path=":memory:",
         )
         await agent2.start()
         try:
-            await agent2._run_utterance(bytes(640), "", text_input=False)
+            await agent2._run_utterance(bytes(640), "", text_input=False, local_transcript="帮我点一下2号屏的确定")
             assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
+            assert not [m for m in ws.messages if m["type"] == "live.transcript" and m["data"].get("role") == "user"]
             assert any(
                 "只读参考屏" in m["data"].get("text", "")
                 for m in ws.messages

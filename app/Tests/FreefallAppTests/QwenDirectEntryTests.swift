@@ -107,6 +107,12 @@ struct QwenDirectEntryTests {
         #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
         #expect(shortcutRefreshes == 3)
         open.speechModel = ""
+        #expect(shortcutRefreshes == 4)
+        open.brainReportsVoiceLocal = true
+        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(shortcutRefreshes == 5)
+        open.brainReportsVoiceLocal = nil
+        #expect(shortcutRefreshes == 6)
         open.shortcutsChanged = nil
 
         open.provider = "Local"

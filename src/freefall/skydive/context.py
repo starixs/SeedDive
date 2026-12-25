@@ -918,6 +918,12 @@ class ColdMemoryStore:
             self.db.execute("DELETE FROM files WHERE path = ?", (path,))
             self.db.commit()
 
+    def delete_task(self, task_id: str) -> None:
+        """Remove a single task entry if present."""
+        with self._lock:
+            self.db.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            self.db.commit()
+
     def upsert_task(self, task_id: str, title: str, status: str = "active", meta: dict[str, Any] | None = None) -> None:
         now = time.time()
         safe_title = sanitize_memory_text(title)
