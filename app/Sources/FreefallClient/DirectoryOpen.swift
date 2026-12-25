@@ -171,15 +171,6 @@ extension Executor {
             case .unavailable(let reason):
                 if reason == "menu_disabled", polls < maxPolls, clock.now() < deadline {
                     folderMenuSleep(stepUs)
-                    if let veto = activePreDispatchCheck?() {
-                        return refuse(veto, "final_review_vetoed", via: "ax-value")
-                    }
-                    guard !cancelled, stillBound() else {
-                        return refuse("stale_target", "row_changed", via: "ax-value")
-                    }
-                    guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {
-                        return refuse("selection_unverified", "selection_changed", via: "ax-value")
-                    }
                     continue pollLoop
                 }
                 if polls > 1 { diagnostics["menu_polls"] = String(polls) }

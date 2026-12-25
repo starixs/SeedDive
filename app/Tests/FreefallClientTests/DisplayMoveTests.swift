@@ -114,6 +114,27 @@ import Testing
         #expect(c.movingTo == nil && box.frames.count == 1 && box.frames[0].display.id == 1)
     }
 
+    @Test func quietTickRetriesFailedMoveWhenOldDisplayIsSilent() throws {
+        let (c, box) = try capturer()
+        box.windows = [Self.onSecond]
+        try frame(c)
+        #expect(box.requests == [2])
+        try answer(box, nil)
+        drain(c)
+        #expect(c.movingTo == 2 && !c.regionPending)
+
+        // Old display sends no further stream frames; watchdog quietTick must still trigger retry.
+        c.lastRegionCheck = -10
+        c.lastSent = -10
+        c.snapshot = { _, _ in box.snapshots += 1 }
+        c.quietTick()
+        #expect(box.requests == [2, 2] && box.snapshots == 0)
+
+        try answer(box, ScreenCapturer.DisplayMove(full: Self.second, area: Self.second, filter: nil))
+        drain(c)
+        #expect(c.movingTo == nil && c.fullDisplay == Self.second)
+    }
+
     @Test func aSnapshotAskedForBeforeTheMoveIsDropped() throws {
         let (c, box) = try capturer()
         var shot: ((CVPixelBuffer?) -> Void)?

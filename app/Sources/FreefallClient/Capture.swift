@@ -937,6 +937,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// frame actually sent satisfies the heartbeat. Take a fresh snapshot
     /// through the same filter, geometry checks and mask on the capture queue.
     func quietTick(afterHold: Bool = false) {
+        if !afterHold, movingTo != nil {
+            refreshRegionIfDue()
+            return
+        }
         requestSnapshot(.quiet(afterHold: afterHold))
     }
 
