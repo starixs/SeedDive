@@ -135,3 +135,13 @@ StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain 
 The [base branch](https://github.com/starixs/StarDive/tree/base) preserves the pre-redesign source based on [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0), six subsequent mainline commits and selected contributions. Consult the [integration ledger](docs/base/upstream.md) for pinned sources and author credits. The [original benchmarks](BENCHMARKS.md) and [earlier album demonstration](docs/seeddive/DEMO.md) describe their own builds.
 
 This is an independent community project. Starixs additions are subject to [PolyForm Noncommercial 1.0.0](LICENSE) where applicable. Existing [MIT grants](LICENSES/Freefall-MIT.txt) remain in force. See [NOTICE](NOTICE.md).
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=starixs%2FStarDive&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+ </picture>
+</a>

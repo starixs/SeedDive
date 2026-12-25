@@ -164,3 +164,13 @@ make open
 感谢 [Freefall 项目](https://github.com/walidboulanouar/freefall)及其贡献者。StarDive 由参与[豆包适配](https://github.com/walidboulanouar/freefall/pull/396)的 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起，是独立维护的社区项目。品牌名称只说明兼容性。
 
 Starixs 有权许可的新增部分采用 [PolyForm Noncommercial 1.0.0](LICENSE)。上游及既有 [MIT](LICENSES/Freefall-MIT.txt) 授权继续有效。[许可范围与商业使用](NOTICE.md)
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=starixs%2FStarDive&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+ </picture>
+</a>
