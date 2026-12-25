@@ -16,7 +16,7 @@
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%A1%8C%E9%9D%A2%E7%89%88-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="下载桌面版" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/%E9%A6%96%E6%AC%A1%E8%AE%BE%E7%BD%AE-Quick%20Start-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="首次设置" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-%E4%BA%A4%E6%B5%81%E7%BE%A4-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ 交流群" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Linux CLI · Intel Mac 2027.01 适配中</sub></p>
+<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
 
 <br />
 

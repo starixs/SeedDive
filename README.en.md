@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<p align="center">Native Mandarin voice desktop control framework for <b>macOS · Windows · Linux</b><br />Open-source build runs with BYOK &amp; local models without sign-in · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
+<p align="center">Native Mandarin voice desktop control framework for <b>macOS · Windows</b><br />Open-source build runs with BYOK &amp; local models without sign-in · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -16,7 +16,7 @@
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Linux CLI · Intel Mac support starting Jan 2027</sub></p>
+<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
 <br />
 
@@ -127,7 +127,6 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
 | **Windows 10 / 11 x64** | [Windows Desktop EXE](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
 | **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
-| **Linux x86_64** | [`stardive-linux` / AppImage](clients/README.md) | CLI preview supporting X11, Wayland, and AT-SPI (subject to desktop permissions) |
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
