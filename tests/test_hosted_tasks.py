@@ -587,6 +587,39 @@ def test_scoped_fragment_is_not_a_new_task(text):
     assert not standalone_request(text, scoped=True)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "点保存",
+        "点一下保存",
+        "点开设置",
+        "轻点发送",
+        "帮我点一下保存",
+        "在对话框点保存",
+    ],
+)
+def test_bare_dian_opens_a_standalone_request(text):
+    from freefall.live.hosted_tasks import standalone_request
+
+    assert standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "点",
+        "点一下",
+        "点哪个？",
+        "在列表里点它",
+        "在对话框不要点保存",
+    ],
+)
+def test_bare_dian_without_a_target_is_not_a_new_task(text):
+    from freefall.live.hosted_tasks import standalone_request
+
+    assert not standalone_request(text, scoped=True)
+
+
 @pytest.mark.parametrize("op", ["supplement", "replace"])
 @pytest.mark.parametrize(
     "words",
@@ -597,6 +630,9 @@ def test_scoped_fragment_is_not_a_new_task(text):
         "在微信对话框发送收到",
         "在浏览器里打开知乎",
         "按下回车",
+        "点一下保存",
+        "帮我点保存按钮",
+        "在对话框点一下保存",
     ],
 )
 def test_macos_idle_scoped_and_input_requests_submit_cleanly(monkeypatch, op, words):
