@@ -31,6 +31,7 @@ class Speech:
     onset: float
     busy: bool
     interrupted_on_open: bool = False
+    blocked: str | None = None
     eou: EOUController = field(default_factory=EOUController)
     released: tuple = ()
     voiced_ms: int = 0
@@ -145,6 +146,13 @@ class QwenDuplex:
         f = self.agent.s.ring.newest()
         return self.agent._frame_wire_ts(f, f.t) if f else time.monotonic()
 
+    def has_bundled_speech(self):
+        try:
+            return local_speech.is_bundled(local_speech.BUNDLED_DEFAULT)
+        except OSError:
+            self.agent._trace("local_transcription_unavailable")
+            return False
+
     def feed(self, packet, seq, ts):
         if self.calibrate and ts is not None:
             # Swift uptime and the gateway can have different clock origins.
@@ -177,7 +185,7 @@ class QwenDuplex:
                     if (
                         self.speaker.state.status == "disabled"
                         and self.recognizer is None
-                        and not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT)
+                        and not self.has_bundled_speech()
                         and not a._authority_block_reason(speech.authority)
                     ):
                         # No local verdict can arrive. Keep recording for upstream
@@ -317,7 +325,7 @@ class QwenDuplex:
     async def transcribe(self, pcm):
         try:
             if self.recognizer is None:
-                if not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT):
+                if not self.has_bundled_speech():
                     return None
                 self.recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
             async with asyncio.timeout(2):
@@ -375,11 +383,13 @@ class QwenDuplex:
         if result == "cancel_to_closed":
             await self.discard(c, "speaker_rejected")
             return
-        if reason := a._authority_block_reason(c.authority):
-            self.record_voice(c, bytes(c.eou.pcm_buf))
-            await self.discard(c, reason)
-            if not c.busy and reason != "cancelled" and self.speaker.can_dispatch_action(*c.key):
-                await a._reject_blocked(reason)
+        # Stop speculative work, but keep the utterance intact until endpointing.
+        if reason := c.blocked or a._authority_block_reason(c.authority):
+            c.blocked = reason
+            if c.sent:
+                await self.retire(reason)
+                c.sent = 0
+                c.preview = None
             return
         if (
             a.stream_audio_live
@@ -456,9 +466,9 @@ class QwenDuplex:
             if not c.authorized():
                 await self.discard(c, "speaker_rejected")
                 return
-            if reason := a._authority_block_reason(c.authority):
+            if reason := a._authority_block_reason(c.authority) or c.blocked:
                 await self.discard(c, reason)
-                if c.interrupted_on_open and reason != "cancelled":
+                if (not c.busy or c.interrupted_on_open) and reason != "cancelled":
                     await a._reject_blocked(reason)
                 return
         decision = self.arbiter.decide(
@@ -636,9 +646,11 @@ class QwenDuplex:
                     self.draining = task
                     consumed.set()
                 else:
+                    # Release the producer before cancellable client I/O.
+                    cleanup = self.retire("interrupted")
+                    consumed.set()
+                    await asyncio.shield(asyncio.gather(cleanup, task, return_exceptions=True))
                     if a._interrupt_reason == "voice_barge_in" and a._cancel_event.is_set() and not a._closed:
                         await a.s.label("Listening")
-                    await self.retire("interrupted")
-                    await asyncio.gather(task, return_exceptions=True)
             if self.wire_epoch == epoch:
                 self.owner = None

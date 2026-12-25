@@ -2,11 +2,12 @@
 
 import asyncio
 import base64
+import json
 import math
 import struct
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -19,6 +20,7 @@ from freefall.skydive.audio_gate import AudioGate
 from freefall.skydive.vision import scale_frame
 from test_mac_speaker_lock import OWNER, OTHER, make_lock
 from test_qwen_live_control import Client
+from test_skydive_private_replay import read_index
 from test_skydive_ws_window import _Peer, _Turn, _created
 
 
@@ -65,7 +67,7 @@ class Mic:
 
 
 @asynccontextmanager
-async def live(monkeypatch, peers, lock=None, client=None):
+async def live(monkeypatch, peers, lock=None, client=None, *, record_replay=False):
     dial = AsyncMock(side_effect=peers)
     monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
     client = client or Client("success")
@@ -73,7 +75,7 @@ async def live(monkeypatch, peers, lock=None, client=None):
     adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
     a = client.session.live = QwenDirectLiveAgent(
         client.session, adapter=adapter, db_path=":memory:", audio_gate=gate, speaker_lock=lock,
-        stream_audio_live=True, heartbeat_s=0.1
+        stream_audio_live=True, heartbeat_s=0.1, record_replay=record_replay
     )
     mic = a.duplex.recognizer = Mic(a)
     await a.start()
@@ -257,14 +259,78 @@ def test_busy_arbitration(monkeypatch, branch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_busy_stop_without_local_transcript(monkeypatch, missing):
+@pytest.mark.parametrize("reason,busy", [("frame_held", False), ("sharing_disabled", False), ("sharing_disabled", True)])
+def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, busy):
+    async def run():
+        monkeypatch.setenv("HOME", str(tmp_path))
+        client = Client("success")
+        session = client.session
+        session.capture_mode = "app"
+        session.target_app = "Notes"
+        async with live(monkeypatch, [], client=client, record_replay=True) as (a, client, mic, dial):
+            if reason == "frame_held":
+                session.note_frames_held("SECRET_BANK_WINDOW")
+            else:
+                session.target_app = None
+            a._busy = busy
+            await mic.feed(30)
+            assert not client.answers
+            await mic.feed(35, SILENCE)
+            a._busy = False
+            assert len(client.answers) == (0 if busy else 1)
+            dial.assert_not_called()
+        index = read_index(a.replay.dir)
+        assert sum(e["kind"] == "voice" for e in index["events"]) == 1
+        assert [e["reason"] for e in index["events"] if e["kind"] == "speech_skip"] == [reason]
+        assert "SECRET_BANK_WINDOW" not in json.dumps([index, client.answers])
+
+    asyncio.run(run())
+
+
+def test_second_barge_during_listening_releases_transport(monkeypatch):
+    async def run():
+        monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+        first = _Peer([_Turn("click 500 500\nclick 600 600\n")])
+        next_peer = _Peer([_Turn("done 已恢复", "再点一次")])
+        async with live(monkeypatch, [first, next_peer], client=BusyClient()) as (a, client, mic, dial):
+            a.duplex.recognizer = None
+            listening = asyncio.Event()
+            label = client.session.label
+
+            async def slow_label(text):
+                if text == "Listening" and client.waiting.is_set() and not listening.is_set():
+                    listening.set()
+                    await asyncio.Future()
+                await label(text)
+
+            monkeypatch.setattr(client.session, "label", slow_label)
+            a.submit_text("开始任务")
+            await client.waiting.wait()
+            a.feed_audio(VOICE * 10)
+            a.flush_audio()
+            await until(listening.is_set)
+            a.feed_audio(VOICE * 10)
+            a.flush_audio()
+            await until(lambda: client.answers and a.turn.done())
+            assert not a.stats["last_error"]
+            assert client.answers == ["已恢复", "再点一次"]
+            assert uploaded(next_peer) and not client.commands
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["missing", "transcribe", "oserror"])
+def test_busy_stop_without_local_transcript(monkeypatch, failure):
     async def run():
         main_peer = _Peer([_Turn("click 100 100"), _Turn("click 200 200"), _Turn("done 好")])
         stop_peer = _Peer([_Turn("click 300 300", "停")])
         async with live(monkeypatch, [main_peer, stop_peer], client=BusyClient()) as (a, client, mic, dial):
+            trace = Mock(wraps=a._trace)
+            monkeypatch.setattr(a, "_trace", trace)
+            missing = failure != "transcribe"
             if missing:
-                monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+                bundled = Mock(side_effect=OSError("EACCES")) if failure == "oserror" else Mock(return_value=False)
+                monkeypatch.setattr(local_speech, "is_bundled", bundled)
                 a.duplex.recognizer = None
             else:
                 mic.transcribe = AsyncMock(side_effect=RuntimeError("ASR failed"))
@@ -274,6 +340,8 @@ def test_busy_stop_without_local_transcript(monkeypatch, missing):
             await mic.feed(15)
             assert not a._speech_ready.is_set()
             assert bool(main.cancelling() or main.done()) == missing
+            if failure == "oserror":
+                trace.assert_any_call("local_transcription_unavailable")
             await mic.feed(35, SILENCE)
             assert main.cancelling() or main.done()
             client.release.set()

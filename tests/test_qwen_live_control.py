@@ -1091,7 +1091,15 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
             await agent.duplex.events.join()
-            assert agent.duplex.gate.state == ("closed" if case == "held" else "open")
+            assert agent.duplex.gate.state == "open"
+            if case == "held":
+                dial.assert_not_called()
+                assert not peer.sent and not peer.audio
+                assert agent.turn is None
+                agent.feed_audio(bytes(960 * 35))
+                await agent.duplex.events.join()
+                assert agent.duplex.gate.state == "closed"
+                assert not peer.audio
             assert agent.turn is None
             if case == "direct":
                 await asyncio.wait_for(peer.appended.wait(), 2)
