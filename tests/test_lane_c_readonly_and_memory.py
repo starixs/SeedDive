@@ -545,21 +545,30 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         await agent.start()
 
         loop = asyncio.get_running_loop()
-        done_flag = False
         max_callback_jitter_ms = 0.0
         enqueue_max_ms = 0.0
 
         callbacks = 0
 
         def probe(scheduled: float) -> None:
-            # Timestamp at callback entry. Completing a Future and timing
-            # its awaiting task instead folds in a second scheduling turn.
+            # Record every scheduled callback at entry, before the awaiter
+            # resumes. Never drop an outlier or retry a slow measurement.
             nonlocal max_callback_jitter_ms, callbacks
             now = time.perf_counter()
             max_callback_jitter_ms = max(max_callback_jitter_ms, (now - scheduled) * 1000.0)
             callbacks += 1
-            if not done_flag:
-                loop.call_soon(probe, now)
+
+        # Cover the producer and both sides of every real write handoff.
+        # Continuously re-queuing an idle callback spins at 100% CPU and
+        # competes with the very worker this benchmark is measuring.
+        persist = agent.context.persist
+
+        async def measured_persist(*args):
+            loop.call_soon(probe, time.perf_counter())
+            try:
+                return await persist(*args)
+            finally:
+                loop.call_soon(probe, time.perf_counter())
 
         try:
             agent.context.queue_goal("连续 25 帧加密写入稳定性压测", "active")
@@ -568,9 +577,10 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
             await agent.context.writes.join()
             gc.collect()
             writes_before = agent.stats["async_writes_completed"]
-            loop.call_soon(probe, time.perf_counter())
+            monkeypatch.setattr(agent.context, "persist", measured_persist)
             for idx, sf in enumerate(frames, 1):
                 t0 = time.perf_counter()
+                loop.call_soon(probe, t0)
                 rec = agent.context.start_turn(user_text=f"步骤 {idx}", frame=sf, cursor_norm=(500, 500))
                 agent.context.queue_turn(rec, f"click {400 + idx} 500", "click->ok")
                 agent.context.queue_note(f"第 {idx} 步状态摘要")
@@ -580,14 +590,14 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
                 await asyncio.sleep(0)
 
             await agent.context.writes.join()
-        finally:
-            done_flag = True
             await asyncio.sleep(0)  # drain the final scheduled callback
+            writes = agent.stats["async_writes_completed"] - writes_before
+        finally:
             await agent.close()
 
-        assert callbacks >= len(frames)
+        assert callbacks == len(frames) + 2 * writes
         assert agent.stats["write_failures"] == 0
-        assert agent.stats["async_writes_completed"] - writes_before >= len(frames)
+        assert writes >= len(frames)
         counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
