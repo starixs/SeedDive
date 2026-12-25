@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">简体中文</a> · <b>English</b></p>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">简体中文</a> · <b>English</b></p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-hero-en-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-hero-en-light.webp" />
-    <img src="assets/readme/stage-hero-en-light.webp" width="100%" alt="StarDive · Speak to act. Keep your cursor." />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-light.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-en-light.webp" width="100%" alt="StarDive · Speak to act. Keep your cursor." />
   </picture>
 </p>
 
@@ -26,9 +26,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-voice-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-voice-light.webp" />
-    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
   </picture>
 </p>
 
@@ -40,8 +40,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-history-dark.webp" />
-    <img src="assets/readme/stage-history-light.webp" width="100%" alt="StarDive task history in light and dark modes" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive task history in light and dark modes" />
   </picture>
 </p>
 
@@ -53,8 +53,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-fastbrain-dark.webp" />
-    <img src="assets/readme/stage-fastbrain-light.webp" width="100%" alt="FastBrain local perception and multi-model settings" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-light.webp" width="100%" alt="FastBrain local perception and multi-model settings" />
   </picture>
 </p>
 
@@ -95,17 +95,17 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 ## Models, Voice &amp; Integrations
 
 <p>
-  <kbd><img src="assets/readme/k-doubao.svg" width="15" height="15" valign="middle" alt="" /> Doubao Seed 2.2 Turbo</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-qwen.svg" width="15" height="15" valign="middle" alt="" /> Qwen / Qwen Live</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-deepseek.svg" width="15" height="15" valign="middle" alt="" /> DeepSeek</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-ollama.svg" width="15" height="15" valign="middle" alt="" /> Ollama</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-local.svg" width="15" height="15" valign="middle" alt="" /> LM Studio / vLLM</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-openai.svg" width="15" height="15" valign="middle" alt="" /> OpenAI / Codex CLI</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-claude.svg" width="15" height="15" valign="middle" alt="" /> Anthropic Claude</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-gemini.svg" width="15" height="15" valign="middle" alt="" /> Google Gemini</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-openrouter.svg" width="15" height="15" valign="middle" alt="" /> OpenRouter</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-voice.svg" width="15" height="15" valign="middle" alt="" /> Qwen3-ASR / SenseVoice / Whisper</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-mcp.svg" width="15" height="15" valign="middle" alt="" /> MCP Clients</kbd>
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="15" height="15" valign="middle" alt="" /> Doubao Seed 2.2 Turbo</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-qwen.svg" width="15" height="15" valign="middle" alt="" /> Qwen / Qwen Live</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-deepseek.svg" width="15" height="15" valign="middle" alt="" /> DeepSeek</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-ollama.svg" width="15" height="15" valign="middle" alt="" /> Ollama</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-local.svg" width="15" height="15" valign="middle" alt="" /> LM Studio / vLLM</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openai.svg" width="15" height="15" valign="middle" alt="" /> OpenAI / Codex CLI</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-claude.svg" width="15" height="15" valign="middle" alt="" /> Anthropic Claude</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-gemini.svg" width="15" height="15" valign="middle" alt="" /> Google Gemini</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openrouter.svg" width="15" height="15" valign="middle" alt="" /> OpenRouter</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="15" height="15" valign="middle" alt="" /> Qwen3-ASR / SenseVoice / Whisper</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="15" height="15" valign="middle" alt="" /> MCP Clients</kbd>
 </p>
 
 ---
@@ -129,7 +129,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
 
 <details open>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
 
 <blockquote>
 
@@ -149,7 +149,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/windows.svg" width="17" height="17" valign="middle" alt="" /> &nbsp;<strong>Windows (10 / 11 x64) 3-Step Setup &amp; Release Notes</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/windows.svg" width="17" height="17" valign="middle" alt="" /> &nbsp;<strong>Windows (10 / 11 x64) 3-Step Setup &amp; Release Notes</strong></summary>
 
 <blockquote>
 
@@ -164,7 +164,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Linked Displays</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Linked Displays</strong></summary>
 
 <blockquote>
 
@@ -178,7 +178,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/k-doubao.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>End-to-End Demo: Playing 2048 on macOS by Voice</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>End-to-End Demo: Playing 2048 on macOS by Voice</strong></summary>
 
 <blockquote>
 
@@ -191,7 +191,7 @@ Open [2048 Classic](https://classic.play2048.co/) in a single browser window, se
 <a id="use-it-from-other-agents-mcp"></a>
 
 <details>
-<summary><img src="assets/readme/k-mcp.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Connect External Coding Agents (MCP · 11 Tools)</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Connect External Coding Agents (MCP · 11 Tools)</strong></summary>
 
 <blockquote>
 
@@ -208,7 +208,7 @@ Starts with `freefall_status` (no frame capture), then `freefall_observe` after 
 </details>
 
 <details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/linux-dark.svg" /><img src="assets/readme/linux.svg" width="17" height="17" valign="middle" alt="" /></picture> &nbsp;<strong>Developer Diagnostics &amp; Offline UI Verification</strong></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux.svg" width="17" height="17" valign="middle" alt="" /></picture> &nbsp;<strong>Developer Diagnostics &amp; Offline UI Verification</strong></summary>
 
 <blockquote>
 
@@ -240,7 +240,7 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 <table>
 <tr>
 <td align="center" width="34%" valign="middle">
-  <img src="assets/readme/stardive-qq-qr.png" width="182" height="182" alt="StarDive QQ Community QR Code" /><br /><br />
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stardive-qq-qr.png" width="182" height="182" alt="StarDive QQ Community QR Code" /><br /><br />
   <strong>StarDive QQ Group</strong><br />
   <sub>Scan to join tips &amp; feedback</sub>
 </td>

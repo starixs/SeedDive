@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>简体中文</b> · <a href="README.en.md">English</a></p>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>简体中文</b> · <a href="README.en.md">English</a></p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-hero-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-hero-light.webp" />
-    <img src="assets/readme/stage-hero-light.webp" width="100%" alt="StarDive · 开口即达，不抢你的鼠标" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-light.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-hero-light.webp" width="100%" alt="StarDive · 开口即达，不抢你的鼠标" />
   </picture>
 </p>
 
@@ -26,9 +26,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-voice-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-voice-light.webp" />
-    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island 随行小岛与后台前台双模式" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island 随行小岛与后台前台双模式" />
   </picture>
 </p>
 
@@ -40,8 +40,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-history-dark.webp" />
-    <img src="assets/readme/stage-history-light.webp" width="100%" alt="StarDive 任务记录深浅色界面" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive 任务记录深浅色界面" />
   </picture>
 </p>
 
@@ -53,8 +53,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-fastbrain-dark.webp" />
-    <img src="assets/readme/stage-fastbrain-light.webp" width="100%" alt="快脑本地感知与多模型设置" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-dark.webp" />
+    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-fastbrain-light.webp" width="100%" alt="快脑本地感知与多模型设置" />
   </picture>
 </p>
 
@@ -95,17 +95,17 @@
 ## 模型与语音生态
 
 <p>
-  <kbd><img src="assets/readme/k-doubao.svg" width="15" height="15" valign="middle" alt="" /> 豆包 Seed 2.2 Turbo</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-qwen.svg" width="15" height="15" valign="middle" alt="" /> 通义千问 / 实时语音</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-deepseek.svg" width="15" height="15" valign="middle" alt="" /> DeepSeek</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-ollama.svg" width="15" height="15" valign="middle" alt="" /> Ollama 本地模型</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-local.svg" width="15" height="15" valign="middle" alt="" /> LM Studio / vLLM</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-openai.svg" width="15" height="15" valign="middle" alt="" /> OpenAI / Codex CLI</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-claude.svg" width="15" height="15" valign="middle" alt="" /> Anthropic Claude</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-gemini.svg" width="15" height="15" valign="middle" alt="" /> Google Gemini</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-openrouter.svg" width="15" height="15" valign="middle" alt="" /> OpenRouter</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-voice.svg" width="15" height="15" valign="middle" alt="" /> Qwen3-ASR / SenseVoice / Whisper</kbd> &nbsp;
-  <kbd><img src="assets/readme/k-mcp.svg" width="15" height="15" valign="middle" alt="" /> MCP 外部接入</kbd>
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="15" height="15" valign="middle" alt="" /> 豆包 Seed 2.2 Turbo</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-qwen.svg" width="15" height="15" valign="middle" alt="" /> 通义千问 / 实时语音</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-deepseek.svg" width="15" height="15" valign="middle" alt="" /> DeepSeek</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-ollama.svg" width="15" height="15" valign="middle" alt="" /> Ollama 本地模型</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-local.svg" width="15" height="15" valign="middle" alt="" /> LM Studio / vLLM</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openai.svg" width="15" height="15" valign="middle" alt="" /> OpenAI / Codex CLI</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-claude.svg" width="15" height="15" valign="middle" alt="" /> Anthropic Claude</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-gemini.svg" width="15" height="15" valign="middle" alt="" /> Google Gemini</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-openrouter.svg" width="15" height="15" valign="middle" alt="" /> OpenRouter</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="15" height="15" valign="middle" alt="" /> Qwen3-ASR / SenseVoice / Whisper</kbd> &nbsp;
+  <kbd><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="15" height="15" valign="middle" alt="" /> MCP 外部接入</kbd>
 </p>
 
 ---
@@ -129,7 +129,7 @@
 | **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持指定应用后台操作与命令行执行 |
 
 <details open>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS（Apple Silicon · macOS 14+）安装、源码构建与升级迁移</strong></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS（Apple Silicon · macOS 14+）安装、源码构建与升级迁移</strong></summary>
 
 <blockquote>
 
@@ -149,7 +149,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/windows.svg" width="17" height="17" valign="middle" alt="" /> &nbsp;<strong>Windows（10 / 11 x64）完整 3 步试用与版本差异</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/windows.svg" width="17" height="17" valign="middle" alt="" /> &nbsp;<strong>Windows（10 / 11 x64）完整 3 步试用与版本差异</strong></summary>
 
 <blockquote>
 
@@ -164,7 +164,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>实时语音通道、本机离线转写与 macOS 多屏联动</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>实时语音通道、本机离线转写与 macOS 多屏联动</strong></summary>
 
 <blockquote>
 
@@ -178,7 +178,7 @@ make app-adhoc && make open
 </details>
 
 <details>
-<summary><img src="assets/readme/k-doubao.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>实战案例：在 Mac 上用一句语音试玩 2048</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-doubao.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>实战案例：在 Mac 上用一句语音试玩 2048</strong></summary>
 
 <blockquote>
 
@@ -193,7 +193,7 @@ make app-adhoc && make open
 <a id="use-it-from-other-agents-mcp"></a>
 
 <details>
-<summary><img src="assets/readme/k-mcp.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>连接其他 Coding Agent（MCP 服务 · 11 个工具与调用守则）</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-mcp.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>连接其他 Coding Agent（MCP 服务 · 11 个工具与调用守则）</strong></summary>
 
 <blockquote>
 
@@ -210,7 +210,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 </details>
 
 <details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/linux-dark.svg" /><img src="assets/readme/linux.svg" width="17" height="17" valign="middle" alt="" /></picture> &nbsp;<strong>开发者工具：复现 macOS 浮窗问题与离线验收命令</strong></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/linux.svg" width="17" height="17" valign="middle" alt="" /></picture> &nbsp;<strong>开发者工具：复现 macOS 浮窗问题与离线验收命令</strong></summary>
 
 <blockquote>
 
@@ -252,7 +252,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 <table>
 <tr>
 <td align="center" width="34%" valign="middle">
-  <img src="assets/readme/stardive-qq-qr.png" width="182" height="182" alt="StarDive QQ 交流群二维码" /><br /><br />
+  <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stardive-qq-qr.png" width="182" height="182" alt="StarDive QQ 交流群二维码" /><br /><br />
   <strong>StarDive QQ 交流群</strong><br />
   <sub>扫码入群 · 交流技巧与反馈建议</sub>
 </td>
