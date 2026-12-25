@@ -544,7 +544,8 @@ def test_fastbrain_frame_wire_ts_omits_when_client_ts_missing():
     assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == pytest.approx(12.75)
 
 
-def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch):
+@pytest.mark.parametrize("pause_first", [False, True])
+def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch, pause_first):
     import brain_host
 
     brain_host.as_brain_host(monkeypatch, "macos")
@@ -566,7 +567,21 @@ def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch):
         for _ in range(3):
             live.cancel_tools()
         assert live._interrupt_seq == 3
-        await s.live_stop()
+        if pause_first:
+            active = asyncio.create_task(asyncio.Event().wait())
+            live._active_turn = active
+            try:
+                await s.live_stop(keep_task=True)
+                assert s.live is live and live.audio_paused
+                assert live._interrupt_seq == 3
+            finally:
+                active.cancel()
+                await asyncio.gather(active, return_exceptions=True)
+                live._active_turn = None
+            await s.retire_paused_live(live)
+        else:
+            await s.live_stop()
+        assert s.live is None
         original = QwenDirectLiveAgent.__init__
 
         def init(self, session, spec, **kwargs):

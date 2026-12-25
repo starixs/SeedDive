@@ -324,6 +324,32 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raise
             raise HostedError(hosted_error(exc)) from None
 
+    async def update_system_prompt(self, system_prompt: str) -> None:
+        """Refresh instructions on an idle warm socket when session mode/capabilities change."""
+        if system_prompt == self._system_prompt:
+            return
+        self._system_prompt = system_prompt
+        if self._ws is None or self._prestreamed:
+            return
+        try:
+            await self._ws.send(
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "modalities": ["text"],
+                            "instructions": system_prompt,
+                            "input_audio_format": "pcm16",
+                            "input_audio_transcription": {"model": "gummy-realtime-v1"},
+                            "turn_detection": None,
+                        },
+                    }
+                )
+            )
+            await wait_for_qwen_session(self._ws, "session.updated", 5)
+        except Exception:
+            await self.close(abort=True)
+
     async def _connect(self, system_prompt: str) -> None:
         connect = ws_connect
         if self.hosted_session is not None:
@@ -392,16 +418,24 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if self._ws is not None:
             await self.retire_socket(abort=False, preserve_goal=True)
 
+    def detach_socket(self, *, abort: bool = False, preserve_goal: bool = False):
+        """Detach and reset the current socket synchronously so a late close cannot hit a newer one."""
+        self._recovery_allowed = preserve_goal
+        ws, self._ws = self._ws, None
+        self._reset_socket_state(preserve_goal=preserve_goal)
+        if ws is not None and abort:
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                transport.abort()
+                return None
+        return ws
+
     async def _retire_socket(self, *, abort: bool = False, preserve_goal: bool = False) -> None:
         # A second takeover can cancel close itself. Retire this session before
         # waiting for the network, including the audio prefix owned by its socket.
-        ws, self._ws = self._ws, None
-        self._reset_socket_state(preserve_goal=preserve_goal)
+        ws = self.detach_socket(abort=abort, preserve_goal=preserve_goal)
         if ws is not None:
             transport = getattr(ws, "transport", None)
-            if abort and transport is not None:
-                transport.abort()
-                return
             try:
                 await ws.close()
             except asyncio.CancelledError:

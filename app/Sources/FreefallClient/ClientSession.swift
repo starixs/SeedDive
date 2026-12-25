@@ -130,6 +130,7 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var skydiveStopped: () -> Void = {}
+    public var drainingTaskChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -169,10 +170,11 @@ public final class ClientSession {
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
     private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
-    private var seedLive: Bool { LiveProviders.isSeedStream(live?.provider) }
+    private var effectiveLiveProvider: String? { live?.provider ?? drainingLiveProvider }
+    private var seedLive: Bool { LiveProviders.isSeedStream(effectiveLiveProvider) }
     // Hosted voice submits planner tasks. The presence of an open mic cannot
     // turn a planned folder gesture into an unchecked coordinate command.
-    private var hostedVoice: Bool { live?.provider == LiveProviders.raixisRealtime }
+    private var hostedVoice: Bool { effectiveLiveProvider == LiveProviders.raixisRealtime }
     private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
     private var liveBlocked: Bool {
         seedReply == .takingOver || seedReply == .interrupted || pendingLiveStops.contains {
@@ -254,6 +256,31 @@ public final class ClientSession {
     // request ends with one off, even when startup itself was refused.
     private var requestedLiveProvider: String?
     private var pendingLiveStops: [String] = []
+    /// Provider of a live agent whose mic was paused (`live.stop keep_task=true`)
+    /// while its already running task continues executing to completion.
+    private var drainingLiveProvider: String?
+    /// True once the brain explicitly declared `live.state(on: false, task_active: true)`,
+    /// so intermediate `Listening` labels clear one-shot click/held state without ending
+    /// the draining session before `live.state(on: false, task_active: false)`.
+    private var drainingExplicit = false
+    /// Remembered briefly after an audio-only pause so an in-flight `Working`
+    /// label arriving immediately after `stopLive(keepTask: true)` keeps
+    /// Skydive/Seed execution semantics (`LocalAXGuard`, `after_click`, ink).
+    private var lastAudioPausedProvider: String?
+    private var pendingAudioPauses: [String] = []
+    public var hasDrainingLive: Bool { drainingLiveProvider != nil }
+    public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
+
+    private func setDraining(provider: String?, explicit: Bool) {
+        let wasExplicit = hasExplicitDrainingTask
+        drainingLiveProvider = provider
+        drainingExplicit = provider != nil && explicit
+        syncSkydiveSampling()
+        let isExplicit = hasExplicitDrainingTask
+        if isExplicit != wasExplicit {
+            events.drainingTaskChanged(isExplicit)
+        }
+    }
     // Sequence numbers only. Never keep approval audio or reuse it across cards.
     private var decisionAudio: Set<UInt32> = []
     /// Whether the app's microphone is capturing right now (push to talk
@@ -299,13 +326,20 @@ public final class ClientSession {
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
     }
 
-    private var skydive: Bool { LiveProviders.isSkydive(live?.provider) }
+    private var hasActiveLiveWork: Bool {
+        planning || busy || inputUnfinished || activeTaskID != nil || seedResponding || overlay?.model.confirm != nil
+    }
+    private var skydive: Bool { LiveProviders.isSkydive(effectiveLiveProvider) }
+    private var skydiveSamplingActive: Bool {
+        guard config.linkedDisplays == nil && !closed else { return false }
+        if LiveProviders.isSkydive(live?.provider) { return true }
+        return LiveProviders.isSkydive(drainingLiveProvider) && (drainingExplicit || hasActiveLiveWork)
+    }
     // Paused typed Qwen turns use the same direct bridge without opening
     // a live microphone. Epoch and sensitive intent travel on the command.
     private func needsDirectReview(_ cmd: WireCommand) -> Bool {
         skydive || cmd.epoch != nil || cmd.sensitive_intent == true
     }
-    private var skydiveSamplingActive: Bool { skydive && config.linkedDisplays == nil && !closed }
 
     private func syncSkydiveSampling() {
         guard config.linkedDisplays == nil else { return }
@@ -532,6 +566,9 @@ public final class ClientSession {
         linkedCapture = nil
         Self.clearCurrentIf(self)
         if live != nil { flushVoice() }
+        setDraining(provider: nil, explicit: false)
+        lastAudioPausedProvider = nil
+        pendingAudioPauses.removeAll()
         if seedLive {
             live = nil
             awaitingManualInput = false
@@ -1379,8 +1416,12 @@ public final class ClientSession {
             guard provider == LiveProviders.qwenDirect, canRecordSkydive else { return }
         }
         // Switching to continuous audio retires a delayed push-to-talk retry.
+        // Keep drainingLiveProvider intact until live.state(on: true) lands so
+        // in-flight commands never lose LocalAXGuard / after_click / sampling
+        // semantics during the resume RTT window.
         invalidateTalk()
         resumeInput()
+        lastAudioPausedProvider = nil
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isSkydive(provider) {
             requestedLiveProvider = provider
         }
@@ -1395,22 +1436,56 @@ public final class ClientSession {
         seedReply = .idle
     }
 
-    public func stopLive() {
-        if skydive || LiveProviders.isSkydive(requestedLiveProvider) { halt(nack: nil) }
+    public func stopLive(keepTask: Bool = false) {
+        if keepTask {
+            decisionAudio.removeAll()
+            let provider = requestedLiveProvider ?? live?.provider
+            let taskActive = hasActiveLiveWork
+            let wasSpokenLive = LiveProviders.isDoubao(live?.provider) || seedLive || skydive
+            if let provider {
+                setDraining(provider: taskActive ? provider : nil, explicit: false)
+                lastAudioPausedProvider = provider
+                pendingAudioPauses.append(provider)
+                requestedLiveProvider = nil
+            }
+            if wasSpokenLive { stopSpeaking() }
+            // Clear live for every provider (including generic Gemini/OpenAI)
+            // because pendingAudioPauses consumes the incoming live.state(on: false).
+            live = nil
+            if !taskActive, LiveProviders.isSeedStream(provider) {
+                awaitingManualInput = false
+                seedReply = .idle
+            }
+            send(EventType.liveStop, LiveStop(keepTask: true))
+            flushVoice()
+            syncSkydiveSampling()
+            return
+        }
+        let wasSkydive = skydive || LiveProviders.isSkydive(requestedLiveProvider)
+        let stopProvider = requestedLiveProvider ?? live?.provider ?? drainingLiveProvider
+        let wasSpokenLive = LiveProviders.isDoubao(effectiveLiveProvider) || seedLive || skydive
+        if !pendingAudioPauses.isEmpty {
+            // Migrate unacknowledged audio-pause acks so late `on: false` frames
+            // cannot kill a subsequent `startLive`.
+            pendingLiveStops.append(contentsOf: pendingAudioPauses)
+            pendingAudioPauses.removeAll()
+        }
+        if wasSkydive { halt(nack: nil) }
         endSeedReply()
         decisionAudio.removeAll()
         // An in-flight command can still arrive after halt() cleared the queue.
         // Keep it blocked until this run's off acknowledgement.
-        if let provider = requestedLiveProvider ?? (skydive ? live?.provider : nil) {
+        if let provider = stopProvider {
             pendingLiveStops.append(provider)
             requestedLiveProvider = nil
         }
-        if LiveProviders.isDoubao(live?.provider) || seedLive || skydive {
-            stopSpeaking()
-            live = nil
-        }
-        send(EventType.liveStop, [String: String]())
+        if wasSpokenLive { stopSpeaking() }
+        live = nil
+        setDraining(provider: nil, explicit: false)
+        lastAudioPausedProvider = nil
+        send(EventType.liveStop, LiveStop())
         flushVoice()
+        syncSkydiveSampling()
     }
 
     private var userDirectoryTask = false
@@ -1919,6 +1994,9 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                if planning, live == nil, drainingLiveProvider == nil, let paused = lastAudioPausedProvider {
+                    setDraining(provider: paused, explicit: false)
+                }
                 if l.label == "Paused" || l.label == "Listening" {
                     if l.label == "Paused" {
                         // A local stop already discarded its recording. Its acknowledgement
@@ -1931,13 +2009,24 @@ public final class ClientSession {
                             speechGeneration = UUID()
                         }
                     }
+                    if live == nil, (l.label == "Paused" || !drainingExplicit) {
+                        let finishedDraining = drainingLiveProvider
+                        setDraining(provider: nil, explicit: false)
+                        lastAudioPausedProvider = nil
+                        if finishedDraining == LiveProviders.qwenDirect
+                            && !pendingLiveStops.contains(LiveProviders.qwenDirect)
+                            && !pendingAudioPauses.contains(LiveProviders.qwenDirect)
+                            && requestedLiveProvider != LiveProviders.qwenDirect {
+                            events.skydiveStopped()
+                        }
+                    }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
                 // A Paused acknowledgement restores the local hint without changing the label event.
                 if stopped && l.label == AgentLabel.paused.rawValue {
                     showStoppedHint()
-                } else {
+                } else if !(live == nil && drainingExplicit && l.label == "Listening") {
                     overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 }
                 events.label(l)
@@ -2031,28 +2120,114 @@ public final class ClientSession {
                 if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
                     if !l.on {
                         pendingLiveStops.remove(at: index)
-                        if provider == LiveProviders.qwenDirect && !pendingLiveStops.contains(provider) {
+                        if l.task_active != true
+                            && provider == LiveProviders.qwenDirect
+                            && !pendingLiveStops.contains(provider)
+                            && !pendingAudioPauses.contains(provider)
+                            && requestedLiveProvider != provider {
                             events.skydiveStopped()
                         }
                     }
                     return
                 }
-                if !l.on, l.provider == nil, !pendingLiveStops.isEmpty { return }
+                if let provider = l.provider, let index = pendingAudioPauses.firstIndex(of: provider) {
+                    if !l.on {
+                        pendingAudioPauses.remove(at: index)
+                        if l.task_active == true {
+                            setDraining(provider: provider, explicit: true)
+                        } else if l.task_active == false || !hasActiveLiveWork {
+                            setDraining(provider: nil, explicit: false)
+                            lastAudioPausedProvider = nil
+                            if provider == LiveProviders.qwenDirect
+                                && !pendingLiveStops.contains(provider)
+                                && !pendingAudioPauses.contains(provider)
+                                && requestedLiveProvider != provider {
+                                events.skydiveStopped()
+                            }
+                        }
+                    }
+                    return
+                }
+                if !l.on, l.provider == nil, (!pendingLiveStops.isEmpty || !pendingAudioPauses.isEmpty) { return }
+                if !l.on, l.task_active == true {
+                    if requestedLiveProvider == nil {
+                        let provider = l.provider ?? drainingLiveProvider ?? lastAudioPausedProvider ?? live?.provider
+                        live = nil
+                        setDraining(provider: provider, explicit: provider != nil)
+                        flushVoice()
+                    }
+                    return
+                }
+                if !l.on, l.task_active == false, l.error == nil, live == nil {
+                    if let draining = drainingLiveProvider, l.provider == nil || l.provider == draining {
+                        let wasSkydive = LiveProviders.isSkydive(draining)
+                        let wasSeed = LiveProviders.isSeedStream(draining)
+                        if wasSeed {
+                            if !hostedVoice { halt(nack: nil) }
+                            awaitingManualInput = false
+                            seedReply = .idle
+                        } else if wasSkydive {
+                            halt(nack: nil)
+                        }
+                        planning = false
+                        setDraining(provider: nil, explicit: false)
+                        lastAudioPausedProvider = nil
+                        flushVoice()
+                        if !hasActiveLiveWork {
+                            overlay?.model.set(state: .idle)
+                        }
+                        if requestedLiveProvider == nil,
+                           draining == LiveProviders.qwenDirect,
+                           !pendingLiveStops.contains(draining),
+                           !pendingAudioPauses.contains(draining) {
+                            events.skydiveStopped()
+                        }
+                    }
+                    return
+                }
                 if let requestedLiveProvider {
                     guard l.provider == requestedLiveProvider || (!l.on && l.provider == nil) else { return }
                     if !l.on { self.requestedLiveProvider = nil }
+                } else if !l.on, let draining = drainingLiveProvider, l.provider == draining || l.provider == nil {
+                    // Unexpected disconnect while draining an audio-paused task: let it fall through to halt & notify.
                 } else if l.provider == LiveProviders.raixisSkydive || (l.on && LiveProviders.isSeedStream(l.provider)) {
                     return
                 }
-                if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
-                if !l.on { endSeedReply() }
-                if skydive && (!l.on || l.provider != live?.provider) { halt(nack: nil) }
-                if l.on && (live == nil || live?.provider != l.provider) {
+                let wasSkydive = skydive
+                let wasDoubao = LiveProviders.isDoubao(effectiveLiveProvider)
+                let stoppedDraining = !l.on ? drainingLiveProvider : nil
+                if !l.on && wasDoubao { stopSpeaking() }
+                if !l.on {
+                    endSeedReply()
+                    if wasSkydive { halt(nack: nil) }
+                    setDraining(provider: nil, explicit: false)
+                    lastAudioPausedProvider = nil
+                } else if wasSkydive && l.provider != live?.provider && l.provider != drainingLiveProvider {
+                    halt(nack: nil)
+                }
+                // A keep_task pause clears live but the server can resume
+                // the exact same agent. Its old epoch floor must survive.
+                let resumedTask = drainingLiveProvider != nil && l.provider == drainingLiveProvider
+                    && l.audio_on == true && l.task_active != nil
+                if l.on && !resumedTask && (live == nil || live?.provider != l.provider) {
                     finalReviewGate.resetEpochForNewLiveRun()
                 }
                 live = l.on ? l : nil
+                if l.on {
+                    setDraining(provider: nil, explicit: false)
+                    lastAudioPausedProvider = nil
+                }
                 if !l.on { flushVoice() }
-                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                syncSkydiveSampling()
+                if !l.on, stoppedDraining == LiveProviders.qwenDirect,
+                   !pendingLiveStops.contains(LiveProviders.qwenDirect),
+                   !pendingAudioPauses.contains(LiveProviders.qwenDirect),
+                   requestedLiveProvider != LiveProviders.qwenDirect {
+                    events.skydiveStopped()
+                }
+                if !hasActiveLiveWork {
+                    overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }

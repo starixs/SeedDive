@@ -1526,26 +1526,170 @@ function island(){
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
     const current=()=>gen===generation;
-    const call={close,gateway};
     let submitted=false;
     let reply="";
     let mut_native = { active: false, unlisten: null };
-    let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let ctx, mic, signal, processor, connected=false, muted=false, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
-    function close(finished=false){
-      // Permission and listener registration can resolve after Stop, even during a new call.
-      connected=false;unlisten?.();unlisten=null;
+    function syncMicButton(){
+      if(live!==call)return;
+      $("mic").disabled=busy&&!connected;
+      $("mic").classList.toggle("recording",connected&&!muted);
+      if(connected){
+        $("mic").title=muted?"麦克风已关（任务继续执行）· 点击恢复收音":"暂停聆听（关闭麦克风，不影响当前任务继续执行）";
+      }
+    }
+    function stopMicCapture(){
       mut_native.unlisten?.();mut_native.unlisten=null;
       if(mut_native.active){mut_native.active=false;Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});}
-      mic?.getTracks().forEach(t=>t.stop());mic=null;
+      if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
+      if(mic){
+        mic.getAudioTracks().forEach(t=>{t.onended=null;t.stop();});
+        mic=null;
+      }
+      signal?.close();signal=null;
+      voiceSignal("idle");
+    }
+    async function attachMicCapture(){
+      if(!ctx||ctx.state==="closed"){
+        ctx=new AudioContext({sampleRate:24000});
+      }
+      await ctx.resume();
+      if(!current()||muted)return false;
+      // Stage 1 + 2: Prefer native Rust WASAPI (IAudioClient3 low-latency +
+      // hot-plug + WASAPI loopback local AEC) to bypass WebView ScriptProcessor
+      // and avoid Bluetooth HFP degradation / speaker self-interruption.
+      let deviceLabel=null;
+      if(p.micDevice&&navigator.mediaDevices?.enumerateDevices){
+        try{
+          const found=(await navigator.mediaDevices.enumerateDevices()).find(d=>d.kind==="audioinput"&&d.deviceId===p.micDevice);
+          if(found?.label)deviceLabel=found.label;
+        }catch{}
+      }
+      const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
+        stream:id,
+        deviceId:p.micDevice||null,
+        deviceLabel,
+        echoCancel:true,
+      })).catch(()=>null);
+      if(!current()||muted){
+        if(nativeInfo?.ok)Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});
+        return false;
+      }
+      if(nativeInfo?.ok===true){
+        mut_native.active=true;
+        mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
+          if(!current()||ev?.stream!==id)return;
+          if(ev.kind==="level"&&connected&&!muted){
+            voiceSignal(ev.rms>=0.015?"speaking":"listening");
+          }else if(ev.kind==="error"){
+            if(current()&&!muted)panel("stop");
+          }
+        });
+        if(connected&&!muted){
+          Promise.resolve(invoke("native_mic_gate",{stream:id,open:true})).catch(()=>{});
+          voiceSignal("listening");
+        }
+        return true;
+      }
+      if(nativeInfo?.error==="device_not_found"&&p.micDevice){
+        throw new DOMException("deviceId","OverconstrainedError");
+      }
+      const stream=await navigator.mediaDevices.getUserMedia(micOptions(p));
+      if(!current()||muted){
+        stream.getTracks().forEach(t=>t.stop());
+        return false;
+      }
+      mic=stream;
+      signal=watchCapture(mic,()=>connected&&!muted);
+      mic.getAudioTracks()[0].onended=()=>{if(current()&&!muted)panel("stop");};
+      processor=ctx.createScriptProcessor(1024,1,1);
+      processor.onaudioprocess=e=>{
+        if(!current()||!connected||muted)return;
+        if(queued>=8){connected=false;panel("stop");return;}
+        const bytes=new Uint8Array(Int16Array.from(e.inputBuffer.getChannelData(0),
+          v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))).buffer);
+        const pcm=btoa(String.fromCharCode(...bytes));queued++;
+        tail=tail.then(()=>current()&&connected&&!muted?invoke("live_pcm",{stream:id,pcm}):null)
+          .catch(()=>{if(current()&&!muted)panel("stop");}).finally(()=>queued--);
+      };
+      const inputNode=ctx.createMediaStreamSource(mic);
+      {
+        // Attenuate handling rumble and fan hum before the local speech detector.
+        // Keep the original PCM clock and leave the reply audio path untouched.
+        const highPass=ctx.createBiquadFilter();
+        highPass.type="highpass";highPass.frequency.value=100;highPass.Q.value=-3;
+        inputNode.connect(highPass).connect(processor);
+      }
+      processor.connect(ctx.destination);
+      if(connected)signal.update();
+      return true;
+    }
+    async function toggleMute(){
+      if(!current()||!connected||togglingMic)return;
+      togglingMic=true;
+      try{
+        if(!muted){
+          muted=true;
+          call.muted=true;
+          stopMicCapture();
+          syncMicButton();
+          try{
+            await invoke("live_audio",{stream:id,active:false});
+          }catch(e){
+            if(current())say("暂停收音失败",String(e),"failure_visible");
+            return;
+          }
+          if(current()&&connected&&!live.planning&&!live.working)say("已暂停聆听","点麦克风恢复收音");
+        }else{
+          muted=false;
+          call.muted=false;
+          voiceSignal("loading");
+          const ok=await attachMicCapture();
+          if(!ok){
+            muted=true;
+            call.muted=true;
+            stopMicCapture();
+            syncMicButton();
+            return;
+          }
+          try{
+            await invoke("live_audio",{stream:id,active:true});
+          }catch(e){
+            muted=true;
+            call.muted=true;
+            stopMicCapture();
+            syncMicButton();
+            if(current())say("恢复收音失败",String(e),"failure_visible");
+            return;
+          }
+          syncMicButton();
+          if(current()&&connected&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听","直接说出指令即可");
+        }
+      }catch(e){
+        muted=true;
+        call.muted=true;
+        stopMicCapture();
+        syncMicButton();
+        if(current())say("麦克风暂不可用",String(e),"failure_visible");
+      }finally{
+        togglingMic=false;
+      }
+    }
+    const call={close,gateway,toggleMute,muted:false};
+    function close(finished=false){
+      // Permission and listener registration can resolve after Stop, even during a new call.
+      connected=false;muted=false;unlisten?.();unlisten=null;
+      stopMicCapture();
       if(live!==call)return;
+      call.connected=false;call.muted=false;
       clearChoices();
       stopSpeech();reply="";flush();
-      if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
-      signal?.close();signal=null;voiceSignal("idle");
       if(ctx&&ctx.state!=="closed")ctx.close();
+      $("mic").classList.remove("recording");
       // Only a request already sent to the native bridge must wait for it to finish.
       if(!submitted||finished){live=null;state(false);}
+      else{$("mic").disabled=true;}
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
@@ -1555,26 +1699,41 @@ function island(){
       }else if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;
-        if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected)})).catch(()=>{});
+        if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected&&!muted)})).catch(()=>{});
+        syncMicButton();
         signal?.update();
-        if(connected)voiceSignal("listening");
-        else voiceSignal("loading");
-        if(connected)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
-        else {stopSpeech();reply="";flush();}
+        if(connected&&!muted)voiceSignal("listening");
+        else if(!connected)voiceSignal("loading");
+        if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
+        else if(!connected){stopSpeech();reply="";flush();}
+      }else if(m.kind==="audio_paused"){
+        muted=Boolean(m.paused);
+        live.muted=muted;
+        if(muted)stopMicCapture();
+        else {
+          if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected)})).catch(()=>{});
+          signal?.update();
+        }
+        syncMicButton();
+        if(m.error)say("未恢复收音",m.error,"failure_visible");
       }else if(m.kind==="review"&&!gateway&&connected){
         say("正在复查","已收到操作回执，正在核对新画面");
       }else if(m.kind==="reply_only"&&!gateway&&connected&&!live.planning){
         say("未提交操作",caption.lastElementChild.textContent);
       }else if(m.kind==="task"&&!gateway&&connected){
         live.planning=m.state==="active";
+        live.working=live.planning;
         if(live.planning){live.problem=false;live.hasReply=false;}
         if(live.planning)say("任务已提交","正在规划操作");
-        else if(m.state==="done"){live.hasReply=true;say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":"正在听下一句");}
-        else if(m.state==="stopped"&&!live.problem)say("任务已停止","正在听下一句");
+        else if(m.state==="done"){live.hasReply=true;say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":muted?"点麦克风恢复收音":"正在听下一句");}
+        else if(m.state==="stopped"&&!live.problem)say("任务已停止",muted?"点麦克风恢复收音":"正在听下一句");
       }else if(m.kind==="status"&&!gateway&&connected){
-        if(m.label==="Working"){live.hasReply=false;live.problem=false;}
-        else if(m.label==="Listening"&&!live.planning&&!live.hearing&&!live.problem&&!live.hasReply){
-          say("正在聆听",p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
+        if(m.label==="Working"){live.working=true;live.hasReply=false;live.problem=false;}
+        else if(m.label==="Listening"){
+          live.working=false;
+          if(!live.planning&&!live.hearing&&!live.problem&&!live.hasReply){
+            say(muted?"已暂停聆听":"正在聆听",muted?"点麦克风恢复收音":p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
+          }
         }
       }else if(m.kind==="speaker"){
         if(!gateway&&live.planning)return;
@@ -1609,8 +1768,9 @@ function island(){
         live.problem=true;
         say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
+        live.working=false;
         if(m.state==="done")clearChoices();
-        const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||"正在听下一句"];
+        const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?"点麦克风恢复收音":"正在听下一句")];
         if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"");
         // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
         const text=reply;reply="";
@@ -1655,70 +1815,19 @@ function island(){
     live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");say("正在加载语音",destination(p));
     try{
-      ctx=new AudioContext({sampleRate:24000});await ctx.resume();
-      if(!current())return;
-      // Stage 1 + 2: Prefer native Rust WASAPI (IAudioClient3 low-latency +
-      // hot-plug + WASAPI loopback local AEC) to bypass WebView ScriptProcessor
-      // and avoid Bluetooth HFP degradation / speaker self-interruption.
-      let deviceLabel=null;
-      if(p.micDevice&&navigator.mediaDevices?.enumerateDevices){
-        try{
-          const found=(await navigator.mediaDevices.enumerateDevices()).find(d=>d.kind==="audioinput"&&d.deviceId===p.micDevice);
-          if(found?.label)deviceLabel=found.label;
-        }catch{}
-      }
-      const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
-        stream:id,
-        deviceId:p.micDevice||null,
-        deviceLabel,
-        echoCancel:true,
-      })).catch(()=>null);
-      if(!current()){
-        if(nativeInfo?.ok)Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});
-        return;
-      }
-      if(nativeInfo?.ok===true){
-        mut_native.active=true;
-        mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
-          if(!current()||ev?.stream!==id)return;
-          if(ev.kind==="level"&&connected){
-            voiceSignal(ev.rms>=0.015?"speaking":"listening");
-          }else if(ev.kind==="error"){
-            if(current())panel("stop");
-          }
-        });
-      }else if(nativeInfo?.error==="device_not_found"&&p.micDevice){
-        throw new DOMException("deviceId","OverconstrainedError");
-      }else{
-        mic=await navigator.mediaDevices.getUserMedia(micOptions(p));
-        if(!current())return;
-        signal=watchCapture(mic,()=>connected);
-        mic.getAudioTracks()[0].onended=()=>{if(current())panel("stop");};
-        processor=ctx.createScriptProcessor(1024,1,1);
-        processor.onaudioprocess=e=>{
-          if(!current()||!connected)return;
-          if(queued>=8){connected=false;panel("stop");return;}
-          const bytes=new Uint8Array(Int16Array.from(e.inputBuffer.getChannelData(0),
-            v=>Math.max(-32768,Math.min(32767,Math.round(v*32768)))).buffer);
-          const pcm=btoa(String.fromCharCode(...bytes));queued++;
-          tail=tail.then(()=>current()&&connected?invoke("live_pcm",{stream:id,pcm}):null)
-            .catch(()=>{if(current())panel("stop");}).finally(()=>queued--);
-        };
-        const inputNode=ctx.createMediaStreamSource(mic);
-        {
-          // Attenuate handling rumble and fan hum before the local speech detector.
-          // Keep the original PCM clock and leave the reply audio path untouched.
-          const highPass=ctx.createBiquadFilter();
-          highPass.type="highpass";highPass.frequency.value=100;highPass.Q.value=-3;
-          inputNode.connect(highPass).connect(processor);
-        }
-        processor.connect(ctx.destination);
-      }
+      if(!await attachMicCapture())return;
       unlisten=await listen("live",receive);
       if(!current())return;
       submitted=true;
       const end=await request("live",{...p,stream:id,journalId});
-      if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
+      if(current()){
+        if(end?.muted){
+          if(live?.lastAnswer)say("回复",live.lastAnswer,"answer_visible");
+          else say("已暂停聆听",end.text||"已停止语音和画面共享");
+        }else{
+          say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
+        }
+      }
     }catch(e){
       if(current()){
         if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
@@ -1752,7 +1861,7 @@ function island(){
       .catch(()=>{});
     if(open)input.focus();
   }
-  function state(value){busy=value;$("mic").disabled=busy;$("keyboard").disabled=busy;localStorage.setItem("state",value?"处理中":"待命");}
+  function state(value){busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;localStorage.setItem("state",value?"处理中":"待命");}
   function openInput(){
     if(busy||recording)return;
     edit(true);
@@ -1810,8 +1919,10 @@ function island(){
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();
+      live.working=true;
       const verb=String(m.verb||"").toLowerCase();
-      const status=[verb==="wait"?"等待中 · 可插话":verb==="done"?"正在核对结果":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
+      const tail=live.muted?"麦克风已关":"可插话";
+      const status=[verb==="wait"?"等待中 · "+tail:verb==="done"?"正在核对结果":"执行中 · "+tail,verbs[verb]||m.verb||"正在核对画面"];
       if(live.hearing)live.before=status;else say(...status,"action_visible");
       return;
     }
@@ -1870,6 +1981,10 @@ function island(){
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
   $("mic").onclick=async event=>{
     if(!event.isTrusted)return;
+    if(live?.connected){
+      await live.toggleMute();
+      return;
+    }
     if(recording){
       if(!recording.recorder){generation++;recording.cancel();ready();}
       else if(recording.recorder.state==="recording")recording.recorder.stop();

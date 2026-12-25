@@ -426,7 +426,9 @@ final class AppState: ObservableObject {
             if consent != oldValue {
                 refreshTestScope()
                 cancelLiveStart()
-                if live && (usesSeedRealtime || usesSkydive) && !disclosureAccepted { endLive(notify: true) }
+                if (live || session?.hasDrainingLive == true) && (usesSeedRealtime || usesSkydive) && !disclosureAccepted {
+                    endLive(notify: true)
+                }
             }
             defaults.set(consent.stored, forKey: "disclosureRecipients")
         }
@@ -814,7 +816,7 @@ final class AppState: ObservableObject {
         // Detach the archive first so a final stop isn't logged as a pause.
         cancelLiveStart()
         wantsLive = false
-        pauseListening()
+        pauseListening(keepTask: false)
         testSave = Task { @MainActor [weak self] in
             do {
                 let index = try await run.archive.finish()
@@ -888,19 +890,21 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    var hasActiveTask: Bool {
+        current != nil || pendingDecision != nil || waitingForDecision || !pendingText.isEmpty
+            || drainingLiveTask
+            || label == .thinking || label == .working || label == .waiting
+            || turnProgress == .thinking || turnProgress == .working || turnProgress == .waiting
+    }
+
     var canArmIdleSilencePause: Bool {
-        let labelBusy = label == .working || label == .thinking || label == .waiting
-        let turnBusy = turnProgress == .working || turnProgress == .thinking || turnProgress == .waiting
-        return idlePauseMinutes > 0
+        idlePauseMinutes > 0
             && live
             && liveReady
             && !listening
-            && current == nil
             && pendingDecision == nil
             && pendingText.isEmpty
             && !waitingForDecision
-            && !labelBusy
-            && !turnBusy
             && !isIslandTyping
             && testRun == nil
     }
@@ -940,10 +944,11 @@ final class AppState: ObservableObject {
         refreshIdleSilenceTimer(forceReset: true)
     }
 
-    func pauseListening(byIdleSilence: Bool = false) {
+    func pauseListening(byIdleSilence: Bool = false, keepTask: Bool = true) {
         testRun?.wantsFirstStream = false
         cancelIdleSilenceTimer()
-        guard live || awaitingLiveStart || wantsLive else {
+        let stopDraining = !keepTask && session?.hasDrainingLive == true
+        guard live || awaitingLiveStart || wantsLive || stopDraining else {
             pausedByIdleSilence = false
             return
         }
@@ -951,7 +956,7 @@ final class AppState: ObservableObject {
         wantsLive = false
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
-        if live { setLive(false) }
+        if live || stopDraining { endLive(notify: true, keepTask: keepTask) }
     }
 
     /// Mac is entering sleep, display sleep, screen lock, or fast-user-switch:
@@ -960,8 +965,8 @@ final class AppState: ObservableObject {
     /// user resume after wake/unlock.
     func handleSystemSleep() {
         if listening { discardListening() }
-        if live || awaitingLiveStart || wantsLive {
-            pauseListening()
+        if live || awaitingLiveStart || wantsLive || session?.hasDrainingLive == true {
+            pauseListening(keepTask: false)
         }
     }
 
@@ -980,7 +985,7 @@ final class AppState: ObservableObject {
         didSet {
             guard speechModel != oldValue else { return }
             defaults.set(speechModel, forKey: "speechModel")
-            if !speechModel.isEmpty && live { endLive(notify: true) }
+            if !speechModel.isEmpty && (live || session?.hasDrainingLive == true) { endLive(notify: true) }
             brainSettingsChanged()
         }
     }
@@ -1105,6 +1110,7 @@ final class AppState: ObservableObject {
     @Published var liveReady = false {
         didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
     }
+    @Published private(set) var drainingLiveTask = false
     @Published var micBars: Int?
     @Published var barDetail = ""
     @Published var settingsPane: SettingsView.Pane? = .general
@@ -1134,6 +1140,7 @@ final class AppState: ObservableObject {
         connect()
     }
     @Published private(set) var pendingDecision: BuddyModel.Confirm?
+    private var confirmObservation: AnyCancellable?
 
     func decline(_ displayed: BuddyModel.Confirm) {
         guard let current = overlay.model.confirm, current.id == displayed.id,
@@ -1176,7 +1183,7 @@ final class AppState: ObservableObject {
     }
 
     func takeBackControl() {
-        if live { endLive(notify: true) }
+        if live || session?.hasDrainingLive == true { endLive(notify: true) }
         stop()
         mode = .guide
     }
@@ -1272,7 +1279,7 @@ final class AppState: ObservableObject {
         pendingText.removeAll()
         reviewingReplay = false
         wantsLive = false
-        if live && !keepingLive { endLive(notify: usesSeedRealtime || usesSkydive) }
+        if (live || session?.hasDrainingLive == true) && !keepingLive { endLive(notify: usesSeedRealtime || usesSkydive) }
         if listening {
             listening = false
             mic.stop()
@@ -1412,6 +1419,7 @@ final class AppState: ObservableObject {
     var session: ClientSession? {
         didSet {
             if oldValue !== session, oldValue != nil { replay.disconnected() }
+            if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
             if oldValue !== session, live, usesSkydive {
                 if oldValue != nil {
@@ -1576,12 +1584,13 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         // Follow decisions only, without refreshing every window at pointer frame rate.
-        overlay.model.$confirm.removeDuplicates()
-            .handleEvents(receiveOutput: { [weak self] decision in
-                if decision != nil { self?.cancelLiveStart() }
-                self?.refreshIdleSilenceTimer(forceReset: decision == nil)
-            })
-            .assign(to: &$pendingDecision)
+        confirmObservation = overlay.model.$confirm.removeDuplicates()
+            .sink { [weak self] decision in
+                guard let self else { return }
+                self.pendingDecision = decision
+                if decision != nil { self.cancelLiveStart() }
+                self.refreshIdleSilenceTimer(forceReset: decision == nil)
+            }
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
     }
@@ -1634,7 +1643,7 @@ final class AppState: ObservableObject {
     /// Turning on local speech ends Live before we restart our brain.
     func setVoiceLocal(_ on: Bool) {
         voiceLocal = on
-        if on && live { endLive(notify: true) }
+        if on && (live || session?.hasDrainingLive == true) { endLive(notify: true) }
         brainSettingsChanged()
     }
 
@@ -1836,12 +1845,14 @@ final class AppState: ObservableObject {
     }
 
     var menuBarActivity: MenuBarActivity {
-        MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
+        let effective = (drainingLiveTask && (label == .idle || label == .listening)) ? .working : label
+        return MenuBarActivity(label: status == .connected ? effective : .idle, microphoneOpen: listening || live)
     }
 
     func observeMenuBar(_ changed: @escaping () -> Void) -> AnyCancellable {
         $status.combineLatest($live, $captureMode, $privateApp)
-            .combineLatest($label, $listening, $audioWarningShowing.removeDuplicates())
+            .combineLatest($label, $listening, $drainingLiveTask)
+            .combineLatest($audioWarningShowing.removeDuplicates())
             .sink { _ in changed() }
     }
 
@@ -2482,6 +2493,18 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
             self.replay.stop(waitForReply: false)
         }
+        s.events.drainingTaskChanged = { [weak self, weak s] active in
+            guard let self, let s, self.session === s else { return }
+            if self.drainingLiveTask != active {
+                self.drainingLiveTask = active
+            }
+            if !active && !self.live && self.current == nil {
+                if self.label == .working || self.label == .thinking { self.label = .idle }
+                if self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting {
+                    self.progress(.idle)
+                }
+            }
+        }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             let wasReady = self.liveReady
@@ -2542,6 +2565,12 @@ final class AppState: ObservableObject {
                     let full = self.hostedSkydive ? Self.localizeLiveError(reason) : reason
                     self.notify(CompanionNotice(short: short, full: full), state: .error, pane: .voice)
                 }
+            } else if !l.on && !self.live, let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                // Unexpected disconnect while draining an audio-paused live task:
+                // clear stuck working state and surface the error.
+                if self.label == .working || self.label == .thinking { self.label = .idle }
+                self.progress(.idle)
+                if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
             }
         }
         var writtenTask: String?
@@ -2576,23 +2605,28 @@ final class AppState: ObservableObject {
             } else { self.showAnswer(text) }
         }
         // Live text is cumulative. Keep it visible on the island even when
-        // playback is disabled, without starting a second system voice.
+        // playback is disabled or the mic was paused while a task finishes,
+        // without starting a second system voice.
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
-            guard let self, let s, self.session === s, self.live, self.liveReady else { return }
-            self.noteIdleVoiceActivity(force: true)
+            guard let self, let s, self.session === s else { return }
+            let listeningReady = self.live && self.liveReady
+            if listeningReady { self.noteIdleVoiceActivity(force: true) }
             guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
             // Hosted ASR / Skydive may not emit a separate user activity event.
             // Retire the visible answer and pending options without deleting conversation history.
-            if (self.hostedVoice || self.usesSkydive), line.role == "user", line.final == true {
-                partialReply = nil
-                self.clearTaskFeedback()
-                self.answer = nil
-                self.questionOptions = []
-                if self.turnProgress == .question { self.progress(.thinking) }
+            if line.role == "user" {
+                guard listeningReady else { return }
+                if (self.hostedVoice || self.usesSkydive), line.final == true {
+                    partialReply = nil
+                    self.clearTaskFeedback()
+                    self.answer = nil
+                    self.questionOptions = []
+                    if self.turnProgress == .question { self.progress(.thinking) }
+                }
                 return
             }
-            guard line.role == "agent" else { return }
+            guard line.role == "agent", listeningReady || self.hasActiveTask || s.hasDrainingLive else { return }
             let isQuestion = line.kind == "question"
             self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])
             partialReply = line.final == true ? nil : self.answer
@@ -2627,7 +2661,7 @@ final class AppState: ObservableObject {
             case .paused: self.progress(.idle)
             case .thinking where self.turnProgress != .failedStep: self.progress(.thinking)
             case .listening, .idle:
-                if self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting {
+                if !self.drainingLiveTask && (self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting) {
                     self.progress(.idle)
                 }
             default: break
@@ -2960,7 +2994,7 @@ final class AppState: ObservableObject {
         clearAwaitingTarget()
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
-        if live {
+        if live || session?.hasDrainingLive == true {
             session?.stopLiveTask()
             if !answerIsProblem { answer = nil }
         } else {
@@ -3238,7 +3272,7 @@ final class AppState: ObservableObject {
         let nextIsRaixisLive = next?.lowercased().hasPrefix("raixis:") == true && LiveProviders.isDoubao(next)
         guard usesDoubaoLive || hostedSkydive || ((doubaoLive || nextIsRaixisLive) && LiveProviders.isDoubao(next)) else { return }
         wantsLive = false
-        if live { endLive(notify: true) }
+        if live || session?.hasDrainingLive == true { endLive(notify: true) }
     }
 
     // Only an explicit island invocation can arm this. A new connection,
@@ -3420,7 +3454,9 @@ final class AppState: ObservableObject {
             replay = .connecting
         }
         if !live { return .failed }
-        overlay.model.set(state: .listening)
+        if !hasActiveTask {
+            overlay.model.set(state: .listening)
+        }
         return .started
     }
 
@@ -3499,8 +3535,17 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool, startupError: String? = nil) {
-        guard live else { return }
+    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false) {
+        let draining = !keepTask && session?.hasDrainingLive == true
+        guard live || draining else { return }
+        if !live && draining {
+            replay.stop(waitForReply: notify)
+            if notify { session?.stopLive(keepTask: false) }
+            if label == .working || label == .thinking { label = .paused }
+            progress(.idle)
+            return
+        }
+        let preserveTask = keepTask && hasActiveTask
         voiceRetry?.cancel()
         voiceRetry = nil
         voiceRetryCount = 0
@@ -3512,13 +3557,13 @@ final class AppState: ObservableObject {
         liveConfirmation = nil
         mic.stop()
         endAudioCapture()
-        if notify { session?.stopLive() }
+        if notify { session?.stopLive(keepTask: keepTask) }
         overlay.model.setMicLevel(0)
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.
         if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
             if answer == nil { showProblem(Self.localizeLiveError(reason), pane: .models) }
-        } else {
+        } else if !preserveTask {
             overlay.model.set(state: .idle)
         }
     }

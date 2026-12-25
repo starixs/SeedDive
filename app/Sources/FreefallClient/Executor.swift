@@ -351,14 +351,15 @@ public final class Executor {
             return ExecOutcome(ok: false, error: veto, via: "none")
         }
         let directory = takeFileRowSelection()
-        let binding = stateLock.withLock {
-            defer { clickedField = nil }
-            return clickedField
+        let (binding, selection): (ClickedField?, SelectedAll?) = stateLock.withLock {
+            defer {
+                clickedField = nil
+                _selectedAll = nil
+            }
+            return (clickedField, _selectedAll)
         }
         injected.begin()
         defer { injected.end() }
-        let selection = selectedAll
-        selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
@@ -1095,7 +1096,13 @@ public final class Executor {
         guard field.setRange(range), field.readRange() == range, !cancelled else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t)
         }
-        selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
+        let newSelection = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
+        let kept = stateLock.withLock { () -> Bool in
+            guard !_cancelled else { return false }
+            _selectedAll = newSelection
+            return true
+        }
+        guard kept else { return ExecOutcome(ok: false, error: "stale_target", via: "ax-select-all", postedAt: t) }
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
     }
 
@@ -1522,6 +1529,7 @@ public final class Executor {
     func waitRunning(_ path: String) -> pid_t? {
         let deadline = Date().addingTimeInterval(launchWait)
         while true {
+            if cancelled { return nil }
             if let pid = runningPID(path) { return pid }
             if Date() >= deadline { return nil }
             usleep(50_000)
@@ -1549,8 +1557,10 @@ public final class Executor {
         _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
-        let selection = selectedAll
-        selectedAll = nil
+        let selection: SelectedAll? = stateLock.withLock {
+            defer { _selectedAll = nil }
+            return _selectedAll
+        }
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }

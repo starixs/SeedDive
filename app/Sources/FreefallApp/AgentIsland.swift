@@ -450,6 +450,8 @@ struct AgentIsland: View {
                             ? tr("正在预演", "Previewing") : tr("正在执行", "Working")).font(T.title)
                         if state.live && state.liveReady && state.menuBarMicWarning == nil {
                             VoiceprintWave(active: true, level: state.micBars, onDark: isCompactPill, still: still)
+                        } else if isPausedListening {
+                            VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
                         }
                     }
                     if !message.isEmpty || !session.transcript.isEmpty {
@@ -464,7 +466,11 @@ struct AgentIsland: View {
             let showResume = !state.live && state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart
                 && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready || phase == .reply)
             if taskStop {
-                if state.live { pauseListeningButton }
+                if state.live {
+                    pauseListeningButton
+                } else if state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart && !state.needsRaixisSignIn {
+                    resumeListeningButton
+                }
                 stopTaskButton
             } else if state.live {
                 pauseListeningButton

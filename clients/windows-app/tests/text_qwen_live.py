@@ -187,6 +187,9 @@ cmd_bytes = (
     '{"stream":"11111111-1111-1111-1111-111111111111","text":"  微信  "}\n'
     '{"stream":"wrong-stream","text":"浏览器"}\n'
     '{"stream":"11111111-1111-1111-1111-111111111111","text":"   "}\n'
+    '{"stream":"11111111-1111-1111-1111-111111111111","live_audio":false}\n'
+    '{"stream":"wrong-stream","live_audio":true}\n'
+    '{"stream":"11111111-1111-1111-1111-111111111111","live_audio":true}\n'
     '{"stop":true}\n'
 ).encode()
 live_task = bridge.Task()
@@ -205,6 +208,15 @@ with (
     except SystemExit:
         pass
 forwarded = [json.loads(line) for line in live_task.service.stdin.getvalue().decode().splitlines()]
-assert forwarded == [{"live_text": "微信"}], forwarded
+assert forwarded == [{"live_text": "微信"}, {"live_audio": False}, {"live_audio": True}], forwarded
 
-print("PASS Windows typed-text Qwen Live routing, error propagation, and disambiguation options")
+# 6. Windows clean muted exit (`kind=ended`) returns muted result instead of raising pipe Failure.
+muted_task = bridge.Task()
+muted_task.live_id = "22222222-2222-2222-2222-222222222222"
+muted_task.live_ended_cleanly = True
+muted_task.answers = ["已完成最后一步"]
+muted_task.record = Mock()
+res_muted = muted_task.finish("SD verified\nSD stop pipe\n", 1)
+assert res_muted == {"text": "已完成最后一步", "muted": True}, res_muted
+
+print("PASS Windows typed-text Qwen Live routing, error propagation, disambiguation, live_audio, and muted exit")

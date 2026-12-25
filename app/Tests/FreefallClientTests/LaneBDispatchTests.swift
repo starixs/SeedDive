@@ -107,6 +107,30 @@ import Testing
         #expect(poster.log.isEmpty)
     }
 
+    @Test func resumingAudioKeepsEpochUntilTheTaskReallyRetires() {
+        let s = session(RecordingPoster())
+        let provider = LiveProviders.raixisSkydive
+        let gate = s.finalReviewGate
+        #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).isAllowed)
+        s.stopLive(keepTask: true)
+        s.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": false, "audio_on": false, "task_active": true, "provider": .string(provider)
+        ]))
+        #expect(s.hasExplicitDrainingTask)
+        s.startLive(provider: provider)
+        s.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": true, "audio_on": true, "task_active": true, "provider": .string(provider)
+        ]))
+        #expect(!s.hasDrainingLive)
+        #expect(gate.minAcceptedEpoch == 3)
+        #expect(gate.evaluateAnnotation(frameTs: 2, epoch: 2).errorCode == "stale_context")
+        s.stopLive()
+        s.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": false, "provider": .string(provider)]))
+        s.startLive(provider: provider)
+        s.handle(Envelope(type: EventType.liveState, ts: 4, data: ["on": true, "provider": .string(provider)]))
+        #expect(gate.minAcceptedEpoch == 0)
+    }
+
     @Test func serverActivityFencesOldFramesWithoutGuessingANewEpoch() async throws {
         let poster = RecordingPoster()
         let s = session(poster)
