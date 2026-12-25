@@ -4,13 +4,14 @@ import json
 import sys
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
-from freefall import cli
-from freefall.audio import speaker_embedding as emb
-from freefall.audio import speaker_profile as profiles
-from freefall.server import session
+np = pytest.importorskip("numpy")
+
+from freefall import cli  # noqa: E402
+from freefall.audio import speaker_embedding as emb  # noqa: E402
+from freefall.audio import speaker_profile as profiles  # noqa: E402
+from freefall.server import session  # noqa: E402
 
 
 @pytest.fixture

@@ -104,7 +104,8 @@ def test_neural_veto_and_window_reset(tmp_path):
 def test_voice_fixtures_with_fan(tmp_path):
     from pathlib import Path
     import os
-    import numpy as np
+
+    np = pytest.importorskip("numpy")
     from freefall.audio import read_wav
     from test_vad_noise_escape import fan
 
@@ -189,7 +190,7 @@ def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
     import sys
     from types import SimpleNamespace
 
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     from freefall.audio import silero, speaker_embedding as emb
     from freefall.audio.firered_vad import _fbank

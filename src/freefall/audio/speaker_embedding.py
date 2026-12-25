@@ -7,10 +7,11 @@ import os
 from http.client import HTTPException
 import tempfile
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 from urllib.request import urlopen
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 RATE = 16000
 DIM = 192
@@ -127,7 +128,16 @@ class Extractor(Protocol):
     def __call__(self, samples: np.ndarray) -> np.ndarray | None: ...
 
 
+def _numpy():
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise SpeakerModelUnavailableError("numpy is required for speaker verification") from exc
+    return np
+
+
 def _samples(pcm: bytes | np.ndarray) -> np.ndarray:
+    np = _numpy()
     if isinstance(pcm, bytes):
         return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
     if pcm.dtype != np.float32 or pcm.ndim != 1 or not np.isfinite(pcm).all():
@@ -136,6 +146,7 @@ def _samples(pcm: bytes | np.ndarray) -> np.ndarray:
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:
+    np = _numpy()
     v = np.asarray(vector, dtype=np.float32)
     norm = np.linalg.norm(v)
     if v.shape != (DIM,) or not np.isfinite(norm) or norm <= 0:
@@ -144,6 +155,7 @@ def _unit(vector: np.ndarray) -> np.ndarray:
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    np = _numpy()
     return float(np.clip(_unit(a) @ _unit(b), -1, 1))
 
 
@@ -202,6 +214,7 @@ class SpeakerEncoder:
         return count
 
     def extract_16k(self, pcm16: bytes | np.ndarray, *, minimum_s: float = 0.85) -> np.ndarray | None:
+        np = _numpy()
         samples = _samples(pcm16)
         active = np.flatnonzero(np.abs(samples) > 0.006)
         if not active.size:

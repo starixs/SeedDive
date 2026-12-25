@@ -4,18 +4,19 @@ import io
 import sys
 import threading
 
-import numpy as np
 import pytest
 
-from freefall.audio import speaker_embedding as emb
-from freefall.audio.speaker_embedding import MODEL_SHA256, SpeakerEncoder, SpeakerModelUnavailableError
-from freefall.audio.speaker_profile import (
+np = pytest.importorskip("numpy")
+
+from freefall.audio import speaker_embedding as emb  # noqa: E402
+from freefall.audio.speaker_embedding import MODEL_SHA256, SpeakerEncoder, SpeakerModelUnavailableError  # noqa: E402
+from freefall.audio.speaker_profile import (  # noqa: E402
     KeychainProfileBackend,
     MacSpeakerProfileStore,
     MemoryProfileBackend,
     SpeakerProfileError,
 )
-from freefall.live.speaker_lock import SpeakerExecutionLock
+from freefall.live.speaker_lock import SpeakerExecutionLock  # noqa: E402
 
 OWNER, OTHER = np.eye(192, dtype=np.float32)[:2]
 FRAME = b"\x00\x20" * 320

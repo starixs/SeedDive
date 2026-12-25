@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import struct
 from pathlib import Path
 from typing import Callable
 
@@ -132,8 +133,6 @@ class SileroDetector:
             raise RuntimeError(self.reason)
         self._buffer.extend(pcm16)
         try:
-            import numpy as np
-
             step = 640 if self.backend == "firered" else 1024
             while len(self._buffer) >= step:
                 packet = bytes(self._buffer[:step])
@@ -141,7 +140,16 @@ class SileroDetector:
                 if self.backend == "firered":
                     self._last = self._infer.feed(packet)
                 else:
-                    samples = np.frombuffer(packet, dtype="<i2").astype(np.float32) / 32768
+                    try:
+                        import numpy as np
+                    except ImportError:
+                        if self.backend != "injected":
+                            raise
+                        # Injected detectors are plain callables; keep them
+                        # usable with the base install, which has no numpy.
+                        samples = [v / 32768 for v in struct.unpack(f"<{len(packet) // 2}h", packet)]
+                    else:
+                        samples = np.frombuffer(packet, dtype="<i2").astype(np.float32) / 32768
                     self._last = float(self._infer(samples))
                 if not math.isfinite(self._last) or not 0 <= self._last <= 1:
                     raise ValueError("invalid probability")

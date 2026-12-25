@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
-from freefall import cli
-from freefall.audio import read_wav, speaker_embedding, speaker_profile
-from freefall.audio.mic_calibration import (
+np = pytest.importorskip("numpy")
+
+from freefall import cli  # noqa: E402
+from freefall.audio import read_wav, speaker_embedding, speaker_profile  # noqa: E402
+from freefall.audio.mic_calibration import (  # noqa: E402
     AudioEvalLog,
     GateProfile,
     MicAcousticProfile,
@@ -23,11 +24,11 @@ from freefall.audio.mic_calibration import (
     summarize_eval_log,
     format_eval_report,
 )
-from freefall.audio.silero import SileroDetector
-from freefall.config import Config
-from freefall.skydive.audio_gate import AudioGate
-from test_fastbrain_audio_gate import tone, gate
-from test_fastbrain_full_duplex_e2e import Client, live, _Peer, _Turn, until, SILENCE
+from freefall.audio.silero import SileroDetector  # noqa: E402
+from freefall.config import Config  # noqa: E402
+from freefall.skydive.audio_gate import AudioGate  # noqa: E402
+from test_fastbrain_audio_gate import tone, gate  # noqa: E402
+from test_fastbrain_full_duplex_e2e import Client, live, _Peer, _Turn, until, SILENCE  # noqa: E402
 
 
 def test_mic_models():

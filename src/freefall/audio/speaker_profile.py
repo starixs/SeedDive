@@ -7,17 +7,26 @@ import hashlib
 import re
 import struct
 from dataclasses import dataclass, field, replace
-from typing import Protocol
-
-import numpy as np
+from typing import TYPE_CHECKING, Protocol
 
 from .speaker_embedding import DIM
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _HEADER = struct.Struct(">BH32sB")  # format version, dimension, model digest, enabled
 
 
 class SpeakerProfileError(RuntimeError):
     pass
+
+
+def _numpy():
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise SpeakerProfileError("numpy is required for speaker profiles") from exc
+    return np
 
 
 @dataclass(frozen=True)
@@ -29,6 +38,7 @@ class SpeakerProfileRecord:
     dim: int = DIM
 
     def valid(self) -> bool:
+        np = _numpy()
         return (
             self.version == 1
             and self.dim == DIM
@@ -150,6 +160,7 @@ class MacSpeakerProfileStore:
         return record
 
     def save_enrollment(self, vector, *, model_sha256, enabled=False) -> SpeakerProfileRecord:
+        np = _numpy()
         return self._save(SpeakerProfileRecord(1, model_sha256, enabled, np.array(vector, dtype="<f4", copy=True)))
 
     def load(self, *, expected_model_sha256) -> SpeakerProfileRecord | None:
@@ -158,6 +169,7 @@ class MacSpeakerProfileStore:
             if data is None:
                 self._clear()
                 return None
+            np = _numpy()
             if len(data) != _HEADER.size + DIM * 4 + 32 or hashlib.sha256(data[:-32]).digest() != data[-32:]:
                 raise SpeakerProfileError("Corrupt speaker template")
             version, dim, digest, enabled = _HEADER.unpack_from(data)
