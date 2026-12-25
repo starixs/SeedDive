@@ -204,6 +204,7 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    struct FinalReviewVetoed: Error { let error: String }
     public enum WindowCheck { case ready, advanced, denied }
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
@@ -263,6 +264,11 @@ public final class Executor {
     /// inconclusive, so the executor must not insert the same text again.
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
+    /// after selecting a row from an initially empty selection (G8). Never replays input.
+    public var folderMenuSettleTimeout: Double = 0.25
+    var folderMenuSettleStepUs: useconds_t = 15_000
+    var folderMenuSleep: (useconds_t) -> Void = { usleep($0) }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -320,12 +326,16 @@ public final class Executor {
     /// Marks the time this executor acts, so nothing it posts can approve
     /// the confirmation pill.
     var injected = InjectedInput.shared
+    var activePreDispatchCheck: (() -> String?)?
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
-                        singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
+                        singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil,
+                        preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
         cancelled = false
+        activePreDispatchCheck = preDispatchCheck
+        defer { activePreDispatchCheck = nil }
         let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
             defer { clickedField = nil }
@@ -335,6 +345,9 @@ public final class Executor {
         defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
+        if let veto = preDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none")
+        }
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
@@ -512,6 +525,8 @@ public final class Executor {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
+            } catch let veto as FinalReviewVetoed {
+                return ExecOutcome(ok: false, error: veto.error, via: "none", planned: planned, cursor: cursor)
             } catch let refused as RefusedKeys {
                 return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
             } catch {
@@ -552,6 +567,7 @@ public final class Executor {
                     usleep(40_000)
                 }
                 if cancelled { throw CancellationError() }
+                if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
                     switch keysTo ?? target {
@@ -769,6 +785,8 @@ public final class Executor {
                             ? "strategy_frame_advanced" : "stale_target")
             }
             return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
+        } catch let veto as FinalReviewVetoed {
+            return fail(veto.error)
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {

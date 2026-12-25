@@ -8,7 +8,7 @@
 
 从 DMG 安装时，将 **StarDive** 拖入「应用程序」文件夹。以后可以在「应用程序」面板搜索 `StarDive`，也可以从访达双击打开。运行时，程序坞和屏幕顶部菜单栏都会显示 StarDive 图标。点击程序坞图标可继续首次设置或唤起 Agent Island，右键点击菜单栏图标可打开设置或退出。
 
-使用 Apple 芯片 Mac、macOS 14 及以上。先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
+当前 Mac 版仅支持 **macOS 14 及以上版本、Apple 芯片（M 系列）**，暂不适配 macOS 14 以下系统及 Intel 芯片 Mac。我们计划于下个月（2027 年 1 月）起逐步推进 **Intel 芯片 Mac（macOS 14+）** 适配，欢迎有兴趣的开发者通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 或 [Pull Request](https://github.com/starixs/StarDive/compare) 加入适配计划。构建前请先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
 
 ```sh
 git clone https://github.com/starixs/StarDive.git

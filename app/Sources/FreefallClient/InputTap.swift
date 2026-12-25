@@ -26,6 +26,15 @@ public final class UserInputTap {
         return types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
     }()
 
+    /// Reduce a CGEvent to what the arbiter needs using the unified `SessionClock`.
+    /// Prefers hardware `event.timestamp` (monotonic uptime nanoseconds, same clock
+    /// domain as ScreenCaptureKit `displayTime`) and falls back to `clock.now()` for
+    /// synthetic events whose timestamp is zero.
+    public static func observe(_ type: CGEventType, _ event: CGEvent, clock: SessionClock) -> ObservedInput? {
+        let time = clock.resolveEventTime(eventTimestampNanos: event.timestamp)
+        return observe(type, event, time: time)
+    }
+
     /// Reduce a CGEvent to what the arbiter needs. Pure; tests feed synthetic events.
     public static func observe(_ type: CGEventType, _ event: CGEvent, time: Double) -> ObservedInput? {
         let kind: ObservedInput.Kind
@@ -82,7 +91,7 @@ public final class UserInputTap {
             let me = Unmanaged<UserInputTap>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
-            } else if let o = UserInputTap.observe(type, event, time: me.clock.now()) {
+            } else if let o = UserInputTap.observe(type, event, clock: me.clock) {
                 me.handle(o)
             }
             return Unmanaged.passUnretained(event)

@@ -1,6 +1,7 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
 mod bound_text;
 pub mod capture;

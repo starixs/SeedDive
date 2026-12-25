@@ -1,23 +1,83 @@
 import Foundation
 
 /// Monotonic session clock in seconds; starts at 0 on `session.create`.
+/// Single monotonic time source shared by ScreenCaptureKit `displayTime`,
+/// `CGEvent.timestamp` physical takeover events, `Executor`, and `FinalReviewGate`.
 public final class SessionClock: @unchecked Sendable {
     private let start: UInt64
-    public init() { start = DispatchTime.now().uptimeNanoseconds }
-    public init(startNanos: UInt64) { start = startNanos }
-    public func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds &- start) / 1e9 }
+    private let uptimeProvider: @Sendable () -> UInt64
+
+    public init() {
+        let provider: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        self.uptimeProvider = provider
+        self.start = provider()
+    }
+
+    public init(startNanos: UInt64) {
+        self.uptimeProvider = { DispatchTime.now().uptimeNanoseconds }
+        self.start = startNanos
+    }
+
+    /// Deterministic clock initializer for zero-drift cross-component tests.
+    public init(startNanos: UInt64? = nil, uptimeNanos: @escaping @Sendable () -> UInt64) {
+        self.uptimeProvider = uptimeNanos
+        self.start = startNanos ?? uptimeNanos()
+    }
+
+    public var startUptimeNanos: UInt64 { start }
+
+    public func now() -> Double {
+        let current = uptimeProvider()
+        return current >= start ? Double(current - start) / 1e9 : 0.0
+    }
+
     public func ms(since t: Double) -> Double { (now() - t) * 1000 }
+
+    /// Exact 128-bit conversion from `mach_absolute_time` host ticks to uptime
+    /// nanoseconds, avoiding `Double` precision loss on long uptimes.
+    public static func hostTicksToUptimeNanos(_ hostTicks: UInt64, numer: UInt32, denom: UInt32) -> UInt64? {
+        guard denom != 0 else { return nil }
+        let product = hostTicks.multipliedFullWidth(by: UInt64(numer))
+        let divisor = UInt64(denom)
+        // Guard against quotient overflow before dividingFullWidth.
+        guard product.high < divisor else { return nil }
+        let (quotient, remainder) = divisor.dividingFullWidth(product)
+        // Round to nearest nanosecond without overflow.
+        let roundUp = remainder >= (divisor - remainder)
+        if roundUp {
+            let (rounded, overflow) = quotient.addingReportingOverflow(1)
+            return overflow ? quotient : rounded
+        }
+        return quotient
+    }
+
     /// A host-time instant (mach_absolute_time ticks, as ScreenCaptureKit's
     /// displayTime) on this clock; nil before the clock started.
     public func at(hostTicks: UInt64) -> Double? {
         var tb = mach_timebase_info_data_t()
         guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
-        let nanos = UInt64((Double(hostTicks) * Double(tb.numer) / Double(tb.denom)).rounded())
+        guard let nanos = Self.hostTicksToUptimeNanos(hostTicks, numer: tb.numer, denom: tb.denom) else {
+            return nil
+        }
         return at(uptimeNanos: nanos)
     }
-    /// An uptime instant in nanoseconds (DispatchTime's) on this clock; nil before the clock started.
+
+    /// An uptime instant in nanoseconds (DispatchTime / CGEvent.timestamp) on this clock;
+    /// nil before the clock started.
     public func at(uptimeNanos: UInt64) -> Double? {
         uptimeNanos >= start ? Double(uptimeNanos - start) / 1e9 : nil
+    }
+
+    /// Resolve a `CGEvent.timestamp` (monotonic uptime nanoseconds) onto this session clock.
+    /// Synthetic events (`eventTimestampNanos == 0`) or timestamps predating the session
+    /// fall back to `now()`. Hardware timestamps are clamped to `<= now()` so jitter never
+    /// places an interrupt in the future.
+    public func resolveEventTime(eventTimestampNanos: UInt64) -> Double {
+        let current = now()
+        guard eventTimestampNanos > 0, let resolved = at(uptimeNanos: eventTimestampNanos) else {
+            return current
+        }
+        return min(resolved, current)
     }
 }
 
@@ -273,6 +333,20 @@ public struct FrameHistory: Sendable {
         public var ts: Double
         public var changedRect: [Int]?
         public var grid: FrameLumaGrid?
+        /// ScreenCaptureKit capture instant on `SessionClock` (at most `ts`), when known.
+        public var captured: Double?
+
+        public var effectiveTs: Double {
+            captured.map { min($0, ts) } ?? ts
+        }
+
+        public init(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil, captured: Double? = nil) {
+            self.seq = seq
+            self.ts = ts
+            self.changedRect = changedRect
+            self.grid = grid
+            self.captured = captured.map { min($0, ts) }
+        }
     }
 
     public var staleMs: Double
@@ -284,13 +358,19 @@ public struct FrameHistory: Sendable {
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil) {
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?,
+                                grid: FrameLumaGrid? = nil, captured: Double? = nil) {
         let resolvedGrid = grid ?? (changedRect == [] ? entries.last?.grid : nil)
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid))
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid, captured: captured))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
     public var latest: Entry? { entries.last }
+
+    /// Monotonic source-capture timestamp for `seq` (`min(captured, ts)`), or nil if unknown.
+    public func effectiveTs(for seq: UInt32) -> Double? {
+        entries.first(where: { $0.seq == seq })?.effectiveTs
+    }
 
     /// True when the command written against `seq` should be dropped. `point`
     /// is the command's target in frame pixels; when given, only changes that

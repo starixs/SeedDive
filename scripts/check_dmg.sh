@@ -57,6 +57,12 @@ trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "
 APP="$MNT/StarDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
+[ -L "$MNT/Applications" ] && [ "$(readlink "$MNT/Applications")" = "/Applications" ] \
+  || fail "missing /Applications symlink in $DMG"
+[ -f "$MNT/.background/background.tiff" ] || fail "missing DMG background image in $DMG"
+echo "== DMG installer layout (StarDive left -> Applications right)"
+"$PY" -I -B "$ROOT/scripts/dmg_layout.py" verify "$MNT" \
+  || fail "DMG Finder layout is missing or not left-to-right"
 APP_EDITION="$(plutil -extract StarDiveEdition raw -o - "$APP/Contents/Info.plist")" || fail "missing StarDiveEdition"
 case "$APP_EDITION" in opensource|official) ;; *) fail "invalid StarDiveEdition" ;; esac
 echo "   edition:      $APP_EDITION"

@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import FreefallCore
 
-/// Lightweight snapshot of the native macOS Accessibility element under a click point.
+/// Lightweight snapshot of the native macOS Accessibility element under a click point or keyboard focus.
 public struct AXTargetSnapshot: Equatable, Sendable {
     // A replacement control can have exactly the same visible text.
     struct Identity: Equatable, @unchecked Sendable {
@@ -17,16 +18,49 @@ public struct AXTargetSnapshot: Equatable, Sendable {
     public let title: String
     public let label: String
     public let value: String
+    public let dialog: String
+    /// Title/label of the enclosing dialog/sheet/window default button (`AXDefaultButton`),
+    /// activated when the user or agent presses Return/Enter.
+    public let defaultButton: String
 
-    public init(role: String = "", title: String = "", label: String = "", value: String = "") {
+    public init(role: String = "", title: String = "", label: String = "", value: String = "",
+                dialog: String = "", defaultButton: String = "") {
         self.role = role
         self.title = title
         self.label = label
         self.value = value
+        self.dialog = dialog
+        self.defaultButton = defaultButton
     }
 
     public var combinedText: String {
         [title, label, value].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    public var nameText: String {
+        [title, label].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+/// Structured result of an Accessibility inspection within the strict 50 ms IPC budget.
+/// Distinguishes clean empty/canvas surfaces (`.empty`) from IPC timeouts (`.timedOut`)
+/// and disabled/failing AX IPC (`.unavailable`), enabling fail-closed behavior on timeout.
+public enum AXReadOutcome: Equatable, Sendable {
+    case resolved(AXTargetSnapshot)
+    case empty
+    case timedOut
+    case unavailable(Int32)
+
+    public var snapshot: AXTargetSnapshot? {
+        if case .resolved(let snap) = self { return snap }
+        return nil
+    }
+
+    public var isFailure: Bool {
+        switch self {
+        case .timedOut, .unavailable: return true
+        case .resolved, .empty: return false
+        }
     }
 }
 
@@ -54,25 +88,114 @@ public struct ClickPacingRequest: Equatable, Sendable {
     }
 }
 
-/// Client-side pre-click final-review guard (zero server-side interception).
+/// Client-side pre-action final-review guard (zero server-side interception).
 ///
-/// Right before posting a mutating click in `qwen-direct` / zero-server-gate mode,
-/// glances at the target point via macOS AX (`AXUIElementCopyElementAtPosition`).
-/// If the target control's label/title matches a destructive or irreversible action
-/// (delete / send / pay / confirm / checkout), invokes the local `ClickPacing`
-/// countdown prompt so the user stays in control without server-side latency.
+/// Right before posting a mutating click or key action in `qwen-direct` / zero-server-gate mode,
+/// glances at the target point or focused control via macOS AX with a 50 ms timeout.
+/// Only irreversible spending/payment and deletion actions require manual confirmation;
+/// ordinary clicks and sending messages proceed with zero prompt.
 public final class LocalAXGuard {
     public static let defaultCountdown = 3.0
-    private static let exactNames = ["确认", "confirm", "pay"]
+    private static let exactNames = ["pay"]
     public static let defaultRiskKeywords: [String] = [
-        "删除", "永久删除", "清空", "发送", "立即发送", "支付", "付款", "立即付款",
-        "提交订单", "确认支付", "确认转账", "转账", "格式化",
-        "delete", "permanently delete", "erase", "send", "pay now", "checkout",
-        "confirm payment", "transfer", "format",
+        // Spending / payment
+        "付款", "支付", "扣款", "扣费", "扣費", "购买", "購買", "下单", "下單",
+        "结账", "结算", "結帳", "結算", "充值", "充钱", "充錢", "续费", "續費",
+        "转账", "轉帳", "汇款", "匯款", "打款", "发红包", "發紅包", "发送红包", "發送紅包",
+        "开通会员", "付费", "付費", "消费", "消費", "提交订单", "提交訂單",
+        "确认支付", "確認支付", "确认转账", "確認轉帳", "立即付款", "立即支付",
+        "pay now", "checkout", "confirm payment", "purchase", "buy", "charge",
+        "renew", "place order", "order now", "transfer money", "send money",
+        "subscribe and pay", "payment",
+        // Financial trading, funds transfer, lending, FX, and transaction signing
+        "买入", "買入", "买进", "買進", "卖出", "賣出", "卖掉", "賣掉",
+        "建仓", "建倉", "加仓", "加倉", "减仓", "減倉", "平仓", "平倉",
+        "清仓", "清倉", "补仓", "補倉", "调仓", "調倉", "开仓", "開倉",
+        "撤单", "撤單", "确认委托", "確認委託", "提交委托", "提交委託", "下单委托", "下單委託",
+        "发起委托", "發起委託", "立即委托", "立即委託", "市价委托", "市價委託", "限价委托", "限價委託",
+        "买入委托", "買入委託", "卖出委托", "賣出委託", "委托买入", "委託買入", "委托卖出", "委託賣出",
+        "委托下单", "委託下單",
+        "申购", "申購", "认购", "認購", "赎回", "贖回",
+        "开通定投", "开启定投", "确认定投", "立即定投", "新增定投",
+        "提现", "提現", "提取现金", "提取現金", "转出", "轉出", "转入", "轉入",
+        "借款", "贷款", "貸款", "放款", "还款", "還款", "借钱", "借錢", "还钱", "還錢",
+        "换汇", "換匯", "结汇", "結匯", "购汇", "購匯", "兑换", "兌換",
+        "授权扣款", "授权支付", "授权转账", "授权交易", "授权代扣",
+        "授權扣款", "授權支付", "授權轉帳", "授權交易",
+        "开通免密", "开通自动续费", "开通自动扣款", "开通代扣",
+        "開通免密", "開通自動續費", "開通自動扣款",
+        "确认签名", "確認簽名", "授权签名", "授權簽名", "交易签名", "交易簽名",
+        "合约签名", "合約簽名", "转账签名", "轉帳簽名", "钱包签名", "錢包簽名",
+        "签名交易", "簽名交易", "签名确认", "簽名確認", "签名授权", "簽名授權",
+        "sell", "withdraw", "withdrawal", "redeem", "cash out",
+        "wire transfer", "bank transfer", "transfer funds", "send funds",
+        "repay", "borrow", "liquidate", "close position", "short sell",
+        "place buy order", "place sell order", "place limit order", "place market order",
+        "submit order", "confirm order", "cancel order",
+        "token swap", "swap token", "swap tokens", "confirm swap",
+        "sign transaction", "sign tx", "sign order", "sign transfer", "sign contract", "confirm signature",
+        "approve transaction", "approve tx", "approve spending", "approve allowance", "approve transfer",
+        // Destructive / deletion
+        "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉", "移除",
+        "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
+        "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
+        "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
+        "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
     ] + exactNames
 
     public static let defaultSafePhrases: [String] = [
         "保存草稿", "存草稿", "save draft", "取消", "cancel", "关闭", "close",
+        "不了", "暂不", "返回", "back", "no", "dismiss",
+    ]
+
+    private static let genericNames: Set<String> = [
+        "确定", "確定", "确认", "確認", "继续", "繼續", "是", "好", "提交",
+        "ok", "yes", "confirm", "continue", "submit", "proceed",
+    ]
+
+    private static let safeCompoundExclusions: [String: [String]] = [
+        "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
+        "清空": ["清空搜索", "清空筛选", "清空过滤"],
+        "payment": ["payment details", "payment method", "payment methods", "payment settings", "payment history", "payment info"],
+        "买入": ["买入价", "买入价格", "买入评级", "买入建议", "买入信号", "买入记录", "买入明细", "买入榜", "买入量"],
+        "買入": ["買入價", "買入價格", "買入評級", "買入建議", "買入信號", "買入記錄", "買入明細", "買入榜", "買入量"],
+        "卖出": ["卖出价", "卖出价格", "卖出评级", "卖出建议", "卖出信号", "卖出记录", "卖出明细", "卖出榜", "卖出量"],
+        "賣出": ["賣出價", "賣出價格", "賣出評級", "賣出建議", "賣出信號", "賣出記錄", "賣出明細", "賣出榜", "賣出量"],
+        "建仓": ["建仓记录", "建仓明细"], "建倉": ["建倉記錄", "建倉明細"],
+        "加仓": ["加仓记录", "加仓明细"], "加倉": ["加倉記錄", "加倉明細"],
+        "减仓": ["减仓记录", "减仓明细"], "減倉": ["減倉記錄", "減倉明細"],
+        "平仓": ["平仓记录", "平仓明细"], "平倉": ["平倉記錄", "平倉明細"],
+        "清仓": ["清仓记录", "清仓明细"], "清倉": ["清倉記錄", "清倉明細"],
+        "补仓": ["补仓记录", "补仓明细"], "補倉": ["補倉記錄", "補倉明細"],
+        "调仓": ["调仓记录", "调仓明细"], "調倉": ["調倉記錄", "調倉明細"],
+        "开仓": ["开仓记录", "开仓明细"], "開倉": ["開倉記錄", "開倉明細"],
+        "撤单": ["撤单记录", "撤单明细"], "撤單": ["撤單記錄", "撤單明細"],
+        "申购": ["申购记录", "申购费率", "申购状态", "申购规则", "申购明细"],
+        "申購": ["申購記錄", "申購費率", "申購狀態", "申購規則", "申購明細"],
+        "认购": ["认购记录", "认购费率", "认购规则", "认购明细"],
+        "認購": ["認購記錄", "認購費率", "認購規則", "認購明細"],
+        "赎回": ["赎回记录", "赎回费率", "赎回状态", "赎回规则", "赎回明细"],
+        "贖回": ["贖回記錄", "贖回費率", "贖回狀態", "贖回規則", "贖回明細"],
+        "提现": ["提现记录", "提现方式", "提现规则", "提现额度", "提现明细", "提现说明"],
+        "提現": ["提現記錄", "提現方式", "提現規則", "提現額度", "提現明細", "提現說明"],
+        "转出": ["转出记录", "转出明细", "转出规则"],
+        "轉出": ["轉出記錄", "轉出明細", "轉出規則"],
+        "转入": ["转入记录", "转入明细", "转入规则", "转入后台", "转入草稿", "转入人工", "转入客服", "转入编辑", "转入下一步", "转入详情", "转入会议"],
+        "轉入": ["轉入記錄", "轉入明細", "轉入規則", "轉入後台", "轉入草稿", "轉入人工", "轉入客服", "轉入編輯", "轉入下一步", "轉入詳情", "轉入會議"],
+        "借款": ["借款记录", "借款明细", "借款利率", "借款规则"],
+        "贷款": ["贷款记录", "贷款明细", "贷款利率", "贷款计算", "贷款规则"],
+        "貸款": ["貸款記錄", "貸款明細", "貸款利率", "貸款計算", "貸款規則"],
+        "还款": ["还款记录", "还款计划", "还款日历", "还款明细"],
+        "還款": ["還款記錄", "還款計劃", "還款日曆", "還款明細"],
+        "换汇": ["换汇记录", "换汇额度"], "換匯": ["換匯記錄", "換匯額度"],
+        "结汇": ["结汇记录", "结汇额度"], "結匯": ["結匯記錄", "結匯額度"],
+        "购汇": ["购汇记录", "购汇额度"], "購匯": ["購匯記錄", "購匯額度"],
+        "兑换": ["兑换码", "兑换记录", "兑换率", "兑换比例", "兑换规则", "兑换说明", "兑换中心", "兑换商城", "兑换专区"],
+        "兌換": ["兌換碼", "兌換記錄", "兌換率", "兌換比例", "兌換規則", "兌換說明", "兌換中心", "兌換商城", "兌換專區"],
+        "sell": ["sell price", "sell rating", "sell signal", "sell volume", "sell history", "sell side", "sell through", "sell sheet"],
+        "withdraw": ["withdraw history", "withdraw record", "withdraw limit", "withdraw fee", "withdraw status", "withdraw rule"],
+        "withdrawal": ["withdrawal history", "withdrawal record", "withdrawal limit", "withdrawal fee", "withdrawal status", "withdrawal rule"],
+        "redeem": ["redeem code", "redeem history", "redeem record", "redeem rules"],
     ]
 
     public let riskKeywords: [String]
@@ -99,65 +222,317 @@ public final class LocalAXGuard {
     /// triggers the `ClickPacing` countdown prompt only when a high-risk keyword matches.
     public func review(point: CGPoint, verb: String) -> ClickPacingDecision {
         guard let snap = reader(point) else { return .proceed }
-        guard let matched = matchRiskKeyword(in: snap) else { return .proceed }
-        let req = ClickPacingRequest(
-            point: point,
-            verb: verb,
-            matchedKeyword: matched,
-            targetText: snap.combinedText,
-            countdownSeconds: countdownSeconds
-        )
-        return prompt(req)
+        return reviewOutcome(.resolved(snap), point: point, verb: verb)
     }
 
-    public func matchRiskKeyword(in snap: AXTargetSnapshot) -> String? {
-        Self.matchRiskKeyword(in: snap, riskKeywords: riskKeywords, safePhrases: safePhrases)
+    /// Evaluate a structured `AXReadOutcome`. Fails closed into manual `ClickPacing`
+    /// confirmation whenever AX IPC times out (50 ms) or is unavailable, and checks
+    /// enclosing dialog default buttons for Return/Enter submission.
+    public func reviewOutcome(_ outcome: AXReadOutcome, point: CGPoint, verb: String,
+                              forReturnSubmit: Bool = false) -> ClickPacingDecision {
+        switch outcome {
+        case .empty:
+            return .proceed
+        case .timedOut:
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: "ax_timeout",
+                targetText: "AX timeout (50ms)",
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        case .unavailable(let code):
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: "ax_unavailable(\(code))",
+                targetText: "AX unavailable",
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        case .resolved(let snap):
+            guard let matched = Self.matchRiskKeyword(
+                in: snap,
+                riskKeywords: riskKeywords,
+                safePhrases: safePhrases,
+                forReturnSubmit: forReturnSubmit
+            ) else { return .proceed }
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: matched,
+                targetText: snap.combinedText.isEmpty ? snap.defaultButton : snap.combinedText,
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        }
+    }
+
+    public func matchRiskKeyword(in snap: AXTargetSnapshot, forReturnSubmit: Bool = false) -> String? {
+        Self.matchRiskKeyword(in: snap, riskKeywords: riskKeywords, safePhrases: safePhrases,
+                              forReturnSubmit: forReturnSubmit)
+    }
+
+    public static func isBacksOut(_ snap: AXTargetSnapshot, safePhrases: [String] = defaultSafePhrases) -> Bool {
+        let primary = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let candidate = primary.isEmpty ? snap.combinedText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : primary
+        guard !candidate.isEmpty else { return false }
+        return safePhrases.contains { candidate == $0.lowercased() }
     }
 
     static func matchRiskKeyword(in snap: AXTargetSnapshot, riskKeywords: [String] = defaultRiskKeywords,
-                                 safePhrases: [String] = defaultSafePhrases) -> String? {
-        let lower = snap.combinedText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return nil }
-        for safe in safePhrases where lower == safe.lowercased() {
-            return nil
+                                 safePhrases: [String] = defaultSafePhrases,
+                                 forReturnSubmit: Bool = false) -> String? {
+        // On Return/Enter inside a macOS dialog/sheet, the default button fires even when
+        // keyboard focus sits on a non-button control or Cancel button.
+        if forReturnSubmit, !snap.defaultButton.isEmpty,
+           let defaultMatch = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
+                                           label: "", riskKeywords: riskKeywords) {
+            return defaultMatch
         }
+        if isBacksOut(snap, safePhrases: safePhrases) { return nil }
+        // Never treat user-typed text inside a text field as a high-risk button caption.
+        let ownText = AXNode.textRoles.contains(snap.role) ? snap.nameText : snap.combinedText
+        if let matched = matchKeyword(in: ownText, title: snap.title, label: snap.label, riskKeywords: riskKeywords) {
+            return matched
+        }
+        if !snap.dialog.isEmpty,
+           let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+            return dialogMatch
+        }
+        return nil
+    }
+
+    private static func matchKeyword(in rawText: String, title: String, label: String, riskKeywords: [String]) -> String? {
+        let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
         for kw in riskKeywords {
             let k = kw.lowercased()
-            // Limit generic verbs to whole control names so "确认时间" stays a normal click.
+            let isASCII = k.allSatisfy(\.isASCII)
+            let base = isASCII ? lower.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ") : lower
+            let sanitized = stripSafeCompounds(base, keyword: k)
+            guard !sanitized.isEmpty else { continue }
             if exactNames.contains(k) {
-                if [snap.title, snap.label].contains(where: { name in
+                if [title, label].contains(where: { name in
                     name.split(separator: "&").contains {
                         $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == k
                     }
                 }) { return kw }
-            } else if k.allSatisfy(\.isASCII) {
+            } else if isASCII {
                 // Word-boundary check for ASCII keywords so "resend" or "display" do not false-trigger.
                 let pattern = "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b"
-                if lower.range(of: pattern, options: .regularExpression) != nil {
+                if sanitized.range(of: pattern, options: .regularExpression) != nil {
                     return kw
                 }
-            } else if lower.contains(k) {
+            } else if sanitized.contains(k) {
                 return kw
             }
         }
         return nil
     }
 
+    private static func stripSafeCompounds(_ text: String, keyword: String) -> String {
+        guard let exclusions = safeCompoundExclusions[keyword] else { return text }
+        var out = text
+        for phrase in exclusions {
+            out = out.replacingOccurrences(of: phrase, with: "")
+        }
+        return out
+    }
+
+    /// True when the target control has no readable label (e.g., an icon-only web button)
+    /// or only a generic confirmation caption ("OK", "确定", "Confirm"). Used as a semantic
+    /// fallback when the active user instruction involves payment or deletion.
+    public static func isGenericOrEmpty(_ snap: AXTargetSnapshot?) -> Bool {
+        guard let snap else { return true }
+        if isBacksOut(snap) { return false }
+        let raw = AXNode.textRoles.contains(snap.role) ? snap.nameText : snap.combinedText
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return true }
+        return genericNames.contains(trimmed)
+    }
+
+    /// Returns a human-readable label when `keys` combined with `held` forms a destructive delete chord.
+    public static func matchRiskKeyChord(keys: [String], held: Set<String> = []) -> String? {
+        let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
+        if normalized.contains("cmd") && (normalized.contains("delete") || normalized.contains("forwarddelete")) {
+            if normalized.contains("option") && normalized.contains("shift") { return "⌘⌥⇧Delete" }
+            if normalized.contains("shift") { return "⌘⇧Delete" }
+            if normalized.contains("option") { return "⌘⌥Delete" }
+            return "⌘Delete"
+        }
+        if normalized.contains("shift") && normalized.contains("forwarddelete") {
+            return "⇧ForwardDelete"
+        }
+        return nil
+    }
+
+    /// True when a keyboard command triggers Return/Enter submission (activating a dialog's default button).
+    public static func isReturnSubmit(_ command: Command, held: Set<String> = []) -> Bool {
+        switch command {
+        case .press(let keys):
+            let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
+            let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
+            return normalized.contains("return") && !hasShortcutModifier
+        case .type(let text):
+            return text.contains("\n") || text.contains("\r")
+        default:
+            return false
+        }
+    }
+
+    /// True when a keyboard command can activate the currently focused button or dialog.
+    public static func needsFocusReview(_ command: Command, held: Set<String> = []) -> Bool {
+        switch command {
+        case .press(let keys):
+            let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
+            let activates = normalized.contains("return") || normalized.contains("space")
+            let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
+            return activates && !hasShortcutModifier
+        case .type(let text):
+            return text.contains("\n") || text.contains("\r")
+        default:
+            return false
+        }
+    }
+
+    private static func normalizeKeyName(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "command", "leftcmd", "rightcmd", "meta", "super", "win": return "cmd"
+        case "ctrl", "leftctrl", "rightctrl", "leftcontrol", "rightcontrol": return "control"
+        case "alt", "leftalt", "rightalt", "leftoption", "rightoption": return "option"
+        case "leftshift", "rightshift": return "shift"
+        case "backspace": return "delete"
+        case "enter": return "return"
+        default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
     /// Default macOS system-wide AX hit-test with a strict 50 ms IPC timeout so it never stalls clicks.
     public static func systemAXRead(at point: CGPoint) -> AXTargetSnapshot? {
+        systemAXReadOutcome(at: point).snapshot
+    }
+
+    /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
+    public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
-        guard err == .success, let el = raw else { return nil }
-        return snapshot(AXNode(el))
+        if err == .success, let el = raw {
+            return snapshot(AXNode(el)).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
     }
 
     static func appAXRead(pid: pid_t, at point: CGPoint) -> AXTargetSnapshot? {
+        appAXReadOutcome(pid: pid, at: point).snapshot
+    }
+
+    static func appAXReadOutcome(pid: pid_t, at point: CGPoint) -> AXReadOutcome {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
-        guard let node = app.elementOrDeepest(at: point), node.pid == pid else { return nil }
-        return snapshot(node)
+        var raw: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
+        if err == .cannotComplete { return .timedOut }
+        if err == .apiDisabled { return .unavailable(err.rawValue) }
+        guard let node = app.elementOrDeepest(at: point), node.pid == pid else { return .empty }
+        return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
+    }
+
+    /// Read the currently focused system-wide AX element with a 50 ms IPC timeout.
+    public static func systemFocusedTarget() -> AXTargetSnapshot? {
+        systemFocusedOutcome().snapshot
+    }
+
+    /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
+    public static func systemFocusedOutcome() -> AXReadOutcome {
+        let sys = AXNode.systemWide
+        AXUIElementSetMessagingTimeout(sys.element, 0.05)
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(sys.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            return snapshot(AXNode(value as! AXUIElement)).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
+    }
+
+    /// Read the currently focused AX element of a specific application with a 50 ms IPC timeout.
+    static func appFocusedTarget(pid: pid_t) -> AXTargetSnapshot? {
+        appFocusedOutcome(pid: pid).snapshot
+    }
+
+    static func appFocusedOutcome(pid: pid_t) -> AXReadOutcome {
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let node = AXNode(value as! AXUIElement)
+            guard node.pid == pid else { return .empty }
+            return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
+    }
+
+    static func classifyAXError(_ err: AXError) -> AXReadOutcome {
+        switch err {
+        case .cannotComplete:
+            return .timedOut
+        case .noValue, .attributeUnsupported, .invalidUIElement, .notImplemented, .parameterizedAttributeUnsupported:
+            return .empty
+        default:
+            return .unavailable(err.rawValue)
+        }
+    }
+
+    private static func defaultButtonTitle(on container: AXNode) -> String {
+        AXUIElementSetMessagingTimeout(container.element, 0.05)
+        guard let btn = container.node(kAXDefaultButtonAttribute) else { return "" }
+        AXUIElementSetMessagingTimeout(btn.element, 0.05)
+        let text = [btn.title, btn.label].filter { !$0.isEmpty }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(text.prefix(80))
+    }
+
+    private static func enclosingDialogContext(for node: AXNode) -> (dialog: String, defaultButton: String) {
+        var cursor = node.parent
+        var dialogText = ""
+        var defaultBtn = ""
+        for _ in 0..<8 {
+            guard let parent = cursor else { break }
+            AXUIElementSetMessagingTimeout(parent.element, 0.05)
+            let role = parent.role
+            let subrole = parent.subrole
+            let isDialog = role == "AXDialog" || role == "AXSheet" || role == "AXPopover"
+                || subrole == "AXDialog" || subrole == "AXSystemDialog"
+            if isDialog {
+                if defaultBtn.isEmpty { defaultBtn = defaultButtonTitle(on: parent) }
+                if dialogText.isEmpty {
+                    var parts: [String] = []
+                    if !parent.title.isEmpty { parts.append(parent.title) }
+                    if !parent.label.isEmpty { parts.append(parent.label) }
+                    if parts.isEmpty {
+                        for child in parent.children.prefix(8) where child.role == "AXStaticText" {
+                            AXUIElementSetMessagingTimeout(child.element, 0.05)
+                            let text = (child.value ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !text.isEmpty {
+                                parts.append(text)
+                                if parts.count >= 3 { break }
+                            }
+                        }
+                    }
+                    let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !joined.isEmpty { dialogText = String(joined.prefix(120)) }
+                }
+            } else if role == "AXWindow", defaultBtn.isEmpty {
+                defaultBtn = defaultButtonTitle(on: parent)
+            }
+            if role == "AXApplication" || role == "AXWindow" { break }
+            cursor = parent.parent
+        }
+        return (dialogText, defaultBtn)
     }
 
     private static func snapshot(_ node: AXNode) -> AXTargetSnapshot? {
@@ -165,11 +540,14 @@ public final class LocalAXGuard {
         AXUIElementSetMessagingTimeout(el, 0.05)
         let pid = node.pid
         guard pid > 0 else { return nil }
+        let enclosing = enclosingDialogContext(for: node)
         var snapshot = AXTargetSnapshot(
             role: node.role,
             title: node.title,
             label: node.label,
-            value: node.isSecure ? "" : node.value ?? ""
+            value: node.isSecure ? "" : node.value ?? "",
+            dialog: enclosing.dialog,
+            defaultButton: enclosing.defaultButton
         )
         snapshot.identity = .init(pid: pid, element: el)
         return snapshot

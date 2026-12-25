@@ -17,6 +17,7 @@ def test_application_name_only():
     for bad in (
         "打开 Quartz Finch",
         "please open Quartz Finch",
+        "Open the window",
         "open",
         "open ~/Library",
         "open /tmp",
@@ -25,8 +26,13 @@ def test_application_name_only():
         "open file:foo",
         "open Downloads",
         'open "Downloads "',
+        "open Desktop.exe",
         "open home folder",
         "open foo.sh",
+        "open foo.bar.exe",
+        "open .exe",
+        r"open C:\Windows\cmd.exe",
+        r"open \\attacker\share\evil.exe",
         "open $(id)",
         'open "X"; echo Y',
         "open ..",
@@ -34,6 +40,11 @@ def test_application_name_only():
         assert parse_dsl_line(bad) is None
     assert parse_dsl_line('open "Quartz Finch"') is not None
     assert parse_dsl_line("open Quartz Finch").args == {"text": "Quartz Finch"}
+    assert parse_dsl_line("open chrome.exe").args == {"text": "chrome"}
+    assert parse_dsl_line('open "msedge.exe"').args == {"text": "msedge"}
+    assert parse_dsl_line("1. open Quartz Finch").args == {"text": "Quartz Finch"}
+    assert parse_dsl_line("`open Quartz Finch`").args == {"text": "Quartz Finch"}
+    assert parse_dsl_line('Open "Quartz Finch"').args == {"text": "Quartz Finch"}
 
 
 @pytest.mark.parametrize(
@@ -315,6 +326,225 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             else:
                 assert commands == ['open "Quartz Finch"']
                 assert agent.stats["last_error"] == "effect_unknown"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
+    import brain_host
+    from freefall.server import windows_click, windows_ui
+
+    async def run():
+        s, app, peer = setup(monkeypatch)
+        brain_host.as_brain_host(monkeypatch, "windows")
+        s.platform = "windows"
+        s.desktop = windows_ui
+        s.capabilities.add("ax.query")
+        sent_ui = []
+        monkeypatch.setattr(windows_ui, "send", lambda event, **data: sent_ui.append((event, data)))
+        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
+        peer.answers = iter(["open https://example.org\nclick 900 900", "open 浏览器", "done 已打开浏览器"])
+
+        commands = []
+        original = app.send
+
+        def frame(seq):
+            s.media(HEADER.pack(1, float(seq), seq) + _jpeg(640, 400, (seq * 30, 0, 0)))
+
+        async def send(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "ax.query":
+                await s.receive(
+                    json.dumps(
+                        {
+                            "type": "ax.result",
+                            "data": {"query_id": msg["data"]["query_id"], "open_state": "foreground"},
+                        }
+                    )
+                )
+                return
+            if msg["type"] != "computer.commands":
+                return await original(raw)
+            (item,) = msg["data"]["cmds"]
+            commands.append(item["line"])
+            result = dict(
+                cmd_id=item["cmd_id"],
+                ok=True,
+                observed={"via": "windows-app", "open": "app", "opened_app": "浏览器"},
+            )
+            await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            asyncio.get_running_loop().call_soon(frame, len(commands) + 1)
+
+        monkeypatch.setattr(app, "send", send)
+        agent = s.live = QwenDirectLiveAgent(s, heartbeat_s=0.15)
+        await agent.start()
+        try:
+            frame(1)
+            async with asyncio.timeout(3):
+                agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
+                while agent.turn is None:
+                    await asyncio.sleep(0)
+                await agent.turn
+            # Invalid URL open never dispatched trailing click, then recovered to `open "浏览器"`.
+            assert commands == ['open "浏览器"']
+            transcripts = [
+                m["data"] for m in app.messages if m.get("type") == "live.transcript" and m["data"]["role"] == "user"
+            ]
+            assert transcripts and transcripts[0].get("acting") is True
+            assert ("status", {"label": "Listening"}) in sent_ui
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_spectral_vad_caps_continuous_speech():
+    import struct
+    from freefall.skydive.audio import CHUNK_BYTES, SpectralSileroVAD
+
+    vad = SpectralSileroVAD(max_speech_ms=200)
+    # 500 Hz tone chunk: passes spectral speech band & ZCR checks with high RMS.
+    import math
+
+    samples = [int(4000 * math.sin(2 * math.pi * 500 * i / 16000)) for i in range(CHUNK_BYTES // 2)]
+    chunk = struct.pack(f"<{len(samples)}h", *samples)
+    utt = None
+    for _ in range(25):
+        utt = vad.feed(chunk)
+        if utt is not None:
+            break
+    assert utt is not None
+    assert utt.duration_ms >= 200
+
+
+def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
+    import brain_host
+    from freefall.live.seed_trace import error_code
+    from freefall.server import windows_click, windows_ui
+
+    assert error_code("open_needs_location") == "open_needs_location"
+    assert error_code("ambiguous_app") == "ambiguous_app"
+    assert error_code("unsupported_app") == "unsupported_app"
+
+    async def run():
+        s, app, peer = setup(monkeypatch)
+        brain_host.as_brain_host(monkeypatch, "windows")
+        s.platform = "windows"
+        s.desktop = windows_ui
+        s.capabilities.add("ax.query")
+        monkeypatch.setattr(windows_ui, "send", lambda event, **data: None)
+        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
+        peer.answers = iter(["open Microsoft Edge", "done 已切到任务栏图标打开。"])
+        commands: list[str] = []
+        original = app.send
+
+        def frame(seq):
+            s.media(HEADER.pack(1, float(seq), seq) + _jpeg(640, 400, (seq * 30, 0, 0)))
+
+        async def send(raw: str):
+            msg = json.loads(raw)
+            if msg["type"] != "computer.commands":
+                return await original(raw)
+            (item,) = msg["data"]["cmds"]
+            commands.append(item["line"])
+            result = dict(cmd_id=item["cmd_id"], ok=False, error="open_needs_location")
+            await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+
+        monkeypatch.setattr(app, "send", send)
+        agent = s.live = QwenDirectLiveAgent(s, heartbeat_s=0.15)
+        await agent.start()
+        try:
+            frame(1)
+            async with asyncio.timeout(3):
+                agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
+                while agent.turn is None:
+                    await asyncio.sleep(0)
+                await agent.turn
+            assert commands == ['open "Microsoft Edge"']
+            assert agent.stats["last_error"] == ""
+            sent_texts = [
+                part.get("text", "")
+                for ev in peer.sent
+                if ev.get("type") == "conversation.item.create"
+                for part in ev.get("item", {}).get("content", [])
+                if part.get("type") == "input_text"
+            ]
+            assert any("任务栏或托盘" in t for t in sent_texts)
+            replies = [
+                m["data"]["text"]
+                for m in app.messages
+                if m.get("type") == "live.transcript" and m["data"]["role"] == "agent"
+            ]
+            assert replies == ["已切到任务栏图标打开。"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_windows_roi_mutation_reobserves_and_resets_counter_after_success(monkeypatch):
+    import brain_host
+    from freefall.server import windows_click, windows_ui
+
+    async def run():
+        s, app, peer = setup(monkeypatch)
+        brain_host.as_brain_host(monkeypatch, "windows")
+        s.platform = "windows"
+        s.desktop = windows_ui
+        s.capabilities.add("ax.query")
+        monkeypatch.setattr(windows_ui, "send", lambda event, **data: None)
+        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
+        peer.answers = iter(["click 500 500", "click 500 500", "done 已点击目标。"])
+        commands: list[str] = []
+        original = app.send
+
+        def frame(seq, color):
+            s.media(HEADER.pack(1, float(seq), seq) + _jpeg(640, 400, color))
+
+        step_calls = 0
+        orig_stream = QwenDirectLiveAgent._dispatch_dsl
+
+        async def send(raw: str):
+            msg = json.loads(raw)
+            if msg["type"] != "computer.commands":
+                return await original(raw)
+            (item,) = msg["data"]["cmds"]
+            commands.append(item["line"])
+            result = dict(cmd_id=item["cmd_id"], ok=True, observed={"via": "hid-events"})
+            await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            asyncio.get_running_loop().call_soon(frame, 3, (10, 200, 10))
+
+        # Push a mutated newer frame right before the first click dispatch to trigger ROI guard.
+        async def wrapped_dispatch(self, cmd, raw_frame, frame_ts, **kw):
+            nonlocal step_calls
+            if cmd.verb == "click":
+                step_calls += 1
+                if step_calls == 1:
+                    frame(2, (240, 240, 240))
+            return await orig_stream(self, cmd, raw_frame, frame_ts, **kw)
+
+        monkeypatch.setattr(app, "send", send)
+        monkeypatch.setattr(QwenDirectLiveAgent, "_dispatch_dsl", wrapped_dispatch)
+        agent = s.live = QwenDirectLiveAgent(s, heartbeat_s=0.15)
+        await agent.start()
+        try:
+            frame(1, (20, 20, 20))
+            async with asyncio.timeout(3):
+                agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
+                while agent.turn is None:
+                    await asyncio.sleep(0)
+                await agent.turn
+            assert agent.stats["roi_blocks"] == 1
+            assert commands == ["click 320 200"]
+            assert agent._stale_observe_count == 0
+            replies = [
+                m["data"]["text"]
+                for m in app.messages
+                if m.get("type") == "live.transcript" and m["data"]["role"] == "agent"
+            ]
+            assert replies == ["已点击目标。"]
         finally:
             await agent.close()
 

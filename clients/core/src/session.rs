@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, BoundText, ElementSource, FrameCaptureTime};
+use crate::backend::{AxAction, Backends, BoundText, ElementSource, FrameCaptureTime, SampleResult};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -249,6 +249,15 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Conservative timestamp of the last real mutating action dispatch, for
+    /// post-action FramePacer VIP boundary bypass.
+    last_action_posted_at: Option<Instant>,
+    /// Conservative capture instant of the last sent frame.
+    last_frame_captured_at: Option<Instant>,
+    /// Last validated `(display, CapturePlan)` used for cheap 30 FPS local
+    /// sampling; `capture_once()` always recomputes live layout & windows
+    /// before encoding or sending any frame.
+    last_capture_plan: Option<(u32, privacy::CapturePlan)>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -288,6 +297,9 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            last_action_posted_at: None,
+            last_frame_captured_at: None,
+            last_capture_plan: None,
             refusals: Vec::new(),
         }
     }
@@ -597,6 +609,37 @@ impl<T: Transport> Client<T> {
         Ok(self.stopped || self.poll_user()? == Decision::KillAll)
     }
 
+    pub fn take_action_posted_at(&mut self) -> Option<Instant> {
+        self.last_action_posted_at.take()
+    }
+
+    pub fn last_frame_captured_at(&self) -> Option<Instant> {
+        self.last_frame_captured_at
+    }
+
+    /// Cheap zero-JPEG-encode local sample against the last committed frame
+    /// baseline. Returns `SampleResult::Unsupported` on backends that do not
+    /// implement local high-frequency sampling.
+    pub fn sample_for_pacing(&mut self) -> Result<SampleResult, String> {
+        if !self.b.capture.supports_local_sampling() {
+            return Ok(SampleResult::Unsupported);
+        }
+        if self.guard.tripped().is_some() || self.sharing_stopped()? {
+            return Ok(SampleResult::Idle { captured_at: None });
+        }
+        // Reuse the last validated plan so 30 FPS local sampling does not
+        // re-enumerate every desktop window 30 times/sec; `capture_once()`
+        // always refreshes layout, windows, and FrameGuard before sending.
+        let Some((display, plan)) = self.last_capture_plan.as_ref() else {
+            return Ok(SampleResult::Sampled {
+                changed: true,
+                changed_rect: None,
+                captured_at: Some(Instant::now()),
+            });
+        };
+        self.b.capture.sample_change(*display, plan)
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -677,7 +720,8 @@ impl<T: Transport> Client<T> {
                 return Err(err);
             }
         };
-        let captured = single_window_captured_at(self.started, grab_started, Instant::now(), reported);
+        let post_grab = Instant::now();
+        let captured = single_window_captured_at(self.started, grab_started, post_grab, reported);
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.invalidate_private_frames();
             self.log
@@ -718,6 +762,12 @@ impl<T: Transport> Client<T> {
             self.invalidate_private_frames();
             return Err(err);
         }
+        self.b.capture.commit_sent_frame();
+        self.last_capture_plan = Some((display, plan.clone()));
+        self.last_frame_captured_at = Some(match reported {
+            FrameCaptureTime::Known(at) if at <= post_grab => at.min(grab_started),
+            _ => grab_started,
+        });
         self.frames.push_back((
             seq,
             Mapping {
@@ -1134,13 +1184,26 @@ impl<T: Transport> Client<T> {
             crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
         }
         match outcome {
-            Ok(observed) => CommandResult {
-                cmd_id: c.cmd_id.clone(),
-                ok: true,
-                at,
-                error: None,
-                observed: Some(observed),
-            },
+            Ok(observed) => {
+                let real_action = observed
+                    .get("via")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|via| !matches!(via, "noop" | "overlay" | "dry-run" | "none"));
+                if real_action {
+                    let posted = match (input_posted, ax_posted) {
+                        (Some(t), None) | (None, Some(t)) if t >= pre_run && t <= post_run => t,
+                        _ => post_run,
+                    };
+                    self.last_action_posted_at = Some(posted);
+                }
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: true,
+                    at,
+                    error: None,
+                    observed: Some(observed),
+                }
+            }
             Err(error) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: false,

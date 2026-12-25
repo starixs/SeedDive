@@ -20,6 +20,21 @@ pub enum FrameCaptureTime {
     Unavailable,
 }
 
+/// Result of a cheap, zero-JPEG-encode local screen sample (`Capture::sample_change`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SampleResult {
+    /// Backend does not support local zero-encode sampling; caller uses legacy cadence.
+    Unsupported,
+    /// No new OS frame arrived since the last check (0 GPU readback, 0 JPEG encode).
+    Idle { captured_at: Option<Instant> },
+    /// A new OS frame was sampled and compared against the committed baseline.
+    Sampled {
+        changed: bool,
+        changed_rect: Option<[i64; 4]>,
+        captured_at: Option<Instant>,
+    },
+}
+
 /// One encoded frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -69,6 +84,22 @@ pub trait Capture {
         self.grab(display, plan)
             .map(|frame| (frame, FrameCaptureTime::Unsupported))
     }
+    /// True when this backend implements zero-encode local change sampling
+    /// (`sample_change`). Defaults to `false`.
+    fn supports_local_sampling(&self) -> bool {
+        false
+    }
+    /// Lightweight local sample against the last committed baseline without
+    /// running JPEG encoding. Backends that support high-frequency local
+    /// sampling (e.g. Windows WGC at ~30 FPS) override this.
+    fn sample_change(&mut self, _display: u32, _plan: &CapturePlan) -> Result<SampleResult, String> {
+        Ok(SampleResult::Unsupported)
+    }
+    /// Commit the most recently grabbed frame's sample grid as the new baseline
+    /// when a changed/initial frame was sent. Never called on unchanged heartbeats.
+    fn commit_sent_frame(&mut self) {}
+    /// Reset any local change-detection baseline (e.g. on scope/layout reset).
+    fn reset_sampling(&mut self) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]

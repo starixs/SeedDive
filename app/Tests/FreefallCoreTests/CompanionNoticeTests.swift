@@ -138,22 +138,22 @@ import Testing
         #expect(fallback.short == tr("已达最大步数，任务停止", "Ran out of steps before finishing"))
     }
 
-    @Test func listeningGuidanceExplainsPausingWhileSilentWithoutFreezeJargon() {
+    @Test func listeningGuidanceStaysConciseWithoutTokenOrCreditNagging() {
         #expect(ListeningGuidance.pauseAccessibility == tr("暂停聆听", "Pause listening"))
         #expect(ListeningGuidance.resumeAccessibility == tr("继续聆听", "Resume listening"))
-        #expect(ListeningGuidance.listeningCaption.contains(tr("暂停", "pause"))
-                || ListeningGuidance.listeningCaption.localizedCaseInsensitiveContains("pause"))
-        #expect(ListeningGuidance.listeningCaption.contains(tr("不说话", "silent")))
-        #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening"))
-                && ListeningGuidance.pauseHelp.contains(tr("不说话", "silent")))
+        #expect(!ListeningGuidance.listeningCaption.isEmpty)
+        #expect(ListeningGuidance.pauseHelp.contains(tr("暂停聆听", "Pause listening")))
         #expect(ListeningGuidance.pausedHeadline == tr("暂停聆听", "Listening paused"))
         #expect(ListeningGuidance.pausedCaption.contains(tr("麦克风", "mic")))
-        #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening"))
-                && ListeningGuidance.settingsHint.localizedCaseInsensitiveContains("token"))
-        #expect(!ListeningGuidance.listeningCaption.contains("冻结"))
-        #expect(!ListeningGuidance.pausedHeadline.contains("冻结"))
-        #expect(!ListeningGuidance.pausedCaption.contains("冻结"))
-        #expect(!ListeningGuidance.settingsHint.contains("冻结"))
+        #expect(ListeningGuidance.settingsHint.contains(tr("暂停聆听", "pause listening")))
+        for text in [ListeningGuidance.listeningCaption, ListeningGuidance.pausedHeadline,
+                     ListeningGuidance.pausedCaption, ListeningGuidance.pauseHelp,
+                     ListeningGuidance.settingsHint, ListeningGuidance.menuBarLiveHint] {
+            #expect(!text.contains("冻结"))
+            #expect(!text.localizedCaseInsensitiveContains("token"))
+            #expect(!text.contains("积分"))
+            #expect(!text.localizedCaseInsensitiveContains("credit"))
+        }
     }
 
     @Test func voiceprintWaveMovesWhenListeningAndStaysStillWhenPaused() {

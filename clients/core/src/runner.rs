@@ -13,11 +13,12 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, SampleResult};
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
 use crate::owner;
+use crate::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
@@ -408,17 +409,48 @@ pub fn run_with_output(
             c.start_seed_live(text)?;
             let start = Instant::now();
             let mut last = start;
+            let mut pacer = FramePacer::default();
+            pacer.note_sent(start, c.last_frame_captured_at());
+            let mut action_armed_at: Option<Instant> = None;
+            let mut last_sample = start;
             while start.elapsed() < Duration::from_secs(300) {
                 c.poll_user()?;
                 if c.stopped() {
                     break;
                 }
+                let now = Instant::now();
+                let mut timeout = LOCAL_SAMPLE_INTERVAL
+                    .saturating_sub(now.saturating_duration_since(last_sample))
+                    .min(Duration::from_millis(33));
+                if let Some(due) = pacer.next_due_in(now) {
+                    timeout = timeout.min(due);
+                }
                 let count = c.results.len();
-                c.pump(Duration::from_millis(40))?;
+                let ev = c.pump(timeout)?;
                 if c.stopped() {
                     break;
                 }
-                if count != c.results.len() || last.elapsed() >= Duration::from_millis(300) {
+                let now = Instant::now();
+                let mut flush_now = false;
+                if let Some(posted) = c.take_action_posted_at() {
+                    action_armed_at = Some(posted);
+                    if pacer.note_boundary(Some(posted), true) {
+                        flush_now = true;
+                    }
+                } else if count != c.results.len() {
+                    // Non-mutating result or fallback boundary
+                    let posted = now;
+                    action_armed_at = Some(posted);
+                    if pacer.note_boundary(Some(posted), true) {
+                        flush_now = true;
+                    }
+                }
+                if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
+                    flush_now = true;
+                }
+
+                if flush_now {
+                    pacer.note_attempt(now);
                     let sent = c.capture_once()?;
                     if c.stopped() {
                         break;
@@ -426,7 +458,82 @@ pub fn run_with_output(
                     if !sent {
                         return Err("desktop capture refused".into());
                     }
-                    last = Instant::now();
+                    let done = Instant::now();
+                    pacer.note_sent(done, c.last_frame_captured_at());
+                    action_armed_at = None;
+                    last = done;
+                    last_sample = done;
+                    continue;
+                }
+
+                if now.saturating_duration_since(last_sample) >= LOCAL_SAMPLE_INTERVAL
+                    || pacer.next_due_in(now).is_some_and(|d| d.is_zero())
+                    || action_armed_at.is_some()
+                {
+                    last_sample = now;
+                    match c
+                        .sample_for_pacing()
+                        .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?
+                    {
+                        SampleResult::Unsupported => {
+                            if count != c.results.len() || last.elapsed() >= Duration::from_millis(300) {
+                                let sent = c.capture_once()?;
+                                if c.stopped() {
+                                    break;
+                                }
+                                if !sent {
+                                    return Err("desktop capture refused".into());
+                                }
+                                last = Instant::now();
+                            }
+                        }
+                        SampleResult::Sampled {
+                            changed, captured_at, ..
+                        } => {
+                            let effective_cap = captured_at.or(Some(now));
+                            if pacer.on_sample(changed, now, effective_cap, false) == PaceDecision::SendNow {
+                                pacer.note_attempt(now);
+                                let sent = c.capture_once()?;
+                                if c.stopped() {
+                                    break;
+                                }
+                                if !sent {
+                                    return Err("desktop capture refused".into());
+                                }
+                                let done = Instant::now();
+                                pacer.note_sent(done, c.last_frame_captured_at().or(effective_cap));
+                                if !pacer.has_action_boundary() {
+                                    action_armed_at = None;
+                                }
+                                last = done;
+                            }
+                        }
+                        SampleResult::Idle { captured_at } => {
+                            // If a real action posted >= 80 ms ago and WGC saw
+                            // zero new frames, treat the screen as confirmed
+                            // unchanged and flush one post-action frame now.
+                            let confirmed_idle = action_armed_at
+                                .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
+                                .map(|_| now);
+                            let decision = pacer.on_idle(now, confirmed_idle.or(captured_at));
+                            if decision == PaceDecision::SendNow {
+                                pacer.note_attempt(now);
+                                let sent = c.capture_once()?;
+                                if c.stopped() {
+                                    break;
+                                }
+                                if !sent {
+                                    return Err("desktop capture refused".into());
+                                }
+                                let done = Instant::now();
+                                pacer.note_sent(done, c.last_frame_captured_at().or(confirmed_idle));
+                                if !pacer.has_action_boundary() {
+                                    action_armed_at = None;
+                                }
+                                last = done;
+                            }
+                        }
+                    }
                 }
             }
             if !c.stopped() && start.elapsed() >= Duration::from_secs(300) {
@@ -537,6 +644,17 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
             n => format!("{prefix}: {line} (x{n})"),
         })
         .collect()
+}
+
+/// Bounded settle window after a real action when WGC delivers zero new
+/// frames (e.g. a click that produced no visual change), so verification never
+/// stalls waiting for the 1 s heartbeat.
+const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
+
+/// True when a brain event signals a user/voice turn boundary whose pending
+/// cooled-down frame change should flush immediately.
+fn is_user_turn_boundary(event: Option<&BrainEvent>) -> bool {
+    matches!(event, Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Listening" | "Thinking"))
 }
 
 // Let the window paint after posted input, then check again for delayed UI.
@@ -698,6 +816,12 @@ fn wait_for_task_with_live<T: Transport>(
     let observe_input = c.cfg.owner_token.is_some()
         && c.cfg.client_name.starts_with("stardive-windows/")
         && !c.cfg.mode.posts_nothing();
+    let mut pacer = FramePacer::default();
+    let loop_origin = Instant::now();
+    pacer.note_sent(loop_origin, c.last_frame_captured_at());
+    let mut pacing_supported: Option<bool> = None;
+    let mut action_armed_at: Option<Instant> = None;
+    let mut last_sample = loop_origin;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -708,8 +832,19 @@ fn wait_for_task_with_live<T: Transport>(
             return Ok(());
         }
         let before = c.results.len();
-        let mut timeout = remaining.min(Duration::from_millis(100));
-        if let Some(next) = paint.next {
+        let wall_now = Instant::now();
+        let mut timeout = if pacing_supported == Some(true) {
+            let mut t = remaining.min(LOCAL_SAMPLE_INTERVAL);
+            if let Some(due) = pacer.next_due_in(wall_now) {
+                t = t.min(due);
+            }
+            t
+        } else {
+            remaining.min(Duration::from_millis(100))
+        };
+        if pacing_supported != Some(true)
+            && let Some(next) = paint.next
+        {
             // Even when due, pump once so a queued reply or stop takes priority.
             timeout = timeout.min(next.min(budget).saturating_sub(elapsed()));
         }
@@ -728,6 +863,14 @@ fn wait_for_task_with_live<T: Transport>(
         if now >= budget {
             break;
         }
+        let wall_now = Instant::now();
+        let mut flush_now = false;
+        if let Some(posted) = c.take_action_posted_at() {
+            action_armed_at = Some(posted);
+            if pacing_supported == Some(true) && pacer.note_boundary(Some(posted), true) {
+                flush_now = true;
+            }
+        }
         if observe_input
             && c.results[before..].iter().any(|result| {
                 result.ok
@@ -739,7 +882,99 @@ fn wait_for_task_with_live<T: Transport>(
             })
         {
             paint.posted(now);
+            if action_armed_at.is_none() {
+                action_armed_at = Some(wall_now);
+                if pacing_supported == Some(true) && pacer.note_boundary(Some(wall_now), true) {
+                    flush_now = true;
+                }
+            }
         }
+        if pacing_supported == Some(true) && is_user_turn_boundary(event.as_ref()) && pacer.note_boundary(None, false) {
+            flush_now = true;
+        }
+
+        if pacing_supported != Some(false)
+            && (flush_now
+                || pacing_supported.is_none()
+                || wall_now.saturating_duration_since(last_sample) >= LOCAL_SAMPLE_INTERVAL
+                || pacer.next_due_in(wall_now).is_some_and(|d| d.is_zero())
+                || action_armed_at.is_some())
+        {
+            last_sample = wall_now;
+            if flush_now {
+                pacer.note_attempt(wall_now);
+                c.capture_once()
+                    .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                if c.capture_blocked() {
+                    return Err("desktop capture refused".into());
+                }
+                let done = Instant::now();
+                pacer.note_sent(done, c.last_frame_captured_at());
+                action_armed_at = None;
+                last_frame = elapsed();
+                continue;
+            }
+            match c
+                .sample_for_pacing()
+                .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?
+            {
+                SampleResult::Unsupported => {
+                    pacing_supported = Some(false);
+                }
+                SampleResult::Sampled {
+                    changed, captured_at, ..
+                } => {
+                    pacing_supported = Some(true);
+                    let effective_cap = captured_at.or(Some(wall_now));
+                    if pacer.on_sample(changed, wall_now, effective_cap, false) == PaceDecision::SendNow {
+                        pacer.note_attempt(wall_now);
+                        c.capture_once()
+                            .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                        if c.stopped() {
+                            return Ok(());
+                        }
+                        if c.capture_blocked() {
+                            return Err("desktop capture refused".into());
+                        }
+                        let done = Instant::now();
+                        pacer.note_sent(done, c.last_frame_captured_at().or(effective_cap));
+                        if !pacer.has_action_boundary() {
+                            action_armed_at = None;
+                        }
+                        last_frame = elapsed();
+                    }
+                    continue;
+                }
+                SampleResult::Idle { captured_at } => {
+                    pacing_supported = Some(true);
+                    let confirmed_idle = action_armed_at
+                        .filter(|&posted| wall_now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
+                        .map(|_| wall_now);
+                    if pacer.on_idle(wall_now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
+                        pacer.note_attempt(wall_now);
+                        c.capture_once()
+                            .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                        if c.stopped() {
+                            return Ok(());
+                        }
+                        if c.capture_blocked() {
+                            return Err("desktop capture refused".into());
+                        }
+                        let done = Instant::now();
+                        pacer.note_sent(done, c.last_frame_captured_at().or(confirmed_idle));
+                        if !pacer.has_action_boundary() {
+                            action_armed_at = None;
+                        }
+                        last_frame = elapsed();
+                    }
+                    continue;
+                }
+            }
+        }
+
         if paint.due(now)
             || now.saturating_sub(last_frame) >= HEARTBEAT_FRAME_INTERVAL
             || (now.saturating_sub(last_frame) >= CHANGE_FRAME_INTERVAL && c.has_pending_frame())

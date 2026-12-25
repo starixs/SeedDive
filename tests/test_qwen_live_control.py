@@ -1660,7 +1660,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         if case == "missing":
             await report(None)
         if case == "stale":
-            s.state_t -= 3
+            s.state_t -= 7
         agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
         if case == "no_frame":
             shared_frame()
