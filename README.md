@@ -28,7 +28,7 @@
 
 我们也会向所有开发者分享技术、算法和工程经验，并提供技术支持。
 
-安装时在哪一步卡住过？把那一步写清楚，就可以是你的第一个 PR。也欢迎你为一句容易听错的指令补一个离线测试，或接入你常用的国产大模型。
+安装时在哪一步卡住过？把那一步写清楚，就可以是你的第一个 PR。也欢迎你为一句容易听错的指令补一个离线测试、接入你常用的国产大模型，或加入我们即将启动的 **Intel 芯片 Mac（macOS 14+）适配计划**。
 
 **我们相信，好的技术应当服务于社会。** 欢迎一起建设 StarDive！
 
@@ -44,6 +44,11 @@
 |---|---|---|
 | macOS 14 及以上，Apple 芯片 | [下载 Mac 版（DMG）](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | [登录星图锐识账号](DOUBAO.zh-CN.md)，按积分计费。按需允许屏幕录制、辅助功能和麦克风。 |
 | Windows 10 / 11 x64 | [Windows 桌面版（EXE）](https://www.starixs.com/downloads/stardive) | [主分支桌面版](clients/windows-app/README.md)支持锐识账号。下载前请核对版本，旧版 0.0.6 不支持账号登录。 |
+
+> **macOS 系统支持说明与适配计划**
+> - **当前支持范围**：Mac 版目前仅支持 **macOS 14 及以上版本（Apple 芯片 / M 系列）**，暂不适配 macOS 14 以下系统及 Intel 芯片 Mac。
+> - **后续适配计划**：我们计划于下个月（2027 年 1 月）起逐步推进 **Intel 芯片 Mac（macOS 14+）** 的适配工作。
+> - **欢迎开发者加入适配计划**：如果你手头有 Intel Mac，或熟悉 macOS `x86_64` 构建、打包与兼容性测试，欢迎通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 或直接提交 [Pull Request](https://github.com/starixs/StarDive/compare) 加入我们的适配计划，一起把 StarDive 带给更多 Mac 用户。
 
 在 Mac 上，打开 DMG，把 **StarDive** 拖入「应用程序」，再双击打开。从 0.0.15 起，运行时点击程序坞或菜单栏里的 StarDive 图标就能唤起应用。
 
@@ -82,7 +87,7 @@
 
 ## 在 Mac 上试用
 
-推荐 Apple 芯片、macOS 14 及以上、Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/StarDive.app`。网站上的早期录像使用旧版界面。
+当前仅支持 Apple 芯片、macOS 14 及以上（Intel 芯片 Mac 的 macOS 14+ 适配计划预计于下个月即 2027 年 1 月起逐步推进），需要 Xcode 或命令行工具、Python 3.12 或 3.13。以下命令从当前 `main` 构建，生成 `app/build/StarDive.app`。网站上的早期录像使用旧版界面。
 
 ```sh
 git clone https://github.com/starixs/StarDive.git
