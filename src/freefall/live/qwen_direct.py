@@ -70,13 +70,13 @@ from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
+from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
     HOSTED_REALTIME_MAX_IMAGE_BYTES,
     INSPECT_TOKEN_BUDGET,
     ScaledFrame,
     TileDiffDetector,
-    check_roi_mutation,
     frame_tile_grid_luma,
     logical_to_norm,
     scale_frame,
@@ -3177,7 +3177,7 @@ class QwenDirectLiveAgent:
                 self._inspect_next_reason = "click_loop"
                 return "loop_blocked_same_zone", "failed"
 
-        # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
+        # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
         if (
             self.enable_roi_guard
             and self.s.mode not in ("guide", "dry-run")
@@ -3186,20 +3186,21 @@ class QwenDirectLiveAgent:
         ):
             newest = self.s.ring.newest() or self._latest_frame
             if newest is not None and newest.seq > raw_frame.seq:
-                mutated, diff_val = check_roi_mutation(
-                    raw_frame.jpeg,
-                    newest.jpeg,
+                roi = check_frame_roi_mutation(
+                    raw_frame,
+                    newest,
                     int(cmd.args["x"]),
                     int(cmd.args["y"]),
+                    mode="pre_click",
                     mean_diff_threshold=self.roi_threshold,
                 )
-                if mutated:
+                if roi.mutated:
                     self.stats["roi_blocks"] += 1
                     if windows_desktop_open(self.s) and getattr(self, "_stale_observe_count", 0) < 2:
                         self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
                         self._unconfirmed = ""
-                        return f"skipped_roi_mutated({diff_val:.1f})", "observe"
-                    return f"skipped_roi_mutated({diff_val:.1f})", "failed"
+                        return f"skipped_roi_mutated({roi.score:.1f})", "observe"
+                    return f"skipped_roi_mutated({roi.score:.1f})", "failed"
 
         # The native mapping applies desktop origin and scale exactly once.
         line = dsl_to_stardive_line(cmd, raw_frame.width, raw_frame.height)
@@ -3354,17 +3355,18 @@ class QwenDirectLiveAgent:
                 def _click_change_meaningful(candidate: Frame) -> bool:
                     if parsed.verb not in ("click", "double"):
                         return True
-                    # Fast <2ms check: accept immediately if click ROI changed
-                    # or a meaningful fraction of screen tiles changed; ignore
-                    # tiny unrelated noise (e.g. menu-bar clock tick).
-                    roi_changed, _ = check_roi_mutation(
-                        raw_frame.jpeg,
-                        candidate.jpeg,
+                    # Zero-decode <0.1ms check: accept immediately if click ROI
+                    # changed or a meaningful fraction of screen tiles changed;
+                    # ignore tiny unrelated noise (e.g. menu-bar clock tick).
+                    roi = check_frame_roi_mutation(
+                        raw_frame,
+                        candidate,
                         cmd.args["x"],
                         cmd.args["y"],
+                        mode="post_click",
                         mean_diff_threshold=4.0,
                     )
-                    if roi_changed:
+                    if roi.mutated:
                         return True
                     ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
                     return ratio >= self.diff_detector.changed_tile_ratio
