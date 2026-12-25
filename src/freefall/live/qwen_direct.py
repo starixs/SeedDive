@@ -1450,6 +1450,7 @@ class QwenDirectLiveAgent:
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:
+
                 async def _close_detached(ws=detached_ws) -> None:
                     with suppress(Exception):
                         await ws.close()
@@ -1540,11 +1541,7 @@ class QwenDirectLiveAgent:
 
     def is_running_task(self) -> bool:
         return not self._closed and (
-            (
-                self._active_turn is not None
-                and not self._active_turn.done()
-                and self._active_turn is not self._opening
-            )
+            (self._active_turn is not None and not self._active_turn.done() and self._active_turn is not self._opening)
             or self._has_queued_task()
         )
 
@@ -1561,9 +1558,7 @@ class QwenDirectLiveAgent:
         # dequeued it yet, and never cancel an in-flight prestream send on an
         # active turn (doing so would close the WS mid-step-0).
         has_active = (
-            self._active_turn is not None
-            and not self._active_turn.done()
-            and self._active_turn is not self._opening
+            self._active_turn is not None and not self._active_turn.done() and self._active_turn is not self._opening
         )
         if has_active:
             self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)

@@ -3538,11 +3538,7 @@ class Session:
 
     async def retire_paused_live(self, agent) -> None:
         async with self._mode_change:
-            if (
-                self.live is agent
-                and getattr(agent, "audio_paused", False)
-                and not agent.is_running_task()
-            ):
+            if self.live is agent and getattr(agent, "audio_paused", False) and not agent.is_running_task():
                 provider = agent.backend.name
                 has_pending_options = bool(getattr(agent, "_pending_ask_options", None))
                 await self.live_stop(notify=False)

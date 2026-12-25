@@ -10,7 +10,6 @@ import time
 from collections import deque
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -85,9 +84,16 @@ def test_qwen_inter_step_window_blocks_concurrent_session_work():
             self.allow_step2 = asyncio.Event()
             self.calls = 0
             self.last_telemetry = SimpleNamespace(
-                error="", cancelled=False, transcript="", input_tokens=10,
-                output_tokens=5, audio_tokens=0, image_tokens=10, cached_tokens=0,
-                ttft_ms=10.0, extra={},
+                error="",
+                cancelled=False,
+                transcript="",
+                input_tokens=10,
+                output_tokens=5,
+                audio_tokens=0,
+                image_tokens=10,
+                cached_tokens=0,
+                ttft_ms=10.0,
+                extra={},
             )
 
         async def open(self, system_prompt: str):
@@ -215,7 +221,9 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     async def run():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
-        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
+        s = holder[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws
+        )
         s.owner = True
         s.mode = "guide"
         s.modes.add("guide")
@@ -260,7 +268,9 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
             await agent._run_utterance(None, "第二句落盘", text_input=True)
             await agent._write_queue.join()
             assert agent.stats["write_failures"] == 0
-            with closing(ColdMemoryStore(tmp_path / "fastbrain-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)) as chk:
+            with closing(
+                ColdMemoryStore(tmp_path / "fastbrain-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)
+            ) as chk:
                 assert chk.table_counts()["history_items"] >= 1
         finally:
             release.set()
@@ -321,7 +331,9 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
     async def run():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
-        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
+        s = holder[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws
+        )
         s.owner = True
         s.mode = "guide"
         s.modes.add("guide")
@@ -666,7 +678,12 @@ def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monke
 
         # Case 1: Text instruction targeting read-only Screen 2.
         agent = s.live = QwenDirectLiveAgent(
-            s, adapter=_StubAdapter(["click 500 500\n"]), max_steps=1, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
+            s,
+            adapter=_StubAdapter(["click 500 500\n"]),
+            max_steps=1,
+            heartbeat_s=0.1,
+            idle_disconnect_s=None,
+            db_path=":memory:",
         )
         await agent.start()
         try:
@@ -847,5 +864,3 @@ def test_windows_bridge_state_on_false_task_active_true_does_not_close_stdin(mon
     assert task_obj.live_ready is True
     assert "live_audio_paused" in task_obj.records
     assert any(e.get("kind") == "audio_paused" and e.get("paused") is True for e in emitted)
-
-

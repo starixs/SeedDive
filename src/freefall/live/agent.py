@@ -442,9 +442,7 @@ class LiveAgent:
         return self._audio_paused
 
     def is_running_task(self) -> bool:
-        return not self.closed and (
-            self._awaiting_model or any(not t.done() for t in self.tasks) or self.s.acting
-        )
+        return not self.closed and (self._awaiting_model or any(not t.done() for t in self.tasks) or self.s.acting)
 
     def _drain_audio_queue(self) -> None:
         while not self.audio_q.empty():
