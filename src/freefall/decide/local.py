@@ -281,13 +281,20 @@ def _choice_tokens(text: str) -> set[str]:
     return out
 
 
+# A label edge: CJK writing puts no space between words, so a visible name
+# can sit right against other Han characters ("点击保存", "项目2按钮").
+# Only non-CJK word characters end a label: an ASCII word embedded in a
+# longer token ("Save" in "SaveAs", "项目2" in "项目20") still does not match.
+_NON_CJK_WORD = rf"[^\W{_CJK}]"
+
+
 def _whole_label(text: str, label: str) -> bool:
-    """`label` appears in `text` as a whole word after `normalize`: a CJK
+    """`label` appears in `text` as a whole name after `normalize`: a CJK
     bigram can also match inside a longer phrase, an exact label cannot."""
     label = normalize(label).strip()
     if not label:
         return False
-    return re.search(rf"(?<!\w){re.escape(label)}(?!\w)", normalize(text)) is not None
+    return re.search(rf"(?<!{_NON_CJK_WORD}){re.escape(label)}(?!{_NON_CJK_WORD})", normalize(text)) is not None
 
 
 # AXElement.label() names an option as "<role> <repr(name)>", e.g.

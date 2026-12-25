@@ -148,6 +148,36 @@ def test_choice_prefers_a_whole_cjk_label_over_a_shared_bigram(options, expected
     assert a.probabilities[expected] > a.probabilities[other]
 
 
+@pytest.mark.parametrize(
+    "text,options,expected",
+    [
+        ("点击项目2", ["项目记录2", "项目2"], "项目2"),
+        ("打开项目2", ["项目记录2", "项目2"], "项目2"),
+        ("请选择项目2", ["项目记录2", "项目2"], "项目2"),
+        ("项目2按钮", ["项目记录2", "项目2"], "项目2"),
+        ("点击保存", ["保存并发送", "保存"], "保存"),
+        ("打开保存", ["保存草稿", "保存"], "保存"),
+        ("点击Save", ["Save As", "Save"], "Save"),
+        ("帮我点一下Download", ["Download All", "Download"], "Download"),
+    ],
+)
+def test_cjk_request_keeps_the_whole_label_against_a_shared_bigram(text, options, expected):
+    # A visible name next to Han characters has no spaces around it; it is
+    # still the whole label and must beat an option that only shares bigrams.
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text=text)
+    other = next(o for o in options if o != expected)
+    assert a.choice == expected
+    assert a.probabilities[expected] > a.probabilities[other]
+
+
+def test_a_label_inside_a_longer_number_is_not_a_whole_label():
+    q = Question("target", "choice", "Which?", options=["项目2", "项目20"])
+    (a,) = decide(q, text="打开项目20")
+    assert a.choice == "项目20"
+    assert a.probabilities["项目20"] > a.probabilities["项目2"]
+
+
 def test_choice_asks_when_two_options_fit_equally():
     q = Question("target", "choice", "Which?", options=["Left Search", "Right Search", "Ask for clarification"])
     (a,) = decide(q, text="Two panels both show Search. Select Search.")
