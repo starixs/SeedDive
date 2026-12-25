@@ -227,6 +227,34 @@ def test_linux_other_arch_is_refused(tmp_path, linux_release):
     assert r.returncode != 0 and "x86_64" in r.stderr
 
 
+def test_macos_older_than_14_is_refused(tmp_path, linux_release):
+    r = run(
+        tmp_path,
+        linux_release,
+        tmp_path / "Apps",
+        FREEFALL_OS="Darwin",
+        FREEFALL_ARCH="arm64",
+        FREEFALL_MACOS_VERSION="10.15.4",
+    )
+    assert r.returncode != 0
+    assert "macOS 14" in r.stderr and "10.15.4" in r.stderr and "January 2027" in r.stderr
+    assert not (tmp_path / "Apps").exists()
+
+
+def test_macos_intel_is_refused_with_adaptation_plan(tmp_path, linux_release):
+    r = run(
+        tmp_path,
+        linux_release,
+        tmp_path / "Apps",
+        FREEFALL_OS="Darwin",
+        FREEFALL_ARCH="x86_64",
+        FREEFALL_MACOS_VERSION="14.5",
+    )
+    assert r.returncode != 0
+    assert "Apple silicon" in r.stderr and "x86_64" in r.stderr and "January 2027" in r.stderr
+    assert not (tmp_path / "Apps").exists()
+
+
 def test_windows_distinguishes_the_desktop_download_from_the_msi(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "x", FREEFALL_OS="MINGW64_NT-10.0")
     assert r.returncode == 0
