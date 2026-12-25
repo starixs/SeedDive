@@ -377,6 +377,7 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "update_download"
             | "history"
             | "diagnostic_report"
+            | "feedback_qr"
     ) && (!key_op || official_build())
     {
         return Err("未知操作".into());
@@ -398,10 +399,14 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 | "update_download"
                 | "history"
                 | "diagnostic_report"
+                | "feedback_qr"
         );
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
-    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply" | "update_download");
+    let use_boot = !matches!(
+        op,
+        "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr"
+    );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let journal_id = if matches!(op, "live" | "task" | "voice") {
         req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
@@ -584,7 +589,7 @@ fn journal_enabled() -> bool {
 
 #[tauri::command]
 fn confirmation_default() -> bool {
-    option_env!("STARDIVE_LOCAL_DIRECT_ACTIONS") != Some("1")
+    option_env!("STARDIVE_REQUIRE_CONFIRMATIONS") == Some("1")
 }
 
 #[tauri::command]
@@ -813,6 +818,7 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
         url.as_str(),
         "https://github.com/starixs/StarDive"
             | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
+            | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
             | "https://www.starixs.com/downloads/stardive"
             | "https://www.starixs.com/news/stardive"
     );
@@ -928,6 +934,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "update_download"
                     | "history"
                     | "diagnostic_report"
+                    | "feedback_qr"
             )
         ) && window.label() != "main")
     {

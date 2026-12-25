@@ -117,8 +117,8 @@ function cleanStringMap(value){
 let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
-const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
+const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
+  drive:true,confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
@@ -239,6 +239,8 @@ function voiceProfile(hooks={}){
       }else if(action==="toggle"){
         if(status.enabled)hooks.onEnabled?.();
         else hooks.onDisabled?.();
+      }else if(action==="status"){
+        hooks.onStatus?.(status);
       }
       render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
     }catch(e){
@@ -519,9 +521,14 @@ function settings(){
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
   const voiceCtrl=voiceProfile({
     onEnrolled:()=>{p.speaker="saved";save(p);render();},
-    onEnabled:()=>{if(p.speaker==="off"){p.speaker="saved";save(p);}render();},
+    onEnabled:()=>{if(p.speaker!=="saved"){p.speaker="saved";save(p);}render();},
     onDisabled:()=>{p.speaker="off";save(p);render();},
-    onStatus:()=>{},
+    onStatus:st=>{
+      const savedPref=JSON.parse(localStorage.getItem(prefKey())||"{}");
+      if(st.enrolled&&st.enabled&&st.speakerSaved&&!savedPref.speaker&&p.speaker!=="saved"){
+        p.speaker="saved";save(p);render();
+      }
+    },
   });
   let deviceVersion=0;
   async function listInputs(){
@@ -609,7 +616,7 @@ function settings(){
     resetNotes();
     if(i===2&&!official&&isDirect(p.provider))keyAction("status");
     if(i===4){refresh();memoryAction("read");notesAction("read");}
-    if(i===6){loadVersion();}
+    if(i===6){loadVersion();syncFeedbackQr(false);}
     if(i===7){loadHistory();}
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(groupStarts[j]);});
@@ -1331,6 +1338,65 @@ function settings(){
   };
   $("linkProject").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive"}).catch(()=>{});
   $("linkLicense").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
+  $("linkFeedbackIssue").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"}).catch(()=>{});
+  let feedbackQrSynced=false, feedbackQrBusy=false;
+  function setFeedbackQrStatus(text){
+    $("feedbackQrStatus").textContent=text;
+    $("feedbackQrModalStatus").textContent=text;
+  }
+  function updateFeedbackUiVisibility(){
+    $("openWeChatQr").hidden=!official;
+    $("officialFeedbackCard").hidden=!official;
+    $("ossFeedbackCard").hidden=official;
+    if(!official)$("feedbackQrModal").hidden=true;
+  }
+  async function syncFeedbackQr(force){
+    if(!official||feedbackQrBusy)return;
+    if(feedbackQrSynced&&!force)return;
+    feedbackQrBusy=true;
+    $("refreshFeedbackQr").disabled=$("refreshFeedbackQrModal").disabled=true;
+    if(force)setFeedbackQrStatus("正在同步最新群码…");
+    try{
+      const r=await request("feedback_qr",{remote:true});
+      if(r?.dataUrl&&/^data:image\/(png|jpeg|webp);base64,/.test(r.dataUrl)){
+        $("feedbackQrImg").src=r.dataUrl;
+        $("feedbackQrModalImg").src=r.dataUrl;
+      }
+      if(r?.source==="remote"){
+        feedbackQrSynced=true;
+        setFeedbackQrStatus("已同步云端最新群码");
+      }else if(r?.source==="cache"){
+        feedbackQrSynced=true;
+        setFeedbackQrStatus(force?"网络暂不可用，当前显示本地缓存群码":"当前显示本地缓存群码");
+      }else if(force){
+        setFeedbackQrStatus("网络暂不可用，当前显示内置群码");
+      }else{
+        setFeedbackQrStatus("");
+      }
+    }catch{
+      if(force)setFeedbackQrStatus("刷新失败，当前显示内置群码");
+    }finally{
+      feedbackQrBusy=false;
+      $("refreshFeedbackQr").disabled=$("refreshFeedbackQrModal").disabled=false;
+    }
+  }
+  function openFeedbackQrModal(){
+    if(!official)return;
+    $("feedbackQrModal").hidden=false;
+    syncFeedbackQr(false);
+  }
+  function closeFeedbackQrModal(){
+    $("feedbackQrModal").hidden=true;
+  }
+  $("openWeChatQr").onclick=openFeedbackQrModal;
+  $("feedbackQrBox").onclick=openFeedbackQrModal;
+  $("zoomFeedbackQr").onclick=openFeedbackQrModal;
+  $("closeFeedbackQrModal").onclick=closeFeedbackQrModal;
+  $("feedbackQrModal").onclick=e=>{if(e.target===$("feedbackQrModal"))closeFeedbackQrModal();};
+  $("refreshFeedbackQr").onclick=()=>syncFeedbackQr(true);
+  $("refreshFeedbackQrModal").onclick=()=>syncFeedbackQr(true);
+  document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("feedbackQrModal").hidden)closeFeedbackQrModal();});
+  updateFeedbackUiVisibility();
   $("diagDetailsBtn").onclick=()=>{$("diagDetails").hidden=!$("diagDetails").hidden;};
   $("copyDiagnostic").onclick=async()=>{
     $("diagNote").textContent="正在生成诊断报告…";
@@ -1486,7 +1552,10 @@ function settings(){
       nextBtn.onclick=()=>{obRecording=true;renderOnboarding();};
       if(voiceCtrl.isEnrolled()){
         const keepBtn=document.createElement("button");keepBtn.type="button";keepBtn.className="regular";keepBtn.textContent="保持现状并继续";
-        keepBtn.onclick=()=>{obStep=3;renderOnboarding();};
+        keepBtn.onclick=()=>{
+          if(voiceCtrl.isEnabled()&&p.speaker!=="saved"){p.speaker="saved";save(p);render();}
+          obStep=3;renderOnboarding();
+        };
         foot.insertBefore(keepBtn,nextBtn);
       }
     }else{
@@ -2114,7 +2183,6 @@ function island(){
       return;
     }
     if(busy)return;
-    if(quickOpen)setQuickMenu(false);
     clearChoices();
     stopSpeech();
     const cur=prefs();
@@ -2144,37 +2212,8 @@ function island(){
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
-  let quickOpen=false;
-  function setQuickMenu(open){
-    const menu=$("quickMenu"), modesBox=$("quickModes");
-    if(!menu||!modesBox?.replaceChildren){if(open)panel("settings");return;}
-    quickOpen=Boolean(open);
-    menu.hidden=!quickOpen;
-    pill.classList?.toggle("quick-open",quickOpen);
-    if(quickOpen){
-      edit(false);
-      caption.hidden=true;
-      const cur=prefs();
-      modesBox.replaceChildren();
-      for(const [m,label] of Object.entries(names)){
-        const btn=document.createElement("button");
-        btn.type="button";btn.textContent=label;
-        if(cur.mode===m)btn.className="active";
-        btn.onclick=()=>{
-          if(m==="drive"&&!cur.drive){setQuickMenu(false);panel("settings");return;}
-          cur.mode=m;save(cur);setQuickMenu(false);ready();
-        };
-        modesBox.append(btn);
-      }
-    }else{
-      if(!editing)caption.hidden=false;
-    }
-  }
-  $("more").onclick=()=>{if(busy||recording)panel("settings");else setQuickMenu(!quickOpen);};
-  if($("quickClose"))$("quickClose").onclick=()=>setQuickMenu(false);
-  if($("quickSettings"))$("quickSettings").onclick=()=>{setQuickMenu(false);panel("settings");};
-  if($("quickHistory"))$("quickHistory").onclick=()=>{setQuickMenu(false);panel("history");};
-  caption.onclick=()=>{if(quickOpen)setQuickMenu(false);openInput();};
+  $("more").onclick=()=>panel("settings");
+  caption.onclick=()=>openInput();
   $("keyboard").onclick=e=>input.hidden?openInput():send(e);
   input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape")edit(false);};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
@@ -2264,8 +2303,8 @@ function island(){
 invoke("official_build").then(value=>{
   official=value!==false;
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-  invoke("confirmation_default").catch(()=>true).then(enabled=>{
-    defaults.confirmRisky=enabled!==false;
+  invoke("confirmation_default").catch(()=>false).then(enabled=>{
+    defaults.confirmRisky=enabled===true;
     if($("settings"))settings();else island();
   });
 });

@@ -13,6 +13,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2082,6 +2085,8 @@ def run(req, extra=b""):
         return handle_history(req)
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
+    if op == "feedback_qr":
+        return fetch_feedback_qr(req)
     if op == "screens":
         return screens()
     if op == "apps":
@@ -2434,6 +2439,149 @@ def build_diagnostic_report(req):
         lines.append(f"--- {name}: {len(kept)} lines kept, {left} left out ---")
         lines.extend(kept)
     return dict(report="\n".join(lines))
+
+
+FEEDBACK_QR_DEFAULT_URL = "https://api.raixis.com/api/feedback/stardive-wechat-qr.png"
+FEEDBACK_QR_MAX_BYTES = 2 * 1024 * 1024
+FEEDBACK_QR_CACHE_NAME = "wechat-feedback-qr.png"
+_FEEDBACK_QR_ALLOWED_HOSTS = ("raixis.com", "starixs.com")
+
+
+def validate_feedback_qr_url(raw):
+    """Only allow https:// URLs on raixis.com, starixs.com, or subdomains on port 443."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    parsed = urllib.parse.urlsplit(trimmed)
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    host_raw = parsed.hostname
+    netloc_host = (parsed.netloc.split(":", 1)[0] if parsed.netloc else "")
+    if not host_raw or "%" in netloc_host:
+        return None
+    stripped = host_raw[:-1] if host_raw.endswith(".") else host_raw
+    if not stripped or stripped.startswith(".") or ".." in stripped:
+        return None
+    host = stripped.lower()
+    labels = host.split(".")
+    if not labels or any(
+        not lb or lb.startswith("-") or lb.endswith("-") or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
+        for lb in labels
+    ):
+        return None
+    if not any(host == dom or host.endswith("." + dom) for dom in _FEEDBACK_QR_ALLOWED_HOSTS):
+        return None
+    return trimmed
+
+
+def detect_feedback_qr_mime(data):
+    """Validate image bytes (PNG/JPEG/WebP, <= 2 MiB) so HTML error pages never overwrite cache."""
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    if len(data) < 12 or len(data) > FEEDBACK_QR_MAX_BYTES:
+        return None
+    head = bytes(data[:12])
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _feedback_qr_cache_path():
+    return Path.home() / ".stardive" / "cache" / FEEDBACK_QR_CACHE_NAME
+
+
+def _read_cached_feedback_qr(cache_path):
+    try:
+        data = cache_path.read_bytes()
+    except OSError:
+        return None, None
+    mime = detect_feedback_qr_mime(data)
+    if not mime:
+        return None, None
+    return data, mime
+
+
+def _write_cached_feedback_qr(cache_path, data):
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+class _SafeQRRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not validate_feedback_qr_url(resolved):
+            raise urllib.error.URLError("blocked unsafe QR redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _download_feedback_qr(url, timeout=8.0):
+    safe_url = validate_feedback_qr_url(url)
+    if not safe_url:
+        return None, None
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "Accept": "image/png,image/jpeg,image/webp;q=0.9",
+            "Cache-Control": "no-cache",
+            "User-Agent": "StarDive-Windows",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_SafeQRRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", None) != 200:
+                return None, None
+            final_url = getattr(resp, "geturl", lambda: safe_url)()
+            if not validate_feedback_qr_url(final_url):
+                return None, None
+            data = resp.read(FEEDBACK_QR_MAX_BYTES + 1)
+    except Exception:
+        return None, None
+    mime = detect_feedback_qr_mime(data)
+    if not mime:
+        return None, None
+    return data, mime
+
+
+def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
+    """Fetch/cache official WeChat feedback group QR with strict host & image-header checks."""
+    if not is_official_build():
+        return dict(ok=True, source="disabled", dataUrl="")
+    target_cache = Path(cache_path) if cache_path is not None else _feedback_qr_cache_path()
+    allow_remote = bool(req.get("remote", True))
+    remote_url = validate_feedback_qr_url(FEEDBACK_QR_DEFAULT_URL)
+    if allow_remote and remote_url:
+        fetch_fn = fetcher if fetcher is not None else _download_feedback_qr
+        data, mime = fetch_fn(remote_url)
+        if data and mime:
+            _write_cached_feedback_qr(target_cache, data)
+            b64 = base64.b64encode(data).decode("ascii")
+            return dict(ok=True, source="remote", dataUrl=f"data:{mime};base64,{b64}")
+    cached_data, cached_mime = _read_cached_feedback_qr(target_cache)
+    if cached_data and cached_mime:
+        b64 = base64.b64encode(cached_data).decode("ascii")
+        return dict(ok=True, source="cache", dataUrl=f"data:{cached_mime};base64,{b64}")
+    return dict(ok=True, source="bundled", dataUrl="")
 
 
 def speech_language(req):

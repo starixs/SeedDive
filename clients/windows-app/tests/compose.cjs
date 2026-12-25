@@ -4,7 +4,7 @@ const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
 function island(prefs,defaultAsk=false,reply,official=true,media={}){
-  const events={}, ids={}, tasks=[], focusCalls=[];
+  const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
     dataset:{},setAttribute(){},classList:{add(){},remove(){}}
@@ -14,6 +14,7 @@ function island(prefs,defaultAsk=false,reply,official=true,media={}){
       if(name==="official_build")return {then(fn){fn(official);}};
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
+      if(name==="panel"){panels.push(payload.action);return Promise.resolve();}
       if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(defaultAsk);}};
       if(name==="request"){
         tasks.push(payload.req);
@@ -27,7 +28,7 @@ function island(prefs,defaultAsk=false,reply,official=true,media={}){
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
-  return {events,ids,tasks,focusCalls};
+  return {events,ids,tasks,focusCalls,panels};
 }
 const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
@@ -150,7 +151,7 @@ for(const patch of [{drive:false},{mode:"background"},{mode:"dry-run"},{mode:"gu
   assert.equal(tasks.length,0);
   assert.equal(ids.prompt.hidden,false);
 }
-const {ids,tasks}=island(p);
+const {ids,tasks,panels}=island(p);
 ids.prompt.value="retained";
 ids.keyboard.onclick();
 ids.prompt.onkeydown({key:"Enter",isComposing:true});
@@ -158,6 +159,8 @@ assert.equal(tasks.length,0);
 ids.keyboard.onclick({isTrusted:true});
 assert.equal(tasks[0].compose,undefined);
 assert.equal(tasks[0].text,"retained");
+ids.more.onclick();
+assert.equal(panels.at(-1),"settings");
 for(const mode of ["drive","background","guide","dry-run"]){
   const run=island({...p,mode});
   run.ids.keyboard.onclick();
