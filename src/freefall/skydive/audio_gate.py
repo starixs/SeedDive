@@ -66,6 +66,7 @@ class AudioGate:
         self.reset()
 
     def reset(self):
+        self._warming = False
         self._last_ts = self._last_now = None
         self._pending_bytes = 0
         self.noise_floor = self.profile.initial_noise_floor
@@ -90,6 +91,9 @@ class AudioGate:
     def close_utterance(self):
         if self.state == "open":
             self._close()
+            # Silero needs 512 samples. Its first 320 after reset carry no
+            # verdict about the preceding speech still in the steady window.
+            self._warming = self.detector.available and self.detector.backend != "firered"
 
     def _close(self):
         if self.state == "open" and not self._actual_overlapped:
@@ -173,7 +177,8 @@ class AudioGate:
         detected = prob >= p.vad_threshold
         mean = 0.0
         steady = False
-        if len(self._levels) == 38 and (not neural or prob < max(0.5, p.vad_threshold)):
+        warming, self._warming = self._warming, False
+        if not warming and len(self._levels) == 38 and (not neural or prob < max(0.5, p.vad_threshold)):
             mean = sum(self._levels) / 38
             steady = sum((x - mean) ** 2 for x in self._levels) <= 38 * (0.20 * mean) ** 2
             if steady:
@@ -192,7 +197,7 @@ class AudioGate:
             self.noise_floor = mean
             self._ambient.append(level)
             self._room.append(level)
-        elif self.state == "closed" and not detected:
+        elif self.state == "closed" and not detected and not warming:
             self._ambient.append(level)
             if p.adaptive_floor:
                 self._track(level)

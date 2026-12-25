@@ -393,3 +393,15 @@ def test_close_during_speech(monkeypatch, tmp_path, queued):
     assert (u["outcome"], u["close_reason"]) == ("discarded", "cancelled")
     (window,) = [r for r in rows if r["kind"] == "window"]
     assert window["opens"] == window["calibrated_only_opens"] == 1
+
+
+def test_detector_warmup_after_early_close():
+    g = gate()
+    for _ in range(50):
+        g.feed_packet(tone(3000))
+    assert g.state == "open"
+    g.close_utterance()
+    for _ in range(5):
+        g.feed_packet(tone(3000))
+    assert g.state == "open"
+    assert g.noise_floor == g.shadow_noise_floor == 0
