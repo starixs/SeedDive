@@ -392,6 +392,8 @@ public final class LocalAXGuard {
     /// True when a keyboard command triggers Return/Enter submission (activating a dialog's default button).
     public static func isReturnSubmit(_ command: Command, held: Set<String> = []) -> Bool {
         switch command {
+        case .hold(let key):
+            return isReturnSubmit(.press(keys: [key]), held: held)
         case .press(let keys):
             let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
             let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
@@ -406,6 +408,8 @@ public final class LocalAXGuard {
     /// True when a keyboard command can activate the currently focused button or dialog.
     public static func needsFocusReview(_ command: Command, held: Set<String> = []) -> Bool {
         switch command {
+        case .hold(let key):
+            return needsFocusReview(.press(keys: [key]), held: held)
         case .press(let keys):
             let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
             let activates = normalized.contains("return") || normalized.contains("space")

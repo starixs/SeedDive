@@ -294,6 +294,11 @@ public final class ClientSession {
     }
 
     private var skydive: Bool { LiveProviders.isSkydive(live?.provider) }
+    // Paused typed Qwen turns use the same direct bridge without opening
+    // a live microphone. Epoch and sensitive intent travel on the command.
+    private func needsDirectReview(_ cmd: WireCommand) -> Bool {
+        skydive || cmd.epoch != nil || cmd.sensitive_intent == true
+    }
     private var skydiveSamplingActive: Bool { skydive && config.linkedDisplays == nil && !closed }
 
     private func syncSkydiveSampling() {
@@ -1940,9 +1945,10 @@ public final class ClientSession {
                     if !guarded {
                         if w.frame_ts == nil { w.frame_ts = c.frame_ts }
                         if w.epoch == nil { w.epoch = c.epoch }
-                        if w.readonly_mode == nil { w.readonly_mode = c.readonly_mode }
-                        if w.sensitive_intent == nil { w.sensitive_intent = c.sensitive_intent }
                     }
+                    // A command can tighten a batch policy, never relax it.
+                    if c.readonly_mode == true { w.readonly_mode = true }
+                    if c.sensitive_intent == true { w.sensitive_intent = true }
                     return w
                 }
                 pump()
@@ -2502,61 +2508,47 @@ public final class ClientSession {
         return entries[index].effectiveTs
     }
 
-    private func liveTargetsUnchanged(_ command: Command, since seq: UInt32, reviewMapping: Mapping? = nil) -> Bool {
+    private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
+                                             mapping: Mapping, history: FrameHistory) -> Bool {
         guard let point = command.point else { return false }
-        var targets = [CGPoint(x: point.x, y: point.y)]
-        if case .drag(_, _, let x, let y) = command { targets.append(CGPoint(x: x, y: y)) }
+        var targets = [point]
+        if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
         let entries = history.entries
-        guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
+        guard let first = entries.firstIndex(where: { $0.seq == seq }),
+              mapping.shotW > 0, mapping.shotH > 0 else { return false }
+        let radius = FinalReviewGate.defaultROIPatchRadius
         for index in entries.indices.dropFirst(first + 1) {
             let entry = entries[index]
-            guard let r = entry.changedRect else { return false }
+            guard entry.display == nil || entry.display == mapping.display,
+                  let r = entry.changedRect else { return false }
             if r.isEmpty { continue }
             guard r.count == 4 else { return false }
-            let sameSurface = reviewMapping != nil && entry.display != nil && entry.display == reviewMapping?.display
-            let entryTargets: [CGPoint]
-            if let mapping = reviewMapping, sameSurface, let grid = entry.grid,
-               (grid.width != mapping.shotW || grid.height != mapping.shotH) {
-                let sx = Double(grid.width) / Double(mapping.shotW)
-                let sy = Double(grid.height) / Double(mapping.shotH)
-                entryTargets = targets.map { CGPoint(x: $0.x * sx, y: $0.y * sy) }
-            } else {
-                entryTargets = targets
-            }
-            let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).insetBy(dx: -8, dy: -8)
-            guard entryTargets.contains(where: { changed.contains($0) }) else { continue }
-            // Two distant changes can span a stable button. Only a reviewed
-            // Skydive click can use this evidence. Check every intervening
-            // change against both the model frame and its immediate predecessor.
-            guard let mapping = reviewMapping, let base = entries[first].grid,
-                  let prior = entries[index - 1].grid, let current = entry.grid,
-                  base.width == mapping.shotW, base.height == mapping.shotH,
-                  (0..<base.width).contains(point.x), (0..<base.height).contains(point.y) else { return false }
-            for reference in [base, prior] {
-                let sameDims = reference.width == current.width && reference.height == current.height
-                let allowScaled = sameSurface && reference.cols == current.cols && reference.rows == current.rows
-                guard sameDims || allowScaled else { return false }
-                let refPoint: (x: Int, y: Int)
-                let refRadius: Int
-                if reference.width == mapping.shotW && reference.height == mapping.shotH {
-                    refPoint = point
-                    refRadius = FinalReviewGate.defaultROIPatchRadius
-                } else {
-                    refPoint = (
-                        max(0, min(reference.width - 1, point.x * reference.width / mapping.shotW)),
-                        max(0, min(reference.height - 1, point.y * reference.height / mapping.shotH))
-                    )
-                    refRadius = max(1, FinalReviewGate.defaultROIPatchRadius * reference.width / mapping.shotW)
+            let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+            let sameSurface = entry.display == mapping.display
+            let sx = Double(entry.grid?.width ?? mapping.shotW) / Double(mapping.shotW)
+            let sy = Double(entry.grid?.height ?? mapping.shotH) / Double(mapping.shotH)
+            if !sameSurface && (sx != 1 || sy != 1) { return false }
+            // Filter by the entire patch in the incoming frame's coordinate
+            // space. Never use the drag source as evidence for the drop site.
+            let area = changed.insetBy(dx: -ceil(Double(radius) * sx), dy: -ceil(Double(radius) * sy))
+            for target in targets {
+                guard area.contains(CGPoint(x: Double(target.x) * sx, y: Double(target.y) * sy)) else { continue }
+                guard let current = entry.grid, let base = entries[first].grid,
+                      base.width == mapping.shotW, base.height == mapping.shotH,
+                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return false }
+                // Check both accumulated drift and single-frame changes. The
+                // first transition has just one reference.
+                for ref in index == first + 1 ? [first] : [first, index - 1] {
+                    guard let grid = entries[ref].grid else { return false }
+                    let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
+                    let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
+                                           (radius * grid.height + base.height - 1) / base.height)
+                    if FinalReviewGate.isROIMutated(
+                        source: grid, latest: current, around: location, patchRadius: scaledRadius,
+                        lumaThreshold: FrameGate().threshold, allowCaretBlink: false,
+                        allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
+                    ) { return false }
                 }
-                if FinalReviewGate.isROIMutated(
-                    source: reference,
-                    latest: current,
-                    around: refPoint,
-                    patchRadius: refRadius,
-                    lumaThreshold: FrameGate().threshold,
-                    allowCaretBlink: false,
-                    allowScaledSameSurface: allowScaled && !sameDims
-                ) { return false }
             }
         }
         return true
@@ -2642,7 +2634,9 @@ public final class ClientSession {
             capturedTs: frameCapturedTs,
             epoch: cmd.epoch,
             readonlyMode: cmd.readonly_mode == true,
-            isMutating: command.isMutating,
+            // Match READONLY_BLOCKED_VERBS. Local emergency release does
+            // not use the wire command queue and remains unconditional.
+            isMutating: command.isMutating || command.verb == "move" || command.verb == "release",
             targetValid: true,
             surfaceMutated: false,
             waitMs: waitRequestedMs,
@@ -2696,7 +2690,8 @@ public final class ClientSession {
         // Only full-screen Background can bind a live open. Private folder
         // gestures must retain their normal directory and selection checks.
         let liveBackground = backend.mode == .background && backend.targetApp == nil
-        let liveID = seedActions || (skydive && (liveBackground || command.verb == "click" || command.verb == "open"))
+        let directReview = needsDirectReview(cmd)
+        let liveID = seedActions || (directReview && (liveBackground || command.verb == "click" || command.verb == "open"))
             ? cmd.cmd_id : nil
         let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
         // A bound directory gesture requires both a table entry and a
@@ -2729,7 +2724,7 @@ public final class ClientSession {
             folder = entry
         } else { folder = nil; scoped = nil }
         if let prior = cmd.after_click {
-            guard case .type = command, seedActions || skydive, backend.mode == .background,
+            guard case .type = command, seedActions || directReview, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
@@ -2798,7 +2793,9 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
-        let reviewAct = skydive && config.confirmations && (backend.mode == .drive || backend.mode == .background)
+        let acting = directReview && (backend.mode == .drive || backend.mode == .background)
+        let reviewAct = acting && config.confirmations
+        let checkPatch = acting && ["click", "double", "drag"].contains(command.verb)
         let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
         let keyChordRisk: String? = {
             guard reviewAct else { return nil }
@@ -2828,9 +2825,9 @@ public final class ClientSession {
             sensitiveIntent: cmd.sensitive_intent == true,
             hasHighRiskDialog: knownHighRiskDialog
         )
-        if reviewClick {
+        if checkPatch {
             guard let seq = cmd.frame_seq, let original, original.display == latest?.display, framesHeld == nil,
-                  invalidThrough.map({ seq > $0 }) ?? true, point != nil else {
+                  invalidThrough.map({ seq > $0 }) ?? true, command.point != nil else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
@@ -2845,6 +2842,15 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
+        }
+        // Keep the process lifetime even if AX timed out and there is no
+        // element to compare. A reused PID cannot inherit a prior approval.
+        @Sendable func reviewRecipient() -> ProcessIdentity? {
+            if let point { return backend.clickProcess(at: point) }
+            if let bound = backend.boundTarget() { return bound }
+            let pid = backend.mode == .background
+                ? backend.targetPID(at: nil, waitForLaunch: false) : backend.frontmostPID()
+            return pid.flatMap(backend.processIdentity)
         }
         enum LocalReviewState { case unchecked, approved(AXTargetSnapshot?) }
         // Keep the original ticket and frame across the prompt. No command
@@ -2862,7 +2868,8 @@ public final class ClientSession {
                 approvedSnapshot = snap
             }
             let scopedClick = backend.mode == .background || self.config.isPrivate
-            let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
+            let recipient = reviewClick || reviewFocusKey || keyChordRisk != nil ? reviewRecipient() : nil
+            let owner = scopedClick && reviewClick ? recipient : nil
             let axOutcome: AXReadOutcome
             // Skip re-reading AX after manual approval of a timeout or key chord (no snapshot to re-compare),
             // avoiding a redundant 50 ms stall on an already-approved unresponsive dialog.
@@ -2889,12 +2896,29 @@ public final class ClientSession {
             }
             let target = axOutcome.snapshot
             guard self.generation == ticket else { return }
+            let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
+            var checkedSeq: UInt32?
+            func patchIsCurrent() -> Bool {
+                guard validatePatch else { return true }
+                guard let seq = cmd.frame_seq, let mapping else { return false }
+                let snapshot = self.history
+                guard let last = snapshot.latest?.seq else { return false }
+                if checkedSeq == last { return true }
+                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping, history: snapshot) else {
+                    return false
+                }
+                checkedSeq = last
+                return true
+            }
             let out: ExecOutcome
-            if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
+            if wasApproved && (process == nil || process != recipient) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
                 (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if reviewClick && cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true {
+            } else if !patchIsCurrent() {
                 self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if (reviewFocusKey || keyChordRisk != nil) && (self.surfaceEpoch != surface ||
@@ -2907,12 +2931,8 @@ public final class ClientSession {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
-                self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
+                self.surfaceEpoch != surface || self.clock.now() > frameDeadline {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
-                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if frameDeadline != nil, let seq = cmd.frame_seq, directPixels,
-                      !self.liveTargetsUnchanged(command, since: seq, reviewMapping: mapping) {
-                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
                 // Fail-closed on 50 ms AX IPC timeout or unavailable AX only when
@@ -2936,7 +2956,7 @@ public final class ClientSession {
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
                                               refusalError: failureCode) {
-                        session.work.async { dispatch(.approved(nil), process: owner) }
+                        session.work.async { dispatch(.approved(nil), process: recipient) }
                     }
                 }
                 return
@@ -2944,7 +2964,7 @@ public final class ClientSession {
                 let summary = tr("要执行删除快捷键（\(chord)）吗？", "Run delete shortcut (\(chord))?")
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
-                        session.work.async { dispatch(.approved(nil), process: owner) }
+                        session.work.async { dispatch(.approved(nil), process: recipient) }
                     }
                 }
                 return
@@ -2956,12 +2976,12 @@ public final class ClientSession {
                          "The focused control involves “\(keyword)”. Continue with this key press?")
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
-                        session.work.async { dispatch(.approved(target), process: owner) }
+                        session.work.async { dispatch(.approved(target), process: recipient) }
                     }
                 }
                 return
             } else if !wasApproved, (reviewClick || reviewFocusKey),
-                      cmd.sensitive_intent == true, LocalAXGuard.isGenericOrEmpty(target) {
+                      failClosedOnAXFailure, LocalAXGuard.isGenericOrEmpty(target) {
                 let label = (target?.nameText ?? target?.combinedText ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary: String
@@ -2980,7 +3000,7 @@ public final class ClientSession {
                 }
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
-                        session.work.async { dispatch(.approved(target), process: owner) }
+                        session.work.async { dispatch(.approved(target), process: recipient) }
                     }
                 }
                 return
@@ -2990,9 +3010,20 @@ public final class ClientSession {
                 out = ExecOutcome(ok: false, error: staleErr, via: "none")
             } else {
                 guard self.generation == ticket else { return }
+                let postedBefore = backend.postedCount
                 let preDispatchCheck: () -> String? = { [weak self] in
                     guard let self else { return "stale_context" }
                     if self.generation != ticket { return "stale_context" }
+                    if self.surfaceEpoch != surface && needsView { return "stale_target" }
+                    // AX discovery can block. Revalidate a frame that arrived
+                    // since review, before the gesture can change its own UI.
+                    if backend.postedCount == postedBefore {
+                        if !patchIsCurrent() {
+                            self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                            return "stale_target"
+                        }
+                        if wasApproved && reviewRecipient() != process { return "stale_target" }
+                    }
                     return self.finalReviewGate.checkTemporalAndEpoch(
                         frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
                     ).errorCode
@@ -3032,7 +3063,7 @@ public final class ClientSession {
                                    refusalError: String = "local_ax_guard_cancelled",
                                    proceed: @escaping () -> Void) {
         let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
-        guard let model = overlay?.model, model.confirm == nil, skydive else {
+        guard let model = overlay?.model, model.confirm == nil, needsDirectReview(cmd) else {
             finalReviewGate.recordVeto(.gate4HighRiskSemantic)
             finish(cmd, refusal)
             return
@@ -3047,7 +3078,7 @@ public final class ClientSession {
             } else {
                 frameMatches = self.surfaceEpoch == surface
             }
-            if ok, self.skydive, frameMatches {
+            if ok, self.needsDirectReview(cmd), frameMatches {
                 proceed()
             } else {
                 self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
@@ -3148,7 +3179,7 @@ public final class ClientSession {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
         // A queued keystroke may depend on focus from this click.
-        if skydive, !out.ok, !queue.isEmpty {
+        if needsDirectReview(cmd), !out.ok, !queue.isEmpty {
             let skipped = queue
             queue.removeAll()
             let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")

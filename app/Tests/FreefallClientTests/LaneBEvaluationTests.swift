@@ -52,6 +52,7 @@ struct LaneBEvaluationTests {
             config.confirmations = true
 
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
+            session.executor.stubReviewRecipient()
             session.bindOverlay()
             session.startLive(provider: LiveProviders.raixisSkydive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
@@ -211,6 +212,7 @@ struct LaneBEvaluationTests {
                     configDrive.captureEnabled = false
                     configDrive.inputTap = false
                     let finderSession = ClientSession(config: configDrive, overlay: overlay, poster: poster)
+                    finderSession.executor.stubReviewRecipient()
                     finderSession.bindOverlay()
                     finderSession.startLive(provider: LiveProviders.raixisSkydive)
                     finderSession.handle(Envelope(type: EventType.liveState, ts: 0,

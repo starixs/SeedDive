@@ -519,6 +519,9 @@ public final class Executor {
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            // Keys posted to the shared app's process are not HID events.
+            let via = planned.isEmpty ? "noop"
+                : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             let sentBefore = postedCount
             var t = clock.now()
             do {
@@ -533,24 +536,9 @@ public final class Executor {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
-            } catch let veto as FinalReviewVetoed {
-                let partial = postedCount > sentBefore
-                if partial {
-                    let via = keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep })
-                        ? "pid-events" : "hid-events"
-                    return ExecOutcome(ok: false, error: veto.error, via: via, postedAt: t,
-                                       observed: ["posted": String(postedCount - sentBefore)],
-                                       planned: planned, cursor: cursor)
-                }
-                return ExecOutcome(ok: false, error: veto.error, via: "none", planned: planned, cursor: cursor)
-            } catch let refused as RefusedKeys {
-                return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
             } catch {
-                return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
+                return postingFailure(error, since: sentBefore, via: via, at: t, planned: planned, cursor: cursor)
             }
-            // Keys posted to the shared app's process are not HID events.
-            let via = planned.isEmpty ? "noop"
-                : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             var observed: [String: String] = [:]
             if beforeDown != nil { observed = ["front": "1", "posted": String(postedCount - sentBefore)] }
             if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
@@ -563,6 +551,28 @@ public final class Executor {
                               directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
                               folder: folder, reviewedProcess: reviewedProcess, singleWindow: singleWindow)
         }
+    }
+
+    /// Any event that left the process rules out a zero-delivery refusal,
+    /// including cancellation and errors that occur between two events.
+    private func postingFailure(_ error: Error, since start: Int, via: String, at time: Double,
+                                planned: [OSEvent], cursor: CGPoint?, observed: [String: String] = [:],
+                                targetError: String = "stale_target") -> ExecOutcome {
+        let reason: String
+        switch error {
+        case let veto as FinalReviewVetoed: reason = veto.error
+        case let refused as RefusedKeys: reason = refused.message
+        case is TargetLeftFront: reason = targetError
+        case is CancellationError: reason = "stale_context"
+        default: reason = String(describing: error)
+        }
+        guard postedCount > start else {
+            return ExecOutcome(ok: false, error: reason, via: "none", planned: planned, cursor: cursor)
+        }
+        var receipt = observed
+        receipt["posted"] = String(postedCount - start)
+        return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: receipt,
+                           planned: planned, cursor: cursor)
     }
 
     /// `beforeKey`: checked before each key down and unicode chunk; false
@@ -583,7 +593,6 @@ public final class Executor {
                     usleep(40_000)
                 }
                 if cancelled { throw CancellationError() }
-                if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
                     switch keysTo ?? target {
@@ -604,6 +613,10 @@ public final class Executor {
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
+                // Window, focus and AX checks can block. Fence after these
+                // reads, including cancellation that arrived during a read.
+                if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
+                if cancelled { throw CancellationError() }
                 if e.kind == .mouseUp, evs.contains(where: { $0.kind == .mouseDrag }) {
                     droppedAt = clock.now()
                 }
@@ -794,26 +807,15 @@ public final class Executor {
         }
         do {
             t = try postAll(planned, to: .process(pid), beforeKey: beforeKey) ?? t
-        } catch is TargetLeftFront {
-            if singleWindow != nil {
+        } catch {
+            if error is TargetLeftFront, singleWindow != nil {
                 // Only a bare arrow can reach this check, before its first OS event.
                 return fail(windowCheck == .advanced && postedCount == sentBefore && !cancelled
                             ? "strategy_frame_advanced" : "stale_target")
             }
-            return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
-        } catch let veto as FinalReviewVetoed {
-            let partial = postedCount > sentBefore
-            if partial {
-                var partialObs = observed
-                partialObs["posted"] = String(postedCount - sentBefore)
-                return ExecOutcome(ok: false, error: veto.error, via: "pid-events", postedAt: t,
-                                   observed: partialObs, planned: planned, cursor: cursor)
-            }
-            return fail(veto.error)
-        } catch let refused as RefusedKeys {
-            return fail(refused.message)
-        } catch {
-            return fail("\(error)")
+            return postingFailure(error, since: sentBefore, via: "pid-events", at: t,
+                                  planned: planned, cursor: cursor, observed: observed,
+                                  targetError: beforeKey == nil ? "off_target_window" : "selection_unverified")
         }
         if !directPixels { observed["posted"] = String(postedCount - sentBefore) }
         if let textTarget, stateLock.withLock({ () -> Bool in
@@ -1082,8 +1084,13 @@ public final class Executor {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         let range = NSRange(location: 0, length: value.utf16.count)
-        guard field.isSettable(kAXSelectedTextRangeAttribute), field.setRange(range), field.readRange() == range else {
+        guard field.isSettable(kAXSelectedTextRangeAttribute) else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "none")
+        }
+        if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
+        guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
+        guard field.setRange(range), field.readRange() == range, !cancelled else {
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t)
         }
         selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
@@ -1102,13 +1109,17 @@ public final class Executor {
         let expected = Self.normalizeAXText(text)
         // WebKit can accept AXSelectedText without editing the field.
         // The verified selection spans the whole value. Write it once.
-        guard let attribute = [kAXValueAttribute, kAXSelectedTextAttribute].first(where: field.isSettable),
-              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
-            // An ambiguous write must never be retried as an append.
+        guard let attribute = [kAXValueAttribute, kAXSelectedTextAttribute].first(where: field.isSettable) else {
             return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
         }
-        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
-                           postedAt: t, observed: field.summary(), planned: planned)
+        if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
+        guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
+        let via = attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value"
+        guard field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
+            // An ambiguous write must never be retried as an append.
+            return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t)
+        }
+        return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
     }
 
     static func normalizeAXText(_ s: String) -> String {

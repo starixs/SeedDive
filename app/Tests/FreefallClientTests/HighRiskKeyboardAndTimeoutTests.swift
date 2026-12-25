@@ -134,6 +134,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             overlay?.model.clock = { now }
             overlay?.model.injectedReason = { nil }
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
+            session.executor.stubReviewRecipient()
             session.bindOverlay()
             session.startLive(provider: LiveProviders.raixisSkydive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
@@ -266,6 +267,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             overlay.model.clock = { now }
             overlay.model.injectedReason = { nil }
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
+            session.executor.stubReviewRecipient()
             session.bindOverlay()
             session.startLive(provider: LiveProviders.raixisSkydive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,

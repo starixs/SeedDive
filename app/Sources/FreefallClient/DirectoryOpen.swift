@@ -122,6 +122,7 @@ extension Executor {
         }
         guard hit.isDirectoryTarget, matches() else { return refuse("stale_target", "invalid_element") }
         guard hit.listFocused(), !cancelled else { return refuse("selection_unverified", "list_not_focused") }
+        if let veto = activePreDispatchCheck?() { return refuse(veto, "final_review_vetoed") }
         guard hit.select() else { return refuse("selection_unverified", "selection_unverified", via: "ax-value") }
         guard matches() else { return refuse("stale_target", "row_changed", via: "ax-value") }
         guard hit.readyForKeys(), stillBound() else {
@@ -191,12 +192,12 @@ extension Executor {
                 break pollLoop
             }
         }
-        if let veto = activePreDispatchCheck?() {
-            return refuse(veto, "final_review_vetoed", via: "ax-value")
-        }
         // Never press a menu item for a selection that changed during discovery.
         guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {
             return refuse("selection_unverified", "selection_changed", via: "ax-value")
+        }
+        if let veto = activePreDispatchCheck?() {
+            return refuse(veto, "final_review_vetoed", via: "ax-value")
         }
         let time = clock.now()
         guard !cancelled else { return refuse("stale_target", "row_changed", via: "ax-value") }
@@ -248,6 +249,7 @@ extension Executor {
         guard hit.pid == target.pid, hit.frame.contains(point), hit.enabled, matches(self) else {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
+        if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
         let start = clock.now()
         guard hit.select(), matches(self) else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value",
