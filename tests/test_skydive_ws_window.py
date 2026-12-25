@@ -462,6 +462,7 @@ def test_failed_reopen_does_not_carry_an_old_goal_into_a_later_request(monkeypat
     fresh = _Peer([_Turn(reply="done fresh")])
     failure = asyncio.CancelledError() if cancelled else OSError()
     if hosted:
+        monkeypatch.setenv("RAIXIS_ACCESS_TOKEN", "fake-token")
         monkeypatch.setattr(qwen_realtime, "_authorize", Mock(side_effect=["fake", failure, "fake"]))
         monkeypatch.setattr(qwen_realtime, "hosted_connect", AsyncMock(side_effect=[old, fresh]))
     else:

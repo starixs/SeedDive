@@ -366,7 +366,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             status = exc.response.status_code if isinstance(exc, InvalidStatus) else getattr(exc, "status_code", None)
             if isinstance(exc, ConnectionClosed) and exc.rcvd:
                 status = exc.rcvd.code - 4000
-            if status not in (402, 429, 500, 502, 503, 504) and not isinstance(exc, (OSError, asyncio.CancelledError)):
+            if status not in (402, 429, 500, 502, 503, 504):
                 self._clear_voice_goal()
                 self._recovery_allowed = False
             if isinstance(exc, asyncio.CancelledError):
