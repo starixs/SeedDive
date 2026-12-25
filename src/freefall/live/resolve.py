@@ -398,7 +398,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
                     rest = rest[: -len(suffix)]
                     break
             rest = rest.strip("的")
-            if rest and rest not in {"个", "条", "项", "行", "结果", "按钮", "页面", "窗口", "列表"}:
+            if rest and rest not in {"个", "条", "项", "行", "按钮", "页面", "窗口", "列表"}:
                 content.append(rest)
             continue
         if t not in STOP and t not in ORDINALS:
@@ -734,7 +734,13 @@ def _match_ax(
         roles = _position_roles(roles)
         candidates = [c for c in candidates if c.get("role") in roles]
     # Native Chinese ordinals also use visible text when counting labels.
-    labels_only = explicit_role or (ordinal is not None and bool(roles and content))
+    # So does an ordinaled Chinese name even without a role word ("第二个结果"):
+    # a hidden id or value must not add a row or replace a visible result.
+    labels_only = (
+        explicit_role
+        or (ordinal is not None and bool(roles and content))
+        or (ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content))
+    )
     scored = [(score_candidate(content, roles, c, labels_only=labels_only), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:

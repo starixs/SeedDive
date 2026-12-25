@@ -275,3 +275,50 @@ def test_a_numbered_label_does_not_turn_a_longer_chinese_position_into_the_first
 def test_ambiguous_or_zero_chinese_numbers_do_not_pick_an_ordinal(target):
     rows = [row(i, "AXButton", "下载") for i in range(150)]
     assert match_ax(target, rows) is None
+
+
+@pytest.mark.parametrize(
+    "target, position",
+    [
+        ("第一个结果", 0),
+        ("第二个结果", 1),
+        ("第三个结果", 2),
+        ("最后一个结果", 3),
+        ("倒数第二个结果", 2),
+        ("第2个结果", 1),
+        ("点击第二个结果", 1),
+    ],
+)
+def test_chinese_result_positions_count_result_rows(target, position):
+    rows = [row(i, "AXButton", "结果") for i in range(4)]
+    assert match_ax(target, rows)[0] is rows[position]
+    assert match_ax(target, rows[::-1])[0] is rows[position]
+
+
+def test_a_result_button_is_named_by_a_plain_chinese_click_request():
+    wanted = row(0, "AXButton", "结果")
+    assert match_ax("点击结果", [wanted, row(1, "AXButton", "下载")])[0] is wanted
+
+
+def test_chinese_result_position_skips_rows_with_another_label():
+    controls = [
+        row(0, "AXButton", "下载"),
+        row(1, "AXButton", "结果"),
+        row(2, "AXButton", "下载"),
+        row(3, "AXButton", "结果"),
+    ]
+    assert match_ax("第二个结果", controls)[0] is controls[3]
+
+
+def test_chinese_result_position_counts_only_visible_labels():
+    decoy = row(0, "AXLink", "取消", id="结果", value="结果")
+    results = [row(i + 1, "AXLink", "结果") for i in range(3)]
+    assert match_ax("第二个结果", [decoy, *results])[0] is results[1]
+    assert match_ax("第2个结果", [decoy, *results])[0] is results[1]
+    assert match_ax("第二个结果", [decoy]) is None
+
+
+@pytest.mark.parametrize("target", ["第三个结果", "第九十九个结果", "第二个下载链接"])
+def test_missing_or_mismatched_chinese_result_targets_abstain(target):
+    rows = [row(i, "AXButton", "结果") for i in range(2)]
+    assert match_ax(target, rows) is None
