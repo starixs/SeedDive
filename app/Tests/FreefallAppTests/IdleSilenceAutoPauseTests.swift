@@ -143,13 +143,13 @@ struct IdleSilenceAutoPauseTests {
         #expect(scheduled.count == 3 && scheduled[1].1.isCancelled)
     }
 
-    @Test func busyTaskTypingApprovalAndOffSettingSuppressIdleAutoPause() {
+    @Test func activeTaskAllowsIdleAutoPauseWhileTypingApprovalAndOffSuppressIt() {
         let suite = "IdleSilenceAutoPauseTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = IdleTestMic()
-        let (state, client, _, _) = makeOfficialState(store: store, mic: mic)
+        let (state, client, _, sent) = makeOfficialState(store: store, mic: mic)
         var scheduled: [(TimeInterval, DispatchWorkItem)] = []
         state.scheduleIdlePause = { delay, work in scheduled.append((delay, work)) }
 
@@ -170,15 +170,44 @@ struct IdleSilenceAutoPauseTests {
         #expect(island.phase == .listening)
         #expect(scheduled.count == 2 && !scheduled[1].1.isCancelled)
 
-        // Active task suppresses idle pause; finishing task re-arms.
+        // Active task keeps idle silence armed so long-running tasks can auto-mute without aborting.
         state.label = .working
-        #expect(scheduled[1].1.isCancelled)
-        state.label = .listening
+        #expect(!scheduled[1].1.isCancelled)
+
+        // Firing the idle silence timer during an active task sends live.stop(keep_task: true)
+        // and mutes the mic without emitting NACK or collapsing the working island.
+        scheduled[1].1.perform()
+        island.refresh()
+        #expect(!state.live)
+        #expect(state.listeningPaused)
+        #expect(state.pausedByIdleSilence)
+        #expect(mic.stops == 1)
+        #expect(island.phase == .working)
+        let stopEvent = sent().last
+        #expect(stopEvent?.type == EventType.liveStop)
+        #expect((try? stopEvent?.payload(LiveStop.self).keep_task) == true)
+        #expect(!sent().contains { $0.type == EventType.inputNack })
+
+        // Re-opening live while task is still running resumes listening and re-arms timer on live.state(on: true).
+        island.toggleLive()
+        #expect(state.live && !state.listeningPaused && !state.pausedByIdleSilence)
+        client.handle(Envelope(type: EventType.liveState, ts: 1.5, data: [
+            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+        ]))
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+        ]))
         #expect(scheduled.count == 3 && !scheduled[2].1.isCancelled)
+
+        // Pending confirmation suppresses idle pause.
+        state.overlay.model.requestConfirm(id: "c1", summary: "确认点击", countdown: 10)
+        #expect(scheduled[2].1.isCancelled)
+        state.overlay.model.answerConfirm(false)
+        #expect(scheduled.count == 4 && !scheduled[3].1.isCancelled)
 
         // Setting idlePauseMinutes to 0 disables idle pause completely.
         state.idlePauseMinutes = 0
-        #expect(scheduled[2].1.isCancelled)
-        #expect(scheduled.count == 3)
+        #expect(scheduled[3].1.isCancelled)
+        #expect(scheduled.count == 4)
     }
 }

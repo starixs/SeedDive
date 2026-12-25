@@ -479,7 +479,7 @@ final class IslandSession: ObservableObject {
             guard state.onboarded, !state.listening, !state.waitingForDecision, !state.wantsLive else { return }
             clearPoints()
             heldToTalk = false
-            prepareRequest()
+            if !state.hasActiveTask { prepareRequest() }
             state.setLive(true)
         }
         refresh()

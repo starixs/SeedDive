@@ -14,7 +14,7 @@ import unicodedata
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from io import BytesIO
 
@@ -383,6 +383,13 @@ MAX_TALK_S = 120
 TALK_PACKET_GAP_S = 12.0
 
 
+@dataclass(frozen=True, slots=True)
+class _DetachedVoiceTask:
+    job: asyncio.Task
+    task_id: int | None
+    provider: str
+
+
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -467,6 +474,7 @@ class Session:
         self.display = 0
         self.display_inbox: DisplayInbox | None = None
         self.live = None
+        self._detached_voice_job = None
         self._qwen_text_agent = None
         self._qwen_text_scope = None
         self._live_writes: set[asyncio.Task[None]] = set()
@@ -798,6 +806,8 @@ class Session:
                     self.live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
+            if getattr(self.live, "audio_paused", False):
+                return
             if self.desktop and os.environ.get("STARDIVE_FILTER_MIC") == "1":
                 # This mode owns a single filtered input, the Windows UI pipe.
                 return
@@ -1369,14 +1379,21 @@ class Session:
                     self._start_pointer = pointer
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
-                    if not replay and not required and isinstance(self.live, QwenDirectLiveAgent):
-                        self.live.submit_text(d["text"], pointer=pointer, selection=selection)
+                    if (
+                        not replay
+                        and not required
+                        and isinstance(self.live, QwenDirectLiveAgent)
+                        and self.live.submit_text(d["text"], pointer=pointer, selection=selection)
+                    ):
+                        pass
                     elif (
                         not replay
                         and not required
-                        and self.live is None
+                        and (self.live is None or isinstance(self.live, QwenDirectLiveAgent))
                         and (qwen_spec := self._resolve_qwen_text_spec(live_provider)) is not None
                     ):
+                        if self.live is not None and getattr(self.live, "audio_paused", False):
+                            await self.live_stop(notify=False)
                         await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer, selection=selection)
                     else:
                         await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
@@ -1479,7 +1496,12 @@ class Session:
                     ):
                         self.drop_audio()
             case "live.stop":
-                await self.live_stop()
+                keep_task = d.get("keep_task", False)
+                if not isinstance(keep_task, bool):
+                    raise ValueError("invalid keep_task flag")
+                if set(d) - {"keep_task"}:
+                    raise ValueError("unknown live.stop field")
+                await self.live_stop(keep_task=keep_task, explicit=True)
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
@@ -1507,7 +1529,7 @@ class Session:
                 if task is None:
                     raise ValueError("unknown task")
                 key = task.id
-                if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
+                if self.current == key or (event["type"] == "task.activate" and self.turn_busy()):
                     await self.stop()
                 if event["type"] == "task.activate":
                     # Re-activation keeps the task's origin: a model-added task stays "model".
@@ -1794,9 +1816,31 @@ class Session:
         try:
             store = ColdMemoryStore(db_path, encrypt=False)
             try:
-                store.purge_scope("", vacuum=True)
-            finally:
-                store.close()
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is None:
+                try:
+                    store.purge_scope("", vacuum=True)
+                finally:
+                    store.close()
+            else:
+                try:
+                    store.purge_scope("", vacuum=False)
+                except Exception:
+                    store.close()
+                    raise
+
+                async def _finish_vacuum(target=store) -> None:
+                    try:
+                        await asyncio.to_thread(target._checkpoint_and_vacuum, force=True)
+                    finally:
+                        with suppress(Exception):
+                            await asyncio.to_thread(target.close)
+
+                task = loop.create_task(_finish_vacuum(), name="fastbrain-purge-vacuum")
+                self._live_writes.add(task)
+                task.add_done_callback(self._live_writes.discard)
             self._pending_fastbrain_purge = False
         except Exception as exc:
             self._pending_fastbrain_purge = True
@@ -1936,9 +1980,17 @@ class Session:
         del self._history[:-TASK_HISTORY]
 
     def turn_busy(self, *, excluding=None):
-        """True while a planner task or a Live `act` owns the single turn."""
+        """True while a planner task or a Live turn owns the single turn."""
         job_busy = self.job is not None and not self.job.done() and self.job is not excluding
-        return self.stopping or self.acting or job_busy
+        live = self.live
+        live_busy = False
+        if live is not None:
+            live_turn = getattr(live, "_active_turn", None)
+            if live_turn is not None and not live_turn.done() and live_turn is not getattr(live, "_opening", None):
+                live_busy = live_turn is not excluding
+            elif getattr(live, "_has_queued_task", None) and live._has_queued_task():
+                live_busy = True
+        return self.stopping or self.acting or job_busy or live_busy
 
     def _resolve_qwen_text_spec(self, requested: str | None) -> str | None:
         """Resolve an eligible Qwen Live spec for mic-off typed instructions."""
@@ -1969,6 +2021,11 @@ class Session:
             self._retiring_live_agents.add(agent)
             writer.add_done_callback(lambda _t, a=agent: self._retiring_live_agents.discard(a))
 
+    async def _drain_retiring_writes(self, timeout: float = 0.5) -> None:
+        writers = [t for t in list(self._live_writes) if not t.done()]
+        if writers:
+            await asyncio.wait(writers, timeout=timeout)
+
     async def _close_qwen_text_agent(self) -> None:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
@@ -1990,6 +2047,15 @@ class Session:
         scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
+        if self._qwen_text_agent is None and self._live_writes:
+            await self._drain_retiring_writes()
+        if self._closed:
+            raise ValueError("session closed")
+        self.idle()
+        self.validate_mode(self.mode)
+        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
+            raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:
             self._qwen_text_agent = QwenDirectLiveAgent(
                 self,
@@ -3123,12 +3189,18 @@ class Session:
 
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
+        resuming_paused = False
         async with self._mode_change:
-            if self.live is not None or self.guard_tripped():
+            if self.guard_tripped():
                 return
-            await self._close_qwen_text_agent()
-            self.live_starts += 1
-            self._skydive_start = None
+            if self.live is not None:
+                if not getattr(self.live, "audio_paused", False):
+                    return
+                resuming_paused = True
+            else:
+                await self._close_qwen_text_agent()
+                self.live_starts += 1
+                self._skydive_start = None
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -3189,6 +3261,36 @@ class Session:
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
+        if resuming_paused:
+            async with self._mode_change:
+                if self.guard_tripped():
+                    return
+                if self.live is not None:
+                    if not getattr(self.live, "audio_paused", False):
+                        return
+                    resume_fn = getattr(self.live, "resume_audio", None)
+                    if callable(resume_fn) and resume_fn(spec, record_replay=record_replay):
+                        self.drop_audio()
+                        self.audio_overflow = False
+                        await self.emit(
+                            "live.state",
+                            on=True,
+                            audio_on=True,
+                            task_active=bool(self.live.is_running_task()),
+                            provider=self.live.backend.name,
+                            fps=getattr(self.live.backend, "max_fps", None),
+                            audio_rate=24000,
+                            **(
+                                {"replay_id": self.live.replay.episode_id}
+                                if record_replay and getattr(self.live, "replay", None)
+                                else {}
+                            ),
+                        )
+                        return
+                    await self.live_stop(notify=False)
+                await self._close_qwen_text_agent()
+                self.live_starts += 1
+                self._skydive_start = None
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
@@ -3233,6 +3335,8 @@ class Session:
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
                     filtered = await self._windows_live_input(microphone, candidate == RAIXIS_SKYDIVE)
+                    if self._live_writes:
+                        await self._drain_retiring_writes()
                     if self._skydive_start != opening:
                         return
                     if self._closed or self.guard_tripped():
@@ -3403,17 +3507,102 @@ class Session:
                 await self.live_stop()
             raise
 
-    async def live_stop(self, notify=True, *, disconnected=False):
+    def detach_voice_job(self, job: asyncio.Task, task_id: int | None, provider: str) -> None:
+        """Track a voice-started job detached via `live.stop(keep_task=True)` so completion and hard stops see it."""
+        if job is None or job.done():
+            return
+        detached = _DetachedVoiceTask(job=job, task_id=task_id, provider=provider)
+        self._detached_voice_job = detached
+
+        def _on_done(_done_job: asyncio.Task) -> None:
+            if self._detached_voice_job is not detached:
+                return
+            self._detached_voice_job = None
+            if self._closed or self.live is not None or self.desktop is not None:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(
+                self.emit(
+                    "live.state",
+                    on=False,
+                    audio_on=False,
+                    task_active=False,
+                    provider=detached.provider,
+                )
+            )
+
+        job.add_done_callback(_on_done)
+
+    async def retire_paused_live(self, agent) -> None:
+        async with self._mode_change:
+            if (
+                self.live is agent
+                and getattr(agent, "audio_paused", False)
+                and not agent.is_running_task()
+            ):
+                provider = agent.backend.name
+                has_pending_options = bool(getattr(agent, "_pending_ask_options", None))
+                await self.live_stop(notify=False)
+                if self.desktop is None and not self._closed and self.live is None:
+                    await self.emit(
+                        "live.state",
+                        on=False,
+                        audio_on=False,
+                        task_active=False,
+                        provider=provider,
+                    )
+                if self.desktop is not None and not has_pending_options and not self.turn_busy():
+                    notify_idle = getattr(self.desktop, "notify_muted_idle", None)
+                    if callable(notify_idle):
+                        notify_idle(self)
+
+    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
+        if (
+            keep_task
+            and notify
+            and not disconnected
+            and not self._closed
+            and not self.guard_tripped()
+            and self.live is not None
+        ):
+            pause_fn = getattr(self.live, "pause_audio", None)
+            if callable(pause_fn) and pause_fn():
+                self.live._paused_notified = True
+                await self.emit(
+                    "live.state",
+                    on=False,
+                    audio_on=False,
+                    task_active=True,
+                    provider=self.live.backend.name,
+                )
+                return
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
         self.click_history = None
         self.private_table_span = None
         if agent is None:
+            if not keep_task and self._detached_voice_job is not None:
+                detached, self._detached_voice_job = self._detached_voice_job, None
+                if detached.job is self.job and not detached.job.done():
+                    await self.stop(notify=False)
+                if notify and not self._closed:
+                    await self.emit(
+                        "live.state",
+                        on=False,
+                        audio_on=False,
+                        task_active=False,
+                        provider=detached.provider,
+                    )
+                return
             # Retire the unpublished attempt before yielding. No commands can
             # originate from it, and the client waits for a provider-matched off.
             if notify and opening is not None and not self._closed:
                 await self.emit("live.state", on=False, provider=opening[1])
             return
+        already_notified = getattr(agent, "_paused_notified", False) is True
         if (replay := getattr(agent, "replay", None)) is not None:
             reason = "stop_listening"
             if disconnected:
@@ -3432,9 +3621,11 @@ class Session:
         try:
             # A stopped stream can still be saving the previous conversation.
             stop_stream = getattr(agent, "stop_stream", None)
-            if notify and not self._closed and stop_stream is not None:
+            if not self._closed and stop_stream is not None:
                 self._track_retiring_live(agent)
                 await stop_stream(self._live_writes)
+            elif keep_task and stop_stream is None:
+                await agent.close(keep_task=True)
             else:
                 await agent.close()
         finally:
@@ -3443,9 +3634,27 @@ class Session:
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
-            if notify and self.live is None and self.live_starts == starts:
+            emit_off = notify and (disconnected or explicit or not already_notified)
+            if emit_off and self.live is None and self.live_starts == starts:
                 reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
-                detail = {"error": reason} if disconnected else {}
+                detached_active = (
+                    keep_task
+                    and not disconnected
+                    and self._detached_voice_job is not None
+                    and not self._detached_voice_job.job.done()
+                )
+                detail: dict[str, object] = {}
+                if disconnected:
+                    detail["error"] = reason
+                    if already_notified:
+                        detail["audio_on"] = False
+                        detail["task_active"] = False
+                elif detached_active:
+                    detail["audio_on"] = False
+                    detail["task_active"] = True
+                elif already_notified:
+                    detail["audio_on"] = False
+                    detail["task_active"] = False
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
                 if (
                     delegated is not None
@@ -3529,6 +3738,7 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
+        nested = self.acting and self.acting_owner is asyncio.current_task()
         with self.live_turn() as held:
             if not held:
                 return ["busy: another action is running (task stop to cancel it)"]
@@ -3581,9 +3791,10 @@ class Session:
                     return await brain.raw(lines, frame=step.source)
                 return await brain.raw(lines)
             finally:
-                # A frame-driven turn owns the label until its last step.
-                # Listening releases the client's one-shot clicked field.
-                if step is None:
+                # A frame-driven turn or an outer live_turn batch owns the label
+                # until its last step. Listening releases the client's one-shot
+                # clicked field and held keys.
+                if step is None and not nested and not self.stopping and not self._closed:
                     await self.label("Listening")
 
     async def insert_answer(self, text):
@@ -3669,11 +3880,27 @@ class Session:
                     self.tasks.done(self.current)
                     self.current = None
                     self.tasks.requeue_active()  # as at the end of plan()
+                detached_provider = None
+                if self._detached_voice_job is not None:
+                    detached_provider = self._detached_voice_job.provider
+                    self._detached_voice_job = None
+                if self.live is not None and getattr(self.live, "audio_paused", False):
+                    detached_provider = self.live.backend.name
+                    await self.live_stop(notify=False)
             finally:
                 # Never leave the session busy for good, even when the caller is
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
+                if self.desktop is None and detached_provider is not None and not self._closed and self.live is None:
+                    with suppress(Exception):
+                        await self.emit(
+                            "live.state",
+                            on=False,
+                            audio_on=False,
+                            task_active=False,
+                            provider=detached_provider,
+                        )
                 # A failed task update must not prevent clients from releasing held input.
                 try:
                     await self.publish_tasks()

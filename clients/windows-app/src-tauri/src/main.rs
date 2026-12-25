@@ -550,6 +550,16 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 }
 
 #[tauri::command]
+async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, active: bool) -> Result<(), String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"live_audio":active})))
+        .await
+        .map_err(|_| "实时语音控制失败".to_string())
+}
+
+#[tauri::command]
 async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
     let trimmed = text.trim();
     if window.label() != "island"
@@ -902,6 +912,7 @@ fn main() {
             open_external,
             install_update,
             live_pcm,
+            live_audio,
             live_text,
             native_mic_devices,
             native_mic_start,

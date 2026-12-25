@@ -362,6 +362,16 @@ class SeedRealtimeBackend:
         self.on_delivery: Callable[[str, str], None] | None = None
 
     @property
+    def active_task(self) -> bool:
+        """True only while a response generation or tool batch/continuation is in flight."""
+        r = self._replies
+        return bool(r.phase is _Phase.ACTIVE or r.batches or r.trigger == "tool")
+
+    def discard_input_audio(self) -> None:
+        self._onset = _SpeechOnset()
+        self._pcm.clear()
+
+    @property
     def reply_pending(self) -> bool:
         r = self._replies
         # A bare ASR start can be room noise. Local speech keeps the idle

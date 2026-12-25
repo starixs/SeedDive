@@ -1166,7 +1166,11 @@ class WireSink(Executor):
                 or held_job is None
                 or s.job is not held_job
                 or held_job.cancelling()
-                or (s.live is not live and not (getattr(live, "hosted", None) and s.live is None))
+                or (
+                    s.live is not live
+                    and not (getattr(live, "hosted", None) and s.live is None)
+                    and not getattr(live, "detached_job", False)
+                )
                 or getattr(live, "job", held_job) is not held_job
             ):
                 timeline_mark("speech_hold_aborted", cmd_id=item["cmd_id"], verb=cmd.verb)

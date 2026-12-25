@@ -35,6 +35,7 @@ import Testing
         "ClientState": { _ = try JSONDecoder().decode(ClientState.self, from: $0) },
         "FrameMeta": { _ = try JSONDecoder().decode(FrameMeta.self, from: $0) },
         "LiveStart": { _ = try JSONDecoder().decode(LiveStart.self, from: $0) },
+        "LiveStop": { _ = try JSONDecoder().decode(LiveStop.self, from: $0) },
         "AXElementInfo": { _ = try JSONDecoder().decode(AXElementInfo.self, from: $0) },
         "AXResult": { _ = try JSONDecoder().decode(AXResult.self, from: $0) },
         "AXElements": { _ = try JSONDecoder().decode(AXElements.self, from: $0) },
@@ -99,5 +100,7 @@ import Testing
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: [:])).isSubset(of: known("CommandResult")))
         #expect(try keys(InputNack(scope: .escape, cmdIDs: [], released: [])).isSubset(of: known("InputNack")))
         #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
+        #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
+        #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
     }
 }

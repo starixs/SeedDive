@@ -279,12 +279,32 @@ public struct LiveStart: Codable, Equatable, Sendable {
     }
 }
 
+public struct LiveStop: Codable, Equatable, Sendable {
+    /// True stops only microphone listening/audio upload and keeps any running task alive.
+    public var keep_task: Bool?
+    public init(keepTask: Bool? = nil) {
+        self.keep_task = keepTask
+    }
+}
+
 public struct LiveState: Codable, Equatable, Sendable {
     public var on: Bool
+    public var audio_on: Bool?
+    public var task_active: Bool?
     public var provider: String?
     public var fps: Double?
     public var replay_id: String?
     public var error: String?
+    public init(on: Bool, audio_on: Bool? = nil, task_active: Bool? = nil, provider: String? = nil,
+                fps: Double? = nil, replay_id: String? = nil, error: String? = nil) {
+        self.on = on
+        self.audio_on = audio_on
+        self.task_active = task_active
+        self.provider = provider
+        self.fps = fps
+        self.replay_id = replay_id
+        self.error = error
+    }
 }
 
 public struct LiveTranscript: Codable, Equatable, Sendable {

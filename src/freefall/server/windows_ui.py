@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 import sys
@@ -26,6 +27,12 @@ _pending = {}
 _previous = None
 _prepared_mic = None
 _prepared_asr = None
+_paused_live_spec = None
+_paused_live_speak = False
+_windows_muted_with_task = False
+_suppress_live_off = False
+_live_ctrl_queue: deque[tuple[str, object]] = deque()
+_live_audio_worker = None
 
 
 async def prepare_planner(cfg):
@@ -131,11 +138,18 @@ def start():
 
 
 def attach(session):
-    global _loop, _session
+    global _loop, _session, _paused_live_spec, _paused_live_speak, _windows_muted_with_task
+    global _suppress_live_off, _live_audio_worker
     if not (_enabled and session.owner and session.platform == "windows"):
         return False
     _loop = asyncio.get_running_loop()
     _session = session
+    _paused_live_spec = None
+    _paused_live_speak = False
+    _windows_muted_with_task = False
+    _suppress_live_off = False
+    _live_ctrl_queue.clear()
+    _live_audio_worker = None
     provider = os.environ.get("STARDIVE_MEMORY_PROVIDER")
     if provider in ("ark", "raixis") and session.cfg.provider.startswith(provider + ":"):
         from .windows_memory import Memory
@@ -217,7 +231,12 @@ def _stop_backlog(session, agent, reason, arrived, **clocks):
 async def _filter_packets(session, agent):
     # Keep stop requests and screen acknowledgements independent of CPU inference.
     try:
-        while agent.mic_packets and session.live is agent and not session._closed:
+        while (
+            agent.mic_packets
+            and session.live is agent
+            and not session._closed
+            and not getattr(agent, "audio_paused", False)
+        ):
             arrived, packet, generation = agent.mic_packets.popleft()
             if generation != getattr(agent, "_generation", None):
                 continue
@@ -226,10 +245,17 @@ async def _filter_packets(session, agent):
                 return
             filtering = time.monotonic()
             pcm = await asyncio.to_thread(agent.windows_input.push, packet)
+            if getattr(agent, "audio_paused", False):
+                return
             filtered = time.monotonic()
             blocked = getattr(agent, "audio_backpressured", None)
             waiting = False
-            while session.live is agent and not session._closed and not agent.mic_overflow:
+            while (
+                session.live is agent
+                and not session._closed
+                and not agent.mic_overflow
+                and not getattr(agent, "audio_paused", False)
+            ):
                 if generation != getattr(agent, "_generation", None):
                     break
                 if time.monotonic() - arrived > 1.0:
@@ -264,7 +290,153 @@ async def _filter_packets(session, agent):
             await session.live_stop()
 
 
+def _has_active_windows_task(session) -> bool:
+    live = getattr(session, "live", None)
+    running_live = callable(getattr(live, "is_running_task", None)) and bool(live.is_running_task())
+    return running_live or bool(session.turn_busy())
+
+
+def notify_muted_idle(session) -> None:
+    global _paused_live_spec, _windows_muted_with_task
+    if session._closed or session.live is not None or session.turn_busy():
+        return
+    if not (_windows_muted_with_task or _paused_live_spec):
+        return
+    _paused_live_spec = None
+    _windows_muted_with_task = False
+    send("live", kind="ended", reason="muted")
+
+
+def _watch_detached_job(session, job) -> None:
+    if job is None or job.done():
+        return
+
+    def _done(done_job) -> None:
+        if session._closed or not _windows_muted_with_task or session.live is not None:
+            return
+        if session.job is not done_job:
+            return
+        if getattr(session, "asked", None):
+            return
+        notify_muted_idle(session)
+
+    job.add_done_callback(_done)
+
+
+async def _set_live_audio(session, active: bool) -> None:
+    global _paused_live_spec, _paused_live_speak, _windows_muted_with_task, _suppress_live_off
+    if session._closed or not session.owner:
+        return
+    if not active:
+        agent = session.live
+        if agent is None:
+            if not session.turn_busy():
+                notify_muted_idle(session)
+            return
+        if hasattr(agent, "mic_packets"):
+            agent.mic_packets.clear()
+        spec = getattr(agent, "spec", None) or getattr(getattr(agent, "backend", None), "name", None)
+        speak = bool(getattr(agent, "speak", False))
+        pause_fn = getattr(agent, "pause_audio", None)
+        if callable(pause_fn) and pause_fn():
+            _paused_live_spec = spec
+            _paused_live_speak = speak
+            _windows_muted_with_task = True
+            send("live", kind="audio_paused", paused=True)
+            return
+        if _has_active_windows_task(session):
+            _paused_live_spec = spec
+            _paused_live_speak = speak
+            _windows_muted_with_task = True
+            running_job = session.job
+            await session.live_stop(notify=False, keep_task=True)
+            _watch_detached_job(session, running_job)
+            send("live", kind="audio_paused", paused=True)
+            return
+        # Idle mute on Windows: cleanly release the live session and screen capture.
+        _paused_live_spec = None
+        _windows_muted_with_task = False
+        await session.live_stop(notify=False, keep_task=False)
+        send("live", kind="ended", reason="muted")
+        return
+    agent = session.live
+    if agent is not None and getattr(agent, "audio_paused", False):
+        spec = getattr(agent, "spec", None) or getattr(getattr(agent, "backend", None), "name", None)
+        resume_fn = getattr(agent, "resume_audio", None)
+        if spec and callable(resume_fn) and resume_fn(spec):
+            _paused_live_spec = None
+            _windows_muted_with_task = False
+            send("live", kind="audio_paused", paused=False)
+            return
+    if session.live is None and _paused_live_spec:
+        spec, speak = _paused_live_spec, _paused_live_speak
+        _suppress_live_off = True
+        try:
+            await session.live_start(spec, speak=speak)
+        except Exception:
+            # Keep the running task alive and roll UI back to muted on failure.
+            send("live", kind="audio_paused", paused=True, error="恢复收音失败，当前任务继续执行。")
+            return
+        finally:
+            _suppress_live_off = False
+        _paused_live_spec = None
+        _windows_muted_with_task = False
+        send("live", kind="audio_paused", paused=False)
+
+
+async def _drain_live_audio(session) -> None:
+    global _live_audio_worker
+    try:
+        while _live_ctrl_queue and not session._closed:
+            kind, value = _live_ctrl_queue.popleft()
+            if kind == "audio":
+                await _set_live_audio(session, bool(value))
+            elif kind == "text":
+                await _submit_live_text(session, str(value))
+    finally:
+        _live_audio_worker = None
+        if _live_ctrl_queue and not session._closed:
+            _live_audio_worker = asyncio.create_task(_drain_live_audio(session))
+
+
+def _enqueue_live_ctrl(session, kind: str, value: object) -> None:
+    global _live_audio_worker
+    if kind == "audio" and _live_ctrl_queue and _live_ctrl_queue[-1][0] == "audio":
+        _live_ctrl_queue[-1] = ("audio", value)
+    else:
+        _live_ctrl_queue.append((kind, value))
+    if _live_audio_worker is None or _live_audio_worker.done():
+        _live_audio_worker = asyncio.create_task(_drain_live_audio(session))
+
+
+async def _submit_live_text(session, text: str) -> None:
+    if session._closed or not session.owner:
+        return
+    live = getattr(session, "live", None)
+    if live is not None and hasattr(live, "submit_text") and live.submit_text(text):
+        return
+    from ..config import RAIXIS_SKYDIVE
+
+    spec = _paused_live_spec
+    try:
+        if spec and (spec == RAIXIS_SKYDIVE or spec.startswith("qwen-direct:")):
+            job = await session.start_qwen_text(text, spec)
+            if _windows_muted_with_task:
+                _watch_detached_job(session, job)
+            return
+        await session.start(text, user=True)
+        if _windows_muted_with_task:
+            _watch_detached_job(session, session.job)
+    except Exception:
+        send("problem", code="task", text="提交选项失败，请重试。")
+
+
 def _receive(msg):
+    if "live_audio" in msg and isinstance(msg["live_audio"], bool):
+        session = _session
+        if session and not session._closed and session.owner and os.environ.get("STARDIVE_LIVE") == "1":
+            _enqueue_live_ctrl(session, "audio", msg["live_audio"])
+        return
     if "pcm" in msg:
         session = _session
         if (
@@ -272,6 +444,7 @@ def _receive(msg):
             and not session._closed
             and session.owner
             and session.live is not None
+            and not getattr(session.live, "audio_paused", False)
             and os.environ.get("STARDIVE_LIVE") == "1"
             and isinstance(msg["pcm"], str)
             and len(msg["pcm"]) == 2732
@@ -308,14 +481,19 @@ def _receive(msg):
             future.set_result(msg.get("ok") is True)
     elif isinstance(msg.get("live_text"), str) and _session and not _session._closed and _session.owner:
         text = msg["live_text"].strip()[:200]
-        live = getattr(_session, "live", None)
-        if text and live is not None and hasattr(live, "submit_text"):
-            live.submit_text(text)
+        if text:
+            ctrl_busy = (_live_audio_worker is not None and not _live_audio_worker.done()) or bool(_live_ctrl_queue)
+            live = getattr(_session, "live", None)
+            if not ctrl_busy and live is not None and hasattr(live, "submit_text") and live.submit_text(text):
+                return
+            _enqueue_live_ctrl(_session, "text", text)
     elif msg.get("action") == "clear" and _session and not _session._closed:
         _session.draw_event({"kind": "cleared", "by": "user", "ids": []})
 
 
 def send(event, **data):
+    if _suppress_live_off and event == "live" and data.get("kind") == "state" and data.get("on") is False:
+        return
     print("SDUI " + json.dumps(dict(event=event, **data), ensure_ascii=True, allow_nan=False), flush=True)
 
 

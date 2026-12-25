@@ -135,4 +135,53 @@ import Testing
         // proving `listening(host: "::1", ...)` genuinely probed IPv6 rather than falling back to 127.0.0.1.
         #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
     }
+
+    // #13: Executor.waitRunning aborts immediately on cancel() instead of blocking `work` for launchWait
+    @Test func waitRunningAbortsImmediatelyWhenCancelled() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.launchWait = 2.0
+        ex.runningPID = { _ in nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+            ex.cancel()
+        }
+        let t0 = Date()
+        let pid = ex.waitRunning("/Applications/NeverLaunches.app")
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(pid == nil)
+        #expect(elapsed < 0.4, "waitRunning must exit promptly when cancelled (took \(elapsed)s)")
+    }
+
+    // #14: Executor.selectedAll stays thread-safe under concurrent releaseAll()
+    @Test func selectedAllRemainsThreadSafeUnderConcurrentRelease() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        let field = Executor.AXTextField(
+            readValue: { "hello" },
+            isSettable: { _ in true },
+            set: { _, _ in true }
+        )
+        var fieldWithRange = field
+        fieldWithRange.readRange = { NSRange(location: 0, length: 5) }
+        fieldWithRange.setRange = { _ in true }
+        let group = DispatchGroup()
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global().async {
+                for _ in 0..<400 {
+                    _ = ex.selectAll(field: fieldWithRange, pid: 1, planned: [], matchesFocus: { _ in true })
+                    _ = ex.selectedAll
+                }
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                for _ in 0..<400 {
+                    ex.releaseAll()
+                }
+                group.leave()
+            }
+        }
+        group.wait()
+        ex.releaseAll()
+        #expect(ex.selectedAll == nil)
+    }
 }

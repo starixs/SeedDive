@@ -97,7 +97,7 @@
         {"if": {"properties": {"type": {"const": "client.state"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ClientState"}}}},
         {"if": {"properties": {"type": {"const": "media.frame.meta"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/FrameMeta"}}}},
         {"if": {"properties": {"type": {"const": "live.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStart"}}}},
-        {"if": {"properties": {"type": {"const": "live.stop"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
+        {"if": {"properties": {"type": {"const": "live.stop"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStop"}}}},
         {"if": {"properties": {"type": {"const": "ax.result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXResult"}}}},
         {"if": {"properties": {"type": {"const": "ax.elements"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXElements"}}}},
         {"if": {"properties": {"type": {"const": "memory.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/MemorySet"}}}},
@@ -125,10 +125,14 @@
       "description": "The brain always fills id, session and ts.",
       "required": ["type", "id", "session", "ts", "data"]
     },
-    "Empty": {
-      "x-events": ["live.stop"], "x-direction": "client-to-brain",
-      "type": "object", "additionalProperties": false, "properties": {},
-      "examples": [{}]
+    "LiveStop": {
+      "x-events": ["live.stop"], "x-direction": "client-to-brain", "x-swift": "LiveStop",
+      "description": "End microphone listening. When keep_task is true, only audio capture/upload stops and any already running task continues to completion; omitted or false preserves the full live stop.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "keep_task": {"type": "boolean", "description": "True stops only voice listening/audio input without cancelling an in-flight task."}
+      },
+      "examples": [{}, {"keep_task": true}]
     },
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
@@ -649,13 +653,15 @@
       "type": "object", "required": ["on"], "additionalProperties": false,
       "properties": {
         "on": {"type": "boolean"},
+        "audio_on": {"type": "boolean", "description": "Optional explicit microphone-ingestion state. When false alongside on=false and task_active=true, audio capture stopped while the live task continues draining."},
+        "task_active": {"type": "boolean", "description": "Optional explicit task-draining state. When true alongside on=false, clients retain live execution semantics and sampling across intermediate Listening labels until task_active=false, Paused, or a hard stop."},
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
         "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private Skydive recording. Never a file path."},
         "error": {"type": "string"}
       },
-      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}]
+      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}, {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}, {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}]
     },
     "LiveTranscript": {
       "x-events": ["live.transcript"], "x-direction": "brain-to-client", "x-swift": "LiveTranscript",

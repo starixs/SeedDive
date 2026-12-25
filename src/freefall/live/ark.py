@@ -101,9 +101,21 @@ class ArkConversation:
         self.discard = False
         self.generation = 0
         self.closed = False
+        self.detached_job = False
         self.turn: asyncio.Task | None = None
         self.job: asyncio.Task | None = None
         self.task_id = None
+        detached = getattr(session, "_detached_voice_job", None)
+        if (
+            detached is not None
+            and detached.job is session.job
+            and session.job is not None
+            and not session.job.done()
+            and detached.task_id == session.current
+        ):
+            self.job, self.task_id = detached.job, detached.task_id
+            self.scope = self._scope()
+            session._detached_voice_job = None
         self.confirmation = None
         self._onset_seq: int | None = None
         self._partial_seq: int | None = None
@@ -629,8 +641,20 @@ class ArkConversation:
             task.cancel()
         return tasks
 
-    async def close(self):
+    async def close(self, *, keep_task: bool = False):
         self.closed = True
+        if keep_task:
+            self.detached_job = True
+            if self.job is not None and self.s.job is self.job and not self.job.done():
+                self.s.detach_voice_job(self.job, self.task_id, self.backend.name)
+            self.generation += 1
+            self._discard_audio()
+            self._listening.set()
+            pending = [task for task in self.pending if not task.done() and task is not asyncio.current_task()]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return
         pending = self.cancel_tools()
         await asyncio.gather(*pending, return_exceptions=True)
         await self._drain(self.job, self.task_id)

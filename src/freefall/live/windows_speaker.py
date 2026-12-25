@@ -369,8 +369,8 @@ class SpeakerConversation(ark.ArkConversation):
         self._release()
         return super().cancel_tools()
 
-    async def close(self):
+    async def close(self, *, keep_task: bool = False):
         try:
-            await super().close()
+            await super().close(keep_task=keep_task)
         finally:
             self.speaker.clear()

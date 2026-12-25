@@ -956,6 +956,7 @@ class Task:
         self.partial_received = False
         self.live_id = None
         self.live_ready = False
+        self.live_ended_cleanly = False
         self.live_error = None
         self.event_error = None
         self.live_audio = False
@@ -1003,6 +1004,9 @@ class Task:
         if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
             self.record("live_limit")
             return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
+        if self.live_id and self.live_ended_cleanly and state in ("pipe", "done"):
+            self.record("live_muted_done")
+            return dict(text="\n".join(self.answers) or "已暂停聆听，停止语音和画面共享。", muted=True)
         if state == "task_stopped":
             if self.approval_error:
                 state = self.approval_error
@@ -1050,6 +1054,22 @@ class Task:
                     continue
                 if data.get("played") is True and self.reply_voice and data.get("stream") == self.live_id:
                     self.record("voice_played")
+                    continue
+                if "live_audio" in data:
+                    active = data["live_audio"]
+                    if (
+                        self.live_id
+                        and self.live_ready
+                        and data.get("stream") == self.live_id
+                        and isinstance(active, bool)
+                    ):
+                        with self.pipe:
+                            if self.service and self.service.poll() is None:
+                                try:
+                                    self.service.stdin.write((json.dumps({"live_audio": active}) + "\n").encode())
+                                    self.service.stdin.flush()
+                                except (OSError, ValueError):
+                                    pass
                     continue
                 if "text" in data:
                     text = data["text"]
@@ -1225,6 +1245,18 @@ class Task:
                 kind = msg.get("kind")
                 if kind == "reply_only":
                     emit("live", stream=self.live_id, kind="reply_only")
+                if kind == "audio_paused":
+                    paused = msg.get("paused") is True
+                    self.record("live_audio_paused" if paused else "live_audio_resumed")
+                    extra = {"error": str(msg["error"])[:200]} if msg.get("error") else {}
+                    emit("live", stream=self.live_id, kind="audio_paused", paused=paused, **extra)
+                if kind == "ended":
+                    self.live_ended_cleanly = True
+                    self.live_ready = False
+                    self.record("live_ended_muted")
+                    emit("live", stream=self.live_id, kind="state", on=False)
+                    if self.client and not self.client.stdin.closed:
+                        self.client.stdin.close()
                 if kind == "view" and msg.get("status") in ("stale", "ready"):
                     self.record("live_view_" + msg["status"])
                     emit("live", stream=self.live_id, kind="view", status=msg["status"])
@@ -1235,6 +1267,10 @@ class Task:
                     if self.reply_voice and self.live_ready and answer:
                         self.queue_reply(answer)
                 if kind == "state":
+                    if msg.get("on") is False and msg.get("task_active") is True:
+                        self.record("live_audio_paused")
+                        emit("live", stream=self.live_id, kind="audio_paused", paused=True)
+                        continue
                     with self.startup_lock:
                         if not self.awaiting_live and self.live_error:
                             continue
@@ -2095,6 +2131,72 @@ def _history_path():
     return Path.home() / ".stardive" / "task-history.json"
 
 
+def _acquire_history_lock(fh):
+    deadline = time.monotonic() + 2.0
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+    else:
+        import fcntl
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+
+def _release_history_lock(fh):
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _HistoryLock:
+    def __init__(self):
+        self.fh = None
+
+    def __enter__(self):
+        lock_path = _history_path().with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.fh = lock_path.open("a+b")
+            _acquire_history_lock(self.fh)
+        except OSError:
+            self.fh = None
+        return self
+
+    def __exit__(self, *_):
+        if self.fh is not None:
+            _release_history_lock(self.fh)
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
 def _load_history():
     path = _history_path()
     try:
@@ -2107,9 +2209,17 @@ def _load_history():
 def _save_history(entries):
     path = _history_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".task-history-", suffix=".tmp", delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def record_history_entry(req, *, status, result, started):
@@ -2130,9 +2240,10 @@ def record_history_entry(req, *, status, result, started):
             startedAt=int(started * 1000),
             durationMs=max(0, int((time.time() - started) * 1000)),
         )
-        items = _load_history()
-        items.insert(0, entry)
-        _save_history(items)
+        with _HistoryLock():
+            items = _load_history()
+            items.insert(0, entry)
+            _save_history(items)
     except Exception:
         pass
 
@@ -2141,12 +2252,14 @@ def handle_history(req):
     action = req.get("action") or "list"
     if action == "clear":
         try:
-            _save_history([])
+            with _HistoryLock():
+                _save_history([])
         except OSError:
             raise Failure("无法清空任务记录，请检查本机存储权限。") from None
         return dict(items=[])
     if action == "list":
-        return dict(items=_load_history())
+        with _HistoryLock():
+            return dict(items=_load_history())
     raise Failure("不支持的任务记录操作。")
 
 
