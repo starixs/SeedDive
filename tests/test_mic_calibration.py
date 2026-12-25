@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -341,3 +342,21 @@ def test_utterance_preserves_room(monkeypatch, action):
             assert g.noise_floor == floor
 
     asyncio.run(run())
+
+
+def test_eval_partial_tail_and_device_privacy(tmp_path):
+    log = AudioEvalLog(
+        tmp_path / "audio-eval.jsonl",
+        meta=dict(mic_uid="uid", device_name="line1\rline2", calibrated=False, sensitivity_mode="auto", vad_backend="test"),
+    )
+    log.write("utterance", dict(outcome="finished", close_reason="silence", snr_db_live=12))
+    log.write("window", dict(ambient_dbfs_p50=-40, ambient_rms_p50=330, ambient_rms_p95=350, opens=2))
+    with log.path.open("a") as f:
+        row = dict(kind="utterance", session_id=log.session_id, ts=time.time())
+        for value in (True, "bad", float("nan"), float("inf")):
+            print(json.dumps(dict(row, snr_db_live=value)), file=f)
+        print(json.dumps(dict(row, close_reason="speaker_rejected")), file=f)
+    (group,) = summarize_eval_log(log.path)
+    assert group["opens"] == 2 and group["speaker_rejections"] == 1
+    assert group["snr_db_live"] == 12
+    assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text()

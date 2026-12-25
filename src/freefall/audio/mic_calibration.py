@@ -279,7 +279,7 @@ class AudioEvalLog:
         m = self.meta
         name = m.get("device_name") or "默认麦克风"
         if any(
-            c.casefold() in name.casefold() for c in ("/", "\\", "@", "\n", "sk-", "bearer ", os.getenv("USER") or "\0")
+            c.casefold() in name.casefold() for c in ("/", "\\", "@", "\n", "\r", "sk-", "bearer ", os.getenv("USER") or "\0")
         ):
             name = "麦克风"
         row = dict(
@@ -332,7 +332,9 @@ def summarize_eval_log(path, *, days=7):
 
     def add(g, u):
         g["speaker_rejections"] += u.get("close_reason") == "speaker_rejected"
-        g["snrs"].append(u["snr_db_live"])
+        snr = u.get("snr_db_live")
+        if isinstance(snr, (int, float)) and not isinstance(snr, bool) and math.isfinite(snr):
+            g["snrs"].append(snr)
 
     try:
         stream = Path(path).open("rb")
