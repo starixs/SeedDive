@@ -25,6 +25,7 @@ class _Turn:
     key: tuple[int, int]
     end: int
     deadline: float
+    ws: object | None = None
     queue: asyncio.Queue[bytes | _Commit] = field(default_factory=asyncio.Queue)
     size: int = 0
     pending_bytes: int = 0
@@ -74,7 +75,9 @@ class LazyTransport:
             self._idle.cancel()
             self._idle = None
         self._last = key
-        self._turn = t = _Turn(key, start, asyncio.get_running_loop().time() + 1.5)
+        self._turn = t = _Turn(
+            key, start, asyncio.get_running_loop().time() + 1.5, ws=getattr(self._adapter, "_ws", None)
+        )
         t.task = asyncio.create_task(self._pump(t))
         return t
 
@@ -99,6 +102,12 @@ class LazyTransport:
             t.end += len(pcm16) // 2
             t.queue.put_nowait(pcm16)
 
+    async def _retire_turn_socket(self, t: _Turn):
+        current = getattr(self._adapter, "_ws", None)
+        if current is None or (t.ws is not None and current is not t.ws):
+            return
+        await self._adapter.retire_socket(abort=True)
+
     async def _pump(self, t):
         try:
             self._check(t)
@@ -106,6 +115,7 @@ class LazyTransport:
                 raise TimeoutError("handshake expired")
             async with asyncio.timeout_at(t.deadline):
                 await self._adapter.open(self._context.system_prompt)
+            t.ws = getattr(self._adapter, "_ws", None)
             if asyncio.get_running_loop().time() >= t.deadline:
                 raise TimeoutError("handshake expired")
             self._check(t)
@@ -116,11 +126,11 @@ class LazyTransport:
                 t.pending_bytes -= len(packet)
             return await self._finish(t, packet)
         except asyncio.CancelledError:
-            await self._adapter.retire_socket(abort=True)
+            await self._retire_turn_socket(t)
             raise
         except Exception as exc:
             t.failure = exc
-            await self._adapter.retire_socket(abort=True)
+            await self._retire_turn_socket(t)
 
     async def commit(
         self,
@@ -186,7 +196,7 @@ class LazyTransport:
                 return
             self._turn = None
             t.task.cancel(reason)
-            await self._adapter.retire_socket(abort=True)
+            await self._retire_turn_socket(t)
             await asyncio.gather(t.task, return_exceptions=True)
 
     async def close(self):

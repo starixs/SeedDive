@@ -160,6 +160,8 @@ def test_open_wire(case, monkeypatch):
         try:
             # The first request, not start(), sends session.update.
             assert not peer.sent
+            if case == "revoked":
+                assert "- open " in agent.context.system_prompt
             frame(1)
             if case == "revoked":
                 s.consent = False
@@ -186,7 +188,6 @@ def test_open_wire(case, monkeypatch):
                 "folder",
                 "frozen",
                 "takeover",
-                "revoked",
                 "invalid",
                 "late",
                 "lost",
@@ -196,7 +197,7 @@ def test_open_wire(case, monkeypatch):
             if allowed:
                 assert "单独输出" in instructions and "不要重试" in instructions
             assert any(m["type"] == "input_audio_buffer.append" for m in peer.sent)
-            expected = ['open "Quartz Finch"'] if allowed and case not in ("revoked", "invalid") else []
+            expected = ['open "Quartz Finch"'] if allowed and case != "invalid" else []
             if case in ("drive", "background", "late"):
                 expected.append("click 320 200")
             assert commands == expected

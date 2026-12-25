@@ -281,3 +281,21 @@ def test_continuous_speech_commits_once(setup, seconds):
         await transport.close()
 
     run_virtual(run)
+
+
+def test_cancel_never_closes_replacement_socket(setup):
+    transport, peers, started, adapter = setup
+
+    async def run(advance):
+        await transport.send(1, 1, 0, b"aa")
+        await started.wait()
+        advance(0.3)
+        await peers[0].appended.wait()
+        replacement = Peer()
+        adapter._ws = replacement
+        await transport.cancel(1, "memory_revoked")
+        assert not replacement.closed
+        adapter._ws = None
+        await transport.close()
+
+    run_virtual(run)
