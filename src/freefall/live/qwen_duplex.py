@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from copy import copy
@@ -148,7 +149,13 @@ class QwenDuplex:
 
     def frame_ts(self):
         f = self.agent.s.ring.newest()
-        return self.agent._frame_wire_ts(f, f.t) if f else time.monotonic()
+        if not f:
+            return time.monotonic()
+        captured = f.meta.get("captured")
+        if type(captured) in (int, float) and math.isfinite(captured) and captured >= 0:
+            return float(captured)
+        wire = self.agent._frame_wire_ts(f, f.t)
+        return wire if wire is not None else max(0.0, float(f.t))
 
     def has_bundled_speech(self):
         try:

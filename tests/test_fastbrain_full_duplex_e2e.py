@@ -15,6 +15,7 @@ from freefall.audio import local_speech
 from freefall.audio.silero import SileroDetector
 from freefall.live.base import resample_pcm16
 from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.live.qwen_duplex import QwenDuplex
 from freefall.skydive.adapters import qwen_realtime
 from freefall.skydive.audio_gate import AudioGate
 from freefall.skydive.vision import scale_frame
@@ -397,13 +398,18 @@ def test_session_clock_offset(monkeypatch, age_ms):
 
 
 def test_capture_clock():
-    frame = SimpleNamespace(meta={"captured": 1.2, "client_ts": 2.3})
+    frame = SimpleNamespace(meta={"captured": 1.2, "client_ts": 2.3}, t=3.4)
     stamp = QwenDirectLiveAgent._frame_wire_ts
-    assert stamp(frame, 3.4) == 1.2
-    frame.meta.pop("captured")
     assert stamp(frame, 3.4) == 2.3
+    duplex = SimpleNamespace(
+        agent=SimpleNamespace(s=SimpleNamespace(ring=SimpleNamespace(newest=lambda: frame)), _frame_wire_ts=stamp)
+    )
+    assert QwenDuplex.frame_ts(duplex) == 1.2
+    frame.meta.pop("captured")
+    assert QwenDuplex.frame_ts(duplex) == 2.3
     frame.meta.clear()
-    assert stamp(frame, 3.4) == 3.4
+    assert stamp(frame, 3.4) is None
+    assert QwenDuplex.frame_ts(duplex) == 3.4
 
 
 def test_nack_rebinds_only_pending_speech_on_resume(monkeypatch):
