@@ -400,6 +400,8 @@ class Session:
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.voice_session_id = self.id
+        # Optional gateway-owned store. No Keychain access for unconfigured sessions.
+        self.mac_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -3449,11 +3451,21 @@ class Session:
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
                         return
+                    speaker_lock = None
+                    if self.platform == "macos" and self.owner and self.mac_speaker_store is not None:
+                        from ..audio.speaker_embedding import MODEL_SHA256
+                        from ..live.speaker_lock import SpeakerExecutionLock
+
+                        profile = await asyncio.to_thread(self.mac_speaker_store.load, expected_model_sha256=MODEL_SHA256)
+                        if self._skydive_start != opening:
+                            return
+                        speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile)
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
                         speak=False,
                         stream_audio_live=self.direct_live_client,
+                        speaker_lock=speaker_lock,
                         record_replay=record_replay,
                     )
                     ready = False
@@ -3468,8 +3480,7 @@ class Session:
                             return
                         ready = True
                     finally:
-                        # start() closes failed handshakes itself. We own any
-                        # remaining resources until publication, even on cancellation.
+                        # Own resources until publication, even on cancellation.
                         if not ready and not agent._closed:
                             await agent.close()
                     break

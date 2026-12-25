@@ -116,6 +116,10 @@ def test_fastbrain_locks_audio_in_only_even_when_speak_requested(monkeypatch):
         try:
             assert isinstance(s.live, QwenDirectLiveAgent)
             assert s.live.speak is False
+            # Handshake now belongs to the first request, never to live.start.
+            assert not peer.sent
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400))
+            await s.live._run_utterance(None, "test", text_input=True)
             update = next(ev for ev in peer.sent if ev.get("type") == "session.update")
             assert update["session"]["modalities"] == ["text"]
         finally:

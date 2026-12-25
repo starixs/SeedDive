@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -12,7 +13,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -99,6 +100,9 @@ from ..skydive.vision import (
     scale_frame,
 )
 from ..types import Frame
+from ..skydive.audio_gate import AudioGate
+from .qwen_duplex import QwenDuplex
+from .speaker_lock import SpeakerExecutionLock
 from .agent import offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
@@ -211,6 +215,18 @@ class _LiveContext(ContextManager):
         self._voice_goal = ""
         self._rev = 0
         self._purge_on_exit_prefix: str | None = None
+
+    previewing = False
+    steering = False
+
+    def record_user_intent(self, text, **kwargs):
+        # The adapter reports ASR before response.done. A provisional transcript
+        # must not replace the goal if speech resumes. queue_goal applies it later.
+        if self.previewing:
+            return "steering"
+        if self.steering:
+            kwargs["force_steering"] = True
+        return super().record_user_intent(text, **kwargs)
 
     @property
     def generation(self) -> int:
@@ -548,6 +564,9 @@ class QwenDirectLiveAgent:
         flywheel_dir: str | Path | None = None,
         record_replay: bool = False,
         initial_epoch: int = 0,
+        speaker_lock: SpeakerExecutionLock | None = None,
+        audio_gate: AudioGate | None = None,
+        local_transcriber: local_speech.LocalTranscription | None = None,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -650,6 +669,12 @@ class QwenDirectLiveAgent:
             store=store,
             scope_key=resolved_scope,
         )
+        self.speaker_lock = speaker_lock or SpeakerExecutionLock(str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None)
+        self.duplex = (
+            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber)
+            if isinstance(self.adapter, QwenRealtimeAdapter)
+            else None
+        )
         self.onset_gate = SpeechOnsetGate(rms_threshold=300.0, onset_chunks=5)
         self.vad = SpectralSileroVAD(
             silence_ms=max(650, min(1500, getattr(session.cfg, "live_silence_ms", 650) or 650))
@@ -675,18 +700,12 @@ class QwenDirectLiveAgent:
         self._pcm16_buf = bytearray()
         self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self._write_queue = self.context.writes
-        self._audio_tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._audio_batch = bytearray()
         self._worker: asyncio.Task[None] | None = None
         self._write_worker: asyncio.Task[None] | None = None
-        self._audio_tx_worker: asyncio.Task[None] | None = None
-        self._audio_send: asyncio.Task[bool] | None = None
         self._active_turn: asyncio.Task[None] | None = None
-        self._opening: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
         self._revoke_close_task: asyncio.Task[None] | None = None
         self._revoke_tasks: set[asyncio.Task[Any]] = set()
-        self._hosted_audio_error: str | None = None
         self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
@@ -722,7 +741,6 @@ class QwenDirectLiveAgent:
         self._paused_notified = False
         self._retiring = False
         self._busy = False
-        self._live_streaming_active = False
         self._streaming_ink_active = False
         self._ink_payload: str | None = ""  # None seals a line after a failed preview.
         self._ink_preview: ActionCommand | None = None
@@ -927,7 +945,8 @@ class QwenDirectLiveAgent:
                 self.flywheel = self.replay
                 if isinstance(self.adapter, QwenRealtimeAdapter):
                     self.adapter.wire_observer = self.replay.wire
-            await self.adapter.open(self.context.system_prompt)
+            if not self.duplex:
+                await self.adapter.open(self.context.system_prompt)
         except BaseException as exc:
             # Session.live is published only after start() succeeds.
             if self.replay:
@@ -945,8 +964,6 @@ class QwenDirectLiveAgent:
         )
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
-        if self.stream_audio_live and self._audio_tx_worker is None:
-            self._audio_tx_worker = asyncio.create_task(self._drain_live_audio(), name="qwen-direct-audio-tx")
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
 
@@ -1021,9 +1038,6 @@ class QwenDirectLiveAgent:
         if self._worker is not None and not self._worker.done():
             self._queue.put_nowait(("shutdown", None))
             stopping.append(self._worker)
-        if self._audio_tx_worker is not None and not self._audio_tx_worker.done():
-            self._audio_tx_queue.put_nowait(None)
-            stopping.append(self._audio_tx_worker)
         try:
             if stopping:
                 await asyncio.gather(*stopping, return_exceptions=True)
@@ -1051,7 +1065,10 @@ class QwenDirectLiveAgent:
             elif not writer.done():
                 self._write_queue.put_nowait(None)
             try:
-                await self.adapter.close()
+                if self.duplex:
+                    await self.duplex.close()
+                else:
+                    await self.adapter.close()
             finally:
                 if not self._session_trace_emitted and (self.stats["turns"] > 0 or self.stats["steps"] > 0):
                     self._session_trace_emitted = True
@@ -1139,41 +1156,6 @@ class QwenDirectLiveAgent:
         finally:
             self.context.store.close()
 
-    async def _drain_live_audio(self) -> None:
-        """Send short batches on the warm socket while the user is speaking."""
-        while True:
-            chunk = await self._audio_tx_queue.get()
-            try:
-                if chunk is None:
-                    break
-                if (
-                    isinstance(self.adapter, QwenRealtimeAdapter)
-                    and not self._busy
-                    and self.s.frame_hold() is None
-                    and not self._sharing_disabled()
-                    and (self._speech_authority is None or self._authority_block_reason(self._speech_authority) is None)
-                ):
-                    self._audio_send = asyncio.create_task(self.adapter.push_live_audio(chunk))
-                    (sent,) = await asyncio.gather(self._audio_send, return_exceptions=True)
-                    if sent is True:
-                        self.stats["live_audio_chunks_sent"] += 1
-                    elif isinstance(sent, BaseException):
-                        if not isinstance(sent, asyncio.CancelledError):
-                            self.stats["live_audio_send_errors"] += 1
-                        if self.spec == RAIXIS_SKYDIVE and isinstance(sent, Exception):
-                            # Never re-upload the utterance after a gateway rejection.
-                            self._hosted_audio_error = hosted_error(sent)
-                        if (
-                            not isinstance(sent, asyncio.CancelledError)
-                            and not self._closed
-                            and not self._memory_revoked
-                        ):
-                            await self.adapter.retire_socket(preserve_goal=True)
-                        elif not (self._audio_paused and not self._closed and not self._memory_revoked):
-                            await self.adapter.close()
-            finally:
-                self._audio_send = None
-                self._audio_tx_queue.task_done()
 
     def spoken(self, text: str) -> None:
         return None
@@ -1340,6 +1322,7 @@ class QwenDirectLiveAgent:
             or self._closed
             or self._audio_paused
             or self.vad.is_speaking
+            or (self.duplex and self.duplex.gate.state == "open")
             or self._speech_checks
             or not self._queue.empty()
         ):
@@ -1392,6 +1375,16 @@ class QwenDirectLiveAgent:
     def feed_audio_packet(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         if self._closed or self._audio_paused or not payload:
             return
+        if self.duplex:
+            self._pcm16_buf.extend(payload)
+            while len(self._pcm16_buf) >= 960:
+                packet = bytes(self._pcm16_buf[:960])
+                del self._pcm16_buf[:960]
+                if self.flywheel:
+                    self.flywheel.record_audio(time.monotonic(), resample_pcm16(packet, self.rate, SAMPLE_RATE),
+                                                seq=seq, client_ts=client_ts)
+                self.duplex.feed(packet, seq, client_ts)
+            return
         now = time.monotonic()
         pcm16 = resample_pcm16(payload, self.rate, SAMPLE_RATE)
         if self.flywheel is not None:
@@ -1412,33 +1405,6 @@ class QwenDirectLiveAgent:
             if onset and protected and not self._barge_recording:
                 if queued or self._speech_checks or not self._cancel_event.is_set():
                     self._begin_interruption()
-
-            if self.stream_audio_live and not protected and self.vad.is_speaking:
-                if not was_speaking:
-                    # Without a shared view, keep the utterance local until
-                    # normal end-of-speech planning has a frame to use.
-                    self._live_streaming_active = (
-                        self._speech_authority is not None
-                        and self._authority_block_reason(self._speech_authority) is None
-                        and self.s.ring.newest() is not None
-                        and self.s.frame_hold() is None
-                    )
-                    if self._live_streaming_active:
-                        self._audio_tx_queue.put_nowait(b"".join(self.vad.preroll))
-                elif self._live_streaming_active and (
-                    self.s.frame_hold() is not None
-                    or (
-                        self._speech_authority is not None
-                        and self._authority_block_reason(self._speech_authority) is not None
-                    )
-                ):
-                    # Keep the complete utterance locally for a possible resume.
-                    self._discard_pending_audio()
-                elif self._live_streaming_active:
-                    self._audio_batch.extend(chunk)
-                    if len(self._audio_batch) >= 5 * CHUNK_BYTES:  # 100 ms
-                        self._audio_tx_queue.put_nowait(bytes(self._audio_batch))
-                        self._audio_batch.clear()
 
             if utt is not None:
                 self._enqueue_utterance(utt, seq)
@@ -1468,7 +1434,6 @@ class QwenDirectLiveAgent:
         self._interrupt_reason = "voice_barge_in"
         self._last_barge_was_stop = stop
         self._discard_queued_turns("superseded")
-        self._discard_pending_audio()
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
@@ -1537,19 +1502,13 @@ class QwenDirectLiveAgent:
             self.flywheel.record_event("speech_end", {"audio_seq": seq, "duration_ms": round(utt.duration_ms, 1)})
         # Sample before queuing. The user may move while a preceding turn unwinds.
         frame = self.s.ring.newest() or self._latest_frame
-        if self._opening is not None and (
-            self.s.frame_hold(frame) is not None or self._authority_block_reason(authority) is not None
-        ):
-            # A held or invalidated utterance should not wait on the network.
-            self._opening.cancel()
-            self._opening = None
         cursor = None
         if frame is not None and (point := self._verified_human_cursor_px(frame)) is not None:
             x, y = point
             norm = logical_to_norm(x, y, frame.width, frame.height)
             cursor = (frame.meta.get("display"), frame.meta.get("region"), norm)
         speech = self.replay.voice(utt.pcm, seq, remaining_bytes=len(self._pcm16_buf)) if self.replay else None
-        payload = (utt.pcm, self._live_streaming_active, seq, cursor, speech, authority)
+        payload = (utt.pcm, False, seq, cursor, speech, authority)
         if self._barge_recording:
             self._barge_recording = False
             task = asyncio.create_task(self._check_interruption(payload))
@@ -1558,12 +1517,14 @@ class QwenDirectLiveAgent:
                 self._speech_check_ids[task] = speech
         else:
             self._queue.put_nowait(("utterance", payload))
-        # The adapter fills the final partial batch from the complete VAD utterance.
-        self._audio_batch.clear()
-        self._live_streaming_active = False
 
     def flush_audio(self) -> None:
         """Flush buffered speech (useful for finite audio clips in tests/replay)."""
+        if self.duplex:
+            if self._pcm16_buf:
+                self.feed_audio(bytes(960 - len(self._pcm16_buf)))
+            self.duplex.flush()
+            return
         self.onset_gate.reset()
         utt = self.vad.flush()
         if utt is not None:
@@ -1573,6 +1534,8 @@ class QwenDirectLiveAgent:
 
     def revoke_memory(self) -> None:
         """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
+        if self.duplex:
+            self.duplex.reset()
         self._memory_revoked = True
         self._cancel_idle_timer()
         self._last_interrupt_ts = time.monotonic()
@@ -1625,6 +1588,8 @@ class QwenDirectLiveAgent:
                     task.add_done_callback(self._revoke_tasks.discard)
 
     def record_takeover(self, scope: str) -> None:
+        if self.duplex:
+            self.duplex.takeover = scope == "input"
         self.stats["takeovers"] += 1
         if self.flywheel is not None:
             self.flywheel.record_event("takeover", {"scope": scope})
@@ -1637,18 +1602,8 @@ class QwenDirectLiveAgent:
         await self.s.label("Listening")
 
     def _discard_pending_audio(self, *, cancel_in_flight: bool = True) -> None:
-        if cancel_in_flight and self._audio_send is not None:
-            self._audio_send.cancel()
-        self._opening = None
         self._hosted_audio_error = None
-        self._audio_batch.clear()
         self._live_streaming_active = False
-        while not self._audio_tx_queue.empty():
-            chunk = self._audio_tx_queue.get_nowait()
-            self._audio_tx_queue.task_done()
-            if chunk is None:
-                self._audio_tx_queue.put_nowait(None)
-                break
 
     def _discard_queued_turns(self, reason: str = "cancelled", *, keep_text: bool = False) -> None:
         preserved: list[tuple[str, Any]] = []
@@ -1695,7 +1650,7 @@ class QwenDirectLiveAgent:
         return tasks
 
     def _has_queued_task(self) -> bool:
-        return any(kind in ("text", "utterance") for kind, _ in getattr(self._queue, "_queue", ()))
+        return any(kind in ("text", "utterance", "duplex", "mailbox") for kind, _ in getattr(self._queue, "_queue", ()))
 
     @property
     def audio_paused(self) -> bool:
@@ -1703,8 +1658,7 @@ class QwenDirectLiveAgent:
 
     def is_running_task(self) -> bool:
         return not self._closed and (
-            (self._active_turn is not None and not self._active_turn.done() and self._active_turn is not self._opening)
-            or self._has_queued_task()
+            (self._active_turn is not None and not self._active_turn.done()) or self._has_queued_task()
         )
 
     def pause_audio(self) -> bool:
@@ -1716,12 +1670,13 @@ class QwenDirectLiveAgent:
         if self._closed or self._retiring or not self.is_running_task():
             return False
         self._audio_paused = True
+        if self.duplex:
+            self.duplex.gate.reset()
+            self.duplex.reset_candidate("cancelled")
         # Preserve an already-queued utterance or text turn if `_loop` has not
         # dequeued it yet, and never cancel an in-flight prestream send on an
         # active turn (doing so would close the WS mid-step-0).
-        has_active = (
-            self._active_turn is not None and not self._active_turn.done() and self._active_turn is not self._opening
-        )
+        has_active = self._active_turn is not None and not self._active_turn.done()
         if has_active:
             self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
         else:
@@ -1765,6 +1720,10 @@ class QwenDirectLiveAgent:
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         self._interrupt_reason = "cancel_tools"
+        if self.duplex:
+            self.duplex.reset(takeover=self.duplex.takeover)
+            self.duplex.takeover = False
+        self._wake_when_settled = False
         self._cancel_event.set()
         tasks = self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
         task = self._active_turn
@@ -1772,27 +1731,6 @@ class QwenDirectLiveAgent:
             tasks.append(task)
             task.cancel()
         return tasks
-
-    async def _prepare_correction(self) -> None:
-        # A cancelled append can still retire the previous socket. Wait for
-        # its owner before opening the next one. VAD keeps the new PCM local.
-        await self._audio_tx_queue.join()
-        authority = self._speech_authority
-        frame = self.s.ring.newest()
-        if (
-            frame is not None
-            and self.vad.is_speaking
-            and self.s.frame_hold(frame) is None
-            and not self._sharing_disabled()
-            and (authority is None or self._authority_block_reason(authority) is None)
-        ):
-            await self.adapter.open(self.context.system_prompt)
-            if (
-                self.s.frame_hold(frame) is not None
-                or self._sharing_disabled()
-                or (authority is not None and self._authority_block_reason(authority) is not None)
-            ):
-                await self.adapter.close()
 
     def _cursor_from_pointer(self, pointer: Any = None) -> tuple[Any, Any, tuple[int, int]] | None:
         frame = self.s.ring.newest() or self._latest_frame
@@ -2023,6 +1961,8 @@ class QwenDirectLiveAgent:
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         self._interrupt_reason = "text_input"
+        if self.duplex:
+            self.duplex.reset()
         self._clear_audio_input(speech_reason="superseded", cancel_tx=True, keep_text_turns=False)
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
@@ -2113,7 +2053,8 @@ class QwenDirectLiveAgent:
             ):
                 return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
-            await self.adapter.open(self.context.system_prompt)
+            if not self.duplex:
+                await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
                 None,
                 cleaned,
@@ -2169,15 +2110,25 @@ class QwenDirectLiveAgent:
                 break
             if kind == "barge_in":
                 _, stop, interrupted_seq = payload
-                if self.stream_audio_live and isinstance(self.adapter, QwenRealtimeAdapter):
-                    # Reuse the cancellable turn slot. Never race the previous
-                    # close, an audio append, or a turn on a half-open socket.
-                    self._busy = True
-                    self._active_turn = self._opening = asyncio.create_task(self._prepare_correction())
-                    try:
-                        await asyncio.gather(self._opening, return_exceptions=True)
-                    finally:
-                        self._busy = False
+                continue
+            if self.duplex and kind in ("duplex", "mailbox"):
+                if kind == "mailbox":
+                    intent = self.duplex.mailbox.pop_next(self.duplex.epoch)
+                    if not intent:
+                        continue
+                    payload = intent.speech
+                    if intent.nack_rebound:
+                        payload.rebound_ts = intent.anchor.frame_ts
+                        self._queue.put_nowait(("mailbox", None))
+                self._cancel_event.clear()
+                self._busy = True
+                self.turn = self._active_turn = asyncio.create_task(self.duplex.run(payload))
+                try:
+                    await self.turn
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    self._busy = False
                 continue
             if kind == "screen_wake":
                 reason, ratio = payload
@@ -2316,6 +2267,8 @@ class QwenDirectLiveAgent:
         return None
 
     def _turn_block_reason(self, authority: _TurnAuthority) -> str | None:
+        if self.duplex and self.duplex.active and not self.duplex.active.authorized():
+            return "cancelled"
         if self._cancel_event.is_set():
             return "cancelled"
         return self._authority_block_reason(authority)
@@ -2536,14 +2489,6 @@ class QwenDirectLiveAgent:
         else:
             self._memory_revoked = False
         turn_authority = self._capture_authority() if authority is None else authority
-        opening, self._opening = self._opening, None
-        if self._audio_tx_worker is not None:
-            # Finish any append already in flight before reconciling this turn.
-            await self._audio_tx_queue.join()
-            if self._hosted_audio_error:
-                error, self._hosted_audio_error = self._hosted_audio_error, None
-                await self._emit_reply(error, text_input=text_input)
-                return
         self._starting_speech = None
         self.stats["turns"] += 1
         self._trace(
@@ -3276,10 +3221,6 @@ class QwenDirectLiveAgent:
                             replied_this_step = True
 
                 try:
-                    if opening is not None:
-                        # Surface a rejected handshake once, without retrying it.
-                        opening.result()
-                        opening = None
                     if self.flywheel is not None:
                         if step_recalled is not None and isinstance(self.adapter, QwenRealtimeAdapter):
                             self.flywheel.record_recall(turn_rec.step_id, step_recalled.seq, step_recalled.jpeg)
@@ -3303,41 +3244,47 @@ class QwenDirectLiveAgent:
                         )
                     started = time.monotonic()
                     turn_ws = getattr(self.adapter, "_ws", None)
-                    async for delta in self.adapter.stream_turn(**stream_kwargs):
-                        turn_ws = getattr(self.adapter, "_ws", None)
-                        if self._cancel_event.is_set():
-                            break
-                        if control == "continue" and (reason := self._turn_block_reason(turn_authority)):
-                            blocked_reason = reason
-                            break
-                        if not raw_chunks:
-                            self._trace(
-                                "first_output",
-                                step=turn_rec.step_id,
-                                ttft_ms=round((time.monotonic() - started) * 1000, 1),
-                            )
-                        raw_chunks.append(delta)
-                        if check_speech:
-                            continue
-                        sync_readonly()
-                        if strategy_handoff_text is not None:
-                            deferred.clear()
-                            break
-                        if deferred and not awaiting_asr and control == "continue":
-                            pending, deferred[:] = list(deferred), []
-                            await consume(pending)
-                        if blocked_reason is not None:
-                            break
-                        if control == "continue" and terminal_event is None:
-                            events = parser.feed(delta)
-                            if self.replay:
-                                for event in events:
-                                    self.replay.parsed(event)
-                            await consume(events, hold=awaiting_asr)
+                    stream = (
+                        self.duplex.stream(stream_kwargs, turn_authority)
+                        if self.duplex
+                        else self.adapter.stream_turn(**stream_kwargs)
+                    )
+                    async with aclosing(stream):
+                        async for delta in stream:
+                            turn_ws = getattr(self.adapter, "_ws", None)
+                            if self._cancel_event.is_set():
+                                break
+                            if control == "continue" and (reason := self._turn_block_reason(turn_authority)):
+                                blocked_reason = reason
+                                break
+                            if not raw_chunks:
+                                self._trace(
+                                    "first_output",
+                                    step=turn_rec.step_id,
+                                    ttft_ms=round((time.monotonic() - started) * 1000, 1),
+                                )
+                            raw_chunks.append(delta)
+                            if check_speech:
+                                continue
+                            sync_readonly()
+                            if strategy_handoff_text is not None:
+                                deferred.clear()
+                                break
+                            if deferred and not awaiting_asr and control == "continue":
+                                pending, deferred[:] = list(deferred), []
+                                await consume(pending)
                             if blocked_reason is not None:
                                 break
-                        elif self.replay:
-                            self.replay.detail("drained", delta=delta, control=control if not deferred else "deferred")
+                            if control == "continue" and terminal_event is None:
+                                events = parser.feed(delta)
+                                if self.replay:
+                                    for event in events:
+                                        self.replay.parsed(event)
+                                await consume(events, hold=awaiting_asr)
+                                if blocked_reason is not None:
+                                    break
+                            elif self.replay:
+                                self.replay.detail("drained", delta=delta, control=control if not deferred else "deferred")
                     if strategy_handoff_text is not None:
                         for cev in parser.cancel("strategy_handoff"):
                             if self.replay:
@@ -3469,6 +3416,8 @@ class QwenDirectLiveAgent:
                     message = "操作中断，请检查当前画面。"
                     if self.spec == RAIXIS_SKYDIVE:
                         message += hosted_error(exc)
+                        if self.duplex:
+                            self.duplex.report_dial_failure(exc)
                     else:
                         message += direct_error(exc)
                     await self._emit_reply(message, text_input=text_input)
@@ -3769,6 +3718,7 @@ class QwenDirectLiveAgent:
                 and completed_title
                 and goal_key != self._last_reported_goal
                 and not self._cancel_event.is_set()
+                and (not self.duplex or not self.duplex.active or self.duplex.active.authorized())
                 and not self._closed
                 and not revoked_mid_turn
                 and (audio_pcm or text_input)
@@ -3816,12 +3766,15 @@ class QwenDirectLiveAgent:
                 self._ink_preview = None
                 self._streaming_ink_active = False
                 if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
-                    if is_steering_barge and not revoked_mid_turn and not self._closed:
+                    if is_steering_barge and self.duplex and self.duplex.keep_live_connection:
+                        self.duplex.keep_live_connection = False
+                    elif is_steering_barge and not revoked_mid_turn and not self._closed:
                         await self.adapter.retire_socket(abort=True, preserve_goal=True)
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
                 elif not self._closed and not revoked_mid_turn and not self._audio_paused and self._worker is not None:
-                    self._arm_idle_disconnect()
+                    if self.idle_disconnect_s and self.idle_disconnect_s < 15:
+                        self._arm_idle_disconnect()
 
     def _can_open(self) -> bool:
         return (

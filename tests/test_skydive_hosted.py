@@ -95,6 +95,9 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
         agent = s.live
         assert agent.backend.name == SPEC and agent.flywheel is agent.replay is None
         assert g.client.states[-1]["provider"] == SPEC
+        # These adapter contract checks need a socket. live.start no longer dials.
+        assert not g.calls and not g.accounts
+        await agent.adapter.open(agent.context.system_prompt)
         url, headers, ws = g.calls[0]
         assert url == "wss://gateway.invalid/api/seeddive/v1/realtime?model=" + MODEL
         assert headers == {
@@ -114,8 +117,10 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
         assert agent.context.store.path == ":memory:"
         assert not (tmp_path / "developer.sqlite").exists()
         g.models = []
-        with pytest.raises(LiveStartError):
-            await s.live_start(SPEC)
+        await s.live_start(SPEC)
+        with pytest.raises(wire.HostedError, match="开通"):
+            await s.live.adapter.open(s.live.context.system_prompt)
+        await s.live_stop()
         assert len(g.calls) == 2
         g.official = False
         monkeypatch.delenv("STARDIVE_FLYWHEEL_DIR")
@@ -124,6 +129,7 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
         await s.live_start(DIRECT)
         assert type(s.live) is type(agent)
         assert s.live.context.store.path == str(tmp_path / "developer.sqlite")
+        await s.live.adapter.open(s.live.context.system_prompt)
         assert g.calls[-1][1] == {"Authorization": "Bearer byok"}
         await turn(s.live, g.calls[-1][2])
         assert g.calls[-1][2].sent == ws.sent
@@ -152,6 +158,11 @@ def test_denied_before_socket(gateway, case):
     if case == "str":
         g.models = MODEL
     spec = {"direct": DIRECT, "unknown": SPEC + "-other"}.get(case, SPEC)
+    if case in ("logout", "mixed", "str"):
+        # Credential and entitlement checks now run at the first dial.
+        asyncio.run(first_request_denied(gateway, "登录" if case == "logout" else "开通"))
+        assert not g.calls
+        return
     with pytest.raises(LiveStartError) as failure:
         asyncio.run(s.live_start(spec, record_replay=case == "record"))
     assert not g.calls and s.live is None and not g.client.states[-1]["on"]
@@ -170,13 +181,24 @@ def test_gateway_rejection(gateway, capsys, code, hint):
         if code == 403
         else ConnectionClosedError(Close(code, g.token), None, None)
     )
-    with pytest.raises(LiveStartError, match=hint):
-        asyncio.run(g.s.live_start(SPEC))
-    assert len(g.calls) == 1 and g.s.live is None
-    reason = g.client.states[-1]["error"]
+    asyncio.run(first_request_denied(g, hint))
+    assert len(g.calls) == 1
+    assert g.token not in capsys.readouterr().err + str(g.client.states) + str(g.client.answers)
+
+
+async def first_request_denied(g, hint):
+    await g.s.live_start(SPEC)
+    assert not g.calls and not g.accounts
+    g.client.frame(1)
+    agent = g.s.live
+    await agent._run_utterance(bytes(640))
+    assert not g.client.commands and agent.adapter._ws is None
+    reason = g.client.answers[-1]
     assert hint in reason and "HostedError" not in reason
     assert "skydive" not in reason.lower() and "seeddive" not in reason.lower()
-    assert g.token not in capsys.readouterr().err + str(g.client.states)
+    await asyncio.wait_for(agent.duplex.disconnect, 2)
+    assert g.s.live is None and not g.client.states[-1]["on"]
+    assert hint in g.client.states[-1]["error"]
 
 
 def test_windows_filtered_input(gateway, monkeypatch):
@@ -232,11 +254,14 @@ def test_stop_during_upgrade(gateway, monkeypatch):
             return await gateway.connect(*args, **kwargs)
 
         monkeypatch.setattr(wire, "hosted_connect", connect)
-        opening = asyncio.create_task(s.live_start(SPEC))
+        await s.live_start(SPEC)
+        assert not started.is_set()
+        gateway.client.frame(1)
+        s.live.submit_text("test")
         await asyncio.wait_for(started.wait(), 2)
         await s.live_stop()
         release.set()
-        await opening
+        assert not gateway.calls
         assert s.live is None
         assert all(ws.closed for _, _, ws in gateway.calls)
 
@@ -248,6 +273,8 @@ def test_active_rejection_has_no_resend(gateway):
 
     async def run():
         await g.s.live_start(SPEC)
+        assert not g.calls
+        await g.s.live.adapter.open(g.s.live.context.system_prompt)
         ws = g.calls[0][2]
         ws.events.append(ConnectionClosedError(Close(4402, g.token), None, None))
         g.client.frame(1)
@@ -267,6 +294,8 @@ def test_prestream_rejection_does_not_reupload(gateway, monkeypatch):
     async def run():
         g.s.capabilities = {"seed.direct"}
         await g.s.live_start(SPEC)
+        assert not g.calls
+        await g.s.live.adapter.open(g.s.live.context.system_prompt)
         ws = g.calls[0][2]
 
         async def reject(raw):
@@ -275,9 +304,16 @@ def test_prestream_rejection_does_not_reupload(gateway, monkeypatch):
         monkeypatch.setattr(ws, "send", reject)
         g.client.frame(1)
         agent = g.s.live
-        agent._audio_tx_queue.put_nowait(bytes(640))
-        await asyncio.wait_for(agent._audio_tx_queue.join(), 2)
-        await agent._run_utterance(bytes(640), prestreamed_audio=True)
+        # The lazy pump owns prestreaming, including rejection before commit.
+        from test_qwen_direct_session import _pcm24k_tone
+        from freefall.audio.silero import SileroDetector
+
+        agent.duplex.gate.detector = SileroDetector(probability=lambda _: 1)
+        agent.feed_audio(_pcm24k_tone(200))
+        agent.flush_audio()
+        async with asyncio.timeout(2):
+            while not g.client.answers:
+                await asyncio.sleep(0)
         assert ws.closed and len(g.calls) == 1 and "开通" in g.client.answers[-1]
         await g.s.live_stop()
 

@@ -158,6 +158,23 @@ def test_open_wire(case, monkeypatch):
         agent = s.live = QwenDirectLiveAgent(s, heartbeat_s=0.1, bypass_gate=case == "bypass")
         await agent.start()
         try:
+            # The first request, not start(), sends session.update.
+            assert not peer.sent
+            frame(1)
+            if case == "revoked":
+                s.consent = False
+            async with asyncio.timeout(3):
+                agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
+                while agent.turn is None:
+                    await asyncio.sleep(0)
+                if case == "takeover":
+                    await sent.wait()
+                    await s.receive(
+                        json.dumps(
+                            {"type": "computer.input.nack", "data": {"scope": "user-input", "cmd_ids": [s.cmd_id]}}
+                        )
+                    )
+                await asyncio.gather(agent.turn, return_exceptions=case == "takeover")
             instructions = peer.sent[0]["session"]["instructions"]
             allowed = case in (
                 "drive",
@@ -178,21 +195,6 @@ def test_open_wire(case, monkeypatch):
             assert ("- open " in instructions) == allowed
             if allowed:
                 assert "单独输出" in instructions and "不要重试" in instructions
-            frame(1)
-            if case == "revoked":
-                s.consent = False
-            async with asyncio.timeout(3):
-                agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
-                while agent.turn is None:
-                    await asyncio.sleep(0)
-                if case == "takeover":
-                    await sent.wait()
-                    await s.receive(
-                        json.dumps(
-                            {"type": "computer.input.nack", "data": {"scope": "user-input", "cmd_ids": [s.cmd_id]}}
-                        )
-                    )
-                await asyncio.gather(agent.turn, return_exceptions=case == "takeover")
             assert any(m["type"] == "input_audio_buffer.append" for m in peer.sent)
             expected = ['open "Quartz Finch"'] if allowed and case not in ("revoked", "invalid") else []
             if case in ("drive", "background", "late"):
@@ -305,15 +307,17 @@ def test_windows_desktop_open_wire(case, monkeypatch):
         agent = s.live = QwenDirectLiveAgent(s, heartbeat_s=0.15)
         await agent.start()
         try:
-            instructions = peer.sent[0]["session"]["instructions"]
-            allowed = case not in ("background_denied", "private_denied", "non_desktop_denied")
-            assert ("- open " in instructions) == allowed
+            # The first request, not start(), sends session.update.
+            assert not peer.sent
             frame(1)
             async with asyncio.timeout(3):
                 agent._queue.put_nowait(("utterance", (_pcm24k_tone(), False)))
                 while agent.turn is None:
                     await asyncio.sleep(0)
                 await agent.turn
+            instructions = peer.sent[0]["session"]["instructions"]
+            allowed = case not in ("background_denied", "private_denied", "non_desktop_denied")
+            assert ("- open " in instructions) == allowed
             if not allowed:
                 assert commands == []
             elif case == "drive_ok":

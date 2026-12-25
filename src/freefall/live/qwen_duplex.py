@@ -1,0 +1,532 @@
+"""One local speech candidate beside the single realtime execution lane."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from copy import copy
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from ..audio import local_speech
+from ..skydive.adapters.qwen_realtime import HostedError, direct_error, hosted_error
+from ..skydive.arbiter import BargeInArbiter
+from ..skydive.audio_gate import AudioGate
+from ..skydive.eou import EOUController, EOUState, evaluate_semantic_closure
+from ..skydive.lazy_transport import LazyTransport
+from ..skydive.mailbox import IntentMailbox, QueuedIntent
+from ..skydive.vision import scale_frame
+from ..types import Frame
+from .speaker_lock import SpeakerExecutionLock
+
+if TYPE_CHECKING:
+    from .qwen_direct import QwenDirectLiveAgent
+
+
+@dataclass
+class Speech:
+    authority: tuple
+    key: tuple[int, str]
+    onset: float
+    busy: bool
+    eou: EOUController = field(default_factory=EOUController)
+    released: tuple = ()
+    voiced_ms: int = 0
+    sent: int = 0
+    probe: asyncio.Task | None = None
+    preview: asyncio.Task | None = None
+    frame: Frame | None = None
+    rebound_ts: float | None = None
+    permit: SpeakerExecutionLock | None = None
+    transcript: str | None = None
+    steering: bool = False
+    seq: int | None = None
+
+    def authorized(self):
+        return self.permit is not None and self.permit.can_dispatch_action(*self.key)
+
+
+@dataclass
+class PendingSpeech(QueuedIntent):
+    speech: Speech | None = None
+
+
+class ObserverLane:
+    def __init__(self, emit):
+        self.emit = emit
+
+    async def progress(self, dispatched):
+        await self.emit("live.transcript", role="agent", final=True, text=f"正在处理，已发出 {dispatched} 条操作指令。")
+
+
+class QwenDuplex:
+    def __init__(self, agent: QwenDirectLiveAgent, speaker: SpeakerExecutionLock, gate: AudioGate | None, recognizer):
+        self.agent = agent
+        self.speaker = speaker
+        self.gate = gate or AudioGate()
+        self.calibrate = gate is None
+        self.recognizer = recognizer
+        self.arbiter = BargeInArbiter()
+        self.mailbox = IntentMailbox()
+        self.observer = ObserverLane(agent.s.emit)
+        # One semantic epoch can span several WS generations (including a
+        # discarded preview). Retiring a generation must not retire the mailbox.
+        self.epoch = self.wire_epoch = 0
+        self.takeover = self.keep_live_connection = False
+        self.rebind = False
+        self.connected = False
+        self.disconnect = None
+        self.current: Speech | None = None
+        self.active: Speech | None = None
+        self.owner: Speech | None = None
+        self.authority = None
+        self.transport = LazyTransport(
+            agent.adapter,
+            agent.context,
+            hot_tail_s=min(30, max(15, agent.idle_disconnect_s or 30)),
+            allowed=self.allowed,
+        )
+        self.events = asyncio.Queue()
+        self.worker = None
+        self.draining = None
+        self.cleanup = set()
+        self.holds = set()
+
+    def report_dial_failure(self, exc):
+        a = self.agent
+        if a._hosted and not self.connected and isinstance(exc, HostedError) and self.disconnect is None:
+            # The initial handshake moved out of live_start. Preserve its terminal
+            # off/error notification without stopping a replacement session.
+            async def stop():
+                if a.s.live is a:
+                    a.backend.terminal_error = hosted_error(exc)
+                    await a.s.live_stop(disconnected=True)
+
+            self.disconnect = asyncio.create_task(stop())
+
+    def allowed(self, epoch, uid):
+        if self.agent.adapter._ws is not None:
+            self.connected = True
+        if epoch != self.wire_epoch or not self.authority or self.agent._authority_block_reason(self.authority):
+            return False
+        c = self.owner
+        return c is None or (uid == int(c.key[1]) and (c.authorized() if c.permit else self.speaker.can_upload(*c.key)))
+
+    def frame_ts(self):
+        f = self.agent.s.ring.newest()
+        return self.agent._frame_wire_ts(f, f.t) if f else time.monotonic()
+
+    def feed(self, packet, seq, ts):
+        if self.calibrate and ts is not None:
+            # Swift uptime and the gateway can have different clock origins.
+            offset = self.gate.clock() - ts
+            self.gate.clock_offset_s = offset if abs(offset) > 5 else 0
+            self.calibrate = False
+        a = self.agent
+        target = self.current.eou.closure.target_silence_ms if self.current else 600
+        for event in self.gate.feed_packet(
+            packet,
+            ts,
+            target_silence_ms=target,
+            pending_bytes=self.events.qsize() * len(packet) if ts is not None else 0,
+        ):
+            if event.kind in ("reset", "drop_stale", "overflow"):
+                self.reset_candidate(event.kind)
+                continue
+            if event.kind == "open":
+                busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
+                if busy:
+                    self.holds.add(event.utterance_id)
+                    a._speech_ready.clear()
+                self.put(
+                    "begin",
+                    Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy),
+                )
+            self.put(event.kind, (event, seq))
+
+    def put(self, kind, value):
+        self.events.put_nowait((kind, value))
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self.process())
+
+    def flush(self):
+        if self.gate.state == "open":
+            self.gate.reset()
+            self.put("flush", None)
+
+    def release(self, c):
+        if c:
+            self.holds.discard(int(c.key[1]))
+        if not self.holds:
+            self.agent._speech_ready.set()
+
+    def retire(self, reason):
+        epoch = self.wire_epoch
+        self.wire_epoch += 1
+        owner, self.owner = self.owner, None
+        self.agent.context.previewing = False
+
+        async def cancel():
+            await self.transport.cancel(epoch, reason)
+            if owner and owner.preview:
+                await asyncio.gather(owner.preview, return_exceptions=True)
+                # Completed predictions already left the transport slot.
+                # Drop their remote conversation items before reuse.
+                if self.wire_epoch == epoch + 1:
+                    await self.agent.adapter.retire_socket(abort=True, preserve_goal=True)
+
+        task = asyncio.create_task(cancel())
+        self.cleanup.add(task)
+        task.add_done_callback(self.cleanup.discard)
+        return task
+
+    def reset_candidate(self, reason):
+        if self.worker and not self.worker.done():
+            self.worker.cancel()
+            self.cleanup.add(self.worker)
+            self.worker.add_done_callback(self.cleanup.discard)
+            self.worker = None
+        self.events = asyncio.Queue()
+        c, self.current = self.current, None
+        if c and c.probe:
+            c.probe.cancel()
+        if c and c is self.owner:
+            self.retire(reason)
+        self.holds.clear()
+        self.release(None)
+
+    def reset(self, *, takeover=False):
+        self.gate.reset()
+        previous = self.wire_epoch
+        self.reset_candidate("reset")
+        self.epoch += 1
+        self.rebind = takeover
+        if not takeover:
+            self.mailbox.clear_stale(self.epoch)
+        if previous == self.wire_epoch:
+            self.retire("cancelled")
+
+    async def close(self):
+        self.reset()
+        await asyncio.gather(*self.cleanup, return_exceptions=True)
+        await self.transport.close()
+        if self.draining:
+            await asyncio.gather(self.draining, return_exceptions=True)
+
+    async def process(self):
+        queue = self.events
+        while not queue.empty():
+            kind, value = queue.get_nowait()
+            try:
+                if kind == "begin":
+                    self.current = value
+                    self.speaker.begin_utterance(*value.key)
+                elif (c := self.current) is not None:
+                    if kind == "probe":
+                        candidate, token, text = value
+                        if candidate is c and token == c.eou.utterance_id:
+                            c.transcript = text
+                            if result := c.eou.on_semantic_probe(token, evaluate_semantic_closure(text or "")):
+                                c.released = result[0].released_actions
+                                await self.finish(c)
+                    elif kind in ("flush", "close"):
+                        if kind == "close" and value[0].reason == "steady":
+                            await self.discard(c, "steady")
+                        else:
+                            await self.finish(c)
+                    else:
+                        await self.audio(c, *value)
+            except Exception as exc:
+                self.agent.stats["last_error"] = type(exc).__name__
+                if self.current:
+                    await self.discard(self.current, "audio_error")
+                message = hosted_error(exc) if self.agent._hosted else direct_error(exc)
+                await self.agent._emit_reply(message, text_input=False)
+                self.report_dial_failure(exc)
+            finally:
+                queue.task_done()
+
+    async def discard(self, c, reason):
+        if c.probe:
+            c.probe.cancel()
+        if self.gate.utterance_id == int(c.key[1]):
+            self.gate.reset()
+        self.current = None
+        self.release(c)
+        if self.owner is c or (not c.busy and self.owner is None):
+            await self.retire(reason)
+
+    async def transcribe(self, pcm):
+        try:
+            if self.recognizer is None:
+                if not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT):
+                    return None
+                self.recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
+            async with asyncio.timeout(2):
+                return await self.recognizer.transcribe(pcm, 16000)
+        except Exception:
+            self.agent._trace("local_transcription_unavailable")
+            return None
+
+    async def probe(self, c, token, pcm):
+        text = await self.transcribe(pcm)
+        if self.current is c and c.eou.utterance_id == token:
+            self.put("probe", (c, token, text))
+        return text
+
+    async def send(self, c, data):
+        if not c.sent:
+            if self.cleanup:
+                await asyncio.gather(*self.cleanup, return_exceptions=True)
+            self.wire_epoch += 1
+            self.authority, self.owner = c.authority, c
+        await self.transport.send(self.wire_epoch, int(c.key[1]), c.sent // 2, data)
+        c.sent += len(data)
+        self.agent.stats["live_audio_chunks_sent"] += 1
+
+    async def audio(self, c, event, seq):
+        a = self.agent
+        c.seq = seq
+        voiced = not event.silent_ms
+        if voiced:
+            c.transcript = None
+            if c.probe:
+                c.probe.cancel()
+                c.probe = None
+            c.voiced_ms += 100 if event.kind == "open" else 20
+        actions = c.eou.on_frame(
+            voiced=voiced,
+            chunk_ms=len(event.pcm16) // 32,
+            pcm_chunk=event.pcm16,
+            now_ts=c.onset,
+            epoch=c.key[0],
+            frame_ts=self.frame_ts(),
+        )
+        if c.preview and any(action.kind == "cancel_speculation_and_merge" for action in actions):
+            await self.retire("cancel_speculation_and_merge")
+            c.preview = None
+            c.sent = 0
+        allowed = self.speaker.can_upload(*c.key)
+        # Only the last five onset packets are confirmed speech. Preserve earlier
+        # pre-roll for upload, but do not count it towards verification.
+        prefix = event.pcm16[:-3200]
+        if prefix:
+            await self.speaker.feed_16k(*c.key, prefix, voiced=False)
+        result = await self.speaker.feed_16k(*c.key, event.pcm16[-3200:], voiced=voiced)
+        if result == "cancel_to_closed":
+            await self.discard(c, "speaker_rejected")
+            return
+        if a._authority_block_reason(c.authority):
+            await self.discard(c, "scope_changed")
+            return
+        if (
+            not c.busy
+            and not c.preview
+            and self.speaker.can_upload(*c.key)
+            and a.s.ring.newest()
+            and not a.s.frame_hold()
+        ):
+            data = event.pcm16 if allowed else self.speaker.take_buffered_audio(*c.key)
+            if len(c.eou.pcm_buf) != c.sent + len(data):
+                data = bytes(c.eou.pcm_buf[c.sent :])
+            await self.send(c, data)
+        for action in actions:
+            if action.kind == "probe_asr":
+                c.probe = asyncio.create_task(self.probe(c, action.utterance_id, action.pcm16))
+            elif action.kind == "start_speculation" and c.eou.state != EOUState.COMMITTED:
+                if c.sent and self.speaker.can_dispatch_action(*c.key):
+                    self.preview(c)
+            elif action.kind == "commit_utterance":
+                c.released = action.released_actions
+                await self.finish(c)
+
+    def preview(self, c):
+        a = self.agent
+        frame = a.s.ring.newest()
+        if not frame or a.s.frame_hold(frame) or a._unconfirmed or a._inspect_next_turn or a.s.mode == "guide":
+            return
+        c.frame = frame
+        scaled = scale_frame(frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget)
+        a.context.previewing = True
+        outputs = []
+        epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
+
+        def hold(delta):
+            if not c.eou.hold_mutating_action(delta):
+                outputs.append(delta)
+
+        async def predict():
+            await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+            return outputs
+
+        c.preview = asyncio.create_task(predict())
+
+    async def finish(self, c):
+        a = self.agent
+        if self.gate.utterance_id == int(c.key[1]) and self.gate.state == "open":
+            self.gate.reset()
+        if c.eou.state != EOUState.COMMITTED:
+            forced = c.eou.on_frame(
+                voiced=False, chunk_ms=900, pcm_chunk=b"", now_ts=c.onset, epoch=c.key[0], frame_ts=self.frame_ts()
+            )
+            c.released = forced[-1].released_actions
+        pcm = bytes(c.eou.pcm_buf)
+        if c.probe:
+            c.transcript = await c.probe
+        elif c.busy or self.rebind or self.speaker.state.status == "collecting":
+            c.transcript = await self.transcribe(pcm)
+        text = c.transcript or ""
+        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.voiced_ms / 1000) == "fast_stop"
+        if not fast:
+            if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
+                await self.discard(c, "speaker_rejected")
+                return
+            # Snapshot the immutable verdict, retaining profile revocation checks
+            # even when begin_utterance replaces the candidate on the live lock.
+            c.permit = copy(self.speaker)
+            if not c.authorized() or a._authority_block_reason(c.authority):
+                await self.discard(c, "speaker_rejected")
+                return
+        decision = self.arbiter.decide(
+            text,
+            is_busy=c.busy,
+            has_active_goal=bool(a.context.active_primary_goal_text),
+            pending_ask_options=a._pending_ask_options,
+            epoch=self.epoch,
+            speech_ts=c.onset,
+            frame_ts=self.frame_ts(),
+        )
+        if fast or decision.branch == "abort":
+            self.epoch += 1
+            self.mailbox.clear_stale(self.epoch)
+            a._interrupt_for_voice(stop=True)
+            await a.s.label("Listening")
+            await self.retire("abort")
+        elif c.transcript is not None and decision.branch == "absorb":
+            if c.sent:
+                await self.retire("absorb")
+            if decision.observer_reply_hint:
+                self.release(c)
+                await self.observer.progress(a.stats["commands_dispatched"])
+        else:
+            resume = self.rebind and re.fullmatch(
+                r"(?:请)?继续(?:刚才的任务)?|resume|continue", text.strip(" ，。！.!").casefold()
+            )
+            if self.rebind:
+                if resume:
+                    self.mailbox.rebind_after_nack(self.frame_ts(), self.epoch)
+                else:
+                    self.mailbox.clear_stale(self.epoch)
+                self.rebind = False
+            if decision.force_steering:
+                c.steering = True
+                self.epoch += 1
+                if decision.cancel_inflight_step:
+                    self.keep_live_connection = decision.keep_live_connection
+                    a._interrupt_for_voice()
+            if decision.enqueue_mailbox or (c.busy and c.transcript is None):
+                self.mailbox.enqueue(
+                    PendingSpeech(decision.anchor, text, pcm, decision.slot_key, "follow_up", speech=c)
+                )
+                a._queue.put_nowait(("mailbox", None))
+            else:
+                a._queue.put_nowait(("duplex", c))
+            if resume:
+                a._queue.put_nowait(("mailbox", None))
+        self.current = None
+        self.release(c)
+
+    async def run(self, c):
+        a = self.agent
+        self.active = c
+        a.context.previewing = False
+        try:
+            if not c.authorized() or a._authority_block_reason(c.authority):
+                return
+            note = ""
+            if c.rebound_ts is not None:
+                note = f"[接管后重新定位 frame_ts={c.rebound_ts}] 核对最新画面，不重放已派发操作。"
+            if c.steering:
+                a.context.steering = True
+                a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
+                note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
+            pcm = bytes(c.eou.pcm_buf)
+            speech = a.replay.voice(pcm, c.seq, remaining_bytes=0) if a.replay else None
+            await a._run_utterance(
+                pcm,
+                note,
+                interrupted=c.busy or c.steering or c.rebound_ts is not None,
+                authority=c.authority,
+                local_transcript=c.transcript or "",
+                speech=speech,
+                audio_seq=c.seq,
+                speech_cursor=a._cursor_from_pointer(),
+                prestreamed_audio=bool(c.sent),
+            )
+        finally:
+            a.context.steering = False
+            self.active = None
+            if self.owner is c:
+                await self.retire("unfinished")
+
+    async def stream(self, kwargs, authority):
+        a = self.agent
+        c = self.active
+        pcm = kwargs["audio_pcm"]
+        if self.cleanup:
+            await asyncio.gather(*self.cleanup, return_exceptions=True)
+        if self.draining:
+            await asyncio.gather(self.draining, return_exceptions=True)
+            self.draining = None
+        if c and pcm and c.preview:
+            try:
+                outputs = await c.preview
+                latest = a.s.ring.newest()
+                if latest is None or c.frame.jpeg != latest.jpeg:
+                    raise RuntimeError("speculative frame changed")
+                for delta in (*c.released, *outputs):
+                    yield delta
+            finally:
+                a.context.previewing = False
+                self.owner = None
+            return
+        if not (c and pcm and c.sent):
+            self.wire_epoch += 1
+        self.authority, self.owner = authority, c
+        epoch = self.wire_epoch
+        uid = int(c.key[1]) if c else 0
+        if pcm and not (c and c.sent):
+            await self.transport.send(epoch, uid, 0, pcm)
+        queue = asyncio.Queue()
+
+        async def generate():
+            try:
+                await self.transport.commit(
+                    epoch,
+                    uid,
+                    audio_pcm=pcm,
+                    frame=kwargs["frame"],
+                    user_text=kwargs["user_text"]
+                    or ("" if pcm else a.context.latest_turn_text() or "Inspect the latest screen and act."),
+                    on_delta=queue.put_nowait,
+                )
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(generate())
+        try:
+            while (delta := await queue.get()) is not None:
+                yield delta
+            await task
+        finally:
+            if not task.done():
+                if a._interrupt_reason == "voice_barge_in" and not a._last_barge_was_stop and a._cancel_event.is_set():
+                    # A partial response cannot be reused. Discard its tail before
+                    # submitting the correction on the same socket.
+                    self.draining = task
+                else:
+                    await self.retire("interrupted")
+                    await asyncio.gather(task, return_exceptions=True)
+            if self.wire_epoch == epoch:
+                self.owner = None

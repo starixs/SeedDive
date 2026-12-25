@@ -1,0 +1,342 @@
+"""Offline microphone -> actual Qwen JSON -> Session -> desktop receipts."""
+
+import asyncio
+import base64
+import math
+import struct
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from freefall.audio.silero import SileroDetector
+from freefall.live.base import resample_pcm16
+from freefall.live.qwen_direct import QwenDirectLiveAgent
+from freefall.skydive.adapters import qwen_realtime
+from freefall.skydive.audio_gate import AudioGate
+from test_mac_speaker_lock import OWNER, OTHER, make_lock
+from test_qwen_live_control import Client
+from test_skydive_ws_window import _Peer, _Turn, _created
+
+
+def tone(level):
+    return struct.pack("<480h", *(int(level * math.sin(i * math.pi / 30)) for i in range(480)))
+
+
+VOICE = tone(3000)
+SILENCE = bytes(960)
+
+
+def uploaded(peer):
+    return b"".join(base64.b64decode(e["audio"]) for e in peer.sent if e["type"] == "input_audio_buffer.append")
+
+
+async def until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0)
+
+
+class Mic:
+    def __init__(self, agent):
+        self.agent = agent
+        self.now = 0
+        self.text = None
+
+    async def transcribe(self, pcm, rate):
+        assert rate == 16000
+        return self.text
+
+    async def feed(self, n, packet=VOICE):
+        for _ in range(n):
+            self.now += 0.02
+            self.agent.feed_audio_packet(packet, round(self.now * 50), self.now)
+            await asyncio.sleep(0)
+        await self.agent.duplex.events.join()
+
+    async def say(self, text, n=12):
+        self.text = text
+        await self.feed(n)
+        self.agent.flush_audio()
+        await self.agent.duplex.events.join()
+
+
+@asynccontextmanager
+async def live(monkeypatch, peers, lock=None, client=None):
+    dial = AsyncMock(side_effect=peers)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
+    client = client or Client("success")
+    gate = AudioGate(SileroDetector(probability=lambda samples: 1), clock=lambda: mic.now)
+    adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+    a = client.session.live = QwenDirectLiveAgent(
+        client.session, adapter=adapter, db_path=":memory:", audio_gate=gate, speaker_lock=lock, heartbeat_s=0.1
+    )
+    mic = a.duplex.recognizer = Mic(a)
+    await a.start()
+    client.frame(1)
+    try:
+        async with asyncio.timeout(40):
+            yield a, client, mic, dial
+    finally:
+        await a.close()
+
+
+def test_idle_noise_speech_and_warm_tail(monkeypatch):
+    async def run():
+        peer = _Peer([_Turn("click 500 500", "打开文件"), _Turn("ask 继续吗")])
+        async with live(monkeypatch, [peer]) as (a, client, mic, dial):
+            assert a.speaker_lock.state.status == "disabled"
+            await mic.feed(3000, SILENCE)
+            # Also exercise the energy-only fallback above its RMS threshold.
+            detector = a.duplex.gate.detector
+            a.duplex.gate.detector = SileroDetector("/dev/null")
+            await mic.feed(50, tone(1100))
+            await mic.feed(20, SILENCE)
+            a.duplex.gate.detector = detector
+            await mic.feed(4)
+            await mic.feed(20, SILENCE)
+            assert not dial.called and not peer.sent and not a.stats["turns"]
+            await mic.feed(8)
+            await until(lambda: uploaded(peer))
+            assert dial.call_count == 1 and not client.commands
+            await mic.feed(22)
+            await mic.feed(30, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            assert client.commands == ["click 320 200"]
+            # The second (visual-only) step seeds exactly 40 ms of silence.
+            assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 2
+            assert uploaded(peer) == bytes(4800) + resample_pcm16(VOICE, 24000, 16000) * 30 + bytes(640 * 15 + 1280)
+            assert a.context.active_primary_goal_text == "打开文件"
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            await asyncio.sleep(0)
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "time", lambda: clock() + 31)
+                await until(lambda: peer.closed)
+            assert a.adapter._ws is None and a.context.active_primary_goal_text == "打开文件"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("policy", ["strict_zero_upload", "speculative_lock"])
+def test_speaker_reject_and_unlock(monkeypatch, policy):
+    async def run():
+        peer = _Peer([_Turn("click 500 500", "点击确认"), _Turn("done 好")])
+        other = _Peer()
+        answers = iter([OTHER, OWNER])
+        lock = make_lock(lambda _: next(answers), upload_policy=policy)
+        strict = policy == "strict_zero_upload"
+        async with live(monkeypatch, [peer] if strict else [other, peer], lock) as (a, client, mic, dial):
+            await mic.feed(50)
+            assert lock.state.status == "rejected" and not client.commands
+            assert dial.call_count == int(not strict)
+            assert bool(uploaded(other)) == (not strict)
+            await mic.feed(49)
+            assert bool(uploaded(peer)) == (not strict)
+            await mic.feed(2)
+            a.flush_audio()
+            await until(lambda: a.turn and a.turn.done())
+            assert lock.state.verified and client.commands == ["click 320 200"]
+            assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * 51 + bytes(1280)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_speculation_holds_until_commit_or_merges(monkeypatch, resume):
+    async def run():
+        old = _Peer([_Turn("click 500 500", "原指令"), _Turn("done 好")])
+        new = _Peer([_Turn("click 250 500", "合并指令"), _Turn("done 好")])
+        async with live(monkeypatch, [old, new]) as (a, client, mic, dial):
+            mic.text = "原指令"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            c = a.duplex.current
+            await until(lambda: c.preview and c.preview.done())
+            assert not client.commands and not a.context.primary_goal
+            if resume:
+                mic.text = "打开文件"
+                await mic.feed(10)
+                assert c.preview is None and not client.commands
+                await mic.feed(15, SILENCE)
+            else:
+                await mic.feed(15, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            assert client.commands == ["click 160 200" if resume else "click 320 200"]
+            assert dial.call_count == 1 + int(resume)
+            if resume:
+                voice = resample_pcm16(VOICE, 24000, 16000)
+                assert uploaded(new) == voice * 12 + bytes(640 * 15) + voice * 10 + bytes(640 * 15 + 1280)
+                assert sum(e["type"] == "input_audio_buffer.commit" for e in new.sent) == 2
+
+    asyncio.run(run())
+
+
+class BusyClient(Client):
+    def __init__(self):
+        super().__init__("success")
+        self.release = asyncio.Event()
+        self.waiting = asyncio.Event()
+
+    async def send(self, raw):
+        if "computer.commands" in raw and not self.commands:
+            self.waiting.set()
+            await self.release.wait()
+        await super().send(raw)
+
+
+@pytest.mark.parametrize("branch", ["abort", "steer", "follow_up", "fast_stop"])
+def test_busy_arbitration(monkeypatch, branch):
+    async def run():
+        peer = _Peer(
+            [
+                _Turn("click 500 500"),
+                _Turn("done 完成", "改成右边" if branch == "steer" else None),
+                _Turn("done 保存", "顺便保存新版"),
+                _Turn("done 打开", "顺便打开文件"),
+            ]
+        )
+        lock = make_lock(lambda _: OTHER) if branch == "fast_stop" else None
+        async with live(monkeypatch, [peer], lock, BusyClient()) as (a, client, mic, dial):
+            a.submit_text("整理清单")
+            await client.waiting.wait()
+            main = a.turn
+            if lock:
+                await mic.feed(50)
+                assert not main.done() and lock.state.status == "rejected"
+                await mic.say("停")
+                assert lock.state.status == "fast_stop" and not lock.state.verified
+            else:
+                await mic.say("嗯")
+                assert not client.answers and not main.done()
+                await mic.say("进度怎么样了")
+                assert len(client.answers) == 1 and "正在处理" in client.answers[0] and not main.done()
+                await mic.say("顺便保存旧版")
+                await mic.say("顺便保存新版", n=17)
+                assert not main.done() and uploaded(peer) == bytes(1280)
+                if branch == "follow_up":
+                    await mic.say("顺便打开文件")
+                    client.release.set()
+                    await until(lambda: peer._turn == 4 and a.turn.done())
+                    assert client.commands == ["click 320 200"]
+                    assert a.stats["turns"] == 3
+                    # Distinguish the replacement PCM from the superseded 12 packets.
+                    commits = []
+                    size = 0
+                    for event in peer.sent:
+                        if event["type"] == "input_audio_buffer.append":
+                            size += len(base64.b64decode(event["audio"]))
+                        if event["type"] == "input_audio_buffer.commit":
+                            commits.append(size)
+                            size = 0
+                    assert commits == [1280, 1280, 17 * 640, 12 * 640]
+                elif branch == "steer":
+                    await mic.say("改成右边")
+                    await until(lambda: a.turn is not main and a.turn.done())
+                    assert "改成右边" in "\n".join(_created(peer))
+                    assert a.context.primary_goal.text == "整理清单"
+                    assert not peer.closed and not client.commands
+                else:
+                    await mic.say("停")
+            if branch in ("abort", "fast_stop"):
+                await until(main.done)
+                assert not client.commands and not a.s.pending
+                assert a.duplex.mailbox.pop_next(a.duplex.epoch) is None
+            assert dial.call_count == 1
+
+    asyncio.run(run())
+
+
+def test_capture_clock():
+    frame = SimpleNamespace(meta={"captured": 1.2, "client_ts": 2.3})
+    stamp = QwenDirectLiveAgent._frame_wire_ts
+    assert stamp(frame, 3.4) == 1.2
+    frame.meta.pop("captured")
+    assert stamp(frame, 3.4) == 2.3
+    frame.meta.clear()
+    assert stamp(frame, 3.4) == 3.4
+
+
+def test_nack_rebinds_only_pending_speech_on_resume(monkeypatch):
+    async def run():
+        first = _Peer([_Turn("click 500 500")])
+        resumed = _Peer([_Turn("done 好", "继续"), _Turn("done 已保存", "顺便保存")])
+        async with live(monkeypatch, [first, resumed], client=BusyClient()) as (a, client, mic, dial):
+            a.submit_text("整理")
+            await client.waiting.wait()
+            await mic.say("顺便保存")
+            await a.takeover()
+            assert dial.call_count == 1 and not client.commands
+            client.frame(2)
+            a.s.ring.newest().meta["captured"] = 1.95
+            await mic.say("继续")
+            await until(lambda: resumed._turn == 2 and a.turn.done())
+            assert "frame_ts=1.95" in "\n".join(_created(resumed))
+            assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_long_pause_and_stale_ingress(monkeypatch):
+    async def run():
+        peer = _Peer([_Turn("done ok", "帮我把")])
+        async with live(monkeypatch, [peer]) as (a, client, mic, dial):
+            mic.text = "帮我把"
+            await mic.feed(12)
+            await mic.feed(44, SILENCE)
+            assert a.duplex.gate.state == "open" and not peer._turn
+            await mic.feed(1, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            assert uploaded(peer) == resample_pcm16(VOICE, 24000, 16000) * 12 + bytes(640 * 45)
+            await mic.feed(6)
+            a.feed_audio_packet(VOICE, 64, mic.now - 0.501)
+            await until(lambda: a.adapter._ws is None)
+            assert not client.commands and peer._turn == 1 and a.duplex.gate.state == "closed"
+
+    asyncio.run(run())
+
+
+def test_macos_store_mounted_without_dial(monkeypatch):
+    from freefall.audio.speaker_profile import MacSpeakerProfileStore, MemoryProfileBackend
+    from freefall.audio.speaker_embedding import MODEL_SHA256
+    from freefall.config import Config
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        s.owner = True
+        s.platform = "macos"
+        s.mac_speaker_store = MacSpeakerProfileStore(MemoryProfileBackend())
+        s.mac_speaker_store.save_enrollment(OWNER, model_sha256=MODEL_SHA256, enabled=True)
+        dial = AsyncMock()
+        monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
+        monkeypatch.setattr(Config, "api_key", lambda *args: "offline")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.speaker_lock.state.status == "idle" and not dial.called
+            assert not s.live.speaker_lock.can_dispatch_action(0, "1")
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_text_once_without_microphone(monkeypatch):
+    async def run():
+        client = Client("success")
+        peer = _Peer([_Turn("done 已确认")])
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
+        a = QwenDirectLiveAgent(client.session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), db_path=":memory:")
+        client.frame(1)
+        try:
+            assert not dial.called
+            await a.run_text_once("检查清单")
+            assert dial.call_count == 1 and peer.closed == 1
+            assert "检查清单" in "\n".join(_created(peer))
+            assert a.stats["steps"] == 1 and not a.stats["last_error"]
+        finally:
+            await a.close()
+
+    asyncio.run(run())
