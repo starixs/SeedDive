@@ -1,4 +1,4 @@
-"""Streaming Silero VAD, with optional native runtimes loaded on demand."""
+"""Streaming FireRed or Silero VAD, with optional native runtimes loaded on demand."""
 
 from __future__ import annotations
 
@@ -80,25 +80,41 @@ class SileroDetector:
         if probability is not None:
             self.backend = "injected"
             return
-        path = Path(
-            model_path or os.getenv("SKYDIVE_SILERO_ONNX") or Path.home() / ".local/share/stardive/silero_vad.onnx"
-        )
-        try:
-            model = path.read_bytes()
-        except OSError as exc:
-            self.reason = type(exc).__name__
-            return
-        if hashlib.sha256(model).hexdigest() != SHA256:
-            self.reason = "Silero SHA-256 mismatch"
-            return
         errors = []
-        for name, factory, source in (("sherpa_onnx", _Sherpa, path), ("onnxruntime", _Ort, model)):
+        if model_path is None:
+            from .firered_vad import FireRedVAD
+            from .speaker_embedding import VAD, default_speaker_models_root, model_dir
+
+            directory = model_dir(default_speaker_models_root())
+            override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
+            for candidate in ([Path(override), directory] if override else [directory]):
+                try:
+                    self._infer = FireRedVAD(candidate)
+                    self.backend = "firered"
+                    return
+                except Exception as exc:
+                    errors.append(f"FireRed: {type(exc).__name__}")
+            paths = [directory / VAD, Path.home() / ".local/share/stardive" / VAD]
+            if override := os.getenv("SKYDIVE_SILERO_ONNX"):
+                paths.insert(0, Path(override))
+        else:
+            paths = [Path(model_path)]
+        for path in paths:
             try:
-                self._infer = factory(source)
-                self.backend = name
-                return
-            except Exception as exc:
-                errors.append(f"{name}: {type(exc).__name__}")
+                model = path.read_bytes()
+            except OSError as exc:
+                errors.append(type(exc).__name__)
+                continue
+            if hashlib.sha256(model).hexdigest() != SHA256:
+                errors.append("Silero SHA-256 mismatch")
+                continue
+            for name, factory, source in (("sherpa_onnx", _Sherpa, path), ("onnxruntime", _Ort, model)):
+                try:
+                    self._infer = factory(source)
+                    self.backend = name
+                    return
+                except Exception as exc:
+                    errors.append(f"{name}: {type(exc).__name__}")
         self.reason = ", ".join(errors)
 
     @property
@@ -118,10 +134,15 @@ class SileroDetector:
         try:
             import numpy as np
 
-            while len(self._buffer) >= 1024:
-                samples = np.frombuffer(self._buffer[:1024], dtype="<i2").astype(np.float32) / 32768
-                del self._buffer[:1024]
-                self._last = float(self._infer(samples))
+            step = 640 if self.backend == "firered" else 1024
+            while len(self._buffer) >= step:
+                packet = bytes(self._buffer[:step])
+                del self._buffer[:step]
+                if self.backend == "firered":
+                    self._last = self._infer.feed(packet)
+                else:
+                    samples = np.frombuffer(packet, dtype="<i2").astype(np.float32) / 32768
+                    self._last = float(self._infer(samples))
                 if not math.isfinite(self._last) or not 0 <= self._last <= 1:
                     raise ValueError("invalid probability")
         except Exception as exc:

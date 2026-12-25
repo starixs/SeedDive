@@ -114,10 +114,12 @@ def test_voice_fixtures_with_fan(tmp_path):
     assert len(paths) >= 14
     noise = np.frombuffer(fan(6), "<i2").astype("i")
     detectors = [SileroDetector(tmp_path / "missing")]
-    if os.getenv("SKYDIVE_SILERO_ONNX"):
+    if os.getenv("SKYDIVE_SILERO_ONNX") or os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
         detectors.append(SileroDetector())
         detector = detectors[-1]
         assert detector.available, detector.reason
+        if os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+            assert detector.backend == "firered", detector.reason
         pcm, _ = read_wav(paths[0])
         voice = np.frombuffer(pcm, "<i2").astype("i")
         start = max(0, int(np.argmax(np.abs(voice))) - 640)
@@ -180,3 +182,51 @@ def test_neural_fan_requires_five_voiced_packets():
     for packet in [tone(3000, 600)] * 4 + [tone(0, 600)] * 5 + [tone(3000, 600)] * 4:
         assert not g.feed_packet(packet)
     assert g.feed_packet(tone(3000, 600))[0].kind == "open"
+
+
+def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
+    import hashlib
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from freefall.audio import silero, speaker_embedding as emb
+    from freefall.audio.firered_vad import _fbank
+
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
+    monkeypatch.delenv("SKYDIVE_SILERO_ONNX", raising=False)
+    directory = emb.model_dir(tmp_path)
+    directory.mkdir()
+    stats = b'{"means":[0],"inv_stddevs":[1]}'
+    for name, data in [(emb.FIRERED, b"model"), (emb.CMVN, stats), (emb.VAD, b"silero")]:
+        (directory / name).write_bytes(data)
+        monkeypatch.setitem(emb.MODELS, name, (hashlib.sha256(data).hexdigest(), "unused"))
+
+    features = []
+
+    def run(outputs, inputs):
+        features.append(inputs["feat"][0])
+        states = [inputs[f"cache_{i}"] for i in range(8)]
+        assert all(s.shape == (1, 128, 10) and np.all(s == (len(features) - 1) % 2) for s in states)
+        return [np.ones((1, 2, 1)), *(s + 1 for s in states)]
+
+    runtime = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=lambda *a, **kw: SimpleNamespace(run=run))
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+    detector = SileroDetector()
+    assert detector.backend == "firered"
+    first, second = tone(1900), tone(3900)
+    for packet in (first, second):
+        assert detector.feed(packet) == 1
+    expected = _fbank(np.frombuffer(bytes(480) + first + second, "<i2").astype(np.float32))
+    np.testing.assert_allclose(np.vstack(features), expected, atol=1e-5)
+    detector.reset()
+    detector.feed(first)
+    np.testing.assert_array_equal(features[0], features[-1])
+
+    monkeypatch.setattr(silero, "SHA256", emb.MODELS[emb.VAD][0])
+    monkeypatch.setattr(silero, "_Sherpa", lambda path: lambda samples: 0.75)
+    (directory / emb.CMVN).write_bytes(b"corrupt")
+    fallback = SileroDetector()
+    assert fallback.backend == "sherpa_onnx" and fallback.feed(bytes(1024)) == 0.75
