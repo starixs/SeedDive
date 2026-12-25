@@ -667,11 +667,11 @@ function settings(){
     const auto=local&&p.asrModel!=="sensevoice:small";
     $("languageRow").hidden=p.speech==="raixis"||(auto&&!live);
     $("languageLabel").textContent=live&&(!local||auto)?"本机预览语言":"口语语言";
-    $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后可编辑，最长 30 秒。",
+    $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后直接执行，最长 30 秒。",
       "whisper-local":"需自行启动兼容 Whisper 的本机服务（127.0.0.1:8178）。仅单次转写，服务不可用时不会转发云端。",
-      raixis:"每次确认后将录音发至锐识网关，可能消耗积分。转写后可编辑，最长 30 秒。",
+      raixis:"将录音发至锐识网关，转写后直接执行，最长 30 秒。",
       "local-live":"录音留在本机，自动断句。"+(auto?"SenseVoice 预览，千问完成最终转写。":"")+"执行任务需要登录锐识。",
-      "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，消耗锐识积分。回复由本机朗读。"}[p.speech];
+      "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，回复由本机朗读。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
@@ -1505,7 +1505,7 @@ function island(){
         connected=m.on;
         live.connected=connected;
         signal?.update();
-        if(connected)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"不说话时点停止暂停聆听，避免持续耗 Token");
+        if(connected)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else {stopSpeech();reply="";flush();}
       }else if(m.kind==="review"&&!gateway&&connected){
         say("正在复查","已收到操作回执，正在核对新画面");
@@ -1528,7 +1528,7 @@ function island(){
           say("正在听你说","停顿后自动识别");
         }else if(m.stage==="preview"&&live.hearing){
           live.partial=m.text;
-          say(live.recognizing?"正在理解 · 本机预览":"本机预览 · 待确认",m.text,"preview_visible");
+          say(live.recognizing?"正在理解":"正在听你说",m.text,"preview_visible");
         }else if(m.stage==="checking"||m.stage==="recognizing"){
           live.recognizing=m.stage==="recognizing";
           say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
@@ -1637,7 +1637,7 @@ function island(){
     if(open){
       const info=$("destination");
       info.textContent=destination(editing);
-      info.title=info.textContent+(editing.provider==="ollama"?"。指令、画面和控件信息交给本机 Ollama 服务处理。":"。提交后共享指令、画面和控件信息，可能计费。");
+      info.title=info.textContent+(editing.provider==="ollama"?"。指令、画面和控件信息交给本机 Ollama 服务处理。":"。提交后共享指令、画面和控件信息。");
     }
     $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
     $("keyboard").title=open?"发送":"打开指令框";
@@ -1651,6 +1651,42 @@ function island(){
     if(busy||recording)return;
     edit(true);
   }
+  async function submitTask(text,p,{clearInput=false,originDraftId=""}={}){
+    const cleaned=String(text||"").trim();
+    if(!cleaned)return false;
+    if(!p.provider||!p.target){
+      input.value=cleaned;
+      edit(false);
+      say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");
+      panel("settings");
+      return false;
+    }
+    const gen=++generation;
+    stopSpeech();input.blur?.();
+    state(true);edit(false);say("正在准备",p.label);panel("clear");
+    try{
+      startLog("submitted",originDraftId||draftId);draftId="";
+      const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
+      const taskReq={...p,text:cleaned,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
+      const answer=await request("task",taskReq);
+      if(gen!==generation)return true;
+      if(clearInput)input.value="";
+      say(answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
+      readReply(answer.text,prefs(),error=>{
+        if(error&&gen===generation)say(answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
+      });
+      return true;
+    }catch(e){
+      const note=String(e);
+      if(gen===generation && note.startsWith("已尝试提交")){
+        if(clearInput)input.value="";
+        say("待核对",note);return true;
+      }
+      if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
+      return false;
+    }
+    finally{state(false);}
+  }
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
@@ -1658,28 +1694,7 @@ function island(){
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
-    if(!p.provider||!p.target){edit(false);say(p.provider?"请选择共享范围":"请选择模型服务","指令已保留");panel("settings");return;}
-    const gen=++generation;
-    stopSpeech();input.blur?.();
-    state(true);edit(false);say("正在准备",p.label);panel("clear");
-    try{
-      startLog("submitted",draftId);draftId="";
-      const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
-      const taskReq={...p,text,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
-      const answer=await request("task",taskReq);
-      if(gen!==generation)return;
-      input.value="";say(answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
-      readReply(answer.text,prefs(),error=>{
-        if(error&&gen===generation)say(answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
-      });
-    }catch(e){
-      const note=String(e);
-      if(gen===generation && note.startsWith("已尝试提交")){
-        input.value="";say("待核对",note);return;
-      }
-      if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
-    }
-    finally{state(false);}
+    await submitTask(text,p,{clearInput:true});
   }
   listen("progress",({payload:m})=>{
     if(!busy)return;
@@ -1781,7 +1796,8 @@ function island(){
         if(gen!==generation)return;
         const {speech,speechLanguage,asrModel}=recordingPrefs;
         if(speech!==prefs().speech||asrModel!==prefs().asrModel){say("语音设置已变化","请重新录音");return;}
-        state(true);say("语音转写",speech==="raixis"?"请确认本次录音":"正在本机识别");
+        state(true);say("语音转写",speech==="raixis"?"正在识别语音":"正在本机识别");
+        let spokenText="", spokenDraftId="";
         try{
           const ctx=new OfflineAudioContext(1,1,24000);
           const data=await ctx.decodeAudioData(await new Blob(parts).arrayBuffer());
@@ -1790,9 +1806,22 @@ function island(){
           for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
           if(gen!==generation)return;
           const answer=await request("voice",{pcm:btoa(s),speech,speechLanguage,asrModel,journalId});
-          if(gen===generation){draftId=journalId;input.value=answer.text;edit(true);visible("transcript_visible",input);}
+          if(gen===generation){
+            spokenText=String(answer?.text||"").trim();
+            spokenDraftId=journalId;
+            if(spokenText)say("正在执行",spokenText,"transcript_visible");
+          }
         }catch(e){if(gen===generation)say("转写失败",String(e));}
         finally{state(false);}
+        if(gen!==generation||!spokenText)return;
+        const currentPrefs=prefs();
+        if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
+          || effectiveModel(recordingPrefs)!==effectiveModel(currentPrefs) || effectiveBaseUrl(recordingPrefs)!==effectiveBaseUrl(currentPrefs)){
+          input.value=spokenText;
+          say("设置已变化","指令已保留，请确认后再试");
+          return;
+        }
+        await submitTask(spokenText,currentPrefs,{clearInput:false,originDraftId:spokenDraftId});
       };
       recorder.start();startLog("recording_start");signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
       timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);

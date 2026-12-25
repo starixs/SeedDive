@@ -379,7 +379,7 @@ struct AgentIsland: View {
                     typeButton
                     more
                 } else if state.listening && !session.heldToTalk {
-                    Button(tr("发送", "Send")) { session.send(.endSpeech) }.buttonStyle(SeedActionLink())
+                    icon("stop.circle.fill", tr("说完直接执行", "Finish speaking and run")) { session.send(.endSpeech) }
                 }
             case .reply, .problem:
                 let problemTitle: String = {
@@ -515,7 +515,7 @@ struct AgentIsland: View {
             return tr("静默超时已暂停 · 点麦克风恢复", "Paused after silence · Click mic to resume")
         }
         if state.automaticIslandVoice, let key = state.workingOpenShortcut {
-            return tr("不消耗 Token · \(key.display) 或点麦恢复", "Muted · \(key.display) or click mic")
+            return tr("\(key.display) 或点麦恢复", "\(key.display) or click mic")
         }
         return ListeningGuidance.pausedCaption
     }

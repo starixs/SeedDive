@@ -542,7 +542,7 @@ def task_base_url(provider, req):
 def task_service(provider, req):
     """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
-        return RAIXIS_SEED, "星图锐识", "可能消耗锐识积分", {}
+        return RAIXIS_SEED, "星图锐识", "由星图锐识处理", {}
     if is_official_build():
         raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
     if provider == "ollama":

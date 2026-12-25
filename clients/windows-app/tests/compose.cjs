@@ -188,7 +188,9 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       stop(){this.readyState="ended";}};
     return {track,getTracks:()=>[track],getAudioTracks:()=>[track]};
   }
-  const sample=island({...p,speech:"local"},true,async()=>({text:"样例"}),true,media);
+  const sample=island({...p,speech:"local"},true,async()=>{
+    return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
+  },true,media);
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();
@@ -224,9 +226,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   assert.equal(sample.ids.voiceSignal.dataset.phase,"listening");
   await click();
   await started[1].stopped;
-  assert.deepEqual(sample.tasks.map(t=>t.op),["voice"]);
-  assert.equal(sample.ids.prompt.value,"样例");
-  console.log("PASS pending microphone cancellation, stale permission result and normal dictation");
+  assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[1].text,"样例");
+  assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
+  console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]

@@ -137,8 +137,8 @@ extension SettingsView {
                 )
                 .frame(width: 244)
             }
-            PreferenceHint(tr("持续聆听且无任务时，连续静默达到该时长后自动暂停并关麦，避免持续消耗积分与 Token。",
-                              "While listening with no active task, automatically pauses and mutes after this quiet period to avoid ongoing credit and token usage."))
+            PreferenceHint(tr("持续聆听且无任务时，连续静默达到该时长后自动暂停并关麦。",
+                              "While listening with no active task, automatically pauses and mutes after this quiet period."))
         }.onAppear {
             if !preview {
                 microphoneList = state.microphones.inputDevices()
