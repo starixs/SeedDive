@@ -266,3 +266,45 @@ def test_windows_desktop_live_step_sensitive_intent_fallback_and_hard_deny(monke
     )
     # Hard deny rules still block dangerous Windows shell text.
     assert asyncio.run(gate.assess(parse_line('type "cmd /c del /f /q C:\\\\important"'))).action == "deny"
+
+
+@pytest.mark.parametrize(
+    "task,targets,expected",
+    [
+        # Financial trading & funds transfer targets must require manual confirmation.
+        ("打开股票软件", [dict(role="AXButton", title="立即买入")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="一键卖出")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="一键清仓")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="全部撤单")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="确认委托")], "confirm"),
+        ("打开基金软件", [dict(role="AXButton", title="立即申购")], "confirm"),
+        ("打开基金软件", [dict(role="AXButton", title="全部赎回")], "confirm"),
+        ("打开银行软件", [dict(role="AXButton", title="确认提现")], "confirm"),
+        ("打开银行软件", [dict(role="AXButton", title="转出")], "confirm"),
+        ("打开钱包", [dict(role="AXButton", title="确认交易签名")], "confirm"),
+        ("open broker", [dict(role="AXButton", title="Sell 100 Shares")], "confirm"),
+        ("open broker", [dict(role="AXButton", title="Withdraw Funds")], "confirm"),
+        ("open wallet", [dict(role="AXButton", title="Sign Transaction")], "confirm"),
+        ("open wallet", [dict(role="AXButton", title="Confirm Swap")], "confirm"),
+        # Icon-only / unnamed buttons under spoken trading/transfer intent must confirm.
+        ("帮我买 100 股腾讯", [], "confirm"),
+        ("把这只股票卖掉", [], "confirm"),
+        ("把余额提现到银行卡", [], "confirm"),
+        ("把这只基金全部赎回", [dict(role="AXButton", title="确定")], "confirm"),
+        # Read-only market viewing, history tabs, settings, and non-financial lookalikes stay frictionless.
+        ("看看茅台买入价和卖出价", [dict(role="AXButton", title="买入价")], "allow"),
+        ("查看当日委托和我的持仓", [dict(role="AXButton", title="当日委托")], "allow"),
+        ("查看提现记录和还款计划", [dict(role="AXButton", title="提现记录")], "allow"),
+        ("查看基金申购费率", [dict(role="AXButton", title="申购费率")], "allow"),
+        ("修改邮件签名", [dict(role="AXButton", title="保存签名")], "allow"),
+        ("发送提现通知给财务", [dict(role="AXButton", title="发送")], "allow"),
+        ("check sell price and withdrawal history", [dict(role="AXButton", title="Withdrawal History")], "allow"),
+        ("open best sellers", [dict(role="AXButton", title="Best Sellers")], "allow"),
+        ("swap left and right columns", [dict(role="AXButton", title="Swap Columns")], "allow"),
+    ],
+)
+def test_financial_trading_and_funds_transfer_confirm_without_blocking_readonly_views(task, targets, expected):
+    gate = user_gate()
+    verdict = asyncio.run(gate.assess(parse_line("click 20 30"), context="Task: " + task, targets=targets))
+    assert verdict.action == expected
+    gate.decider.decide.assert_not_awaited()

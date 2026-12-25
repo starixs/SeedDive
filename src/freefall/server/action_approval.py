@@ -12,19 +12,48 @@ from ..decide.local import BACKS_OUT, normalize
 _SPEND = re.compile(
     r"付款|支付(?!设置|方式|记录|寶|宝)|扣[款费費]|[购購][买買]|下[单單]|结[账算]|結[帳算]|"
     r"充[值錢钱]|[续續][费費]|[转轉][账帳]|汇款|匯款|打款|[发發](?:送|个|個)?[红紅]包|开通会员|付费|付費|"
-    r"消费|消費|花费|花費|\b(?:pay|payment|buy|purchase|checkout|charge|renew|"
-    r"place (?:the |an )?order|order now|transfer money|send money|subscribe and pay)\b|"
-    r"購入|支払|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen)\b"
+    r"消费|消費|花费|花費|"
+    # Financial trading, funds movement, lending, FX, and transaction signing
+    r"[买買]入(?![价價]格?|[评評][级級]|建[议議]|信[号號]|[记記][录錄]|明[细細]|榜|量)|[买買][进進]|"
+    r"[卖賣]出(?![价價]格?|[评評][级級]|建[议議]|信[号號]|[记記][录錄]|明[细細]|榜|量)|[卖賣]掉|"
+    r"[买買卖賣]\s*\d+(?:\.\d+)?\s*(?:股|手|份|[张張]|元|[块塊]|美元|港[币幣]|usdt|usdc|btc|eth)|"
+    r"[建加减減平清补補调調开開][仓倉](?![记記][录錄]|明[细細])|"
+    r"撤[单單](?![记記][录錄]|明[细細])|"
+    r"(?:确认|確認|提交|下[单單]|[发發]起|立即|市[价價]|限[价價]|[买買]入|[卖賣]出)委托|委托(?:[买買]入|[卖賣]出|下[单單]|成交)|"
+    r"[申认認][购購](?![记記][录錄]|[费費]率|[状狀][态態]|规则|規則|明[细細])|"
+    r"[赎贖]回(?![记記][录錄]|[费費]率|[状狀][态態]|规则|規則|明[细細])|"
+    r"(?:[开開]通|[开開][启啟]|确认|確認|立即|新增)定投|"
+    r"提[现現](?![记記][录錄]|方式|规则|規則|[额額]度|明[细細]|[说說]明)|提取[现現]金|"
+    r"[转轉]出(?![记記][录錄]|明[细細]|规则|規則)|[转轉]入(?![记記][录錄]|明[细細]|规则|規則|[后後]台|草稿)|"
+    r"(?:借|[贷貸]|放|[还還])款(?![记記][录錄]|[计計][划劃]|明[细細]|日[历曆]|[计計]算|利率|规则|規則)|"
+    r"借[钱錢]|[还還][钱錢]|"
+    r"(?:[换換][汇匯]|[结結][汇匯]|[购購][汇匯])(?![记記][录錄]|[额額]度)|"
+    r"[兑兌][换換](?![码碼]|[记記][录錄]|率|比例|规则|規則|[说說]明)|"
+    r"授[权權](?:扣款|支付|[转轉][账帳]|交易|代扣)|"
+    r"[开開]通(?:免密|自[动動][续續][费費]|自[动動]扣款|代扣)|"
+    r"(?:确认|確認|授[权權]|交易|合[约約]|[转轉][账帳]|[钱錢]包)[签簽]名|[签簽]名(?:交易|确认|確認|授[权權])|"
+    r"\b(?:pay|payment|buy|purchase|checkout|charge|renew|"
+    r"place (?:the |an )?(?:(?:buy|sell|limit|market) )?order|order now|submit order|confirm order|cancel order|"
+    r"transfer money|send money|wire transfer|bank transfer|transfer funds?|send funds?|subscribe and pay|"
+    r"sell(?!\s+(?:price|rating|signal|volume|history|side|through|sheet))|"
+    r"withdraw(?:al)?(?!\s+(?:history|record|limit|fee|status|rule))|"
+    r"redeem(?!\s+(?:code|history|record|rule))|cash\s*out|repay|borrow|liquidate|close position|short sell|"
+    r"token swap|swap tokens?|confirm swap|"
+    r"sign (?:transaction|tx|order|transfer|contract)|confirm signature|"
+    r"approve (?:transaction|tx|spending|allowance|transfer))\b|"
+    r"購入|支払|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen)\b",
+    re.I,
 )
 _DELETE = re.compile(
     r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|永久清除|格式化|卸载|注销账号|"
     r"(?:移到|移至|放入|移入)(?:废纸篓|回收站)|🗑|"
     r"\b(?:delet(?:e|es|ing|ion)|remove|erase|trash|uninstall|wipe|empty trash|discard changes|"
     r"format\s+(?:disk|drive|volume))\b|"
-    r"削除|삭제|\b(?:eliminar|borrar|supprimer|löschen)\b"
+    r"削除|삭제|\b(?:eliminar|borrar|supprimer|löschen)\b",
+    re.I,
 )
 _GENERIC = re.compile(r"确定|確定|确认|確認|继续|繼續|是|好|提交|ok|yes|confirm|continue|submit|proceed", re.I)
-_NOTIFICATION_SUBJECT = re.compile(r"(?:发送|转发|发出)(?:付款|支付|扣款|删除)(?:通知|提醒|消息)")
+_NOTIFICATION_SUBJECT = re.compile(r"(?:发送|转发|发出)(?:付款|支付|扣款|转账|提现|买入|卖出|删除)(?:通知|提醒|消息)")
 
 
 def sensitive(text):

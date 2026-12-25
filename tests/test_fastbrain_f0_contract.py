@@ -324,8 +324,14 @@ def test_fastbrain_ink_draw_converges_to_norm1000_with_capability_and_keeps_lega
     [
         ("把消息发给小王", None),
         ("发送付款提醒", None),
+        ("看看茅台买入价和当日委托", None),
+        ("查看提现记录和还款计划", None),
+        ("修改邮件签名", None),
         ("把这个文件删掉", True),
         ("确认付款下单", True),
+        ("帮我买 100 股腾讯", True),
+        ("把这只基金全部赎回", True),
+        ("提现 5000 元到银行卡", True),
     ],
 )
 def test_fastbrain_propagates_sensitive_intent_only_for_spending_or_deletion(
