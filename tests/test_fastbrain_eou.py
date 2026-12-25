@@ -95,7 +95,7 @@ def test_fast_stop_drops_writes(text):
 
 
 def test_hard_cap_and_epoch_change():
-    c = EOUController()
+    c = EOUController(max_utterance_ms=25_000)
     frame(c, b"x")
     start = speculate(c)
     assert c.hold_mutating_action("delete")
@@ -121,3 +121,48 @@ def test_no_transcript_and_pre_probe_hold():
     [commit] = frame(c)
     assert commit.released_actions == ("write",)
     assert c.hold_mutating_action({"spec_id": start.spec_id + 1})
+
+
+@pytest.mark.parametrize("text,target", [("打开照片", 1100), ("这份文件", 1100), ("然后", 1600), ("先别", 1600)])
+def test_long_pause_and_resume(text, target):
+    c = EOUController()
+    assert not frame(c, b"a", ms=3500)
+    [probe] = frame(c, ms=200)
+    assert not frame(c, ms=600)
+    assert not frame(c, b"b", ms=60000)
+    assert c.voiced_ms == 63500
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure("停"))
+    [probe] = frame(c, ms=200)
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure(text))
+    assert not frame(c, ms=target - 220)
+    [commit] = frame(c)
+    assert commit.kind == "commit_utterance" and commit.spec_id is None
+    assert commit.pcm16 == b"a__b___"
+    frame(c, b"x")
+    assert c.voiced_ms == 20
+
+
+@pytest.mark.parametrize("ending", ["不对", "不是", "改成", "换成", "或者说", "先别"])
+def test_correction(ending):
+    c = EOUController()
+    frame(c, b"a", ms=2000)
+    [probe] = frame(c, ms=200)
+    closure = evaluate_semantic_closure("帮我打开第二张，" + ending)
+    assert closure.tier == "extend"
+    assert not c.on_semantic_probe(probe.utterance_id, closure)
+    assert not frame(c, ms=600)
+    assert not frame(c, b"b", ms=2000)
+    [probe] = frame(c, ms=200)
+    full = evaluate_semantic_closure("帮我打开第二张，不对，第三张照片，先别收藏")
+    assert full.tier == "complete"
+    assert not c.on_semantic_probe(probe.utterance_id, full)
+    [commit] = frame(c, ms=900)
+    assert commit.pcm16 == b"a__b__"
+
+
+def test_long_stop():
+    c = EOUController()
+    frame(c, b"x", ms=4000)
+    [probe] = frame(c, ms=200)
+    [commit] = c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure("别动"))
+    assert commit.kind == "commit_utterance" and c.closure.is_stop_fastpath

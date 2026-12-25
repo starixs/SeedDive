@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any, Literal
 
@@ -39,7 +39,7 @@ _STOP = re.compile(
     r"cancel (?:the )?task|(?:don['’]?t|do not) click|stop (?:clicking|typing|sending)"
 )
 _HANGING = re.compile(
-    r"(?:但是|不过|然后|而且|并且|或者|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
+    r"(?:但是|不过|然后|而且|并且|或者|最后|还有|不对|不是|改成|换成|或者说|先别|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
 )
 _FRAGMENT = re.compile(
     r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)?|输入|搜索|删除|选择)?|"
@@ -98,7 +98,14 @@ class EOUAction:
 
 
 class EOUController:
-    def __init__(self, *, probe_ms: int = 200, speculate_ms: int = 300, max_utterance_ms: int = 25_000):
+    def __init__(
+        self, *, probe_ms: int = 200, speculate_ms: int = 300, max_utterance_ms: int | None = None,
+        long_speech_threshold_ms: int = 3500, long_default_ms: int = 1100, long_extend_ms: int = 1600,
+    ):
+        self.long_speech_threshold_ms = long_speech_threshold_ms
+        self.long_default_ms = long_default_ms
+        self.long_extend_ms = long_extend_ms
+        self.voiced_ms = 0
         self.probe_ms = probe_ms
         self.speculate_ms = speculate_ms
         self.max_utterance_ms = max_utterance_ms
@@ -110,12 +117,23 @@ class EOUController:
         self.closure = evaluate_semantic_closure("")
         self._elapsed = self._silence = 0
 
+    @property
+    def long_speech(self) -> bool:
+        return self.voiced_ms >= self.long_speech_threshold_ms
+
+    def _adapt(self, closure: SemanticClosure) -> SemanticClosure:
+        if not self.long_speech or closure.is_stop_fastpath:
+            return closure
+        target = self.long_extend_ms if closure.tier == "extend" else self.long_default_ms
+        return replace(closure, target_silence_ms=target)
+
     def _event(self, kind: EOUActionKind, released: tuple[Any, ...] = ()) -> EOUAction:
         spec_id = self.run.spec_id if self.run else None
         return EOUAction(kind, self.utterance_id, self.epoch, spec_id, bytes(self.pcm_buf), released)
 
     def on_frame(
-        self, *, voiced: bool, chunk_ms: int, pcm_chunk: bytes, now_ts: float, epoch: int, frame_ts: float
+        self, *, voiced: bool, chunk_ms: int, pcm_chunk: bytes, now_ts: float, epoch: int, frame_ts: float,
+        preroll_ms: int = 0,
     ) -> list[EOUAction]:
         events = []
         if not is_epoch_valid(epoch, self.epoch):
@@ -126,16 +144,19 @@ class EOUController:
             self._held.clear()
             self.epoch = epoch
             self.state = EOUState.IDLE
+            self.voiced_ms = 0
             self.run = None
             self.pcm_buf.clear()
         if self.state in (EOUState.IDLE, EOUState.COMMITTED):
             if not voiced:
                 return []
             self.pcm_buf.clear()
-            self._elapsed = 0
+            self._elapsed = self.voiced_ms = 0
             self.speech_start_ts = now_ts
             self.frame_ts = frame_ts
         if voiced:
+            was_long = self.long_speech
+            self.voiced_ms += chunk_ms - preroll_ms
             if self.state == EOUState.SPECULATIVE_RUNNING:
                 assert self.run
                 self.run.status = "cancelled_for_resume"
@@ -146,19 +167,25 @@ class EOUController:
                 self._held = []
                 self.utterance_id += 1
                 self.run = None
-                self.closure = evaluate_semantic_closure("")
+            if self.state != EOUState.SPEAKING or was_long != self.long_speech:
+                self.closure = self._adapt(evaluate_semantic_closure(""))
             self.state = EOUState.SPEAKING
             self._silence = 0
         else:
             self._silence += chunk_ms
         self.pcm_buf.extend(pcm_chunk)
         self._elapsed += chunk_ms
-        if self._elapsed >= self.max_utterance_ms:
-            return [*events, self._commit()]
+        if self.max_utterance_ms is not None and self._elapsed >= self.max_utterance_ms:
+            return [*events, self.commit()]
         if self.state == EOUState.SPEAKING and self._silence >= self.probe_ms:
             self.state = EOUState.PAUSE_PROBING
             events.append(self._event("probe_asr"))
-        if self.state == EOUState.PAUSE_PROBING and self._silence >= self.speculate_ms and self.closure.tier != "extend":
+        if (
+            self.state == EOUState.PAUSE_PROBING
+            and not self.long_speech
+            and self._silence >= self.speculate_ms
+            and self.closure.tier != "extend"
+        ):
             self.spec_id += 1
             self.run = SpeculativeRun(
                 epoch, self.spec_id, self.utterance_id, self.speech_start_ts, self.frame_ts, len(self.pcm_buf), self._held
@@ -166,15 +193,15 @@ class EOUController:
             self.state = EOUState.SPECULATIVE_RUNNING
             events.append(self._event("start_speculation"))
         if self._silence >= self.closure.target_silence_ms:
-            events.append(self._commit())
+            events.append(self.commit())
         return events
 
     def on_semantic_probe(self, utterance_id: int, closure: SemanticClosure) -> list[EOUAction]:
         if utterance_id != self.utterance_id or self.state in (EOUState.IDLE, EOUState.COMMITTED):
             return []
-        self.closure = closure
-        if closure.is_stop_fastpath or self._silence >= closure.target_silence_ms:
-            return [self._commit()]
+        self.closure = self._adapt(closure)
+        if closure.is_stop_fastpath or self._silence >= self.closure.target_silence_ms:
+            return [self.commit()]
         return []
 
     def hold_mutating_action(self, action: Any) -> bool:
@@ -191,7 +218,7 @@ class EOUController:
             self._held.append(action)
         return True
 
-    def _commit(self) -> EOUAction:
+    def commit(self) -> EOUAction:
         valid = not self.closure.is_stop_fastpath
         run = self.run
         if run:

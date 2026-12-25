@@ -34,7 +34,6 @@ class Speech:
     blocked: str | None = None
     eou: EOUController = field(default_factory=EOUController)
     released: tuple = ()
-    voiced_ms: int = 0
     sent: int = 0
     probe: asyncio.Task | None = None
     preview: asyncio.Task | None = None
@@ -360,10 +359,10 @@ class QwenDuplex:
             if c.probe:
                 c.probe.cancel()
                 c.probe = None
-            c.voiced_ms += 100 if event.kind == "open" else 20
         actions = c.eou.on_frame(
             voiced=voiced,
             chunk_ms=len(event.pcm16) // 32,
+            preroll_ms=len(event.pcm16) // 32 - 100 if event.kind == "open" else 0,
             pcm_chunk=event.pcm16,
             now_ts=c.onset,
             epoch=c.key[0],
@@ -440,10 +439,7 @@ class QwenDuplex:
         if self.gate.utterance_id == int(c.key[1]) and self.gate.state == "open":
             self.gate.reset()
         if c.eou.state != EOUState.COMMITTED:
-            forced = c.eou.on_frame(
-                voiced=False, chunk_ms=900, pcm_chunk=b"", now_ts=c.onset, epoch=c.key[0], frame_ts=self.frame_ts()
-            )
-            c.released = forced[-1].released_actions
+            c.released = c.eou.commit().released_actions
         pcm = bytes(c.eou.pcm_buf)
         self.record_voice(c, pcm)
         if c.probe:
@@ -453,7 +449,7 @@ class QwenDuplex:
         if self.current is not c:  # A cancelled recognizer may still return text.
             return
         text = c.transcript or ""
-        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.voiced_ms / 1000) == "fast_stop"
+        fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.eou.voiced_ms / 1000) == "fast_stop"
         if not fast:
             if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
                 await self.discard(c, "speaker_rejected")

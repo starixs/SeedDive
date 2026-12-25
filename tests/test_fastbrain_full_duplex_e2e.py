@@ -488,3 +488,27 @@ def test_text_once_without_microphone(monkeypatch):
             await a.close()
 
     asyncio.run(run())
+
+
+def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
+    async def run():
+        peer = _Peer([_Turn("ask 继续吗", "第三张照片")])
+        lock = make_lock(lambda _: OWNER, upload_policy="strict_zero_upload")
+        async with live(monkeypatch, [peer], lock) as (a, client, mic, dial):
+            mic.text = "帮我打开第二张，不对"
+            await mic.feed(2250)
+            await mic.feed(40, SILENCE)
+            assert lock.state.verified and uploaded(peer)
+            assert not any(e["type"] == "input_audio_buffer.commit" for e in peer.sent)
+            mic.text = "帮我打开第二张，不对，第三张照片，先别收藏"
+            await mic.feed(50)
+            await mic.feed(54, SILENCE)
+            assert not any(e["type"] == "input_audio_buffer.commit" for e in peer.sent)
+            await mic.feed(1, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            voice = resample_pcm16(VOICE, 24000, 16000)
+            assert uploaded(peer) == voice * 2250 + bytes(640 * 40) + voice * 50 + bytes(640 * 55)
+            assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 1
+            assert dial.call_count == 1 and not client.commands
+
+    asyncio.run(run())
