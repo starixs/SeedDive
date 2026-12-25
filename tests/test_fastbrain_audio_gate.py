@@ -116,7 +116,18 @@ def test_voice_fixtures_with_fan(tmp_path):
     detectors = [SileroDetector(tmp_path / "missing")]
     if os.getenv("SKYDIVE_SILERO_ONNX"):
         detectors.append(SileroDetector())
-        assert detectors[-1].available, detectors[-1].reason
+        detector = detectors[-1]
+        assert detector.available, detector.reason
+        pcm, _ = read_wav(paths[0])
+        voice = np.frombuffer(pcm, "<i2").astype("i")
+        start = max(0, int(np.argmax(np.abs(voice))) - 640)
+        for frames in range(1, 5):
+            n = frames * 320
+            mixed = noise[:64000].copy()
+            mixed[32000 : 32000 + n] += voice[start : start + n]
+            gate = AudioGate(detector)
+            for frame in mixed.clip(-32768, 32767).astype("<i2").reshape(-1, 320):
+                assert not gate.feed_packet(frame.tobytes()), (detector.backend, frames)
     for detector in detectors:
         misses = []
         for path in paths:
@@ -151,3 +162,21 @@ def test_steady_escape_during_turn(tmp_path):
         assert len(g.feed_packet(tone(900))) == 1
     assert g.feed_packet(tone(900))[-1].reason == "steady"
     assert g.state == "closed" and g.noise_floor > 0
+
+
+def test_neural_spike_cannot_use_fan_as_speech():
+    windows = iter(range(1, 26))
+    g = AudioGate(SileroDetector(probability=lambda _: float(next(windows) == 10)))
+    for _ in range(25):
+        assert not g.feed_packet(tone(0, 600))
+
+
+def test_neural_fan_requires_five_voiced_packets():
+    detected = False
+    g = AudioGate(SileroDetector(probability=lambda _: float(detected)))
+    for _ in range(80):
+        assert not g.feed_packet(tone(0, 600))
+    detected = True
+    for packet in [tone(3000, 600)] * 4 + [tone(0, 600)] * 5 + [tone(3000, 600)] * 4:
+        assert not g.feed_packet(packet)
+    assert g.feed_packet(tone(3000, 600))[0].kind == "open"

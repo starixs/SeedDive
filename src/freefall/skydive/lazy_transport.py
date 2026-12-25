@@ -84,6 +84,7 @@ class LazyTransport:
             if key != t.key or t.committing:
                 raise ValueError("inactive turn")
             if t.failure:
+                self._turn = None
                 raise t.failure
             self._check(t)
             if sample_start != t.end or t.size + len(pcm16) > 800000:

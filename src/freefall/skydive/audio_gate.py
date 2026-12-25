@@ -65,13 +65,14 @@ class AudioGate:
         self._speech_ts = None
         self.detector.reset()
 
-    def _event(self, kind, pcm=b"", reason=""):
+    def _event(self, kind, pcm=b"", reason="", *, end=None):
+        end = self.sample_pos if end is None else end
         return GateEvent(
             kind,
             self.utterance_id,
             pcm,
-            self.sample_pos - len(pcm) // 2,
-            self.sample_pos,
+            end - len(pcm) // 2,
+            end,
             self._speech_ts,
             self._silent,
             reason,
@@ -130,8 +131,12 @@ class AudioGate:
         if self.state == "closed":
             self._pre.extend(pcm)
             del self._pre[:-8000]
-            self._hits = self._hits + 1 if (self._levels[-1] >= 300 if self.detector.available else voice) else 0
-            if self._hits >= 5 and voice:
+            threshold = max(300, self.noise_floor * 1.5)
+            self._hits = self._hits + 1 if voice and self._levels[-1] >= threshold else 0
+            # The first 32 ms verdict covers the entire first 20 ms packet too.
+            if self._hits and self.detector.available and len(self._pre) == 1280 and self._levels[-2] >= threshold:
+                self._hits += 1
+            if self._hits >= 5:
                 levels = list(self._levels)[-5:]
                 if (
                     not self.detector.available
@@ -147,10 +152,15 @@ class AudioGate:
                 self._pre.clear()
             return events
         self._silent = 0 if voice else self._silent + 20
-        events.append(self._event("audio", pcm))
-        hard = self.sample_pos - self._start >= 400000
+        # A full 250 ms pre-roll leaves half a packet at the 25 s boundary.
+        limit_end = self._start + 400000
+        end = min(self.sample_pos, limit_end)
+        if end < self.sample_pos:
+            pcm = pcm[: -2 * (self.sample_pos - end)]
+        events.append(self._event("audio", pcm, end=end))
+        hard = end == limit_end
         if hard or self._escaped or self._silent >= (650 if target_silence_ms is None else target_silence_ms):
             reason = "limit" if hard else "steady" if self._escaped else "silence"
-            events.append(self._event("close", reason=reason))
+            events.append(self._event("close", reason=reason, end=end))
             self._close()
         return events

@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from freefall.audio.silero import SileroDetector
+from freefall.skydive.audio_gate import AudioGate
 from freefall.skydive.adapters import qwen_realtime as wire
 from freefall.skydive.context import ContextManager
 from freefall.skydive.lazy_transport import LazyTransport
@@ -115,7 +117,36 @@ def test_idle_prefix_tail_and_resume(setup):
     run_virtual(run)
 
 
-def test_deadline_includes_session_updated(setup):
+def test_full_preroll_at_limit(setup):
+    transport, _, _, _ = setup
+    gate = AudioGate(SileroDetector(probability=lambda _: 1), clock=lambda: 1)
+    for _ in range(13):
+        assert not gate.feed_packet(bytes(640))
+
+    async def run():
+        total = 0
+        start = None
+        for _ in range(1250):
+            for event in gate.feed_packet(b"\x00\x04" * 320):
+                if event.kind == "close":
+                    assert event.reason == "limit" and total == 800000
+                    assert start is not None
+                    assert event.sample_start == event.sample_end == start + 400000
+                    await transport.close()
+                    return
+                if event.kind == "open":
+                    assert len(event.pcm16) == 8000
+                    start = event.sample_start
+                assert event.sample_end - event.sample_start == len(event.pcm16) // 2
+                await transport.send(1, event.utterance_id, event.sample_start, event.pcm16)
+                total += len(event.pcm16)
+        pytest.fail("missing limit close")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("via_send", [False, True])
+def test_deadline_includes_session_updated(setup, via_send):
     transport, peers, started, _ = setup
 
     async def run(advance):
@@ -128,8 +159,17 @@ def test_deadline_includes_session_updated(setup):
         advance(1.2)
         await peer.closed_event.wait()
         with pytest.raises(TimeoutError):
-            await transport.commit(1, 1)
+            if via_send:
+                await transport.send(1, 1, 1, b"bb")
+            else:
+                await transport.commit(1, 1)
         assert not peer.audio
+        started.clear()
+        await transport.send(2, 1, 0, b"cc")
+        await started.wait()
+        advance(0.3)
+        await peers[1].appended.wait()
+        assert peers[1].audio == b"cc"
         await transport.close()
 
     run_virtual(run)
