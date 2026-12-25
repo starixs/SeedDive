@@ -426,3 +426,104 @@ def test_fastbrain_ask_options_and_choice_continuation_preserves_sensitive_inten
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_fastbrain_zero_delivery_stale_refusal_reobserves_without_poisoning_unknown_lines(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    class _ZeroDeliveryThenSuccessWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.messages: list[dict] = []
+            self._holder = holder
+            self._attempts = 0
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            if msg.get("type") == "computer.commands":
+                s = self._holder[0]
+                assert s is not None
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    self._attempts += 1
+                    if self._attempts == 1:
+                        # Client rejected before posting any OS input (via="none")
+                        s.resolve(
+                            item["cmd_id"],
+                            {"ok": False, "error": "stale_target", "observed": {"via": "none"}},
+                        )
+                    else:
+                        s.resolve(item["cmd_id"], {"ok": True, "at": 20.5, "observed": {"via": "hid-events"}})
+                    seq = s.ring.seq + 1
+                    img = _jpeg(1280, 800, color=((seq * 47) % 255, 60, 90))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, 20.0 + seq, seq) + img)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _ZeroDeliveryThenSuccessWS(holder)
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.consent = True
+        s.platform = "macos"
+        adapter = _StubAdapter(["click 500 500\n", "click 500 500\n", "done 已点击\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=4, stream_dsl_deltas=False)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 10.0, 1) + _jpeg(1280, 800))
+            await agent._run_utterance(None, "点击中间按钮", text_input=True)
+        finally:
+            await agent.close()
+
+        cmds = [m for m in ws.messages if m.get("type") == "computer.commands"]
+        assert len(cmds) == 2, f"Expected zero-delivery stale_target to allow bounded re-observe, got {len(cmds)}"
+        assert "click 640 400" not in agent._unknown_lines
+        says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+        assert any("已点击" in t for t in says), f"Expected clean completion, got {says}"
+
+    asyncio.run(run())
+
+
+def test_fastbrain_qwen_text_agent_preserves_monotonic_epoch_across_scope_recreation(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder)
+        s = holder[0] = Session(Config(provider=RAIXIS_SEED, stt="none"), ws)
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.consent = True
+        spec = "qwen-direct:qwen3.8-omni-flash-realtime"
+
+        # Seed initial text agent and simulate two interrupts advancing epoch to 2.
+        s._qwen_text_agent = QwenDirectLiveAgent(s, spec, adapter=_StubAdapter([]), stream_audio_live=False)
+        s._qwen_text_scope = (spec, s.mode, s.capture_mode, s.target_app, s.voice_session_id, s.memory)
+        s._qwen_text_agent.cancel_tools()
+        s._qwen_text_agent.cancel_tools()
+        assert s._qwen_text_agent._interrupt_seq == 2
+
+        # Closing and recreating text agent on scope change must keep epoch >= 2.
+        await s._close_qwen_text_agent()
+        assert s._skydive_text_epoch == 2
+        recreated = QwenDirectLiveAgent(
+            s, spec, adapter=_StubAdapter([]), stream_audio_live=False, initial_epoch=s._skydive_text_epoch
+        )
+        assert recreated._interrupt_seq == 2
+        await recreated.close()
+
+    asyncio.run(run())
+
+
+def test_fastbrain_frame_wire_ts_omits_when_client_ts_missing():
+    from freefall.types import Frame
+
+    raw_no_client_ts = Frame(jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=1, meta={})
+    assert QwenDirectLiveAgent._frame_wire_ts(raw_no_client_ts, 99999.0) is None
+
+    raw_with_client_ts = Frame(
+        jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=2, meta={"client_ts": 12.75}
+    )
+    assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == pytest.approx(12.75)

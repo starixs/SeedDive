@@ -25,7 +25,7 @@ ERRORS = frozenset(
     target_changed target_not_front no_target_app off_target_window no_frame_mapping mode_unavailable
     selection_unverified replacement_unverified press_unverified element_disabled ax_focus_failed
     post_permission_denied event_creation_failed bad_command off_target_element invalid_arguments invalid_cua_program invalid_pixel_target
-    target_unverified read_only_display display_answer_changed local_ax_guard_cancelled
+    target_unverified read_only_display display_answer_changed local_ax_guard_cancelled local_ax_guard_timeout stale_context
 """.split()
 )
 CHANNELS = frozenset(

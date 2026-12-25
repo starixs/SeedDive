@@ -908,6 +908,7 @@ class LiveStep:
     text_target: str | WindowsField | None = None
     text_verified: bool = False
     sent: bool = False
+    not_executed: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
     readback_at: float | None = None
@@ -1465,6 +1466,7 @@ class WireSink(Executor):
                 windows_open=_windows_desktop(s) and cmd.verb == "open",
                 windows_drive_input=_windows_desktop(s) and cmd.verb in ("type", "press", "hotkey", "scroll"),
             ):
+                step.error = "stale_target"
                 return ExecResult(cmd, error="stale_target")
             # Windows already checked the source and may have refreshed its mapping.
             # Other clients need the original sequence for their native checks.
@@ -1563,6 +1565,9 @@ class WireSink(Executor):
             error = (reply or {}).get("error") or "no acknowledgement"
             if step and reply:
                 step.error = error_code(error)
+                observed_err = reply.get("observed")
+                if isinstance(observed_err, dict) and observed_err.get("via") == "none":
+                    step.not_executed = True
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
                 known = {
