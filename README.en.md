@@ -3,6 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-hero-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-hero-en-light.webp" />
     <img src="assets/readme/stage-hero-en-light.webp" width="100%" alt="StarDive · Speak to act. Keep your cursor." />
   </picture>
 </p>
@@ -19,14 +20,15 @@
 
 <br />
 
-<h3 align="center">Floating Agent Island, natural interruption, 4 progressive modes</h3>
+<h3 align="center">Floating Agent Island, natural interruption, 2 control modes</h3>
 
-<p align="center">Speak directly after a shortcut for immediate execution; move smoothly from <b>Guide → Dry run → Background → Drive</b>.<br />Includes <b>10s voiceprint enrollment</b>, dual-platform disambiguation picker, auto-pause on lock/idle, and double-<code>Esc</code> instant stop.</p>
+<p align="center">Speak directly after a shortcut for immediate execution; switch cleanly between <b>Background</b> and <b>Drive</b>.<br />Includes <b>10s voiceprint enrollment</b>, dual-platform disambiguation picker, auto-pause on lock/idle, and double-<code>Esc</code> instant stop.</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-voice-dark.webp" />
-    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and four progressive safety modes" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-voice-light.webp" />
+    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
   </picture>
 </p>
 
@@ -78,17 +80,15 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 <a id="modes"></a>
 
-## Four Operating Modes
+## Operating Modes
 
 | Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
 |---|---|---|---|---|
-| **Guide** | “Where is Search? Point to it.” | Explains and highlights on screen; you click | **No** | Shares selected view with model; never clicks or types |
-| **Dry run** | “Preview how to export PDF.” | Displays full step-by-step plan | **No** | Never delivers real mouse or keyboard input |
 | **Background** | “Type apple in Search and submit.” | Executes via native AX / process controls | **Background only** | Keeps your cursor free; stops on focus/scope mismatch |
 | **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
 
 > [!TIP]
-> **First safe trial**: share one non-sensitive window → start in **Guide** and ask for a pointer → verify in **Dry run** or **Background** → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+> **First safe trial**: share one non-sensitive window → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
 
 ---
 
@@ -112,14 +112,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 <a id="architecture"></a>
 
-## Architecture (Evolving)
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/slot-arch-en-dark.svg" />
-    <img src="assets/readme/slot-arch-en-light.svg" width="100%" alt="StarDive 3-layer evolving architecture slot" />
-  </picture>
-</p>
+## Architecture
 
 ---
 
@@ -131,12 +124,10 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
-| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; 4 native modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
-| **Windows 10 / 11 x64** | [Windows Desktop EXE](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, overlays &amp; 4 modes (check main build; older 0.0.6 lacks Raixis) |
-| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); dry-run default with Guide and scoped Background |
+| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
+| **Windows 10 / 11 x64** | [Windows Desktop EXE](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
+| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
 | **Linux x86_64** | [`stardive-linux` / AppImage](clients/README.md) | CLI preview supporting X11, Wayland, and AT-SPI (subject to desktop permissions) |
-
-> **Expand any section below (progressive disclosure)** for full setup, voice channels, 2048 demo, MCP integration, and developer checks.
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
@@ -164,7 +155,7 @@ make app-adhoc && make open
 <blockquote>
 
 1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) default to BYOK / Ollama / custom OpenAI-compatible endpoints with optional Raixis sign-in.
-2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before trying Guide or Dry run.
+2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before starting in Background mode.
 3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*

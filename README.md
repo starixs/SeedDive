@@ -3,6 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-hero-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-hero-light.webp" />
     <img src="assets/readme/stage-hero-light.webp" width="100%" alt="StarDive · 开口即达，不抢你的鼠标" />
   </picture>
 </p>
@@ -19,14 +20,15 @@
 
 <br />
 
-<h3 align="center">随行小岛，自然中文打断，四级渐进可控</h3>
+<h3 align="center">随行小岛，自然中文打断，后台前台双模式</h3>
 
-<p align="center">按下快捷键开口即达，单次语音说完直接执行；从 <b>指导 → 预演 → 后台 → 前台</b> 逐级授权。<br />内置 <b>10 秒声纹</b>、双端小岛歧义点选与锁屏停麦，双击 <code>Esc</code> 立即暂停、6 秒自动收起。</p>
+<p align="center">按下快捷键开口即达，单次语音说完直接执行；按需切换 <b>后台静默</b> 与 <b>前台可控</b> 双模式。<br />内置 <b>10 秒声纹</b>、双端小岛歧义点选与锁屏停麦，双击 <code>Esc</code> 立即暂停、6 秒自动收起。</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stage-voice-dark.webp" />
-    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island 随行小岛与四级操作模式" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/stage-voice-light.webp" />
+    <img src="assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island 随行小岛与后台前台双模式" />
   </picture>
 </p>
 
@@ -78,17 +80,15 @@
 
 <a id="modes"></a>
 
-## 四种工作方式
+## 工作方式
 
 | 模式 | 可以这样说 | 谁来操作 | 真实键鼠投递 | 安全与接管边界 |
 |---|---|---|---|---|
-| **指导** | 「搜索框在哪儿？指给我看。」 | 模型讲解并在屏幕标注，你来点击 | **否** | 仍会发送所选共享画面给模型；绝不点击或输入 |
-| **预演** | 「演示一下如何导出 PDF。」 | 展示完整行动计划与目标步骤 | **否** | 绝不向目标窗口发送真实键鼠操作 |
 | **后台** | 「在搜索框输入苹果并搜索。」 | 客户端按控件能力通过原生 AX / 进程事件执行 | **后台静默** | 鼠标留给你；焦点不符、共享变更或效果不明时停止 |
 | **前台** | 「只点击一次搜索。」 | 需单独开启前台权限并主动选中该模式 | **真实键鼠** | 移动鼠标或**连按两次 `Esc`** 随时接管 |
 
 > [!TIP]
-> **首次安全试用口诀**：只共享一个不含敏感信息的应用 → 先用「指导」问 **「搜索框在哪儿？指给我看。」** → 看清标注后再试「预演」或「后台」→ 任何时候**连按两次 `Esc`** 立即停止任务与语音传输（Windows 管理员窗口拦截快捷键时，请点浮窗「停止」）。详见 [安全与数据去向](SECURITY.md)。
+> **首次安全试用建议**：只共享一个不含敏感信息的应用 → 优先使用 **后台** 模式，将鼠标留在自己手里 → 确需真实键鼠接管时再切换 **前台** 模式 → 任何时候**连按两次 `Esc`** 立即停止任务与语音传输（Windows 管理员窗口拦截快捷键时，请点浮窗「停止」）。详见 [安全与数据去向](SECURITY.md)。
 
 ---
 
@@ -112,14 +112,7 @@
 
 <a id="architecture"></a>
 
-## 系统架构（演进中）
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/slot-arch-dark.svg" />
-    <img src="assets/readme/slot-arch-light.svg" width="100%" alt="StarDive 三层结构骨架预留位" />
-  </picture>
-</p>
+## 系统架构
 
 ---
 
@@ -131,12 +124,10 @@
 
 | 平台 | 入口与交付物 | 支持范围与说明 |
 |---|---|---|
-| **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | 菜单栏、Agent Island、实时语音、多屏联动与四模式原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
-| **Windows 10 / 11 x64** | [Windows 桌面版 EXE](https://www.starixs.com/downloads/stardive) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、屏幕标注与四模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
-| **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），默认预演并支持指导与指定应用后台操作 |
+| **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | 菜单栏、Agent Island、实时语音、多屏联动与后台/前台原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
+| **Windows 10 / 11 x64** | [Windows 桌面版 EXE](https://www.starixs.com/downloads/stardive) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
+| **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持指定应用后台操作与命令行执行 |
 | **Linux x86_64** | [`stardive-linux` / AppImage](clients/README.md) | 命令行预览，支持 X11 / Wayland / AT-SPI（受桌面环境与授权限制） |
-
-> **点击按需展开（二级渐进式披露）**：安装迁移、实时语音、多屏联动、2048 实战、MCP 接入与浮窗调试均收纳于此。
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS（Apple Silicon · macOS 14+）安装、源码构建与升级迁移</strong></summary>
@@ -164,8 +155,8 @@ make app-adhoc && make open
 <blockquote>
 
 1. **选择模型**：确保已安装 WebView2。官方版在「模型与语音」登录锐识账号；[开源自编译桌面版](clients/windows-app/README.md)默认提供「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及主流云端自有密钥，锐识账号可选。
-2. **选择共享应用**：在「隐私与安全」中选定一个可见应用，核对共享范围与接收方，先用「指导」或「预演」确认体验。
-3. **开始说话**：完成 3 步引导与 10 秒声纹录入后，点小岛麦克风录音（再点结束、核对后回车）或开启连续语音（支持指导、预演和前台模式）。
+2. **选择共享应用**：在「隐私与安全」中选定一个可见应用，核对共享范围与接收方，建议先从「后台」模式开始试用。
+3. **开始说话**：完成 3 步引导与 10 秒声纹录入后，点小岛麦克风录音（再点结束、核对后回车）或开启连续语音（支持后台与前台模式）。
 
 *注：[旧版 0.0.6](windows-ui/README.md) 设置与当前不同；[命令行版 MSI](clients/windows/README.md) 仅提供终端入口。*
 
