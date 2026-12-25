@@ -1344,18 +1344,26 @@ class Task:
                         text=text[:400],
                         **extra,
                     )
-                elif kind == "activity" and msg.get("interrupted"):
-                    self.voice_answer = ""
-                    self.refusal = None
-                    self.record("live_interrupt")
-                    # A VAD onset can be a click or other short noise. Actions
-                    # still stop immediately. Until the first audio arrives,
-                    # supersede completed replies only on a real transcript.
-                    if self.provider == "raixis" and self.synthesizing == self.reply_generation:
-                        self.record("voice_pending_at_onset")
-                    else:
-                        self.reply_generation += 1
-                        emit("live", stream=self.live_id, kind="interrupted")
+                elif kind == "activity":
+                    if msg.get("interrupted"):
+                        self.voice_answer = ""
+                        self.refusal = None
+                        self.record("live_interrupt")
+                        # A VAD onset can be a click or other short noise. Actions
+                        # still stop immediately. Until the first audio arrives,
+                        # supersede completed replies only on a real transcript.
+                        if self.provider == "raixis" and self.synthesizing == self.reply_generation:
+                            self.record("voice_pending_at_onset")
+                        else:
+                            self.reply_generation += 1
+                            emit("live", stream=self.live_id, kind="interrupted")
+                    elif msg.get("who") == "user" and msg.get("active") is False:
+                        self.live_audio = False
+                        self.voice_answer = ""
+                        self.refusal = None
+                        self.failure = ""
+                        self.problem_code = None
+                        emit("live", stream=self.live_id, kind="user_turn")
             elif event == "status" and self.live_id:
                 label = msg.get("label")
                 if label in ("Listening", "Working"):

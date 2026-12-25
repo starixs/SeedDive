@@ -2026,6 +2026,10 @@ function island(){
         clearChoices();
         stopSpeech();reply="";
         flush();if(!gateway)say("已打断","正在听");
+      }else if(m.kind==="user_turn"){
+        clearChoices();
+        stopSpeech();reply="";
+        live.stale=false;live.lastAnswer="";live.hasReply=false;
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.after_reply)return;
         if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}

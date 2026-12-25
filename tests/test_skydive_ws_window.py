@@ -279,6 +279,36 @@ def test_unsolicited_upstream_asr_events_are_ignored(monkeypatch):
     asyncio.run(run())
 
 
+def test_multistep_voice_task_pins_original_audio_across_pruning_until_new_voice_turn(monkeypatch):
+    """Without upstream ASR, the original voice audio item stays pinned across WS pruning until replaced."""
+    peer = _Peer([_Turn() for _ in range(12)])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        adapter, ctx = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2), ContextManager("sys")
+        try:
+            for step in range(8):
+                turn, _ = await _step(adapter, ctx, step + 1, audio=(step == 0), receipt=f"ok_{step}")
+                ctx.finish_turn(turn, "click 500 500", "ok")
+            # Step 1 audio item ("aud_1") must remain live on the WS after pruning steps 0..4,
+            # while its assistant output ("out_2") and intermediate steps were evicted.
+            assert "aud_1" in peer.live
+            assert "aud_1" not in peer.deleted
+            assert "out_2" in peer.deleted
+            assert not peer.bad_deletes
+
+            # A fresh non-steering voice turn replaces and deletes the old pinned audio item.
+            turn9, _ = await _step(adapter, ctx, 9, audio=True, receipt="ok_8")
+            ctx.finish_turn(turn9, "click 500 500", "ok")
+            assert "aud_1" in peer.deleted and "aud_1" not in peer.live
+            assert not peer.bad_deletes
+        finally:
+            await adapter.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
 def test_vfs_note_update_refreshes_snapshot_without_spam(monkeypatch):
     """Writing a newer VFS note refreshes snapshot immediately while avoiding redundant repeats."""
     peer = _Peer([_Turn() for _ in range(9)])

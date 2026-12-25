@@ -1048,13 +1048,14 @@ final class AppState: ObservableObject {
     var hostedSkydive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisSkydive }
     var usesSkydive: Bool {
         if usesRaixis { return hostedSkydive }
-        if edition == .openSource && provider == Bailian.name { return true }
+        if edition == .openSource && provider == Bailian.name && !voiceKeptLocal && !voiceStaysLocal { return true }
         return canChooseSkydive && (usesArk ? skydiveForArk : liveProvider == LiveProviders.qwenDirect)
     }
     /// Official edition and Qwen Multi-step mode rely on hands-free listening
-    /// and typing; retire the legacy push-to-talk global shortcut there.
+    /// and typing; retire the legacy push-to-talk global shortcut there, while
+    /// preserving push-to-talk when an open-source user enables local transcription.
     var usesPushToTalkShortcut: Bool {
-        edition == .openSource && !usesSkydive
+        edition == .openSource && (!usesSkydive || voiceKeptLocal || voiceStaysLocal)
     }
 
     /// A realtime stream needs its own opt-in. Never inherit it from the clip provider.

@@ -90,8 +90,15 @@ struct QwenDirectEntryTests {
         open.provider = Bailian.name
         open.liveProvider = LiveProviders.appDefault
         #expect(open.usesSkydive)
+        #expect(!open.usesPushToTalkShortcut)
         #expect(open.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)
+
+        // Turning on local transcription restores push-to-talk instead of leaving zero voice paths.
+        open.voiceLocal = true
+        #expect(!open.usesSkydive)
+        #expect(open.usesPushToTalkShortcut)
+        open.voiceLocal = false
 
         open.provider = "Local"
         open.liveProvider = LiveProviders.appDefault

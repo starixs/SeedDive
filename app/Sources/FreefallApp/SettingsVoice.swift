@@ -79,7 +79,7 @@ extension SettingsView {
                         Text(verbatim: id).font(T.mono)
                     }
                 }
-                if state.usesSkydive {
+                if state.usesSkydive || state.provider == Bailian.name {
                     PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
                                       "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
                     SkydiveControls(state: state, busy: voiceBusy)

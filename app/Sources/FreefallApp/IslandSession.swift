@@ -659,7 +659,7 @@ final class IslandSession: ObservableObject {
         if wasBusy && !running && !thinking, let id = latestTask,
            let task = state.tasks.first(where: { $0.id == id }), task.state != "active" {
             completionSignal = task.historySignal
-            completion = speech ? "" : "\(task.statusTitle)：\(task.title)"
+            completion = speech ? "" : task.statusTitle
             latestTask = nil
         }
         wasBusy = busy

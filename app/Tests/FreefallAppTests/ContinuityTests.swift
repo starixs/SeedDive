@@ -315,5 +315,14 @@ struct ContinuityTests {
         #expect(state.overlay.model.bubble == nil)
         #expect(island.phase == .processing)
         #expect(island.content == nil)
+
+        // 3. Finishing a push-to-talk task in non-unified mode never leaks task.title into .finished pill.
+        state.live = false
+        state.provider = "Local"
+        state.liveProvider = LiveProviders.appDefault
+        state.taskUpdated(TaskUpdated(taskID: "9", state: "done", title: "打开设置里的蓝牙", notes: nil, origin: "user"))
+        island.refresh()
+        #expect(island.phase == .finished)
+        #expect(!island.completion.contains("打开设置里的蓝牙"))
     }
 }

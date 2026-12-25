@@ -319,6 +319,16 @@ class _LiveContext(ContextManager):
         )
         self._queue_checkpoint(generation=generation)
 
+    def clear_primary_goal(self, *, generation: int | None = None) -> None:
+        if generation is not None and generation != self._rev:
+            return
+        self._primary_goal = None
+        self._steering_notes.clear()
+        self._live_tasks.pop("voice_goal", None)
+        self._voice_goal = ""
+        self._durable_rev += 1
+        self._queue_checkpoint(generation=generation)
+
     def queue_failure(
         self,
         verb: str,
@@ -2636,7 +2646,7 @@ class QwenDirectLiveAgent:
         if voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
-            matched_option = bool(prev_goal_text and _matches_pending_option(voice_goal, pending_options))
+            matched_option = _matches_pending_option(voice_goal, pending_options)
             resuming_checkpoint = bool(
                 was_checkpoint_paused
                 and prev_goal_text
@@ -2650,7 +2660,7 @@ class QwenDirectLiveAgent:
                     "已保留先前的阶段笔记与进度，请从断点直接推进下一步，不要重复已完成操作。]"
                 )
                 voice_goal = prev_goal_text
-            elif matched_option:
+            elif matched_option and prev_goal_text:
                 # Clicking or typing a disambiguation choice answers the pending question
                 # without overwriting the active primary goal.
                 self._checkpoint_paused = False
@@ -2658,6 +2668,12 @@ class QwenDirectLiveAgent:
                 self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
                 pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成原目标：{prev_goal_text}"
                 voice_goal = prev_goal_text
+            elif matched_option:
+                self._checkpoint_paused = False
+                chosen_option = voice_goal
+                self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
+                pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成刚才的请求。"
+                voice_goal = ""
             else:
                 self._checkpoint_paused = False
                 self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
@@ -2667,10 +2683,15 @@ class QwenDirectLiveAgent:
                 self._click_anchors.clear()
                 self._click_anchor_lumas.clear()
                 self._stalled_click_zones.clear()
-            if isinstance(self.adapter, QwenRealtimeAdapter):
+            if voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
         elif audio_pcm:
             self._checkpoint_paused = False
+            if not getattr(self.context, "steering", False) and not pending_options:
+                self.context.clear_primary_goal(generation=turn_gen)
+                self._click_anchors.clear()
+                self._click_anchor_lumas.clear()
+                self._stalled_click_zones.clear()
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
@@ -2888,6 +2909,9 @@ class QwenDirectLiveAgent:
 
                 # Input streams immediately on complete lines. A final statement
                 # or question waits for the provider's completion status.
+                # Barge-in audio waits for completion status before dispatching
+                # so a server-cancelled response never executes a stray click.
+                defer_barge_in = interrupted and bool(step_pcm)
                 terminal_event: StreamActionEvent | None = None
                 last_action: ActionCommand | None = None
 
@@ -3186,6 +3210,8 @@ class QwenDirectLiveAgent:
                                     ttft_ms=round((time.monotonic() - started) * 1000, 1),
                                 )
                             raw_chunks.append(delta)
+                            if defer_barge_in:
+                                continue
                             if control == "continue" and terminal_event is None:
                                 events = parser.feed(delta)
                                 if self.replay:
@@ -3204,19 +3230,28 @@ class QwenDirectLiveAgent:
                         break
                     if blocked_reason is None and control == "continue":
                         blocked_reason = self._turn_block_reason(turn_authority)
-                    if blocked_reason is None and self.adapter.last_telemetry.error:
+                    if blocked_reason is None and (
+                        self.adapter.last_telemetry.error or self.adapter.last_telemetry.cancelled
+                    ):
                         for cev in parser.cancel("model_error"):
                             if self.replay:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                     elif blocked_reason is None and control == "continue":
-                        tail = [] if terminal_event is not None else parser.finish()
-                        if self.replay and tail:
-                            for event in tail:
-                                self.replay.parsed(event)
-                        if terminal_event is not None:
-                            tail.append(terminal_event)
-                        await consume(tail, final=True)
+                        if defer_barge_in:
+                            final_events = parser.feed("".join(raw_chunks)) + parser.finish()
+                            if self.replay and final_events:
+                                for event in final_events:
+                                    self.replay.parsed(event)
+                            await consume(final_events, final=True)
+                        else:
+                            tail = [] if terminal_event is not None else parser.finish()
+                            if self.replay and tail:
+                                for event in tail:
+                                    self.replay.parsed(event)
+                            if terminal_event is not None:
+                                tail.append(terminal_event)
+                            await consume(tail, final=True)
                     if blocked_reason is not None:
                         if blocked_reason != "cancelled":
                             # A single clear below covers the preview and committed ink.

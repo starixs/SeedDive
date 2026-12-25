@@ -334,7 +334,7 @@ def test_second_barge_during_listening_releases_transport(monkeypatch):
 def test_busy_stop_without_local_transcript(monkeypatch, failure):
     async def run():
         main_peer = _Peer([_Turn("click 100 100"), _Turn("click 200 200"), _Turn("done 好")])
-        stop_peer = _Peer([_Turn("done 已停止")])
+        stop_peer = _Peer([_Turn("click 300 300\n", status="cancelled"), _Turn("done 已停止")])
         async with live(monkeypatch, [main_peer, stop_peer], client=BusyClient()) as (a, client, mic, dial):
             trace = Mock(wraps=a._trace)
             monkeypatch.setattr(a, "_trace", trace)
@@ -358,7 +358,7 @@ def test_busy_stop_without_local_transcript(monkeypatch, failure):
             client.release.set()
             await until(lambda: stop_peer._turn == 1 and a.turn.done())
             assert main.done() and main_peer._turn == 1 and not client.commands
-            assert uploaded(stop_peer) and not a.stats["last_error"]
+            assert uploaded(stop_peer) and a.stats["last_error"] == "response_cancelled"
             assert a.duplex.mailbox.pop_next(a.duplex.epoch) is None
 
     asyncio.run(run())

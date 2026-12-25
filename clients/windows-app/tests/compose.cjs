@@ -336,10 +336,16 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(liveTexts),JSON.stringify([{stream:liveStream,text:"浏览器"}]));
     assert.equal(ids.choices.hidden,true);
 
-    // Voice-first reply immediately clears choices when user speech is understood.
+    // Voice-first reply immediately clears choices when user speech is understood or native user_turn starts.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪一项？",question:true,options:["第一项","第二项"]}});
     assert.equal(ids.choices.hidden,false);
     events.live({payload:{stream:liveStream,kind:"speech",stage:"understood",text:"第一项"}});
+    assert.equal(ids.choices.hidden,true);
+    assert.equal(pill.classList.contains("has-choices"),false);
+
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"再选哪一项？",question:true,options:["甲","乙"]}});
+    assert.equal(ids.choices.hidden,false);
+    events.live({payload:{stream:liveStream,kind:"user_turn"}});
     assert.equal(ids.choices.hidden,true);
     assert.equal(pill.classList.contains("has-choices"),false);
 

@@ -42,6 +42,7 @@ class _WsTurn:
     item_ids: list[str]
     snapshot_key: str = ""
     is_voice_source: bool = False
+    audio_item_id: str = ""
 
 
 def _snapshot_memory_key(snapshot: str) -> str:
@@ -318,6 +319,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
         self._goal_item_id: str | None = None
+        self._pinned_audio_item_id: str | None = None
         self._goal_pinned_text: str = ""
         self._active_voice_goal: str = ""
         self._active_voice_source_in_window: bool = False
@@ -339,6 +341,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._sent_any_audio = False
         self._ws_turn_items.clear()
         self._goal_item_id = None
+        self._pinned_audio_item_id = None
         self._goal_pinned_text = ""
         self._active_voice_source_in_window = False
         self._prestreamed.clear()
@@ -654,6 +657,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
                     self._ws_pruned_items += 1
                     self._goal_item_id = None
+                if window_enabled and self._pinned_audio_item_id:
+                    await ws.send(
+                        json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                    )
+                    self._ws_pruned_items += 1
+                    self._pinned_audio_item_id = None
         elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
             recovered_goal = getattr(context, "active_primary_goal_text", "")
             if recovered_goal:
@@ -668,9 +677,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             pruning = len(self._ws_turn_items) > self.max_hot_ws_turns
             while len(self._ws_turn_items) > self.max_hot_ws_turns:
                 old_turn = self._ws_turn_items.pop(0)
-                if old_turn.is_voice_source:
+                keep_audio = (
+                    old_turn.is_voice_source and bool(old_turn.audio_item_id) and not self._active_voice_goal
+                )
+                if keep_audio:
+                    self._pinned_audio_item_id = old_turn.audio_item_id
+                elif old_turn.is_voice_source:
                     self._active_voice_source_in_window = False
                 for oid in old_turn.item_ids:
+                    if keep_audio and oid == old_turn.audio_item_id:
+                        continue
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
 
@@ -966,6 +982,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
                         is_voice_source=has_audio and not self._active_voice_goal,
+                        audio_item_id=audio_item if has_audio else "",
                     )
                 )
 

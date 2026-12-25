@@ -379,3 +379,40 @@ def test_barge_in_steering_preserves_primary_goal(monkeypatch):
             await agent.close()
 
     asyncio.run(run_barge())
+
+
+def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monkeypatch):
+    """Starting a fresh voice turn clears any prior text goal so clicking a choice never resumes the old task."""
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_live_control import Client
+
+    peer = _Peer(
+        [
+            _Turn(reply="done 旧文字任务完成"),
+            _Turn(reply='ask "要操作哪个窗口？" options="飞书|浏览器"'),
+            _Turn(reply="done 已打开飞书"),
+        ]
+    )
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+
+    async def run():
+        client = Client("success")
+        s = client.session
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, idle_disconnect_s=None)
+        await agent.start()
+        client.frame(1)
+        try:
+            await agent._run_utterance(None, "整理旧的财务表格", text_input=True)
+            assert agent.context.primary_goal is not None
+            await agent._run_utterance(bytes(640))
+            assert agent.context.primary_goal is None
+            before = len(peer.sent)
+            await agent._run_utterance(None, "飞书", text_input=True)
+            created_choice = "\n".join(_created(peer, before))
+            assert "整理旧的财务表格" not in created_choice
+            assert "飞书" in created_choice
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
