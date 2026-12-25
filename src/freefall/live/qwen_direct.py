@@ -2611,6 +2611,9 @@ class QwenDirectLiveAgent:
         unverified_typing = False
         ws_retry_count = 0
         turn_ws = getattr(self.adapter, "_ws", None)
+        dispatched_at_turn_start = self.stats["commands_dispatched"]
+        draws_at_turn_start = self.stats["draws_emitted"]
+        zero_action_plain_reply = False
 
         async def answer(text: str) -> None:
             # A fresh frame lets the model inspect the result. It does not
@@ -3397,22 +3400,38 @@ class QwenDirectLiveAgent:
                 raw_text = "".join(raw_chunks)
                 if not executed and not tel.error and not tel.cancelled and not self._cancel_event.is_set():
                     reply = plain_reply(raw_text)
+                    turn_acted = (
+                        self.stats["commands_dispatched"] > dispatched_at_turn_start
+                        or self.stats["draws_emitted"] > draws_at_turn_start
+                    )
                     if reply:
                         await answer(reply)
                         executed.append("answer")
-                        control = "done"
+                        if self.s.mode in ("drive", "background") and not readonly_intent and not turn_acted:
+                            control = "incomplete"
+                            zero_action_plain_reply = True
+                        else:
+                            control = "done"
                         terminal = True
-                    elif windows_desktop_open(self.s) and index > 0 and not terminal:
-                        if self._empty_step_retries < 1:
+                    elif not terminal and (
+                        bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0
+                    ):
+                        if (
+                            self._empty_step_retries < 1
+                            and action_steps + 1 < self.max_steps
+                            and index + 1 < self.max_steps + self.max_observe_steps
+                        ):
                             self._empty_step_retries += 1
                             executed.append("no_command_retry")
                             input_hint = (
-                                "上一轮未输出有效操作或总结，请结合最新画面继续执行下一步，或用 done 说明当前状态。"
+                                "上一轮未输出有效操作或总结，请结合最新画面直接输出单行操作指令，"
+                                "或用 ask / done 说明原因。"
                             )
                             control = "observe"
                         else:
-                            await self._emit_reply("未能继续识别下一步操作，请查看当前画面。", text_input=text_input)
-                            replied_this_step = True
+                            await self._emit_reply(
+                                "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
+                            )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
                 self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=turn_gen)
                 if self.flywheel is not None:
@@ -3546,7 +3565,11 @@ class QwenDirectLiveAgent:
                 and not self._last_barge_was_stop
             )
             status = "cancelled" if self._cancel_event.is_set() else outcome
-            goal_status = "paused" if is_steering_barge else status
+            goal_status = (
+                "paused"
+                if is_steering_barge
+                else ("done" if zero_action_plain_reply and status == "incomplete" else status)
+            )
             revoked_mid_turn = self._memory_revoked or self.context.generation != turn_gen
             if voice_goal and not revoked_mid_turn:
                 self.context.queue_goal(
