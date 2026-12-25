@@ -362,6 +362,29 @@ def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, c
         assert f"exit {codes[1]}" in output.err
 
 
+@pytest.mark.parametrize("timing_status", [0, 1])
+def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, timing_status):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    timing = tests / "test_lane_c_readonly_and_memory.py"
+    other = tests / "test_another.py"
+    for path in [timing, other]:
+        path.touch()
+    seen = []
+
+    def record(idx, files, **kwargs):
+        if timing not in files:
+            assert seen == [[timing]]
+        seen.append(files)
+        return idx, 0.0, subprocess.CompletedProcess([], timing_status if timing in files else 0, "", "")
+
+    monkeypatch.setattr(runner, "_run_shard", record)
+    assert runner.main(["--workers", "4"]) == timing_status
+    assert seen == [[timing], [other]]
+
+
 def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
