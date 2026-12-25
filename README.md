@@ -127,7 +127,6 @@
 | **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | 菜单栏、Agent Island、实时语音、多屏联动与后台/前台原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
 | **Windows 10 / 11 x64** | [Windows 桌面版 EXE](https://www.starixs.com/downloads/stardive) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
 | **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持指定应用后台操作与命令行执行 |
-| **Linux x86_64** | [`stardive-linux` / AppImage](clients/README.md) | 命令行预览，支持 X11 / Wayland / AT-SPI（受桌面环境与授权限制） |
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/apple-dark.svg" /><img src="assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS（Apple Silicon · macOS 14+）安装、源码构建与升级迁移</strong></summary>
