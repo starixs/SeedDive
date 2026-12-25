@@ -1687,6 +1687,8 @@ class Brain:
                     self._finish_timing(timing)
                     return
         status = "ok" if res.error is None else f"error: {res.error}"
+        if res.error is None and getattr(res, "window_effect", None) in ("closed", "changed", "unchanged"):
+            status += ", window " + res.window_effect
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
         if verdict.action == "confirm":

@@ -212,6 +212,19 @@ def test_changed_view_cannot_act(monkeypatch, reason):
     asyncio.run(run())
 
 
+def test_pure_key_chord_uses_fresh_frame_despite_stale_view_number(monkeypatch):
+    async def run():
+        async with desktop(monkeypatch) as d:
+            # The model reused a view number that is no longer retained, but a fresh
+            # frame is still streaming: a coordinate-free key chord must not be refused
+            # just because of the stale view number.
+            d.call("stale-key", view=99, line="press enter")
+            assert (await d.result("stale-key"))["ok"]
+            assert len(d.commands) == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("line", ["click 20 20", "drag 20 20 92 60"])
 @pytest.mark.parametrize("change", ["none", "other", "start", "end", "screen", "late"])
 def test_canvas_without_ax_checks_the_target_not_the_whole_image(monkeypatch, line, change):

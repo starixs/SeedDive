@@ -41,6 +41,8 @@ class ExecResult:
     opened_app: str | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
+    # Client-side window-list diff for a close-type action: closed | changed | unchanged.
+    window_effect: str | None = None
 
 
 class Executor:

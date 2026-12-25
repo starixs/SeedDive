@@ -158,10 +158,16 @@ class QuartzBackend:
             text = e.text or ""
             if not text:
                 return
-            for down in (True, False):
-                ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
-                Q.CGEventKeyboardSetUnicodeString(ev, len(text.encode("utf-16-le")) // 2, text)
-                self._post(ev, e.flags)
+            # Some apps consume only the first character of a multi-character
+            # Unicode event posted to a PID (e.g. Calculator). Send one scalar
+            # per event so background input lands reliably.
+            for index, ch in enumerate(text):
+                for down in (True, False):
+                    ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
+                    Q.CGEventKeyboardSetUnicodeString(ev, len(ch.encode("utf-16-le")) // 2, ch)
+                    self._post(ev, e.flags)
+                if index + 1 < len(text):
+                    time.sleep(0.008)
             time.sleep(0.004)
             return
         if e.kind == "scroll":

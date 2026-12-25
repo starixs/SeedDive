@@ -133,7 +133,11 @@ def safe_fields(fields: dict) -> dict:
 
 # Only a hint for human review. Never used to decide whether to post or repeat an action.
 _SEND_CLAIM = re.compile(
-    r"已(?:经)?(?:成功)?(?:发送|发给|发出|发过去|发好)|发送成功|\b(?:message sent|i(?:'ve| have) sent)\b", re.I
+    r"已(?:经)?(?:成功|帮你)?(?:发送|发给|发出|发过去|发好|关闭|关掉|关上|关好|退出|打开|开启|最小化)"
+    r"|发送成功|关闭成功|关掉成功"
+    r"|\b(?:message sent|i(?:'ve| have) (?:sent|closed|opened|quit|minimized)"
+    r"|(?:it|they) (?:is|are|has been|have been) (?:closed|opened|quit))\b",
+    re.I,
 )
 
 
