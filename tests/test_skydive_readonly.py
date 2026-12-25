@@ -516,18 +516,16 @@ def test_midstream_asr_releases_non_readonly_before_response_done(monkeypatch):
 def test_deferred_first_input_stops_cleanly_on_takeover_or_barge_in_without_new_delta(monkeypatch, trigger):
     monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
     gate_done = asyncio.Event()
-    peer = _WirePeer(
-        [
-            _WireTurn(transcript=None, deltas=["click 500 500\n"], asr_after_delta=0, gate_done=gate_done),
-            _WireTurn(transcript="停止", deltas=["click 250 500\n"]),
-        ]
-    )
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    from test_qwen_live_control import speech_gate
+
+    peer = _WirePeer([_WireTurn(transcript=None, deltas=["click 500 500\n"], asr_after_delta=0, gate_done=gate_done)])
+    correction = _WirePeer([_WireTurn(transcript="停止", deltas=["click 250 500\n"])])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer, correction]))
 
     async def run():
         client = _RecordingClient("success", mode="drive")
         adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, max_steps=2)
+        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, max_steps=2, audio_gate=speech_gate())
         await agent.start()
         try:
             async with asyncio.timeout(2):
@@ -545,6 +543,7 @@ def test_deferred_first_input_stops_cleanly_on_takeover_or_barge_in_without_new_
                     while agent.turn is old or agent._busy:
                         await asyncio.sleep(0.01)
                     await agent.turn
+                    assert correction._turn == 1
             assert client.commands == [] and agent.stats["commands_dispatched"] == 0
         finally:
             gate_done.set()

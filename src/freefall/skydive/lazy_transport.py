@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Awaitable, Callable
 
 from .adapters.base import TurnTelemetry
 from .adapters.qwen_realtime import QwenRealtimeAdapter
@@ -17,7 +17,7 @@ class _Commit:
     audio_pcm: bytes | None
     frame: ScaledFrame | None
     user_text: str
-    on_delta: Callable[[str], None] | None
+    on_delta: Callable[[str], Awaitable[None] | None] | None
 
 
 @dataclass
@@ -123,7 +123,7 @@ class LazyTransport:
         audio_pcm: bytes | None = None,
         frame: ScaledFrame | None = None,
         user_text: str = "",
-        on_delta: Callable[[str], None] | None = None,
+        on_delta: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> TurnTelemetry:
         key = (epoch, utterance_id)
         async with self._lock:
@@ -160,7 +160,9 @@ class LazyTransport:
         ):
             self._check(t)
             if request.on_delta:
-                request.on_delta(delta)
+                pending = request.on_delta(delta)
+                if pending is not None:
+                    await pending
         self._check(t)
         return self._adapter.last_telemetry
 

@@ -10,7 +10,7 @@ from freefall.audio import local_speech
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.skydive.adapters import qwen_realtime
 from test_qwen_direct_session import _pcm24k_tone
-from test_qwen_live_control import Client
+from test_qwen_live_control import Client, speech_gate
 from test_skydive_wire_observer import CREATED, UPDATED, Socket
 
 
@@ -51,7 +51,7 @@ def test_correction_during_receipt_does_not_wait_for_old_websocket_close(monkeyp
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
         if observe:
             adapter.wire_observer = lambda *_: None
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, db_path=":memory:")
+        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, db_path=":memory:", audio_gate=speech_gate())
         await agent.start()
         client.frame(1)
         waits = [asyncio.create_task(event.wait()) for event in (blocked, answered)]

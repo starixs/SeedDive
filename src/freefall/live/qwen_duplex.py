@@ -540,6 +540,14 @@ class QwenDuplex:
         if pcm and not (c and c.sent):
             await self.transport.send(epoch, uid, 0, pcm)
         queue = asyncio.Queue()
+        consumed = asyncio.Event()
+
+        async def deliver(delta):
+            # Do not read past a command until its authority has been checked.
+            if self.draining is not task:
+                consumed.clear()
+                queue.put_nowait(delta)
+                await consumed.wait()
 
         async def generate():
             try:
@@ -550,7 +558,7 @@ class QwenDuplex:
                     frame=kwargs["frame"],
                     user_text=kwargs["user_text"]
                     or ("" if pcm else a.context.latest_turn_text() or "Inspect the latest screen and act."),
-                    on_delta=queue.put_nowait,
+                    on_delta=deliver,
                 )
             finally:
                 queue.put_nowait(None)
@@ -559,6 +567,7 @@ class QwenDuplex:
         try:
             while (delta := await queue.get()) is not None:
                 yield delta
+                consumed.set()
             await task
         except PermissionError:
             # Let the caller report the precise scope change after the handshake.
@@ -570,6 +579,7 @@ class QwenDuplex:
                     # A partial response cannot be reused. Discard its tail before
                     # submitting the correction on the same socket.
                     self.draining = task
+                    consumed.set()
                 else:
                     if a._interrupt_reason == "voice_barge_in" and a._cancel_event.is_set() and not a._closed:
                         await a.s.label("Listening")
