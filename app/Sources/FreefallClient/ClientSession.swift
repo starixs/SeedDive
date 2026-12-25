@@ -562,6 +562,7 @@ public final class ClientSession {
         exemptReleaseCapWork = nil
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
+        lazyShortcutModifierActive = false
         muteModifierSuppressedUntil = 0
         closed = true
         guidePointsEnabled = false
@@ -2783,7 +2784,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !lazyShortcutModifierActive else { return }
         // Let speech and read-only answers flow. A fast planner's first
         // desktop input must not beat an outstanding screen disambiguation.
         var refuseTarget = false
@@ -3460,8 +3461,9 @@ public final class ClientSession {
     private var exemptShortcutAwaitingModifierRelease = false
     private var muteModifierSuppressedUntil: Double = 0
     private var muteModifierHoldActive = false
+    private var lazyShortcutModifierActive = false
 
-    var isExemptModifierHoldActive: Bool { muteModifierHoldActive }
+    var isExemptModifierHoldActive: Bool { muteModifierHoldActive || lazyShortcutModifierActive }
 
     private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
         if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
@@ -3500,6 +3502,33 @@ public final class ClientSession {
         exemptReleaseCapWork = nil
         if muteModifierHoldActive {
             muteModifierHoldActive = false
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        }
+    }
+
+    /// Called synchronously by `GlobalShortcutTap` while Left Shift is lazily
+    /// deferred so queued Drive clicks wait until the chord settles or flushes.
+    public func noteLazyShortcutModifierHeld(_ held: Bool) {
+        if held {
+            lazyShortcutModifierActive = true
+        } else if lazyShortcutModifierActive {
+            lazyShortcutModifierActive = false
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        }
+    }
+
+    /// Called synchronously when `GlobalShortcutTap` swallows a shortcut chord's
+    /// modifier key-up so `pump()` resumes immediately even if the listen-only
+    /// `UserInputTap` sits downstream and never sees that key-up.
+    public func noteExemptModifierReleased() {
+        let wasHeld = lazyShortcutModifierActive || muteModifierHoldActive
+        lazyShortcutModifierActive = false
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierSuppressedUntil = 0
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        muteModifierHoldActive = false
+        if wasHeld {
             DispatchQueue.main.async { [weak self] in self?.pump() }
         }
     }
@@ -3589,6 +3618,7 @@ public final class ClientSession {
         exemptReleaseCapWork = nil
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
+        lazyShortcutModifierActive = false
         muteModifierSuppressedUntil = 0
         // Synchronous pure-memory fence and executor cancellation before hopping
         // to main so in-flight worker actions observe the takeover immediately.
@@ -3655,6 +3685,7 @@ public final class ClientSession {
         exemptReleaseCapWork = nil
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
+        lazyShortcutModifierActive = false
         muteModifierSuppressedUntil = 0
         if scope != nil {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
