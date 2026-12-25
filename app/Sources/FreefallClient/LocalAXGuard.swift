@@ -111,8 +111,10 @@ public final class LocalAXGuard {
         "买入", "買入", "买进", "買進", "卖出", "賣出", "卖掉", "賣掉",
         "建仓", "建倉", "加仓", "加倉", "减仓", "減倉", "平仓", "平倉",
         "清仓", "清倉", "补仓", "補倉", "调仓", "調倉", "开仓", "開倉",
-        "撤单", "撤單", "确认委托", "確認委託", "提交委托", "下单委托", "发起委托",
-        "立即委托", "市价委托", "限价委托", "买入委托", "卖出委托", "委托买入", "委托卖出", "委托下单",
+        "撤单", "撤單", "确认委托", "確認委託", "提交委托", "提交委託", "下单委托", "下單委託",
+        "发起委托", "發起委託", "立即委托", "立即委託", "市价委托", "市價委託", "限价委托", "限價委託",
+        "买入委托", "買入委託", "卖出委托", "賣出委託", "委托买入", "委託買入", "委托卖出", "委託賣出",
+        "委托下单", "委託下單",
         "申购", "申購", "认购", "認購", "赎回", "贖回",
         "开通定投", "开启定投", "确认定投", "立即定投", "新增定投",
         "提现", "提現", "提取现金", "提取現金", "转出", "轉出", "转入", "轉入",
@@ -164,6 +166,7 @@ public final class LocalAXGuard {
         "减仓": ["减仓记录", "减仓明细"], "減倉": ["減倉記錄", "減倉明細"],
         "平仓": ["平仓记录", "平仓明细"], "平倉": ["平倉記錄", "平倉明細"],
         "清仓": ["清仓记录", "清仓明细"], "清倉": ["清倉記錄", "清倉明細"],
+        "补仓": ["补仓记录", "补仓明细"], "補倉": ["補倉記錄", "補倉明細"],
         "调仓": ["调仓记录", "调仓明细"], "調倉": ["調倉記錄", "調倉明細"],
         "开仓": ["开仓记录", "开仓明细"], "開倉": ["開倉記錄", "開倉明細"],
         "撤单": ["撤单记录", "撤单明细"], "撤單": ["撤單記錄", "撤單明細"],
@@ -177,8 +180,8 @@ public final class LocalAXGuard {
         "提現": ["提現記錄", "提現方式", "提現規則", "提現額度", "提現明細", "提現說明"],
         "转出": ["转出记录", "转出明细", "转出规则"],
         "轉出": ["轉出記錄", "轉出明細", "轉出規則"],
-        "转入": ["转入记录", "转入明细", "转入规则", "转入后台", "转入草稿"],
-        "轉入": ["轉入記錄", "轉入明細", "轉入規則", "轉入後台", "轉入草稿"],
+        "转入": ["转入记录", "转入明细", "转入规则", "转入后台", "转入草稿", "转入人工", "转入客服", "转入编辑", "转入下一步", "转入详情", "转入会议"],
+        "轉入": ["轉入記錄", "轉入明細", "轉入規則", "轉入後台", "轉入草稿", "轉入人工", "轉入客服", "轉入編輯", "轉入下一步", "轉入詳情", "轉入會議"],
         "借款": ["借款记录", "借款明细", "借款利率", "借款规则"],
         "贷款": ["贷款记录", "贷款明细", "贷款利率", "贷款计算", "贷款规则"],
         "貸款": ["貸款記錄", "貸款明細", "貸款利率", "貸款計算", "貸款規則"],
@@ -187,8 +190,8 @@ public final class LocalAXGuard {
         "换汇": ["换汇记录", "换汇额度"], "換匯": ["換匯記錄", "換匯額度"],
         "结汇": ["结汇记录", "结汇额度"], "結匯": ["結匯記錄", "結匯額度"],
         "购汇": ["购汇记录", "购汇额度"], "購匯": ["購匯記錄", "購匯額度"],
-        "兑换": ["兑换码", "兑换记录", "兑换率", "兑换比例", "兑换规则", "兑换说明"],
-        "兌換": ["兌換碼", "兌換記錄", "兌換率", "兌換比例", "兌換規則", "兌換說明"],
+        "兑换": ["兑换码", "兑换记录", "兑换率", "兑换比例", "兑换规则", "兑换说明", "兑换中心", "兑换商城", "兑换专区"],
+        "兌換": ["兌換碼", "兌換記錄", "兌換率", "兌換比例", "兌換規則", "兌換說明", "兌換中心", "兌換商城", "兌換專區"],
         "sell": ["sell price", "sell rating", "sell signal", "sell volume", "sell history", "sell side", "sell through", "sell sheet"],
         "withdraw": ["withdraw history", "withdraw record", "withdraw limit", "withdraw fee", "withdraw status", "withdraw rule"],
         "withdrawal": ["withdrawal history", "withdrawal record", "withdrawal limit", "withdrawal fee", "withdrawal status", "withdrawal rule"],
@@ -306,7 +309,9 @@ public final class LocalAXGuard {
         guard !lower.isEmpty else { return nil }
         for kw in riskKeywords {
             let k = kw.lowercased()
-            let sanitized = stripSafeCompounds(lower, keyword: k)
+            let isASCII = k.allSatisfy(\.isASCII)
+            let base = isASCII ? lower.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ") : lower
+            let sanitized = stripSafeCompounds(base, keyword: k)
             guard !sanitized.isEmpty else { continue }
             if exactNames.contains(k) {
                 if [title, label].contains(where: { name in
@@ -314,7 +319,7 @@ public final class LocalAXGuard {
                         $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == k
                     }
                 }) { return kw }
-            } else if k.allSatisfy(\.isASCII) {
+            } else if isASCII {
                 // Word-boundary check for ASCII keywords so "resend" or "display" do not false-trigger.
                 let pattern = "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b"
                 if sanitized.range(of: pattern, options: .regularExpression) != nil {

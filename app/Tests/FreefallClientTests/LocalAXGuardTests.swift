@@ -27,18 +27,19 @@ struct LocalAXGuardTests {
     @Test("Financial trading and funds transfer targets confirm while read-only market views pass")
     func financialTradingAndFundsTransferKeywords() {
         for name in [
-            "立即买入", "一键卖出", "全部清仓", "确认平仓", "全部撤单", "确认委托",
+            "立即买入", "一键卖出", "全部清仓", "确认平仓", "全部撤单", "确认委托", "確認委託", "提交委託",
             "立即申购", "全部赎回", "确认提现", "转出", "立即还款", "确认交易签名",
             "Sell Now", "Sell 100 Shares", "Withdraw Funds", "Confirm Swap",
-            "Sign Transaction", "Place Buy Order", "Cancel Order",
+            "Sign Transaction", "Place Buy Order", "Cancel Order", "Confirm Order",
         ] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
         }
         for name in [
-            "买入价", "卖出评级", "当日委托", "我的持仓", "提现记录", "申购费率",
-            "还款计划", "兑换码", "修改邮件签名", "Sell price", "Best sellers",
-            "Withdrawal History", "Redeem code", "Swap columns", "Sign in",
+            "买入价", "卖出评级", "当日委托", "我的持仓", "补仓记录", "補倉記錄", "提现记录", "申购费率",
+            "还款计划", "转入人工", "转入客服", "兑换码", "兑换中心", "兑换商城", "修改邮件签名",
+            "Sell price", "sell-price", "Best sellers", "Withdrawal History", "withdrawal-history",
+            "Redeem code", "Swap columns", "Sign in",
         ] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
