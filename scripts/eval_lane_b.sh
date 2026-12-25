@@ -25,6 +25,7 @@ echo "audio-a2dp-guard: ok (0 VoiceProcessingIO references across app/Sources/)"
 echo "=== [2/4] Running Focused Lane B Test Tree & Quantitative Evaluation ==="
 LANE_B_FILTER="UnifiedClockTests|UnifiedClockTapTests|FinalReviewGateCoreTests|FinalReviewGateTests|HighRiskKeyboardAndTimeoutTests|LocalAXGuardTests|FinderDirectoryOpenTests|FolderOpenTests|LaneBEvaluationTests|BackgroundMouseTests|MetalTileDiffTests|SecureFieldMaskTests|ProcessIdentityTests|MicTapFormatTests|MicRouteChangeTests|SafetyTests|P0HardeningTests|ProtocolSpecTests"
 
+LANE_B_FILTER+="|LaneBDispatchTests|LaneBNativeBoundaryTests|AXReadTests|BackgroundSelectAllTests|PlanningTakeoverTests|SingleWindowTests|DisplayMoveTests"
 LOG_FILE=$(mktemp)
 trap 'rm -f "$LOG_FILE"' EXIT
 
@@ -36,5 +37,9 @@ app/scripts/test.sh --no-parallel --filter "FreefallCoreTests|FreefallClientTest
 
 echo ""
 echo "=== [4/4] Lane B Offline Synthetic Scorecard (Real-App Verification Required Separately) ==="
-grep -E "FinalReviewGate latency|LANE_B_EVAL_SUMMARY|Test run with" "$LOG_FILE" || true
+grep -E "FinalReviewGate latency|LANE_B_EVAL_SUMMARY|Test run with" "$LOG_FILE"
+if ! grep -q 'LANE_B_EVAL_SUMMARY .*"status":"OFFLINE_PASS"' "$LOG_FILE"; then
+  echo "FAIL: missing or unsuccessful Lane B scorecard"
+  exit 1
+fi
 echo "Lane B Offline Synthetic Suite + Full Core/Client Regression: PASS (does not replace real-app verification)"

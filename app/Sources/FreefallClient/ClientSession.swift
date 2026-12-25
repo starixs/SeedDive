@@ -437,6 +437,16 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        start(installTap: { $0.start() }) {
+            connection.connect()
+            bindOverlay()
+            installCrashRelease()
+        }
+    }
+
+    /// Keep the actual session callbacks testable without installing an
+    /// OS event tap, connecting a socket, or requesting permissions.
+    func start(installTap: (UserInputTap) -> Bool, ready: () -> Void) {
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] in self?.receiveMedia($0) }
@@ -455,7 +465,7 @@ public final class ClientSession {
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
             }
-            if !t.start() {
+            if !installTap(t) {
                 if config.mode == .drive {
                     events.disconnected("Drive requires Input Monitoring")
                     return
@@ -466,9 +476,7 @@ public final class ClientSession {
         } else {
             events.log("input tap off for this session")
         }
-        connection.connect()
-        bindOverlay()
-        installCrashRelease()
+        ready()
     }
 
     private func flushVoice() {
@@ -3051,7 +3059,7 @@ public final class ClientSession {
                 if let scoped {
                     if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display),
                        preDispatchCheck() == nil {
-                        out = scoped.perform(command)
+                        out = scoped.perform(command, preDispatchCheck: preDispatchCheck)
                     } else {
                         out = ExecOutcome(ok: false, error: preDispatchCheck() ?? "stale_target", via: "none")
                     }

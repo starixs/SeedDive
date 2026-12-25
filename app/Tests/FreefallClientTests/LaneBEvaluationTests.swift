@@ -361,15 +361,18 @@ struct LaneBEvaluationTests {
     }
 
     @MainActor
-    @Test("Double-Esc via real ClientSession tap callback releases all AI-held keys in < 50ms and records 1 interrupt")
+    @Test("Double-Esc through session startup releases held inputs in < 50ms after callback delivery")
     func doubleEscReleasesAllAIHeldKeysUnder50ms() async {
         let poster = RecordingPoster()
         var config = SessionConfig()
         config.mode = .drive
         config.driveConsent = true
         config.captureEnabled = false
-        config.inputTap = false
+        config.inputTap = true
         let session = ClientSession(config: config, overlay: nil, poster: poster)
+        var ready = false
+        session.start(installTap: { _ in true }, ready: { ready = true })
+        guard ready, let tap = session.tap else { Issue.record("Missing takeover tap"); return }
         let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
 
         // Agent holds Shift, Option, and left mouse button
@@ -379,14 +382,10 @@ struct LaneBEvaluationTests {
         #expect(session.executor.held.keys.count == 2)
         #expect(session.executor.held.button == .left)
 
-        // Wire UserInputTap directly to ClientSession.handleTapDecision (the exact callback used in start()).
-        let tap = UserInputTap(clock: session.clock)
-        tap.agentBusy = { false } // Double-Esc kills even when idle
-        tap.onDecision = { d, input in
-            session.handleTapDecision(d, input)
-        }
-        let t0 = ContinuousClock.now
+        // Busy Drive sessions also interrupt on the first Esc. The second
+        // must release input even before the queued main-thread cleanup.
         tap.handle(ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, userData: 0, time: 1.0))
+        let t0 = ContinuousClock.now
         tap.handle(ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, userData: 0, time: 1.25))
         let releaseDuration = ContinuousClock.now - t0
 
@@ -400,8 +399,8 @@ struct LaneBEvaluationTests {
         }
 
         #expect(session.stopped)
-        #expect(session.finalReviewGate.stats.interruptsRecorded == 1,
-                "Double-Esc takeover via handleTapDecision must record exactly 1 interrupt")
+        #expect(session.finalReviewGate.stats.interruptsRecorded == 2,
+                "Each physical key down must be recorded exactly once")
         #expect(abs(session.finalReviewGate.lastInterruptTs - 1.25) < 1e-9,
                 "Hardware Esc timestamp must be preserved without clock.now() overwrite")
         let upKeys = Set(poster.log.filter { $0.0.kind == .keyUp }.compactMap(\.0.key))
@@ -556,9 +555,10 @@ struct LaneBEvaluationTests {
         #expect(fullP95 < 1.0, "Combined Gate 1+2+3 (64x64 ROI) P95 \(fullP95)ms exceeded 1.0ms budget")
         #expect(gate1Vetoes == iterations / 2)
         #expect(gate3Vetoes == (iterations + 2) / 3)
+        let passed = pureP95 < 1 && fullP95 < 1 && gate1Vetoes == iterations / 2 && gate3Vetoes == (iterations + 2) / 3
         print(String(
-            format: "LANE_B_EVAL_SUMMARY {\"scope\":\"offline_synthetic\",\"samples\":%d,\"gate1_vetoes\":%d,\"gate3_roi_vetoes\":%d,\"final_review_pure_p95_ms\":%.4f,\"final_review_with_gate3_roi_p95_ms\":%.4f,\"budget_ms\":1.0,\"status\":\"OFFLINE_PASS\"}",
-            iterations, gate1Vetoes, gate3Vetoes, pureP95, fullP95
+            format: "LANE_B_EVAL_SUMMARY {\"scope\":\"offline_synthetic\",\"samples\":%d,\"gate1_vetoes\":%d,\"gate3_roi_vetoes\":%d,\"final_review_pure_p95_ms\":%.4f,\"final_review_with_gate3_roi_p95_ms\":%.4f,\"budget_ms\":1.0,\"status\":\"%@\"}",
+            iterations, gate1Vetoes, gate3Vetoes, pureP95, fullP95, passed ? "OFFLINE_PASS" : "OFFLINE_FAIL"
         ))
     }
 

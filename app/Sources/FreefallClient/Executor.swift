@@ -342,9 +342,12 @@ public final class Executor {
                         singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil,
                         preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
         cancelled = false
-        activePreDispatchCheck = preDispatchCheck
-        defer { activePreDispatchCheck = nil }
-        if let veto = preDispatchCheck?() {
+        // An element or directory can fall back to this executor. Keep
+        // its original fence in force for every event in the nested call.
+        let outerCheck = activePreDispatchCheck
+        activePreDispatchCheck = preDispatchCheck ?? outerCheck
+        defer { activePreDispatchCheck = outerCheck }
+        if let veto = activePreDispatchCheck?() {
             return ExecOutcome(ok: false, error: veto, via: "none")
         }
         let directory = takeFileRowSelection()
@@ -1538,8 +1541,11 @@ public final class Executor {
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false, visibleOnly: Bool = false, isCurrent: () -> Bool = { true }) -> ExecOutcome {
+                               axOnly: Bool = false, visibleOnly: Bool = false, isCurrent: @escaping () -> Bool = { true }) -> ExecOutcome {
         cancelled = false
+        let outerCheck = activePreDispatchCheck
+        activePreDispatchCheck = { isCurrent() ? outerCheck?() : "stale_target" }
+        defer { activePreDispatchCheck = outerCheck }
         _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
@@ -1616,10 +1622,11 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            node.set(kAXFocusedAttribute, kCFBooleanTrue)
+            isCurrent() && !cancelled && node.set(kAXFocusedAttribute, kCFBooleanTrue)
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
+            guard isCurrent(), !cancelled else { return fail("stale_target") }
             if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
@@ -1642,6 +1649,7 @@ public final class Executor {
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
+                guard isCurrent(), !cancelled else { return fail("stale_target") }
                 guard node.perform(kAXPressAction) else {
                     return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, cursor: center)
                 }
@@ -1682,16 +1690,24 @@ public final class Executor {
 
     func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
                          axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        func refusal() -> ExecOutcome? {
+            if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
+            return cancelled ? ExecOutcome(ok: false, error: "stale_target", via: "none") : nil
+        }
+        if let refused = refusal() { return refused }
         var clicked = false
         if !focus() {
+            if let refused = refusal() { return refused }
             if axOnly { return Self.axFocusFailed }
             let c = clickCenter()
             guard c.ok else { return c }
             clicked = true
         }
+        if let refused = refusal() { return refused }
         if let out = axInsert() { return out }
         if mode == .drive && frontmostPID() != pid {
             if !clicked {
+                if let refused = refusal() { return refused }
                 if axOnly { return Self.axFocusFailed }
                 let c = clickCenter()
                 guard c.ok else { return c }
@@ -1701,6 +1717,7 @@ public final class Executor {
                                    observed: ["detail": "target app is not frontmost; keys would reach another app"])
             }
         }
+        if let refused = refusal() { return refused }
         let prevPreferAX = preferAX
         preferAX = false
         defer { preferAX = prevPreferAX }

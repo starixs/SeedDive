@@ -446,12 +446,15 @@ final class ScreenDirectory {
             return CFEqual(active.element, window.element)
         }, valid: {
             !backend.cancelled && backend.boundTarget() == target && FolderMenu.modifiersClear()
+                && backend.activePreDispatchCheck?() == nil
         }, activate: {
             guard localID != nil, let originalFront, Apps.frontmost?.processIdentifier == originalFront,
                   let app = NSRunningApplication(processIdentifier: target.pid),
-                  !backend.cancelled, backend.boundTarget() == target else { return false }
+                  !backend.cancelled, backend.boundTarget() == target,
+                  backend.activePreDispatchCheck?() == nil else { return false }
             _ = app.activate(options: [])
-            guard !backend.cancelled, backend.boundTarget() == target else { return false }
+            guard !backend.cancelled, backend.boundTarget() == target,
+                  backend.activePreDispatchCheck?() == nil else { return false }
             _ = window.perform(kAXRaiseAction)
             return true
         })
@@ -464,7 +467,10 @@ final class ScreenDirectory {
     }
 
     /// Called on the serial input queue. A failed or unknown open is never retried.
-    func perform(_ command: Command) -> ExecOutcome {
+    func perform(_ command: Command, preDispatchCheck: @escaping () -> String?) -> ExecOutcome {
+        let outerCheck = backend.activePreDispatchCheck
+        backend.activePreDispatchCheck = preDispatchCheck
+        defer { backend.activePreDispatchCheck = outerCheck }
         let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
         guard !consumed, positionValid(), Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
               backend.boundTarget() == target, Executor.folderReceiver(point, target: target.pid) == number,
@@ -496,6 +502,7 @@ final class ScreenDirectory {
                   backend.boundTarget() == target, !backend.cancelled, hit.stillMatches(),
                   sameDirectory(), !backend.cancelled else { return refused }
             previousWindows = previous
+            if let veto = preDispatchCheck() { return ExecOutcome(ok: false, error: veto, via: "none") }
             let sent = backend.clock.now()
             let error = backend.performOpen(.folder(path: url.path), false)
             return ExecOutcome(ok: error == nil, error: error, via: "workspace", postedAt: sent)

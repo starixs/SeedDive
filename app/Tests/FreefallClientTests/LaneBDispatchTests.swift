@@ -297,3 +297,58 @@ extension Executor {
         #expect(pressed == 0)
     }
 }
+
+extension LaneBNativeBoundaryTests {
+    @Test(arguments: ["focus", "fallback", "insert"])
+    func elementFallbackRetainsVeto(_ stage: String) {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: poster)
+        ex.frontmostPID = { 42 }
+        var revoked = stage == "focus"
+        var writes = 0
+        ex.activePreDispatchCheck = { revoked ? "stale_context" : nil }
+        let out = ex.typeIntoElement("abc", pid: 42, mapping: nil, focus: {
+            if revoked { Issue.record("Focus after veto") }
+            if stage == "fallback" { revoked = true; return false }
+            return true
+        }, axInsert: {
+            revoked = true
+            return nil
+        }, clickCenter: {
+            writes += 1
+            return ExecOutcome(ok: true, via: "test")
+        })
+        #expect(out.error == "stale_context")
+        #expect(poster.log.isEmpty)
+        #expect(writes == 0)
+    }
+
+    @Test func nestedExecuteRestoresOuterCheck() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: poster)
+        var blocked = false
+        ex.activePreDispatchCheck = { blocked ? "stale_context" : nil }
+        #expect(ex.execute(.say(text: "ready"), mapping: nil).ok)
+        blocked = true
+        let out = ex.execute(.press(keys: ["return"]), mapping: nil)
+        #expect(out.error == "stale_context" && out.via == "none")
+        #expect(poster.log.isEmpty)
+    }
+
+    @MainActor @Test func idleDoubleEscapeRecordsOneStopAndTapFailureRefusesDrive() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.driveConsent = true
+        cfg.captureEnabled = false
+        let session = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
+        session.start(installTap: { _ in false }, ready: { Issue.record("Connected without takeover tap") })
+        #expect(session.tap == nil)
+        session.start(installTap: { _ in true }, ready: {})
+        let tap = try #require(session.tap)
+        for t in [1.0, 1.15] {
+            tap.handle(ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, userData: 0, time: t))
+        }
+        #expect(session.finalReviewGate.stats.interruptsRecorded == 1)
+        #expect(session.finalReviewGate.lastInterruptTs == 1.15)
+    }
+}
