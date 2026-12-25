@@ -120,7 +120,7 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 #prompt::placeholder{color:#bac7e1}
 
 /* Collapse from the bottom. Retain the full keyboard and draft UI while editing. */
-#island .pill:not([data-reply="true"],[data-over="true"],:hover:not([data-over])):not(:has(:focus-visible,#editor:not([hidden]))){
+#island .pill:not([data-reply="true"],.has-choices,[data-over="true"],:hover:not([data-over])):not(:has(:focus-visible,#editor:not([hidden]))){
   --slide:260ms cubic-bezier(.45,0,.18,1) 60ms;
   grid-template-columns:minmax(0,1fr) 0px;width:min(168px,100%);height:36px;
   padding-inline:29px;border-radius:11px;
@@ -232,3 +232,29 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .quickModes button.active{background:#0d92b055;color:#fff;border:1px solid #78e1ff80}
 #island .pill.quick-open .island-tools{display:none}
 #island .pill.quick-open{grid-template-columns:minmax(0,1fr)}
+#island .pill.quick-open #choices{display:none}
+#island .pill.has-choices{
+  grid-template-columns:minmax(0,1fr) auto;
+  grid-template-rows:26px 32px;
+  row-gap:3px;
+  padding:4px 12px 5px 56px;
+}
+#island .pill.has-choices #caption{padding:0 4px}
+#island .pill.has-choices #caption strong{font-size:13px}
+#island .pill.has-choices #caption small{display:none}
+#island .pill.has-choices .island-tools button{padding:4px 6px}
+#island .pill.has-choices .island-tools #stop{padding:4px 9px;font-size:12px}
+#island .pill.has-choices .island-tools svg{width:17px;height:17px}
+.choices{
+  grid-column:1 / -1;
+  display:flex;align-items:center;gap:6px;min-width:0;
+  overflow-x:auto;scrollbar-width:none;
+}
+.choices::-webkit-scrollbar{display:none}
+.choices button{
+  flex:0 1 auto;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  padding:4px 10px;border-radius:999px;font-size:12px;line-height:1.25;
+  color:#f3f6ff;background:#1d3550;border:1px solid #78e1ff66;
+}
+.choices button:hover{background:#264b70;border-color:#9beaff}
+.choices button:active{scale:.97}

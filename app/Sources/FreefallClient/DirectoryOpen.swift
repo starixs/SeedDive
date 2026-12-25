@@ -140,24 +140,66 @@ extension Executor {
         guard stillBound() else {
             return refuse("stale_target", "row_changed", via: "ax-value")
         }
+        // Bounded read-only menu-state recheck when Finder starts with no row selected
+        // and transiently reports File -> Open (⌘O) disabled right after AXSelectedRows updates.
+        // Never re-selects the row, never replays input, and never retries non-transient failures.
+        let stepUs = max(useconds_t(1_000), folderMenuSettleStepUs)
+        let budget = max(0.0, folderMenuSettleTimeout)
+        let maxPolls = budget > 0 ? max(1, Int((budget * 1_000_000.0 / Double(stepUs)).rounded(.up)) + 1) : 1
+        let deadline = clock.now() + budget
+        var polls = 0
         let front: Bool
         let perform: () -> AXError
-        switch menu() {
-        case .readFailed(let code):
-            // AX can return success without a usable Boolean. Do not log a success code for a failed read.
-            return menuFailure("menu_read_failed", state: "unknown", code: code == .success ? nil : code)
-        case .unavailable(let reason):
-            let state = switch reason {
-            case "menu_disabled": "disabled"
-            case "menu_no_press": "enabled"
-            default: "unknown"
+        pollLoop: while true {
+            if let veto = activePreDispatchCheck?() {
+                return refuse(veto, "final_review_vetoed", via: "ax-value")
             }
-            return menuFailure(reason, state: state)
-        case .available(let recheck, let press):
-            // Do not put a diagnostic read between the final target checks and AXPress.
-            front = frontmostPID() == target.pid
-            guard !cancelled, recheck() else { return menuFailure("menu_changed", state: "unknown") }
-            perform = press
+            guard !cancelled, stillBound() else {
+                return refuse("stale_target", "row_changed", via: "ax-value")
+            }
+            polls += 1
+            if polls > 1 {
+                guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {
+                    return refuse("selection_unverified", "selection_changed", via: "ax-value")
+                }
+            }
+            switch menu() {
+            case .readFailed(let code):
+                // AX can return success without a usable Boolean. Do not log a success code for a failed read.
+                if polls > 1 { diagnostics["menu_polls"] = String(polls) }
+                return menuFailure("menu_read_failed", state: "unknown", code: code == .success ? nil : code)
+            case .unavailable(let reason):
+                if reason == "menu_disabled", polls < maxPolls, clock.now() < deadline {
+                    folderMenuSleep(stepUs)
+                    if let veto = activePreDispatchCheck?() {
+                        return refuse(veto, "final_review_vetoed", via: "ax-value")
+                    }
+                    guard !cancelled, stillBound() else {
+                        return refuse("stale_target", "row_changed", via: "ax-value")
+                    }
+                    guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {
+                        return refuse("selection_unverified", "selection_changed", via: "ax-value")
+                    }
+                    continue pollLoop
+                }
+                if polls > 1 { diagnostics["menu_polls"] = String(polls) }
+                let state = switch reason {
+                case "menu_disabled": "disabled"
+                case "menu_no_press": "enabled"
+                default: "unknown"
+                }
+                return menuFailure(reason, state: state)
+            case .available(let recheck, let press):
+                if polls > 1 { diagnostics["menu_polls"] = String(polls) }
+                // Do not put a diagnostic read between the final target checks and AXPress.
+                front = frontmostPID() == target.pid
+                guard !cancelled, recheck() else { return menuFailure("menu_changed", state: "unknown") }
+                perform = press
+                break pollLoop
+            }
+        }
+        if let veto = activePreDispatchCheck?() {
+            return refuse(veto, "final_review_vetoed", via: "ax-value")
         }
         // Never press a menu item for a selection that changed during discovery.
         guard matches(), hit.readyForKeys(), held.isEmpty, stillBound() else {

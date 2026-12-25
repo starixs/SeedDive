@@ -18,9 +18,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import raixis_auth
+from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
-from ..capture.ring import META_GRACE_S, shows_after
+from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line
 from ..config import RAIXIS_SKYDIVE, Config, split_spec
 from ..providers.base import ProviderError
@@ -39,6 +40,7 @@ from ..skydive.audio import (
     VADUtterance,
     is_filler_transcript,
 )
+from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..skydive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
@@ -47,6 +49,7 @@ from ..skydive.context import (
     ContextManager,
     TurnRecord,
     _contains_sensitive_intent,
+    classify_utterance,
     contains_sensitive_secret,
     redact_memory_text,
     sanitize_memory_text,
@@ -63,16 +66,21 @@ from ..skydive.dsl import (
     plain_reply,
     resolve_overlay_color,
 )
+from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
 from ..skydive.flywheel import FlywheelRecorder
 from ..skydive.intent import is_readonly_intent
+from ..skydive.memory_policy import resolve_managed_memory_policy, upgrade_context_to_managed_disk
+from ..skydive.pointer_trail import HumanPointerTrail
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import ClickZoneState, TaskProgress
+from ..skydive.readonly_guard import evaluate_readonly_dispatch
+from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
     CRUISE_TOKEN_BUDGET,
+    HOSTED_REALTIME_MAX_IMAGE_BYTES,
     INSPECT_TOKEN_BUDGET,
     ScaledFrame,
     TileDiffDetector,
-    check_roi_mutation,
     frame_tile_grid_luma,
     logical_to_norm,
     scale_frame,
@@ -80,7 +88,7 @@ from ..skydive.vision import (
 from ..types import Frame
 from .agent import offers_open, windows_desktop_open
 from .base import resample_pcm16
-from .seed_context import shared_cursor, shared_frame_bounds
+from .seed_context import shared_frame_bounds
 
 if TYPE_CHECKING:
     from ..server.windows_click import WindowsField
@@ -228,7 +236,9 @@ class _LiveContext(ContextManager):
         if turn.frame is not None:
             self._pending[turn.step_id] = turn.frame
         record = replace(turn, recalled_frame=None)
-        self._enqueue_write(turn.step_id, partial(self.store._archive_turn, record, self._prefix), generation=generation)
+        self._enqueue_write(
+            turn.step_id, partial(self.store._archive_turn, record, self._prefix), generation=generation
+        )
         self._queue_checkpoint(generation=generation)
 
     def queue_note(self, text: str, *, generation: int | None = None) -> None:
@@ -255,8 +265,13 @@ class _LiveContext(ContextManager):
         self._live_tasks.pop("voice_goal", None)
         if status == "active":
             already_applied = (
-                (self._primary_goal is not None and self._primary_goal.step_id == self.step_count and self._primary_goal.text == safe_title)
-                or (bool(self._steering_notes) and self._steering_notes[-1].step_id == self.step_count and self._steering_notes[-1].text == safe_title[:240])
+                self._primary_goal is not None
+                and self._primary_goal.step_id == self.step_count
+                and self._primary_goal.text == safe_title
+            ) or (
+                bool(self._steering_notes)
+                and self._steering_notes[-1].step_id == self.step_count
+                and self._steering_notes[-1].text == safe_title[:240]
             )
             if not already_applied:
                 self.record_user_intent(safe_title, step_id=self.step_count, source=source, persist=False)
@@ -331,14 +346,18 @@ class _LiveContext(ContextManager):
         target_prefix = "" if purge_entire_db else self._prefix
         if not writer_active or self.store.path == ":memory:":
             try:
-                self.store.purge_scope(target_prefix, vacuum=False, archive_ids=archive_ids)
+                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
             except Exception:
                 self._purge_on_exit_prefix = target_prefix
                 raise
         else:
             self._purge_on_exit_prefix = target_prefix
             self.writes.put_nowait(
-                (self._rev, None, partial(self.store.purge_scope, target_prefix, vacuum=False, archive_ids=archive_ids))
+                (
+                    self._rev,
+                    None,
+                    partial(self.store.purge_scope, target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids),
+                )
             )
         if disable_disk:
             self._persistence_enabled = False
@@ -351,9 +370,7 @@ class _LiveContext(ContextManager):
         if summary:
             safe_summary = sanitize_memory_text(summary)
             self._compacted_summary = f"{self._compacted_summary}\n{safe_summary}".strip()[-1200:]
-            self._enqueue_write(
-                None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary)
-            )
+            self._enqueue_write(None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -404,6 +421,53 @@ class _LiveContext(ContextManager):
         finally:
             if step is not None:
                 self._pending.pop(step, None)
+
+
+def _matches_pending_option(text: str, options: list[str]) -> bool:
+    """Return True when a short user reply selects one of the pending ask options."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned or not options:
+        return False
+    low = cleaned.casefold()
+    for opt in options:
+        opt_low = opt.casefold()
+        if low == opt_low:
+            return True
+        if len(cleaned) <= 24 and opt_low in low:
+            return True
+    ordinal_map = {
+        "1": 1,
+        "一": 1,
+        "第一个": 1,
+        "第1个": 1,
+        "选第一个": 1,
+        "选第1个": 1,
+        "first": 1,
+        "2": 2,
+        "二": 2,
+        "第二个": 2,
+        "第2个": 2,
+        "选第二个": 2,
+        "选第2个": 2,
+        "second": 2,
+        "3": 3,
+        "三": 3,
+        "第三个": 3,
+        "第3个": 3,
+        "选第三个": 3,
+        "选第3个": 3,
+        "third": 3,
+        "4": 4,
+        "四": 4,
+        "第四个": 4,
+        "第4个": 4,
+        "选第四个": 4,
+        "选第4个": 4,
+        "fourth": 4,
+    }
+    stripped = low.strip("。！？,.!? ")
+    idx = ordinal_map.get(stripped)
+    return idx is not None and 1 <= idx <= len(options)
 
 
 class QwenDirectLiveAgent:
@@ -495,26 +559,20 @@ class QwenDirectLiveAgent:
 
         # A hosted session never inherits developer capture or storage settings.
         self._hosted = hosted
-        self._explicit_db = db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_SKYDIVE_DB"))
+        self._explicit_db = (
+            db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_SKYDIVE_DB"))
+        )
         self._explicit_scope_key = scope_key
         self._encrypt_memory_flag = encrypt_memory
-        data_dir = getattr(session.cfg, "data_dir", "") or ""
-        user_authorized_disk = (
-            self._explicit_db is None
-            and bool(getattr(session, "owner", False))
-            and bool(getattr(session, "memory_on", False))
-            and bool(data_dir)
+        mem_policy = resolve_managed_memory_policy(
+            session,
+            explicit_db=self._explicit_db,
+            encrypt_memory=encrypt_memory,
         )
-        if self._explicit_db is not None:
-            resolved_db: str | Path = self._explicit_db
-        elif user_authorized_disk:
-            resolved_db = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        else:
-            resolved_db = ":memory:"
-        self._managed_disk_db = user_authorized_disk
-        should_encrypt = encrypt_memory or (str(resolved_db) != ":memory:")
-        store = ColdMemoryStore(resolved_db, encrypt=should_encrypt, reuse_frames=True)
-        if user_authorized_disk and getattr(session, "_pending_fastbrain_purge", False):
+        resolved_db = mem_policy.db_path
+        self._managed_disk_db = mem_policy.managed_disk
+        store = ColdMemoryStore(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
+        if mem_policy.managed_disk and getattr(session, "_pending_fastbrain_purge", False):
             with suppress(Exception):
                 store.purge_scope("", vacuum=False)
                 session._pending_fastbrain_purge = False
@@ -535,7 +593,8 @@ class QwenDirectLiveAgent:
                     "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
                 ) + (
                     "9. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
-                    "不要猜图标坐标或用快捷键。等待新画面并核实目标后再继续，结果未知不要重试。\n"
+                    "不要猜图标坐标或用快捷键。访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
+                    "不要对网址或路径用 open。等待新画面并核实目标后再继续，结果未知不要重试。\n"
                 )
         self._base_system_prompt = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
         self._synced_live_context = ""
@@ -562,6 +621,9 @@ class QwenDirectLiveAgent:
         self._display_origin: tuple[int, int] = (0, 0)
         self._display_size: tuple[int, int] = (0, 0)
         self._cursor_pt: tuple[float, float] | None = None
+        self._last_fast_lane_scroll: tuple[float, int, int] | None = None
+        if not hasattr(self.s, "pointer_trail"):
+            self.s.pointer_trail = HumanPointerTrail()
 
         # Actions and memory writes drain independently.
         self._pcm16_buf = bytearray()
@@ -587,8 +649,13 @@ class QwenDirectLiveAgent:
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._stalled_click_zones: list[ClickZoneState] = []
         self._last_reported_goal: tuple[int, str] | None = None
+        self._pending_ask_options: list[str] = []
         self._last_barge_was_stop = False
         self._inspect_next_turn = False
+        self._inspect_next_reason = "none"
+        self._last_hires_status = "none"
+        self._trace_sid = uuid.uuid4().hex[:8]
+        self._session_trace_emitted = False
         self._memory_revoked = False
         self._speech_ready = asyncio.Event()
         self._speech_ready.set()
@@ -615,11 +682,21 @@ class QwenDirectLiveAgent:
         self.stats: dict[str, Any] = {
             "turns": 0,
             "steps": 0,
+            "cruise_steps": 0,
+            "inspect_steps": 0,
+            "model_inspect_cmds": 0,
+            "auto_inspect_steps": 0,
+            "hires_requests": 0,
+            "hires_ok": 0,
+            "hires_miss": 0,
             "commands_dispatched": 0,
             "draws_emitted": 0,
             "stream_deltas_emitted": 0,
             "stream_cancels_emitted": 0,
             "roi_blocks": 0,
+            "readonly_blocks": 0,
+            "local_fast_lane_hits": 0,
+            "local_fast_lane_ms": deque(maxlen=200),
             "history_recalls": 0,
             "screen_wakes": 0,
             "live_audio_chunks_sent": 0,
@@ -659,30 +736,25 @@ class QwenDirectLiveAgent:
         return workspace_scope_key(profile_id)
 
     def _maybe_upgrade_to_managed_disk(self) -> None:
-        if (
-            self._explicit_db is not None
-            or self._hosted
-            or self.context.store.path != ":memory:"
-            or not getattr(self.s, "owner", False)
-            or not getattr(self.s, "memory_on", False)
-        ):
+        if self.context.store.path != ":memory:":
             return
-        data_dir = getattr(self.s.cfg, "data_dir", "") or ""
-        if not data_dir:
+        mem_policy = resolve_managed_memory_policy(
+            self.s,
+            explicit_db=self._explicit_db,
+            encrypt_memory=self._encrypt_memory_flag,
+        )
+        if not mem_policy.managed_disk or not isinstance(mem_policy.db_path, Path):
             return
-        disk_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
+        disk_path = mem_policy.db_path
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
-        old_store = self.context.store
-        new_store = ColdMemoryStore(disk_path, encrypt=True, reuse_frames=True)
-        if getattr(self.s, "_pending_fastbrain_purge", False):
-            with suppress(Exception):
-                new_store.purge_scope("", vacuum=False)
-                self.s._pending_fastbrain_purge = False
-        self.context.store = new_store
-        self.context._prefix = scope if scope.endswith("/") else scope + "/"
-        self.context._stable_scope = True
-        self.context._persistence_enabled = True
-        self.context._hydration_error = ""
+        old_store, purged = upgrade_context_to_managed_disk(
+            self.context,
+            disk_path=disk_path,
+            scope_key=scope,
+            pending_purge=bool(getattr(self.s, "_pending_fastbrain_purge", False)),
+        )
+        if purged:
+            self.s._pending_fastbrain_purge = False
         self._managed_disk_db = True
         with suppress(Exception):
             old_store.close()
@@ -765,6 +837,13 @@ class QwenDirectLiveAgent:
             raise
         if self.flywheel is not None:
             self.flywheel.start()
+        self._emit_diag_trace(
+            ev="session_start",
+            mode=self.s.mode,
+            capture=self.s.capture_mode,
+            caps=self._diag_caps(),
+            model=self.spec or self.model,
+        )
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         if self.stream_audio_live and self._audio_tx_worker is None:
@@ -809,8 +888,41 @@ class QwenDirectLiveAgent:
             try:
                 await self.adapter.close()
             finally:
+                if not self._session_trace_emitted and (self.stats["turns"] > 0 or self.stats["steps"] > 0):
+                    self._session_trace_emitted = True
+                    self._emit_diag_trace(
+                        ev="session_end",
+                        mode=self.s.mode,
+                        turns=self.stats["turns"],
+                        steps=self.stats["steps"],
+                        cruise=self.stats["cruise_steps"],
+                        inspect=self.stats["inspect_steps"],
+                        model_inspect=self.stats["model_inspect_cmds"],
+                        auto_inspect=self.stats["auto_inspect_steps"],
+                        hires_ok=self.stats["hires_ok"],
+                        hires_miss=self.stats["hires_miss"],
+                        cmds=self.stats["commands_dispatched"],
+                        roi_blk=self.stats["roi_blocks"],
+                        barge=self.stats["barge_ins"],
+                        ws_roll=self.stats["ws_rollovers"],
+                    )
                 if self.flywheel is not None:
                     await self.flywheel.close()
+
+    def _diag_caps(self) -> list[str]:
+        raw_caps = getattr(self.s, "capabilities", ()) or ()
+        out: list[str] = []
+        if "frame.inspect" in raw_caps:
+            out.append("frame_inspect")
+        if "vision.tile_grid" in raw_caps:
+            out.append("tile_grid")
+        if any(c.startswith("ax.") for c in raw_caps):
+            out.append("ax")
+        return out or ["none"]
+
+    def _emit_diag_trace(self, **fields: Any) -> None:
+        with suppress(Exception):
+            emit_agent_trace(agent="skydive", sid=self._trace_sid, **fields)
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
@@ -884,7 +996,11 @@ class QwenDirectLiveAgent:
                         if self.spec == RAIXIS_SKYDIVE and isinstance(sent, Exception):
                             # Never re-upload the utterance after a gateway rejection.
                             self._hosted_audio_error = hosted_error(sent)
-                        if not isinstance(sent, asyncio.CancelledError) and not self._closed and not self._memory_revoked:
+                        if (
+                            not isinstance(sent, asyncio.CancelledError)
+                            and not self._closed
+                            and not self._memory_revoked
+                        ):
                             await self.adapter.retire_socket(preserve_goal=True)
                         else:
                             await self.adapter.close()
@@ -904,14 +1020,28 @@ class QwenDirectLiveAgent:
         vy: float = 0.0,
         display_origin: tuple[int, int] | None = None,
         display_size: tuple[int, int] | None = None,
+        source: str = "human",
+        injected: bool = False,
     ) -> None:
         """Ingest client SEI desktop-logical cursor position, velocity, and display layout."""
-        self._cursor_pt = (float(x_pt), float(y_pt))
         if display_origin is not None:
             self._display_origin = (int(display_origin[0]), int(display_origin[1]))
         if display_size is not None:
             self._display_size = (int(display_size[0]), int(display_size[1]))
-        if self.flywheel is not None:
+        trail = getattr(self.s, "pointer_trail", None)
+        accepted = True
+        if trail is not None:
+            accepted = trail.record_pointer(
+                float(x_pt),
+                float(y_pt),
+                vx=float(vx),
+                vy=float(vy),
+                source=source,
+                injected=injected,
+            )
+        if accepted:
+            self._cursor_pt = (float(x_pt), float(y_pt))
+        if self.flywheel is not None and accepted:
             self.flywheel.record_event(
                 "sei",
                 {
@@ -922,9 +1052,44 @@ class QwenDirectLiveAgent:
                 },
             )
 
+    def _verified_human_cursor_px(self, frame: Frame) -> tuple[int, int] | None:
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is not None:
+            return trail.latest_in_frame(self.s, frame)
+        return None
+
+    def _mark_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame) -> None:
+        if self.s.mode != "drive" or verb not in ("click", "double", "drag", "move", "scroll"):
+            return
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is None or raw_frame.width <= 0 or raw_frame.height <= 0:
+            return
+        bounds = shared_frame_bounds(self.s, raw_frame)
+        if bounds is not None:
+            ox, oy, dw, dh = bounds
+        elif min(self._display_size) > 0:
+            ox, oy = self._display_origin
+            dw, dh = self._display_size
+        else:
+            ox, oy, dw, dh = 0.0, 0.0, float(raw_frame.width), float(raw_frame.height)
+        px = args.get("x", args.get("x1"))
+        py = args.get("y", args.get("y1"))
+        if not isinstance(px, (int, float)) or not isinstance(py, (int, float)):
+            return
+        x_pt = ox + (float(px) / raw_frame.width) * dw
+        y_pt = oy + (float(py) / raw_frame.height) * dh
+        end_pt = None
+        if verb == "drag" and isinstance(args.get("x2"), (int, float)) and isinstance(args.get("y2"), (int, float)):
+            end_pt = (
+                ox + (float(args["x2"]) / raw_frame.width) * dw,
+                oy + (float(args["y2"]) / raw_frame.height) * dh,
+            )
+        trail.mark_ai_pointer_action(x_pt, y_pt, end_pt=end_pt)
+        self._cursor_pt = None
+
     def _normalized_pointer(self, frame: Frame) -> tuple[int, int] | None:
         """Keep the desktop layout and velocity local, including on inspect turns."""
-        if self.s.capture_mode != "screen" or self._cursor_pt is None:
+        if self.s.capture_mode != "screen":
             return None
         bounds = shared_frame_bounds(self.s, frame)
         if bounds is not None:
@@ -934,6 +1099,18 @@ class QwenDirectLiveAgent:
             ox, oy = self._display_origin
             dw, dh = self._display_size
         else:
+            return None
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is not None:
+            sample = trail.latest_human_pointer()
+            if sample is not None:
+                x, y = sample.x_pt, sample.y_pt
+                if ox <= x < ox + dw and oy <= y < oy + dh:
+                    return logical_to_norm(x, y, dw, dh, ox, oy)
+                return None
+            if trail.has_ai_barrier:
+                return None
+        if self._cursor_pt is None:
             return None
         x, y = self._cursor_pt
         if ox <= x < ox + dw and oy <= y < oy + dh:
@@ -1162,7 +1339,7 @@ class QwenDirectLiveAgent:
             self._opening.cancel()
             self._opening = None
         cursor = None
-        if frame is not None and (point := shared_cursor(self.s, frame)) is not None:
+        if frame is not None and (point := self._verified_human_cursor_px(frame)) is not None:
             x, y = point
             norm = logical_to_norm(x, y, frame.width, frame.height)
             cursor = (frame.meta.get("display"), frame.meta.get("region"), norm)
@@ -1203,6 +1380,7 @@ class QwenDirectLiveAgent:
         self._pending_tile_meta.clear()
         self._stalled_click_zones.clear()
         self._last_reported_goal = None
+        self._pending_ask_options.clear()
         self._opened = None
         self._opened_windows_fg = None
         self._clicked_field = None
@@ -1310,16 +1488,137 @@ class QwenDirectLiveAgent:
             ):
                 await self.adapter.close()
 
-    def _cursor_from_pointer(self, pointer: tuple[int, int] | None = None) -> tuple[Any, Any, tuple[int, int]] | None:
+    def _cursor_from_pointer(self, pointer: Any = None) -> tuple[Any, Any, tuple[int, int]] | None:
         frame = self.s.ring.newest() or self._latest_frame
         if frame is None:
             return None
-        point = pointer if pointer is not None else shared_cursor(self.s, frame)
+        point = self._resolve_human_pointer_px(frame, pointer)
         if point is None:
             return None
         x, y = point
         norm = logical_to_norm(x, y, frame.width, frame.height)
         return (frame.meta.get("display"), frame.meta.get("region"), norm)
+
+    def _resolve_human_pointer_px(self, frame: Frame, pointer: Any = None) -> tuple[int, int] | None:
+        if (
+            isinstance(pointer, dict)
+            and type(pointer.get("x")) in (int, float)
+            and type(pointer.get("y")) in (int, float)
+        ):
+            from ..instant import pointer_in_frame
+
+            return pointer_in_frame(float(pointer["x"]), float(pointer["y"]), frame, self.s.displays)
+        if isinstance(pointer, tuple) and len(pointer) == 2:
+            return (int(pointer[0]), int(pointer[1]))
+        return self._verified_human_cursor_px(frame)
+
+    async def _try_local_fast_lane(
+        self,
+        text: str,
+        *,
+        pointer: Any = None,
+        speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
+        authority: _TurnAuthority | None = None,
+        text_input: bool = False,
+        selection: Any = None,
+        readonly: bool = False,
+    ) -> bool:
+        """Run unambiguous high-frequency commands locally (<2 ms, 0 cloud tokens) via SafetyGate."""
+        cleaned = (text or "").strip()
+        if not cleaned or self._closed:
+            return False
+        app_name = self.s.target_app or (
+            self.s.state.get("frontmost_app") if isinstance(self.s.state.get("frontmost_app"), str) else None
+        )
+        intent, match_ms = match_fast_lane(
+            cleaned,
+            mode=self.s.mode,
+            capture_mode=self.s.capture_mode,
+            platform=getattr(self.s, "platform", None),
+            app=app_name,
+            last_scroll=self._last_fast_lane_scroll,
+            pending_ask_options=self._pending_ask_options,
+            has_selection=selection is not None,
+            readonly=readonly,
+            allow_open=self._can_open() and self._target_valid(),
+        )
+        if intent is None:
+            return False
+
+        raw_frame = self.s.ring.newest() or self._latest_frame
+        if raw_frame is None or self.s.frame_hold(raw_frame) is not None or self._sharing_disabled():
+            return False
+
+        turn_authority = self._capture_authority() if authority is None else authority
+        if reason := self._turn_block_reason(turn_authority):
+            await self._reject_blocked(reason, text_input=text_input)
+            return True
+
+        pointer_px = self._resolve_human_pointer_px(raw_frame, pointer)
+        if pointer_px is None and speech_cursor is not None and self.s.capture_mode == "screen":
+            display, region, norm_pt = speech_cursor
+            if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
+                pointer_px = (
+                    int(round(norm_pt[0] * raw_frame.width / 1000.0)),
+                    int(round(norm_pt[1] * raw_frame.height / 1000.0)),
+                )
+
+        planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
+        if planned is None:
+            return False
+
+        self._pending_ask_options.clear()
+        await self.s.label("Working")
+        frame_ts = time.monotonic()
+        wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
+        from ..server.dispatch import LiveStep
+
+        step = LiveStep(
+            raw_frame,
+            self.s.mode,
+            frame_ts=wire_ts,
+            epoch=self._interrupt_seq,
+            sensitive_intent=True if is_sensitive_intent(cleaned) else None,
+        )
+        step.target_valid = lambda: (
+            self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
+        )
+        if self.flywheel is not None:
+            step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
+        if self.replay:
+            step.command_observer = self.replay.command
+
+        try:
+            await self.s.live_act(planned.lines, step=step)
+        finally:
+            self.stats["commands_dispatched"] += int(step.sent)
+            if step.sent:
+                for cmd in planned.commands:
+                    self._mark_ai_pointer_move(cmd.verb, cmd.args, raw_frame)
+
+        self.stats["local_fast_lane_hits"] += 1
+        self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
+        if intent.kind == "open" and step.opened and planned.commands:
+            name, bundle = step.opened
+            self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
+            self._opened_windows_fg = None
+        if intent.kind in ("scroll", "repeat") and step.acknowledged_at is not None and planned.commands:
+            c0 = planned.commands[0]
+            self._last_fast_lane_scroll = (
+                time.monotonic(),
+                int(c0.args.get("dx", 0)),
+                int(c0.args.get("dy", 0)),
+            )
+        self._trace(
+            "local_fast_lane",
+            intent_kind=intent.kind,
+            match_ms=round(planned.match_ms, 3),
+            sent=bool(step.sent),
+            ack=step.acknowledged_at is not None,
+        )
+        if not self._closed and not self.s.stopping:
+            await self.s.label("Listening")
+        return True
 
     def submit_text(
         self,
@@ -1377,6 +1676,15 @@ class QwenDirectLiveAgent:
         self._active_turn = asyncio.current_task()
         self.turn = self._active_turn
         try:
+            if await self._try_local_fast_lane(
+                cleaned,
+                pointer=pointer,
+                speech_cursor=cursor,
+                authority=authority,
+                text_input=True,
+                selection=selection,
+            ):
+                return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
             await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
@@ -1401,13 +1709,27 @@ class QwenDirectLiveAgent:
             else:
                 await self.adapter.close()
 
-    async def _emit_reply(self, text: str, *, text_input: bool) -> None:
+    async def _emit_reply(
+        self,
+        text: str,
+        *,
+        text_input: bool,
+        kind: str | None = None,
+        options: list[str] | None = None,
+    ) -> None:
         if not text:
             return
+        extra: dict[str, Any] = {}
+        if kind == "question":
+            extra["kind"] = "question"
+        if options:
+            clean_opts = [str(o).strip()[:64] for o in options if str(o).strip()][:4]
+            if clean_opts:
+                extra["options"] = clean_opts
         if text_input:
-            await self.s.emit("say", text=text)
+            await self.s.emit("say", text=text, **extra)
         else:
-            await self.s.emit("live.transcript", role="agent", text=text, final=True)
+            await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
 
     async def _loop(self) -> None:
         interrupted_seq = None
@@ -1758,6 +2080,10 @@ class QwenDirectLiveAgent:
         selection: Any = None,
     ) -> None:
         self._busy = True
+        self._stale_observe_count = 0
+        self._invalid_open_retries = 0
+        self._empty_step_retries = 0
+        self._redundant_open_forgiven = False
         self._cancel_idle_timer()
         turn_gen = self.context.generation
         if self._managed_disk_db and not getattr(self.s, "memory_on", False):
@@ -1787,8 +2113,25 @@ class QwenDirectLiveAgent:
             if not interrupted:
                 self._unknown_lines.clear()
         await self.s.label("Working")
-        next_tier = "inspect" if self._inspect_next_turn else "cruise"
+        turn_t0 = time.monotonic()
+        turn_in = "voice" if audio_pcm else ("text" if text_input else "wake")
+        turn_steps = 0
+        turn_cruise = 0
+        turn_inspect = 0
+        turn_model_inspect = 0
+        turn_auto_inspect = 0
+        turn_hires_ok = 0
+        turn_hires_miss = 0
+        turn_verbs: list[str] = []
+        turn_err = ""
+        if self._inspect_next_turn:
+            next_tier = "inspect"
+            next_inspect_src = self._inspect_next_reason if self._inspect_next_reason != "none" else "prev_turn"
+        else:
+            next_tier = "cruise"
+            next_inspect_src = "none"
         self._inspect_next_turn = False
+        self._inspect_next_reason = "none"
         recalled_frame: ScaledFrame | None = None
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
@@ -1816,9 +2159,27 @@ class QwenDirectLiveAgent:
         if text_input:
             readonly_intent = is_readonly_intent(user_note)
             readonly_decided = True
+            sensitive_intent = is_sensitive_intent(user_note)
         else:
             readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
             readonly_decided = bool(local_transcript and local_transcript.strip())
+            sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
+
+        fast_lane_text = user_note if text_input else local_transcript
+        if fast_lane_text and await self._try_local_fast_lane(
+            fast_lane_text,
+            speech_cursor=speech_cursor,
+            authority=turn_authority,
+            text_input=text_input,
+            selection=selection,
+            readonly=readonly_intent,
+        ):
+            if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                with suppress(Exception):
+                    await self.adapter.clear_live_audio()
+            self._busy = False
+            self._arm_idle_disconnect()
+            return
         if self.s.mode == "guide":
             pending_text = (
                 "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
@@ -1836,6 +2197,7 @@ class QwenDirectLiveAgent:
         blocked_by: str | None = None
         input_hint = ""
         unverified_typing = False
+        ws_retry_count = 0
 
         async def answer(text: str) -> None:
             # A fresh frame lets the model inspect the result. It does not
@@ -1848,10 +2210,22 @@ class QwenDirectLiveAgent:
         last_compactions = self.context.compactions
         outcome = "incomplete"
         voice_goal = user_note.strip() if text_input else ""
+        pending_options = list(self._pending_ask_options)
+        if audio_pcm or text_input:
+            self._pending_ask_options.clear()
         if voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
-            self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
+            matched_option = bool(prev_goal_text and _matches_pending_option(voice_goal, pending_options))
+            if matched_option:
+                # Clicking or typing a disambiguation choice answers the pending question
+                # without overwriting the active primary goal.
+                chosen_option = voice_goal
+                self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
+                pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成原目标：{prev_goal_text}"
+                voice_goal = prev_goal_text
+            else:
+                self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
             if (had_failures and not self.context.failures) or (
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
             ):
@@ -1860,6 +2234,8 @@ class QwenDirectLiveAgent:
                 self._stalled_click_zones.clear()
             if isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
+        if not sensitive_intent and self.context.active_primary_goal_text:
+            sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if self._stalled_click_zones:
@@ -1888,24 +2264,54 @@ class QwenDirectLiveAgent:
                     if reason == "cancelled" or self._cancel_event.is_set() or self._closed:
                         break
                     outcome = "error"
+                    turn_err = reason
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=self.context.step_count + 1,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=next_tier,
+                        inspect_src=next_inspect_src,
+                        hires="none",
+                        verbs=["none"],
+                        ctrl="failed",
+                        rcpt=[reason],
+                        err=reason,
+                    )
                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
                 review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
                 # Spend the larger image budget once per run of observations or anti-loop trigger.
-                if (review and (progress.waits == 3 or progress.scrolls == 3)) or progress.consume_inspect_flag():
+                if progress.consume_inspect_flag():
                     next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "click_loop"
+                elif review and progress.waits == 3:
+                    next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "wait_loop"
+                elif review and progress.scrolls == 3:
+                    next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "scroll_loop"
                 if index and index == self.max_steps - 1:
                     review = (
                         review + "\n最后一步。对照原目标说明已核实与未完成的部分，不能确认时请说明原因。"
                     ).lstrip()
+                step_hires = "none"
                 if next_tier == "inspect":
                     hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
+                    step_hires = self._last_hires_status
                     if self._cancel_event.is_set() or self._closed:
                         break
                     if hi_res is not None:
                         raw_frame = hi_res
-                frame_ts = time.monotonic()
+                step_t0 = time.monotonic()
+                frame_ts = step_t0
+                step_inspect_src = next_inspect_src if next_tier == "inspect" else "none"
                 budget = INSPECT_TOKEN_BUDGET if next_tier == "inspect" else self.cruise_budget
                 marker = None
                 if speech_cursor is not None and self.s.capture_mode == "screen":
@@ -1921,8 +2327,29 @@ class QwenDirectLiveAgent:
                     seq=raw_frame.seq,
                     tier=next_tier,
                     budget_tokens=budget,
+                    max_bytes=HOSTED_REALTIME_MAX_IMAGE_BYTES if self._hosted else None,
                 )
+                step_tier = scaled.tier
+                step_src = format_dim(raw_frame.width, raw_frame.height)
+                step_sent = format_dim(scaled.width, scaled.height)
+                step_tiles = scaled.tiles
+                step_verbs: list[str] = []
+                turn_steps += 1
+                if step_tier == "inspect":
+                    turn_inspect += 1
+                    self.stats["inspect_steps"] += 1
+                    if step_inspect_src in ("wait_loop", "scroll_loop", "click_loop", "prev_turn"):
+                        turn_auto_inspect += 1
+                        self.stats["auto_inspect_steps"] += 1
+                    if step_hires == "ok":
+                        turn_hires_ok += 1
+                    elif step_hires != "none":
+                        turn_hires_miss += 1
+                else:
+                    turn_cruise += 1
+                    self.stats["cruise_steps"] += 1
                 next_tier = "cruise"
+                next_inspect_src = "none"
                 cursor_norm = marker if marker is not None else self._normalized_pointer(raw_frame)
                 hint = ""
                 if marker is not None:
@@ -1990,6 +2417,7 @@ class QwenDirectLiveAgent:
                 # next utterance must never consume a previous response's deltas.
                 control = "continue"
                 blocked_reason: str | None = None
+                replied_this_step = False
 
                 # Input can stream on complete lines. A final statement or
                 # question must wait for the provider's completion status.
@@ -2010,7 +2438,7 @@ class QwenDirectLiveAgent:
                 awaiting_asr = False
 
                 def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
-                    nonlocal readonly_intent, readonly_decided, awaiting_asr
+                    nonlocal readonly_intent, readonly_decided, awaiting_asr, sensitive_intent
                     tel = self.adapter.last_telemetry
                     if tel is prev_tel:
                         awaiting_asr = False
@@ -2021,6 +2449,18 @@ class QwenDirectLiveAgent:
                         readonly_intent = readonly_intent or is_readonly_intent(tel.transcript)
                         readonly_decided = True
                         awaiting_asr = False
+                        prev_goal = self.context.active_primary_goal_text
+                        kind = classify_utterance(tel.transcript, has_active_goal=bool(prev_goal))
+                        if (
+                            kind == "steering" or _matches_pending_option(tel.transcript, pending_options)
+                        ) and prev_goal:
+                            sensitive_intent = (
+                                sensitive_intent
+                                or is_sensitive_intent(tel.transcript)
+                                or is_sensitive_intent(prev_goal)
+                            )
+                        else:
+                            sensitive_intent = is_sensitive_intent(tel.transcript)
                     elif tel.extra.get("transcript_received"):
                         readonly_decided = True
                         awaiting_asr = False
@@ -2040,8 +2480,16 @@ class QwenDirectLiveAgent:
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, blocked_reason, next_tier, recalled_frame, blocked_by, last_action
-                    nonlocal terminal_event, input_hint, unverified_typing
+                    nonlocal \
+                        control, \
+                        blocked_reason, \
+                        next_tier, \
+                        next_inspect_src, \
+                        recalled_frame, \
+                        blocked_by, \
+                        last_action
+                    nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
+                    nonlocal turn_model_inspect
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -2065,8 +2513,22 @@ class QwenDirectLiveAgent:
                             deferred.append(ev)
                             continue
                         if ev.kind == "cancelled" and ev.verb == "open":
+                            if windows_desktop_open(self.s) and self._invalid_open_retries < 1:
+                                self._invalid_open_retries += 1
+                                executed.append(f"open->{ev.reason}")
+                                input_hint = (
+                                    "open 仅支持已安装应用的纯名称，不能包含网址、路径或参数。"
+                                    "访问网页或网页搜索时，请先 open 浏览器，再在浏览器内操作。"
+                                )
+                                control = "observe"
+                                return
                             control = "failed"
                             self.stats["last_error"] = ev.reason
+                            await self._emit_reply(
+                                "仅支持打开已安装应用，无法直接打开链接或路径，已停止。",
+                                text_input=text_input,
+                            )
+                            replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
                             await self._handle_stream_event(ev, raw_frame, frame_ts=frame_ts)
@@ -2078,12 +2540,18 @@ class QwenDirectLiveAgent:
                             verb=ev.command.verb,
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
+                        step_verbs.append(ev.command.verb)
+                        turn_verbs.append(ev.command.verb)
+                        if ev.command.verb == "inspect":
+                            turn_model_inspect += 1
+                            self.stats["model_inspect_cmds"] += 1
                         rcpt, control = await self._dispatch_dsl(
                             ev.command,
                             raw_frame,
                             frame_ts,
                             authority=turn_authority,
                             readonly=readonly_intent,
+                            sensitive_intent=sensitive_intent,
                             text_input=text_input,
                             progress=progress,
                             generation=turn_gen,
@@ -2099,9 +2567,35 @@ class QwenDirectLiveAgent:
                             status = "unknown" if rcpt in ("no_ack", "effect_unknown") else control
                             self._trace("receipt", step=turn_rec.step_id, status=status)
                         if control == "done":
-                            await answer(str(ev.command.args.get("text", "")).strip())
+                            done_text = str(ev.command.args.get("text", "")).strip()
+                            await answer(done_text)
+                            if done_text:
+                                replied_this_step = True
+                        elif control == "asked" and str(ev.command.args.get("text", "")).strip():
+                            replied_this_step = True
                         elif control == "observe" and ev.command.verb == "click":
-                            input_hint = _AFTER_CLICK
+                            if rcpt == "stale_target" or rcpt.startswith("skipped_roi_mutated"):
+                                input_hint = (
+                                    "目标区域在页面加载或渲染期间发生变化，未发送点击；"
+                                    "请根据最新画面重新确认目标坐标后再操作。"
+                                )
+                            else:
+                                input_hint = _AFTER_CLICK
+                        elif control == "observe" and ev.command.verb == "open":
+                            if rcpt == "open_needs_location":
+                                input_hint = (
+                                    "目标应用在后台运行且未能通过系统自动唤醒，请从当前画面任务栏或托盘点击它的图标，"
+                                    "不要重复执行同一个 open。"
+                                )
+                            elif rcpt == "open_not_found":
+                                input_hint = (
+                                    "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
+                                    "或换用准确的已安装应用名称/直接点击画面图标。"
+                                )
+                            elif rcpt in ("dispatched_check_new_frame", "already_open_foreground"):
+                                input_hint = (
+                                    "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
+                                )
                         elif ev.command.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
                             unverified_typing = True
@@ -2149,17 +2643,21 @@ class QwenDirectLiveAgent:
                                     )
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
-                        elif control == "failed" or rcpt.startswith(
-                            (
-                                "effect_unknown",
-                                "skipped_roi_mutated",
-                                "stale_target",
-                                "no_ack",
-                                "rejected",
-                                "open_unavailable",
-                                "draw_failed",
-                                "frame_held",
-                                "loop_blocked_same_zone",
+                                    next_inspect_src = "click_loop"
+                        elif control == "failed" or (
+                            not (control == "observe" and rcpt == "stale_target")
+                            and rcpt.startswith(
+                                (
+                                    "effect_unknown",
+                                    "skipped_roi_mutated",
+                                    "stale_target",
+                                    "no_ack",
+                                    "rejected",
+                                    "open_unavailable",
+                                    "draw_failed",
+                                    "frame_held",
+                                    "loop_blocked_same_zone",
+                                )
                             )
                         ):
                             raw_luma = frame_tile_grid_luma(raw_frame)
@@ -2199,13 +2697,16 @@ class QwenDirectLiveAgent:
                             )
                             if progress.consume_inspect_flag():
                                 self._inspect_next_turn = True
+                                self._inspect_next_reason = "click_loop"
                                 next_tier = "inspect"
+                                next_inspect_src = "click_loop"
                         if control == "blocked":
                             # Keep the visual guidance and any explicit observation step.
                             blocked_by = "guide" if rcpt == "blocked_mode:guide" else "readonly"
                             control = "continue"
                         elif control == "inspect":
                             next_tier = "inspect"
+                            next_inspect_src = "model"
                         elif control == "failed":
                             if not self._unconfirmed.startswith(f"{ev.command.verb}->{rcpt}("):
                                 self._unconfirmed = f"{ev.command.verb}->{rcpt}"
@@ -2216,6 +2717,7 @@ class QwenDirectLiveAgent:
                                 else "操作未确认，已停止。"
                             )
                             await self._emit_reply(msg, text_input=text_input)
+                            replied_this_step = True
 
                 try:
                     if opening is not None:
@@ -2322,7 +2824,27 @@ class QwenDirectLiveAgent:
                             await self._handle_stream_event(cev, raw_frame)
                         if blocked_reason != "cancelled" and not self._cancel_event.is_set() and not self._closed:
                             outcome = "error"
+                            turn_err = blocked_reason
                             await self._reject_blocked(blocked_reason, clear_ink=True, text_input=text_input)
+                        self._emit_diag_trace(
+                            turn=self.stats["turns"],
+                            step=turn_rec.step_id,
+                            idx=index,
+                            ev="step",
+                            **{"in": turn_in},
+                            mode=self.s.mode,
+                            tier=step_tier,
+                            inspect_src=step_inspect_src,
+                            hires=step_hires,
+                            src=step_src,
+                            sent=step_sent,
+                            tiles=step_tiles,
+                            verbs=step_verbs or ["none"],
+                            ctrl="cancelled",
+                            rcpt=executed or [blocked_reason],
+                            dur_ms=round((time.monotonic() - step_t0) * 1000),
+                            err=blocked_reason,
+                        )
                         break
                 except asyncio.CancelledError:
                     if self.replay:
@@ -2330,9 +2852,47 @@ class QwenDirectLiveAgent:
                             self.replay.parsed(event)
                     raise
                 except Exception as exc:
+                    # Seamless single recovery if hosted realtime WS drops before
+                    # any OS action was dispatched in this visual follow-up step.
+                    if (
+                        self._hosted
+                        and isinstance(self.adapter, QwenRealtimeAdapter)
+                        and type(exc).__name__.startswith("ConnectionClosed")
+                        and not executed
+                        and not step_pcm
+                        and ws_retry_count < 1
+                        and not self._cancel_event.is_set()
+                        and not self._closed
+                        and not self._memory_revoked
+                    ):
+                        ws_retry_count += 1
+                        await self.adapter.retire_socket(preserve_goal=True)
+                        next_tier = "cruise"
+                        next_inspect_src = "none"
+                        continue
                     # A fault during dispatch does not imply that no input was posted.
                     outcome = "error"
+                    turn_err = type(exc).__name__
                     self.stats["last_error"] = type(exc).__name__
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=turn_rec.step_id,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=step_tier,
+                        inspect_src=step_inspect_src,
+                        hires=step_hires,
+                        src=step_src,
+                        sent=step_sent,
+                        tiles=step_tiles,
+                        verbs=step_verbs or ["none"],
+                        ctrl="failed",
+                        rcpt=executed or ["error"],
+                        dur_ms=round((time.monotonic() - step_t0) * 1000),
+                        err=type(exc).__name__,
+                    )
                     tel_after = self.adapter.last_telemetry
                     if tel_after.transcript and audio_pcm and not voice_goal and self.context.generation == turn_gen:
                         voice_goal = tel_after.transcript
@@ -2403,10 +2963,29 @@ class QwenDirectLiveAgent:
                 if tel.transcript and audio_pcm and not voice_goal:
                     if is_filler_transcript(tel.transcript) and not executed:
                         break
-                    voice_goal = tel.transcript
-                    sync_readonly()
-                    self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
-                    await self.s.emit("live.transcript", role="user", text=tel.transcript, final=True)
+                    prev_goal_text = self.context.active_primary_goal_text
+                    if prev_goal_text and _matches_pending_option(tel.transcript, pending_options):
+                        voice_goal = prev_goal_text
+                        sync_readonly()
+                        self.context.record_user_intent(
+                            tel.transcript, source="voice", force_steering=True, persist=False
+                        )
+                    else:
+                        voice_goal = tel.transcript
+                        sync_readonly()
+                        self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
+                    transcript_extra: dict[str, Any] = {}
+                    if replied_this_step:
+                        transcript_extra["after_reply"] = True
+                    elif executed:
+                        transcript_extra["acting"] = True
+                    await self.s.emit(
+                        "live.transcript",
+                        role="user",
+                        text=tel.transcript,
+                        final=True,
+                        **transcript_extra,
+                    )
 
                 if tel.error:
                     self.stats["last_error"] = tel.error
@@ -2428,6 +3007,17 @@ class QwenDirectLiveAgent:
                         executed.append("answer")
                         control = "done"
                         terminal = True
+                    elif windows_desktop_open(self.s) and index > 0 and not terminal:
+                        if self._empty_step_retries < 1:
+                            self._empty_step_retries += 1
+                            executed.append("no_command_retry")
+                            input_hint = (
+                                "上一轮未输出有效操作或总结，请结合最新画面继续执行下一步，或用 done 说明当前状态。"
+                            )
+                            control = "observe"
+                        else:
+                            await self._emit_reply("未能继续识别下一步操作，请查看当前画面。", text_input=text_input)
+                            replied_this_step = True
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
                 self.context.queue_turn(turn_rec, raw_text, last_receipt, generation=turn_gen)
                 if self.flywheel is not None:
@@ -2441,6 +3031,39 @@ class QwenDirectLiveAgent:
                             "input_tokens": tel.input_tokens,
                         },
                     )
+                if tel.error:
+                    turn_err = tel.error
+                step_trace_fields: dict[str, Any] = {
+                    "turn": self.stats["turns"],
+                    "step": turn_rec.step_id,
+                    "idx": index,
+                    "ev": "step",
+                    "in": turn_in,
+                    "mode": self.s.mode,
+                    "tier": step_tier,
+                    "inspect_src": step_inspect_src,
+                    "hires": step_hires,
+                    "src": step_src,
+                    "sent": step_sent,
+                    "tiles": step_tiles,
+                    "verbs": step_verbs or ["none"],
+                    "ctrl": control,
+                    "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
+                    "dur_ms": round((time.monotonic() - step_t0) * 1000),
+                }
+                if tel.ttft_ms > 0:
+                    step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
+                if tel.input_tokens > 0:
+                    step_trace_fields["in_tok"] = tel.input_tokens
+                if tel.output_tokens > 0:
+                    step_trace_fields["out_tok"] = tel.output_tokens
+                if tel.image_tokens > 0:
+                    step_trace_fields["img_tok"] = tel.image_tokens
+                if tel.cached_tokens > 0:
+                    step_trace_fields["cache_tok"] = tel.cached_tokens
+                if tel.error:
+                    step_trace_fields["err"] = tel.error
+                self._emit_diag_trace(**step_trace_fields)
 
                 if tel.error or terminal or not executed:
                     if tel.error:
@@ -2475,7 +3098,10 @@ class QwenDirectLiveAgent:
                 self.adapter._active_voice_goal = ""
             completed_goal = self.context.primary_goal
             completed_title = completed_goal.text if completed_goal is not None else voice_goal
-            goal_key = (completed_goal.step_id if completed_goal is not None else self.context.step_count, completed_title)
+            goal_key = (
+                completed_goal.step_id if completed_goal is not None else self.context.step_count,
+                completed_title,
+            )
             if (
                 status == "done"
                 and bool(voice_goal)
@@ -2494,6 +3120,25 @@ class QwenDirectLiveAgent:
                     with suppress(Exception):
                         await record_cb(completed_title, outcome=status)
             self._trace("turn_end", status=status)
+            turn_end_fields: dict[str, Any] = {
+                "turn": self.stats["turns"],
+                "ev": "turn_end",
+                "in": turn_in,
+                "mode": self.s.mode,
+                "steps": turn_steps,
+                "outcome": status,
+                "cruise": turn_cruise,
+                "inspect": turn_inspect,
+                "model_inspect": turn_model_inspect,
+                "auto_inspect": turn_auto_inspect,
+                "hires_ok": turn_hires_ok,
+                "hires_miss": turn_hires_miss,
+                "verbs": turn_verbs or ["none"],
+                "dur_ms": round((time.monotonic() - turn_t0) * 1000),
+            }
+            if turn_err:
+                turn_end_fields["err"] = turn_err
+            self._emit_diag_trace(**turn_end_fields)
             try:
                 # Listening invalidates pending client input. A slow model
                 # disconnect must not let a cancelled click reach the desktop.
@@ -2596,11 +3241,15 @@ class QwenDirectLiveAgent:
     ) -> Frame | None:
         """Ask a `frame.inspect`-capable client for one high-resolution frame."""
         if "frame.inspect" not in self.s.capabilities:
+            self._last_hires_status = "no_cap"
             return None
         if self._cancel_event.is_set() or self._closed:
+            self._last_hires_status = "cancelled"
             return None
         if authority is not None and self._turn_block_reason(authority):
+            self._last_hires_status = "blocked"
             return None
+        self.stats["hires_requests"] += 1
         await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
         prev_edge = max(prev_frame.width, prev_frame.height)
         wait_task = asyncio.create_task(
@@ -2626,13 +3275,20 @@ class QwenDirectLiveAgent:
                 except asyncio.CancelledError:
                     pass
             if cancel_task in done or self._cancel_event.is_set() or self._closed:
+                self._last_hires_status = "cancelled"
                 return None
             frame = wait_task.result()
             if frame is not None:
+                self._last_hires_status = "ok"
+                self.stats["hires_ok"] += 1
                 return frame
             latest = self.s.ring.newest()
             if latest is not None and latest.seq > prev_frame.seq and latest.meta.get("meta_received"):
+                self._last_hires_status = "same_res"
+                self.stats["hires_miss"] += 1
                 return latest
+            self._last_hires_status = "timeout"
+            self.stats["hires_miss"] += 1
             return None
         finally:
             if not wait_task.done():
@@ -2648,6 +3304,7 @@ class QwenDirectLiveAgent:
         *,
         authority: _TurnAuthority | None = None,
         readonly: bool = False,
+        sensitive_intent: bool = False,
         text_input: bool = False,
         progress: TaskProgress | None = None,
         generation: int | None = None,
@@ -2673,8 +3330,11 @@ class QwenDirectLiveAgent:
 
         if cmd.verb == "ask":
             txt = str(cmd.args.get("text", "")).strip()
+            raw_opts = cmd.args.get("options")
+            opts = [str(o).strip()[:64] for o in raw_opts if str(o).strip()][:4] if isinstance(raw_opts, list) else []
+            self._pending_ask_options = opts
             if txt:
-                await self._emit_reply(txt, text_input=text_input)
+                await self._emit_reply(txt, text_input=text_input, kind="question", options=opts or None)
             return "asked", "asked"
 
         if cmd.verb == "wait":
@@ -2726,9 +3386,10 @@ class QwenDirectLiveAgent:
                 is not None
             ):
                 self._inspect_next_turn = True
+                self._inspect_next_reason = "click_loop"
                 return "loop_blocked_same_zone", "failed"
 
-        # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
+        # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
         if (
             self.enable_roi_guard
             and self.s.mode not in ("guide", "dry-run")
@@ -2737,16 +3398,21 @@ class QwenDirectLiveAgent:
         ):
             newest = self.s.ring.newest() or self._latest_frame
             if newest is not None and newest.seq > raw_frame.seq:
-                mutated, diff_val = check_roi_mutation(
-                    raw_frame.jpeg,
-                    newest.jpeg,
+                roi = check_frame_roi_mutation(
+                    raw_frame,
+                    newest,
                     int(cmd.args["x"]),
                     int(cmd.args["y"]),
+                    mode="pre_click",
                     mean_diff_threshold=self.roi_threshold,
                 )
-                if mutated:
+                if roi.mutated:
                     self.stats["roi_blocks"] += 1
-                    return f"skipped_roi_mutated({diff_val:.1f})", "failed"
+                    if windows_desktop_open(self.s) and getattr(self, "_stale_observe_count", 0) < 2:
+                        self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
+                        self._unconfirmed = ""
+                        return f"skipped_roi_mutated({roi.score:.1f})", "observe"
+                    return f"skipped_roi_mutated({roi.score:.1f})", "failed"
 
         # The native mapping applies desktop origin and scale exactly once.
         line = dsl_to_stardive_line(cmd, raw_frame.width, raw_frame.height)
@@ -2758,10 +3424,11 @@ class QwenDirectLiveAgent:
             return "invalid_line", "failed"
 
         mode = self.s.mode
-        if mode in ("guide", "dry-run"):
-            return f"blocked_mode:{mode}", "blocked" if mode == "guide" else "failed"
-        if readonly:
-            return "blocked_readonly", "blocked"
+        ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly, mode=mode)
+        if ro_decision.blocked:
+            if ro_decision.receipt == "blocked_readonly":
+                self.stats["readonly_blocks"] += 1
+            return ro_decision.receipt, ro_decision.control
 
         if cmd.verb == "open" and not self._target_valid():
             return "open_unavailable", "failed"
@@ -2778,7 +3445,8 @@ class QwenDirectLiveAgent:
                 after_click=self._clicked_field if parsed.verb == "type" else None,
                 frame_ts=wire_ts,
                 epoch=self._interrupt_seq,
-                readonly_mode=True if readonly else None,
+                readonly_mode=ro_decision.wire_readonly_mode,
+                sensitive_intent=True if sensitive_intent and not readonly else None,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open" or bool(self._opened)
@@ -2793,11 +3461,23 @@ class QwenDirectLiveAgent:
             self._clicked_field = None
             key = line.casefold() if parsed.verb == "open" else line
             if key in self._unknown_lines:
+                if (
+                    parsed.verb == "open"
+                    and windows_desktop_open(self.s)
+                    and self._opened
+                    and self._target_valid()
+                    and not self._unconfirmed
+                    and not getattr(self, "_redundant_open_forgiven", False)
+                ):
+                    self._redundant_open_forgiven = True
+                    return "already_open_foreground", "observe"
                 return "effect_unknown", "failed"
             try:
                 await self.s.live_act([line], step=step)
             finally:
                 self.stats["commands_dispatched"] += int(step.sent)
+                if step.sent:
+                    self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 # Cancellation can land during the ACK or subsequent frame
                 # wait. Neither proves that it is safe to send this line again.
                 if step.sent and parsed.verb in MUTATING:
@@ -2813,6 +3493,12 @@ class QwenDirectLiveAgent:
                     # the model observe the refusal and fall back (e.g. open a browser).
                     self._unconfirmed = ""
                     return step.error, "observe"
+                if not step.sent and step.error == "stale_target" and getattr(self, "_stale_observe_count", 0) < 2:
+                    # Pre-send pixel/focus verification blocked before any OS input was posted
+                    # (e.g., a newly opened app was still settling). Re-observe the fresh frame.
+                    self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
+                    self._unconfirmed = ""
+                    return "stale_target", "observe"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
                 return "dispatched", "continue"
@@ -2884,17 +3570,18 @@ class QwenDirectLiveAgent:
                 def _click_change_meaningful(candidate: Frame) -> bool:
                     if parsed.verb not in ("click", "double"):
                         return True
-                    # Fast <2ms check: accept immediately if click ROI changed
-                    # or a meaningful fraction of screen tiles changed; ignore
-                    # tiny unrelated noise (e.g. menu-bar clock tick).
-                    roi_changed, _ = check_roi_mutation(
-                        raw_frame.jpeg,
-                        candidate.jpeg,
+                    # Zero-decode <0.1ms check: accept immediately if click ROI
+                    # changed or a meaningful fraction of screen tiles changed;
+                    # ignore tiny unrelated noise (e.g. menu-bar clock tick).
+                    roi = check_frame_roi_mutation(
+                        raw_frame,
+                        candidate,
                         cmd.args["x"],
                         cmd.args["y"],
+                        mode="post_click",
                         mean_diff_threshold=4.0,
                     )
-                    if roi_changed:
+                    if roi.mutated:
                         return True
                     ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
                     return ratio >= self.diff_detector.changed_tile_ratio
@@ -2902,16 +3589,31 @@ class QwenDirectLiveAgent:
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
                 # Only skip tiny unrelated noise or a reverted flash within the
-                # existing observation budget.
+                # existing observation budget; never discard a genuine small-area
+                # UI update (such as a single Calculator digit) into effect_unknown.
+                fallback_changed: Frame | None = None
                 while changed is not None:
                     latest = self.s.ring.newest()
                     if latest is not None and latest.jpeg == raw_frame.jpeg:
                         changed = await next_change(latest.seq, obs_deadline)
                         continue
                     if not _click_change_meaningful(changed):
+                        if self.diff_detector.frame_change_ratio(raw_frame, changed) >= 0.001:
+                            fallback_changed = changed
+                            small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
+                            nxt = await next_change(changed.seq, small_deadline)
+                            if nxt is None:
+                                changed = fallback_changed
+                                break
+                            changed = nxt
+                            continue
                         changed = await next_change(changed.seq, obs_deadline)
                         continue
                     break
+                if changed is None and fallback_changed is not None:
+                    latest = self.s.ring.newest()
+                    if latest is None or latest.jpeg != raw_frame.jpeg:
+                        changed = fallback_changed
             if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
                 ok, fg_key, changed = await self._verify_windows_open(
                     step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
@@ -2919,6 +3621,28 @@ class QwenDirectLiveAgent:
                 if not ok:
                     return "effect_unknown", "failed"
                 self._opened_windows_fg = fg_key
+                if changed is not None and self.heartbeat_s >= 1.0:
+                    # Let newly opened Windows UWP/WinUI windows finish their short fade-in
+                    # before Step 2 clicks, avoiding an avoidable pre-send stale_target.
+                    settle_cap = min(
+                        self.s.clock.now() + 0.55,
+                        acknowledged_at + self.heartbeat_s,
+                    )
+                    while self.s.clock.now() < settle_cap:
+                        rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
+                        if rem <= 0:
+                            break
+                        settled = await self.s.ring.wait_for(
+                            lambda f, prev=changed: (
+                                f.seq > prev.seq
+                                and f.jpeg != prev.jpeg
+                                and (step.client_at is None or f.meta.get("meta_received"))
+                            ),
+                            rem,
+                        )
+                        if settled is None:
+                            break
+                        changed = settled
             # The Mac reports frontmost identity independently of the JPEG.
             elif changed and parsed.verb == "open" and not self._target_valid():
                 first_seq = changed.seq
@@ -2937,10 +3661,10 @@ class QwenDirectLiveAgent:
             ):
                 if changed is None and parsed.verb in ("click", "double"):
                     self._inspect_next_turn = True
-                    self._unconfirmed = (
-                        f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
-                    )
+                    self._inspect_next_reason = "click_loop"
+                    self._unconfirmed = f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
                 return "effect_unknown", "failed"
+            self._stale_observe_count = 0
             self._clicked_field = step.text_target
             # Unrelated pixels can change after launch or typing. Neither
             # authorizes replay of the same line in a model continuation.
@@ -2967,6 +3691,8 @@ class QwenDirectLiveAgent:
             "epoch": self._interrupt_seq,
             "mode": mode,
         }
+        if ro_decision.wire_readonly_mode is not None:
+            item["readonly_mode"] = ro_decision.wire_readonly_mode
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:

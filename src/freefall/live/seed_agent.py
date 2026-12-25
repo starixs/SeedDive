@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
@@ -434,6 +435,8 @@ class SeedRealtimeAgent(LiveAgent):
     async def start(self) -> None:
         self.end_reason = "stopped"
         self._mode = self.s.mode
+        self._trace_sid = uuid.uuid4().hex[:8]
+        self._trace_seq = 0
         self._mic_ready = asyncio.Event()
         self._superseded = False
         self._feedback = _ActionFeedback()
@@ -1526,14 +1529,32 @@ class SeedRealtimeAgent(LiveAgent):
             elif ev.name == "inspect" and result.get("ok"):
                 self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
+        effect_label = effect if effect in ("observed", "unknown") else "not_checked"
+        done_steps = len(result.get("done") or []) if isinstance(result.get("done"), list) else 0
         self._record(
             "result",
             **event,
-            effect=effect if effect in ("observed", "unknown") else "not_checked",
-            steps=len(result.get("done") or []) if isinstance(result.get("done"), list) else 0,
+            effect=effect_label,
+            steps=done_steps,
             clarify=result.get("clarify") is True,
             found=result.get("found") is True if tool == "find" else None,
         )
+        self._trace_seq = getattr(self, "_trace_seq", 0) + 1
+        with suppress(Exception):
+            from ..agent_trace import emit_agent_trace
+
+            emit_agent_trace(
+                agent="seed",
+                sid=getattr(self, "_trace_sid", None),
+                step=self._trace_seq,
+                ev="tool",
+                mode=getattr(self, "_mode", getattr(self.s, "mode", "other")),
+                tool=tool,
+                verbs=event.get("requested") or [tool],
+                outcome=event.get("outcome"),
+                effect=effect_label,
+                steps=done_steps,
+            )
         if ev.call_id in self._feedback.pending:
             self._feedback.pending.remove(ev.call_id)
             if result.get("ok") is not True or effect == "unknown" or result.get("needs_replan"):

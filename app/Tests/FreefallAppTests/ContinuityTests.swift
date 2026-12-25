@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 @testable import FreefallClient
 import FreefallCore
+import SwiftUI
 import Testing
 @testable import FreefallApp
 
@@ -122,5 +123,69 @@ struct ContinuityTests {
         let id = try #require(state.memory.contents.preferences.first?.id)
         state.removeMemoryPreference(id: id)
         #expect(state.memoryContext.isEmpty)
+    }
+
+    @Test func skydiveDisambiguationOptionsSupportVoiceFirstAndIdempotentClick() throws {
+        _ = NSApplication.shared
+        let state = onboardingState()
+        state.onboarded = true
+        state.quietSessions = true
+        state.status = .connected
+        state.provider = Doubao.name
+        state.skydiveForArk = true
+        state.consent.accept(state.recipients(includeLive: true))
+        state.live = true
+        state.liveReady = true
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        var sent: [Envelope] = []
+        client.connection.sentTap = { sent.append($0) }
+        state.session = client
+        state.wire(client)
+        let island = IslandSession(state: state)
+
+        // Live Skydive question with options populates island choices and suppresses auto-dismiss.
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: [
+            "role": "agent",
+            "text": "要操作哪个页面？",
+            "final": true,
+            "kind": "question",
+            "options": ["微信", "浏览器"],
+        ]))
+        island.refresh()
+
+        #expect(state.answer == "要操作哪个页面？")
+        #expect(state.questionOptions == ["微信", "浏览器"])
+        #expect(state.turnProgress == .question)
+        #expect(island.phase == .reply)
+        #expect(island.isTimeoutSuppressed)
+        let host = NSHostingView(rootView: AgentIsland(session: island))
+        #expect(host.fittingSize == island.size)
+
+        // Clicking an option sends input.text.append once (idempotent) and clears choices.
+        state.chooseQuestionOption("微信")
+        state.chooseQuestionOption("微信")
+        let appended = sent.filter { $0.type == EventType.inputTextAppend }
+        #expect(appended.count == 1)
+        #expect(appended.first?.data["text"]?.string == "微信")
+        #expect(state.questionOptions.isEmpty)
+        #expect(state.answer == nil)
+        #expect(state.turnProgress == .thinking)
+
+        // Structured `say` question also populates choices, and user voice immediately supersedes them.
+        client.handle(Envelope(type: EventType.say, ts: 2, data: [
+            "text": "要发到哪个窗口？",
+            "kind": "question",
+            "options": ["飞书", "钉钉"],
+        ]))
+        #expect(state.questionOptions == ["飞书", "钉钉"])
+        #expect(state.turnProgress == .question)
+
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: [
+            "role": "user",
+            "text": "飞书",
+            "final": true,
+        ]))
+        #expect(state.questionOptions.isEmpty)
+        #expect(state.answer == nil)
     }
 }

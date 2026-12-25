@@ -79,11 +79,23 @@ with (
         b'SDUI {"event":"speech_stage","stage":"preview","text":"draft only"}\n',
         b'SDUI {"event":"speech_stage","stage":"preview_error"}\n',
         b'SDUI {"event":"speech_stage","stage":"unknown","text":"secret"}\n',
+        b'SDUI {"event":"status","label":"Working"}\n',
+        b'SDUI {"event":"live","kind":"transcript","role":"user","final":true,"acting":true,"text":"open browser"}\n',
         b'SDUI {"event":"say","text":"blue"}\n',
+        b'SDUI {"event":"live","kind":"transcript","role":"user","final":true,"after_reply":true,"text":"late"}\n',
+        b'SDUI {"event":"status","label":"Listening"}\n',
         b'SDUI {"event":"live","kind":"turn","state":"done"}\n',
     ]
     task.events()
     emit.assert_any_call("live", stream=req["stream"], kind="speech", stage="preview", text="draft only")
+    emit.assert_any_call("live", stream=req["stream"], kind="status", label="Working")
+    emit.assert_any_call("live", stream=req["stream"], kind="status", label="Listening")
+    emit.assert_any_call(
+        "live", stream=req["stream"], kind="transcript", role="user", final=True, acting=True, text="open browser"
+    )
+    emit.assert_any_call(
+        "live", stream=req["stream"], kind="transcript", role="user", final=True, after_reply=True, text="late"
+    )
     task.record.assert_any_call("speech_preview")
     task.record.assert_any_call("speech_preview_error")
     assert "draft only" not in str(task.record.call_args_list)

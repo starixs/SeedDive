@@ -208,7 +208,7 @@ pub fn parse_command_exe(command: &str) -> Option<String> {
 pub fn is_default_browser_query(query: &str) -> bool {
     matches!(
         normalize_exact(query).as_str(),
-        "默认浏览器" | "系统默认浏览器" | "default browser"
+        "浏览器" | "browser" | "默认浏览器" | "系统默认浏览器" | "default browser"
     )
 }
 
@@ -568,6 +568,18 @@ mod tests {
         );
         assert_eq!(
             resolve_catalog("默认浏览器", &cat, Some(&browser)),
+            Some(ResolvedTarget::Desktop(
+                r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
+            ))
+        );
+        assert_eq!(
+            resolve_catalog("浏览器", &cat, Some(&browser)),
+            Some(ResolvedTarget::Desktop(
+                r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
+            ))
+        );
+        assert_eq!(
+            resolve_catalog("browser", &cat, Some(&browser)),
             Some(ResolvedTarget::Desktop(
                 r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
             ))

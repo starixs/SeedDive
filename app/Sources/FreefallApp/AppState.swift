@@ -624,8 +624,13 @@ final class AppState: ObservableObject {
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
-    @Published var answer: String?
+    @Published var answer: String? {
+        didSet {
+            if answer == nil && !questionOptions.isEmpty { questionOptions = [] }
+        }
+    }
     @Published var answerNote: String?
+    @Published var questionOptions: [String] = []
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
@@ -1260,6 +1265,7 @@ final class AppState: ObservableObject {
 
     func cancelCaptureInput(keepingLive: Bool = false) {
         if !keepingLive { testRun?.wantsFirstStream = false }
+        questionOptions = []
         progress(.idle)
         cancelLiveStart()
         if let decision = pendingDecision { decline(decision) }
@@ -2552,6 +2558,12 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.showAnswer(hint)
         }
+        s.events.sayQuestion = { [weak self, weak s] text, options in
+            guard let self, let s, self.session === s else { return }
+            self.demoSaid = text
+            if self.usesSeedModel { self.barDetail = text }
+            self.showAnswer(text, question: true, options: options)
+        }
         s.events.say = { [weak self, weak s] text in
             guard let self, let s, self.session === s else { return }
             self.demoSaid = text
@@ -2569,23 +2581,33 @@ final class AppState: ObservableObject {
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s, self.live, self.liveReady else { return }
             self.noteIdleVoiceActivity(force: true)
-            guard self.usesSeedRealtime, !self.answerIsProblem else { return }
-            // Hosted ASR does not guarantee a separate user activity event.
-            // Retire the visible answer without deleting conversation history.
-            if self.hostedVoice, line.role == "user", line.final == true {
+            guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
+            // Hosted ASR / Skydive may not emit a separate user activity event.
+            // Retire the visible answer and pending options without deleting conversation history.
+            if (self.hostedVoice || self.usesSkydive), line.role == "user", line.final == true {
                 partialReply = nil
                 self.clearTaskFeedback()
                 self.answer = nil
+                self.questionOptions = []
+                if self.turnProgress == .question { self.progress(.thinking) }
                 return
             }
             guard line.role == "agent" else { return }
-            self.showAnswer(line.text)
+            let isQuestion = line.kind == "question"
+            self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])
             partialReply = line.final == true ? nil : self.answer
         }
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
             if self.liveReady { self.noteIdleVoiceActivity(force: true) }
-            if activity.who == "user", activity.active, self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
+            if activity.who == "user", activity.active {
+                if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
+                if !self.questionOptions.isEmpty { self.questionOptions = [] }
+                if self.usesSkydive && !self.answerIsProblem {
+                    self.answer = nil
+                    if self.turnProgress == .question { self.progress(.idle) }
+                }
+            }
             guard self.usesSeedModel else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
                 if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
@@ -3630,14 +3652,36 @@ final class AppState: ObservableObject {
         }
     }
 
-    func showAnswer(_ text: String) {
+    func showAnswer(_ text: String, question: Bool = false, options: [String] = []) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
+        let cleanedOptions: [String] = question
+            ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
+            : []
         inputProblem = nil
         problemPane = nil
         answer = t
         answerNote = nil
         answerIsProblem = false
+        questionOptions = cleanedOptions
+        if question { progress(.question) }
+    }
+
+    /// Clickable disambiguation option selected on the island (voice-first fallback).
+    /// Clears immediately so duplicate clicks cannot send the choice twice.
+    func chooseQuestionOption(_ option: String) {
+        let chosen = option.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chosen.isEmpty, questionOptions.contains(chosen) else { return }
+        questionOptions = []
+        answer = nil
+        answerNote = nil
+        answerIsProblem = false
+        progress(.thinking)
+        if live, usesSkydive, let session, status == .connected, disclosureAccepted {
+            _ = session.sendText(chosen, replay: false, references: nil, liveProvider: nil)
+        } else {
+            ask(chosen)
+        }
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
@@ -3648,6 +3692,7 @@ final class AppState: ObservableObject {
         answer = t
         answerNote = nil
         answerIsProblem = true
+        questionOptions = []
     }
 
     /// The companion says it in a few words (40 characters at most), the
@@ -3773,7 +3818,8 @@ final class AppState: ObservableObject {
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
             clearTaskFeedback()
-            if hostedVoice && t.startedByUser && !answerIsProblem { answer = nil }
+            questionOptions = []
+            if (hostedVoice || usesSkydive) && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {

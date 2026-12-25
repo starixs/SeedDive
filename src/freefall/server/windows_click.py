@@ -580,10 +580,68 @@ async def verify_bound_type(session: Session, step: LiveStep, cmd: Command, gate
     return latest if final is not None and final[2] is table else None
 
 
+class _ClickBaseline:
+    """Single-pass full-decode verifier matching `SeedView.unchanged` + `same_scene` exactly.
+
+    PR #280 intentionally keeps full-resolution JPEG decoding for `same_scene` so
+    16x12 threshold boundaries never drift; reusing one decoded image per frame
+    preserves identical pixel decisions while avoiding decoding `origin` N+1
+    times and each intermediate frame twice.
+    """
+
+    def __init__(self, source: Frame, x: int, y: int):
+        self.origin = source.jpeg
+        self.box = (
+            max(0, x - 8),
+            max(0, y - 8),
+            min(source.width, x + 9),
+            min(source.height, y + 9),
+        )
+        self.base_patch: Image.Image | None = None
+        self.base_scene: Image.Image | None = None
+        self.seen_jpegs: set[bytes] = {self.origin}
+
+    def _ensure_base(self) -> None:
+        if self.base_patch is not None:
+            return
+        with Image.open(BytesIO(self.origin), formats=["JPEG"]) as image:
+            self.base_patch = image.crop(self.box).convert("RGB")
+            self.base_scene = image.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+
+    def check_frames(self, frames: list[Frame]) -> bool:
+        pending = []
+        for f in frames:
+            if f.jpeg in self.seen_jpegs:
+                continue
+            pending.append(f.jpeg)
+            self.seen_jpegs.add(f.jpeg)
+        if not pending:
+            return True
+        try:
+            self._ensure_base()
+            assert self.base_patch is not None and self.base_scene is not None
+            for jpeg in pending:
+                with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
+                    patch = image.crop(self.box).convert("RGB")
+                    patch_delta = ImageChops.difference(self.base_patch, patch)
+                    if any(hi > 12 for _, hi in patch_delta.getextrema()):
+                        return False
+                    scene = image.resize((16, 12), Image.Resampling.BOX).convert("RGB")
+                    scene_delta = ImageChops.difference(self.base_scene, scene)
+                    raw = scene_delta.tobytes()
+                    if (sum(raw) / len(raw)) > 6.0:
+                        return False
+                    changed = sum(1 for i in range(0, len(raw), 3) if max(raw[i], raw[i + 1], raw[i + 2]) > 24)
+                    if changed > 6:
+                        return False
+        except (OSError, Image.DecompressionBombError, ValueError, TypeError):
+            return False
+        return True
+
+
 def _unchanged(view, chain, x, y):
-    origin = chain[0][0].jpeg
-    frames = list({f.jpeg: f for f, _, _ in chain[1:] if f.jpeg != origin}.values())
-    return view.unchanged(frames, [(x, y)]) and all(same_scene(origin, f.jpeg) for f in frames)
+    baseline = _ClickBaseline(chain[0][0], x, y)
+    return baseline.check_frames([f for f, _, _ in chain[1:]])
 
 
 _TASKBAR_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
@@ -605,6 +663,17 @@ def _user32():
 
     # Private prototypes. Avoid changing any other module's shared ctypes.windll.
     user = c.WinDLL("user32")
+    # Match stardive-windows (Per-Monitor V2 DPI-aware) so GetWindowRect and
+    # WindowFromPhysicalPoint share the same physical pixel space on scaled displays.
+    try:
+        user.SetProcessDpiAwarenessContext.argtypes = [c.c_void_p]
+        user.SetProcessDpiAwarenessContext.restype = w.BOOL
+        user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
+    except (AttributeError, OSError):
+        try:
+            user.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
     user.GetForegroundWindow.restype = w.HWND
     user.GetShellWindow.restype = w.HWND
     user.WindowFromPhysicalPoint.restype = w.HWND
@@ -677,8 +746,9 @@ class ClickHistory:
         ):
             self.size -= len(self.frames.popleft()[0].jpeg)
 
-    async def verify(self, s, source, latest, x, y):
-        if not (0 <= x < source.width and 0 <= y < source.height):
+    def same_foreground(self, s, source, latest):
+        """Verify continuous foreground identity across frames when only pixels blinked."""
+        if latest is None or source is None:
             return False
         chain = [row for row in self.frames if row[0].seq >= source.seq]
         if not chain or chain[0][0] is not source or chain[-1][0] is not latest:
@@ -696,17 +766,6 @@ class ClickHistory:
                     or not view.same_surface(f)
                 ):
                     return False
-            left, top, width, height = region
-            point = (
-                int(left) + int((x + 0.5) * width / source.width),
-                int(top) + int((y + 0.5) * height / source.height),
-            )
-            if foreground(point) != identity:
-                return False
-            # Use the repository's scene + local-patch verifier for every intervening
-            # frame. A transient obstruction followed by an identical frame also matters.
-            if not await asyncio.to_thread(_unchanged, view, chain, x, y):
-                return False
         except (OSError, ValueError, TypeError, OverflowError):
             return False
         now = s.clock.now()
@@ -715,5 +774,107 @@ class ClickHistory:
             and 0 <= now - source.t <= MAX_SECONDS
             and 0 <= now - latest.t <= 2.5
             and s.frame_hold(latest) is None
-            and foreground(point) == identity
+            and foreground() == identity
         )
+
+    async def verify_latest(
+        self,
+        s,
+        source,
+        x,
+        y,
+        *,
+        max_catchup: int = 2,
+        meta_wait_s: float = 0.05,
+    ):
+        if not (0 <= x < source.width and 0 <= y < source.height):
+            return None
+        try:
+            view = SeedView.native_size(source)
+        except (OSError, ValueError, TypeError, OverflowError):
+            return None
+
+        baseline = _ClickBaseline(source, x, y)
+        identity = None
+        region = None
+        point = None
+        verified_seq = source.seq
+
+        for _ in range(max_catchup + 1):
+            target = s.ring.newest()
+            if target is None or target.seq < source.seq:
+                return None
+            if not target.meta.get("meta_received"):
+                wait_for = getattr(s.ring, "wait_for", None)
+                if callable(wait_for):
+                    await wait_for(
+                        lambda f, seq=target.seq: f.seq > seq or (f.seq == seq and bool(f.meta.get("meta_received"))),
+                        meta_wait_s,
+                    )
+                    target = s.ring.newest()
+                    if target is None or target.seq < source.seq:
+                        return None
+            floor = getattr(s, "mapping_floor", None)
+            if isinstance(floor, int) and target.seq < floor:
+                return None
+
+            chain = [row for row in self.frames if source.seq <= row[0].seq <= target.seq]
+            if not chain or chain[0][0] is not source or chain[-1][0] is not target:
+                return None
+            if identity is None:
+                _, identity, region = chain[0]
+                left, top, width, height = region
+                point = (
+                    int(left) + int((x + 0.5) * width / source.width),
+                    int(top) + int((y + 0.5) * height / source.height),
+                )
+            elif chain[0][1] != identity or chain[0][2] != region:
+                return None
+
+            try:
+                for i, (f, key, area) in enumerate(chain):
+                    if (
+                        f.seq != source.seq + i
+                        or key != identity
+                        or area != region
+                        or not f.meta.get("meta_received")
+                        or s.frame_hold(f) is not None
+                        or not view.same_surface(f)
+                    ):
+                        return None
+            except (OSError, ValueError, TypeError, OverflowError):
+                return None
+
+            if foreground(point) != identity:
+                return None
+
+            new_frames = [f for f, _, _ in chain if f.seq > verified_seq]
+            if new_frames:
+                # Verify every intervening frame in one full-decode pass per frame;
+                # a transient obstruction followed by an identical frame still fails.
+                if not await asyncio.to_thread(baseline.check_frames, new_frames):
+                    return None
+                verified_seq = target.seq
+
+            now = s.clock.now()
+            if not (
+                0 <= now - source.t <= MAX_SECONDS
+                and 0 <= now - target.t <= 2.5
+                and s.frame_hold(target) is None
+                and foreground(point) == identity
+            ):
+                return None
+
+            floor_now = getattr(s, "mapping_floor", None)
+            if isinstance(floor_now, int) and target.seq < floor_now:
+                return None
+
+            if s.ring.newest() is target:
+                return target
+        return None
+
+    async def verify(self, s, source, latest, x, y):
+        if latest is None:
+            return False
+        verified = await self.verify_latest(s, source, x, y, max_catchup=0, meta_wait_s=0.0)
+        return verified is latest

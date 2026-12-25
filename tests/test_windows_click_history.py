@@ -219,3 +219,159 @@ def test_foreground_point_allows_verified_shell_taskbar_and_blocks_popups(monkey
         lambda: FakeUser32(hit_root=300, root_class="PopupToastClass", root_pid=888, shell_pid=500),
     )
     assert windows_click.foreground((50, 50)) is None
+
+
+def test_refresh_click_catches_up_on_unchanged_frame_and_avoids_duplicate_decodes(monkeypatch):
+    monkeypatch.setattr(windows_click, "foreground", lambda point=None: 1)
+    history = windows_click.ClickHistory()
+    blank = jpeg(None)
+    badge1 = jpeg(540)
+    badge2 = jpeg(520)
+    badge3 = jpeg(500)
+    meta = {"display": 1, "scale": 1.0, "meta_received": True}
+    frames = [
+        Frame(blank, 640, 360, 0.0, seq=1, meta=dict(meta)),
+        Frame(badge1, 640, 360, 0.3, seq=2, meta=dict(meta)),
+        Frame(badge2, 640, 360, 0.6, seq=3, meta=dict(meta)),
+    ]
+    for f in frames:
+        history.record(f, (0, 0, 640, 360))
+
+    late_frame = Frame(badge3, 640, 360, 0.9, seq=4, meta=dict(meta))
+    open_count = 0
+    real_open = windows_click.Image.open
+
+    def counting_open(*args, **kwargs):
+        nonlocal open_count
+        open_count += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(windows_click.Image, "open", counting_open)
+
+    s = NS(
+        click_history=history,
+        mapping_floor=2,
+        private_capture=False,
+        desktop=Mock(),
+        frame_hold=lambda f: None,
+        clock=NS(now=lambda: 0.95),
+        ring=NS(newest=lambda: frames[-1]),
+    )
+
+    real_to_thread = windows_click.asyncio.to_thread
+    injected = False
+
+    async def racing_to_thread(fn, *args, **kwargs):
+        nonlocal injected
+        res = await real_to_thread(fn, *args, **kwargs)
+        if not injected:
+            injected = True
+            frames.append(late_frame)
+            history.record(late_frame, (0, 0, 640, 360))
+            s.mapping_floor = 3
+        return res
+
+    monkeypatch.setattr(windows_click.asyncio, "to_thread", racing_to_thread)
+
+    cmd = NS(verb="click", args={"x": 150, "y": 95})
+    item = dict(cmd_id="c_race", seq=1, frame_seq=1)
+    ok = asyncio.run(_refresh_click(s, frames[0], item, cmd))
+    assert ok is True
+    assert item["seq"] == item["frame_seq"] == 4
+    # Exactly 1 decode per unique frame (origin + badge1 + badge2 + badge3 = 4), not 3N+1.
+    assert open_count == 4
+
+
+def test_refresh_click_waits_briefly_for_late_frame_meta(monkeypatch):
+    monkeypatch.setattr(windows_click, "foreground", lambda point=None: 1)
+    history = windows_click.ClickHistory()
+    blank = jpeg(None)
+    badge = jpeg(540)
+    f1 = Frame(blank, 640, 360, 0.0, seq=1, meta={"display": 1, "scale": 1.0, "meta_received": True})
+    f2 = Frame(badge, 640, 360, 0.3, seq=2, meta={})
+    history.record(f1, (0, 0, 640, 360))
+
+    async def wait_for(pred, timeout):
+        await asyncio.sleep(0.005)
+        f2.meta.update({"display": 1, "scale": 1.0, "meta_received": True})
+        history.record(f2, (0, 0, 640, 360))
+        assert pred(f2)
+        return f2
+
+    s = NS(
+        click_history=history,
+        mapping_floor=1,
+        private_capture=False,
+        desktop=Mock(),
+        frame_hold=lambda f: None,
+        clock=NS(now=lambda: 0.32),
+        ring=NS(newest=lambda: f2, wait_for=wait_for),
+    )
+    cmd = NS(verb="click", args={"x": 150, "y": 95})
+    item = dict(cmd_id="c_meta", seq=1, frame_seq=1)
+    ok = asyncio.run(_refresh_click(s, f1, item, cmd, verify_live=True))
+    assert ok is True
+
+
+@pytest.mark.parametrize("hazard", ["popup", "foreground_switch"])
+def test_refresh_click_rejects_hazards_in_catchup_frame(monkeypatch, hazard):
+    fg = 1
+    monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg)
+    history = windows_click.ClickHistory()
+    blank = jpeg(None)
+    badge = jpeg(540)
+    covered = jpeg(150)
+    meta = {"display": 1, "scale": 1.0, "meta_received": True}
+    frames = [
+        Frame(blank, 640, 360, 0.0, seq=1, meta=dict(meta)),
+        Frame(badge, 640, 360, 0.3, seq=2, meta=dict(meta)),
+    ]
+    for f in frames:
+        history.record(f, (0, 0, 640, 360))
+
+    s = NS(
+        click_history=history,
+        mapping_floor=1,
+        private_capture=False,
+        desktop=Mock(),
+        frame_hold=lambda f: None,
+        clock=NS(now=lambda: 0.62),
+        ring=NS(newest=lambda: frames[-1]),
+    )
+
+    real_to_thread = windows_click.asyncio.to_thread
+    injected = False
+
+    async def racing_to_thread(fn, *args, **kwargs):
+        nonlocal fg, injected
+        res = await real_to_thread(fn, *args, **kwargs)
+        if not injected:
+            injected = True
+            if hazard == "foreground_switch":
+                fg = 2
+            late = Frame(covered if hazard == "popup" else badge, 640, 360, 0.6, seq=3, meta=dict(meta))
+            frames.append(late)
+            history.record(late, (0, 0, 640, 360))
+        return res
+
+    monkeypatch.setattr(windows_click.asyncio, "to_thread", racing_to_thread)
+
+    cmd = NS(verb="click", args={"x": 150, "y": 95})
+    item = dict(cmd_id="c_hazard", seq=1, frame_seq=1)
+    ok = asyncio.run(_refresh_click(s, frames[0], item, cmd, verify_live=True))
+    assert ok is False
+
+
+def test_click_baseline_preserves_full_decode_same_scene_boundary():
+    def panel_frame(panel: bool) -> Frame:
+        image = Image.new("RGB", (1280, 720), "white")
+        if panel:
+            image.paste((61, 65, 73), (350, 120, 510, 248))
+        out = BytesIO()
+        image.save(out, format="JPEG", quality=70)
+        return Frame(out.getvalue(), 1280, 720, 0.0, seq=1, meta={})
+
+    plain, marked = panel_frame(False), panel_frame(True)
+    # Click far away from the panel so only the 16x12 scene check decides.
+    assert not windows_click._ClickBaseline(plain, 50, 50).check_frames([marked])
+    assert not windows_click._ClickBaseline(marked, 50, 50).check_frames([plain])

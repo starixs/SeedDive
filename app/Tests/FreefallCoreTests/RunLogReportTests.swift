@@ -49,4 +49,23 @@ import Testing
         #expect(result.lines == [hint, "task 9 done"])
         #expect(result.left == 1)
     }
+
+    @Test func sanitizedAgentTraceLinesAreKeptAndTamperedLinesAreDropped() {
+        let validStep = "agent.trace ts=2026-12-25T06:35:12Z agent=skydive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=step in=voice mode=drive tier=inspect inspect_src=model hires=ok src=2048x1280 sent=1792x1120 tiles=1960 verbs=click ctrl=observe rcpt=dispatched ttft_ms=19 dur_ms=420"
+        let validEnd = "agent.trace ts=2026-12-25T06:35:14Z agent=skydive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive steps=2 outcome=done cruise=1 inspect=1 model_inspect=1 auto_inspect=0 hires_ok=1 hires_miss=0 verbs=inspect,click dur_ms=1200"
+        let tampered = [
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step note=\"Dana secret\"",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step unknown=123",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=https://evil.example/v1",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=/var/private/secret",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=sk-proj-1234567890",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step verbs=click,pay_dana",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step turn=abc",
+            "agent.trace ts=2026-12-25T06:35:12Z agent=skydive",
+        ]
+        let log = ([validStep] + tampered + [validEnd]).joined(separator: "\n")
+        let result = DiagnosticReport.safeLines(log, secrets: ["sk-proj-1234567890"])
+        #expect(result.lines == [validStep, validEnd])
+        #expect(result.left == tampered.count)
+    }
 }

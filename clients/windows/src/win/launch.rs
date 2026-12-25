@@ -5,11 +5,11 @@ use crate::catalog as app_catalog;
 use freefall_client_core::timing::mark;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetWindowLongPtrW, SW_SHOW, WS_CAPTION, WS_SYSMENU,
+    GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetCursorPos, GetWindowLongPtrW, SW_SHOW, WS_CAPTION, WS_SYSMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
@@ -55,12 +55,47 @@ fn find(name: &str) -> Result<App, String> {
     }
 }
 
-fn check(epoch: (u64, u64)) -> Result<(), String> {
-    if monitor::motion_epoch() == Some(epoch) {
-        Ok(())
-    } else {
-        Err("input: stopped".into())
+const OPEN_JITTER_PX: i64 = 24;
+
+#[derive(Clone, Copy)]
+struct LaunchEpoch {
+    input: u64,
+    motion: u64,
+    cursor: Option<(i32, i32)>,
+}
+
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: read-only query of the current desktop cursor coordinates.
+    unsafe { GetCursorPos(&mut pt).ok().map(|()| (pt.x, pt.y)) }
+}
+
+fn launch_motion_allowed(start: Option<(i32, i32)>, current: Option<(i32, i32)>) -> bool {
+    let (Some((sx, sy)), Some((cx, cy))) = (start, current) else {
+        return false;
+    };
+    let dx = i64::from(cx) - i64::from(sx);
+    let dy = i64::from(cy) - i64::from(sy);
+    dx * dx + dy * dy <= OPEN_JITTER_PX * OPEN_JITTER_PX
+}
+
+fn is_default_browser_path(path: &str) -> bool {
+    catalog::default_browser_cached()
+        .as_ref()
+        .is_some_and(|b| desktop_image(&b.exe_path, path) || desktop_image(path, &b.exe_path))
+}
+
+fn check(epoch: LaunchEpoch) -> Result<(), String> {
+    let Some((input, motion)) = monitor::motion_epoch() else {
+        return Err("input: stopped".into());
+    };
+    if input != epoch.input {
+        return Err("input: stopped".into());
     }
+    if motion != epoch.motion && !launch_motion_allowed(epoch.cursor, current_cursor_pos()) {
+        return Err("input: stopped".into());
+    }
+    Ok(())
 }
 
 // Some installed launchers forward to a same-named executable in their own app directory.
@@ -176,7 +211,7 @@ fn desktop_windows(path: &str) -> Vec<crate::winlist::RawWindow> {
 
 // Only a unique, visible shell button on the selected monitor may wake an
 // installed app. Never scan the desktop or retry an uncertain Invoke.
-fn shell_button(name: &str, epoch: (u64, u64)) -> Result<bool, String> {
+fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
     use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
@@ -252,7 +287,7 @@ fn shell_button(name: &str, epoch: (u64, u64)) -> Result<bool, String> {
     }
 }
 
-fn wake_from_shell(name: &str, epoch: (u64, u64)) -> Result<bool, String> {
+fn wake_from_shell(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
     let invoked = shell_button(name, epoch)?;
     check(epoch)?;
     if !invoked && std::env::var("STARDIVE_GATEWAY_MIC").as_deref() == Ok("1") {
@@ -316,7 +351,12 @@ pub(super) fn activate(name: &str) -> Result<Option<Activation>, String> {
     if std::env::var_os("STARDIVE_DISPLAY").is_none() || std::env::var("STARDIVE_DESKTOP_UI").as_deref() != Ok("1") {
         return Err("off_target_window".into());
     }
-    let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+    let (input, motion) = monitor::motion_epoch().ok_or("input: stopped")?;
+    let epoch = LaunchEpoch {
+        input,
+        motion,
+        cursor: current_cursor_pos(),
+    };
     mark("open_lookup");
     let app = find(name)?;
     check(epoch)?;
@@ -370,9 +410,11 @@ pub(super) fn activate(name: &str) -> Result<Option<Activation>, String> {
                 }
                 mark("open_restore_queued");
                 restored = Some((w.pid, start));
-            } else if windows
-                .iter()
-                .any(|w| !w.visible && input::on_selected_display(probe::hwnd(w.hwnd), None))
+            } else if !crate::catalog::is_default_browser_query(name)
+                && !is_default_browser_path(path)
+                && windows
+                    .iter()
+                    .any(|w| !w.visible && input::on_selected_display(probe::hwnd(w.hwnd), None))
                 && wake_from_shell(name, epoch)?
             {
                 mark("open_shell_checked");
@@ -582,6 +624,17 @@ mod tests {
         assert_eq!(activation_window(&hits, 30, &[]), None);
         assert_eq!(activation_window(&[(1, 10), (2, 10)], 10, &[1, 2]), None);
     }
+    #[test]
+    fn launch_tolerates_tiny_mouse_jitter_but_stops_on_real_move() {
+        assert!(launch_motion_allowed(Some((100, 100)), Some((100, 100))));
+        assert!(launch_motion_allowed(Some((100, 100)), Some((103, 98))));
+        assert!(launch_motion_allowed(Some((100, 100)), Some((124, 100))));
+        assert!(!launch_motion_allowed(Some((100, 100)), Some((125, 100))));
+        assert!(!launch_motion_allowed(Some((100, 100)), Some((120, 120))));
+        assert!(!launch_motion_allowed(None, Some((100, 100))));
+        assert!(!launch_motion_allowed(Some((100, 100)), None));
+    }
+
     #[test]
     fn reject_paths_urls_switches_and_remote_targets() {
         for n in ["", "file:///abc", "a/b", r"C:\App.exe", "a\nb", "--flag", "a|b"] {

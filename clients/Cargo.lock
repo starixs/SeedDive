@@ -542,6 +542,7 @@ dependencies = [
  "freefall-client-core",
  "serde_json",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

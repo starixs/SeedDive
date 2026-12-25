@@ -209,8 +209,24 @@ class TaskProgress:
                 # Screen had already changed since the earlier failure: start a fresh zone.
                 self.click_zones.remove(zone)
                 zone = None
+        elif not failed:
+            # A successful click in a new region breaks any consecutive same-zone
+            # stall streak (e.g. clicking 1 -> 5 -> x -> 1 on a small Calculator
+            # whose digit updates change <8% of the full screen). Keep zones that
+            # actually failed (e.g. obstructed or refused).
+            self.click_zones = [z for z in self.click_zones if z.failed_hits > 0]
 
         if zone is not None:
+            if not failed and zone.last_reason == "stale_target":
+                # A successful click after a transient pre-send stale_target proves the
+                # region is live; reset its streak instead of escalating to same-zone stall.
+                zone.hits = 1
+                zone.failed_hits = 0
+                zone.last_reason = receipt or ""
+                zone.anchor_jpeg = frame_jpeg
+                zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
+                zone.anchor_luma = frame_luma
+                return zone
             zone.hits += 1
             if failed:
                 zone.failed_hits += 1

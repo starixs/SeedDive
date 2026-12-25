@@ -490,7 +490,7 @@ extension SettingsView {
                         SeedInsetDivider()
                         HStack(alignment: .top, spacing: 10) {
                             StatusTag(text: tr("包含", "Included"), color: P.success, symbol: "checkmark", pillFill: P.positive)
-                            Text(tr("应用与系统版本、模式、模型名、权限与配置状态、错误日志", "App & OS versions, mode, model, permission status and error logs"))
+                            Text(tr("应用与系统版本、模式、模型名、权限与配置状态、脱敏的 Agent 调用轨迹与错误日志", "App & OS versions, mode, model, permission status, redacted agent call traces and error logs"))
                                 .font(T.callout).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
                         }
                         HStack(alignment: .top, spacing: 10) {

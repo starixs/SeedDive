@@ -242,7 +242,10 @@ filesystem identity. Tokens never grant permission or carry paths.
 fast-brain temporal fencing and arbitration: `frame_ts` (source frame timestamp
 on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
 `elapsed_credit_ms` (already elapsed time credited toward a `wait` command),
-and `readonly_mode` (when true, the client refuses mutating desktop input).
+`readonly_mode` (when true, the client refuses mutating desktop input), and
+`sensitive_intent` (when true, the active user request involves payment or
+deletion, letting clients require manual confirmation for icon-only or generic
+targets).
 Older clients ignore these optional fields. Strict guarded commands
 (`private_click_seq`, `single_window`, and Windows `after_click`) must omit
 them so their minimal wire proofs stay intact.
@@ -252,6 +255,12 @@ Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 0..1000 normalized screen grid directly to display coordinates in one step.
 Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
 coordinates (`coord_space` omitted or `"pixels"`).
+
+`live.transcript` (agent turns) and `say` accept optional `kind: "question"`
+and `options` (1 to 4 concise strings, <= 64 chars each) when the model asks
+the user to disambiguate a target page or item. Interactive clients keep voice
+listening active so the user can answer by speech first or click an option pill
+to continue the same session directly. Older clients ignore these fields.
 
 Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
 summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
