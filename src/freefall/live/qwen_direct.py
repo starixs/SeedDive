@@ -1730,6 +1730,8 @@ class QwenDirectLiveAgent:
         if task is not None and not task.done() and task is not asyncio.current_task():
             tasks.append(task)
             task.cancel()
+        if self.duplex:
+            tasks.extend(self.duplex.cleanup)
         return tasks
 
     def _cursor_from_pointer(self, pointer: Any = None) -> tuple[Any, Any, tuple[int, int]] | None:

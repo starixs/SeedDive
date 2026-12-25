@@ -12,6 +12,14 @@ from freefall.server.session import HEADER, Session
 from test_qwen_direct_session import _StubAdapter, _jpeg
 
 
+def speech_gate():
+    from freefall.audio.silero import SileroDetector
+    from freefall.skydive.audio_gate import AudioGate
+
+    # Synthetic sine waves exercise the real packet/onset gate with deterministic VAD.
+    return AudioGate(SileroDetector(probability=lambda samples: 1))
+
+
 class Client:
     def __init__(self, outcome):
         self.outcome = outcome
@@ -213,7 +221,7 @@ def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path,
     asyncio.run(run())
 
 
-def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path):
+def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path, monkeypatch):
     import sqlite3
 
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
@@ -221,33 +229,39 @@ def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path):
     async def run():
         closing = asyncio.Event()
 
-        class Socket:
+        from unittest.mock import AsyncMock
+        from test_skydive_ws_window import _Peer, _Turn
+
+        class Socket(_Peer):
             async def close(self):
                 closing.set()
                 await asyncio.Future()
 
-        class Model(QwenRealtimeAdapter):
-            async def open(self, prompt):
-                self._ws = Socket()
-
-            async def stream_turn(self, **kwargs):
-                yield "click 500 500\n"
-
+        socket = Socket([_Turn("click 500 500", "点击")])
+        socket.transport = None
+        dial = AsyncMock(return_value=socket)
+        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
         client = Client("takeover")
         s = client.session
-        agent = s.live = QwenDirectLiveAgent(s, adapter=Model("offline"), stream_audio_live=True, flywheel_dir=tmp_path)
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=QwenRealtimeAdapter("offline"), stream_audio_live=True, flywheel_dir=tmp_path
+        )
         await agent.start()
+        dial.assert_not_called()
         client.frame(1)
         agent._queue.put_nowait(("utterance", (bytes(640), False)))
         async with asyncio.timeout(3):
             await client.sent.wait()
+            dial.assert_awaited_once()
             stop = asyncio.create_task(s.live_stop())
             await closing.wait()
             stop.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await stop
             await s.close()
-            assert agent._audio_tx_worker.done() and agent._write_worker.done()
+            assert agent._write_worker.done() and agent._worker.done()
+            assert agent.duplex.current is None and agent.duplex.transport._closed
+            assert agent.duplex.transport._turn is None and agent.adapter._ws is None
             with pytest.raises(sqlite3.ProgrammingError):
                 agent.context.store.db.execute("SELECT 1")
             assert len(client.commands) == 1 and not s.pending
@@ -288,27 +302,36 @@ def test_direct_handshake_failure_closes_socket_and_store(monkeypatch, stage):
     async def run():
         socket = Socket()
 
-        async def connect(*args, **kwargs):
-            return socket
+        from unittest.mock import AsyncMock
 
+        connect = AsyncMock(return_value=socket)
         monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
-        agent = QwenDirectLiveAgent(Client("success").session, adapter=adapter)
-        startup = asyncio.create_task(agent.start())
-        if stage == "cancel":
-            await asyncio.wait_for(socket.waiting.wait(), 2)
-            startup.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await startup
-        else:
-            with pytest.raises(RuntimeError) as err:
-                await startup
-            assert "private detail" not in str(err.value)
+        client = Client("success")
+        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter)
+        await agent.start()
+        try:
+            connect.assert_not_called()
+            client.frame(1)
+            request = asyncio.create_task(agent._run_utterance(bytes(640)))
+            if stage == "cancel":
+                await asyncio.wait_for(socket.waiting.wait(), 2)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                await request
+                assert agent.stats["last_error"] == "RuntimeError"
+                assert client.answers and "private detail" not in str(client.answers)
+            connect.assert_awaited_once()
+            assert socket.closed == 1 and adapter._ws is None
+        finally:
+            await agent.close()
         assert socket.sent == ([] if stage == "created" else ["session.update"])
         assert socket.closed == 1 and adapter._ws is None
         with pytest.raises(sqlite3.ProgrammingError):
             agent.context.store.db.execute("SELECT 1")
-        assert agent._worker is None
+        assert agent._worker.done() and agent._write_worker.done()
 
     asyncio.run(run())
 
@@ -1023,7 +1046,6 @@ def test_live_response_status_controls_final_output(status, delta):
 
 @pytest.mark.parametrize("case", ["direct", "no_frame", "held", "windows", "guest", "legacy"])
 def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypatch, case):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -1034,19 +1056,12 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
         if case != "legacy":
             s.capabilities.add("seed.direct")
         s.cfg.live_provider = "qwen-direct:qwen3.8-omni-flash-realtime"
-        sent = []
+        from test_lazy_transport import Peer
+        from unittest.mock import AsyncMock
 
-        class Socket:
-            async def send(self, raw):
-                sent.append(json.loads(raw)["type"])
-
-            async def close(self):
-                pass
-
-        async def open_offline(adapter, prompt):
-            adapter._ws = Socket()
-
-        monkeypatch.setattr(QwenRealtimeAdapter, "open", open_offline)
+        peer = Peer()
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
         monkeypatch.setattr(Config, "api_key", lambda self, vendor: "offline")
         await s.live_start()
         try:
@@ -1056,17 +1071,21 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             if case == "held":
                 s.frames_held = ("secure", s.clock.now())
             agent = s.live
+            agent.duplex.gate = speech_gate()
             agent.feed_audio(bytes(960 * 10) + _pcm24k_tone(40))
-            await agent._audio_tx_queue.join()
-            assert sent == []
+            await agent.duplex.events.join()
+            dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
-            await agent._audio_tx_queue.join()
-            assert agent.vad.is_speaking and agent.turn is None
-            assert set(sent) == ({"input_audio_buffer.append"} if case == "direct" else set())
+            await agent.duplex.events.join()
+            assert agent.duplex.gate.state == ("closed" if case == "held" else "open")
+            assert agent.turn is None
             if case == "direct":
-                # 340 ms of speech should start uploading before the pause
-                # without a separate WebSocket message per 20 ms audio packet.
-                assert 2 <= len(sent) <= 4
+                await asyncio.wait_for(peer.appended.wait(), 2)
+                dial.assert_awaited_once()
+                assert peer.audio and {m["type"] for m in peer.sent} == {"session.update", "input_audio_buffer.append"}
+            else:
+                dial.assert_not_called()
+                assert not peer.sent
         finally:
             await s.close()
 
@@ -1093,14 +1112,23 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
             pass
 
     async def run():
-        s = Client("success").session
-        adapter = QwenRealtimeAdapter("offline")
-        socket = adapter._ws = Socket()
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True)
+        from test_qwen_direct_session import _pcm24k_tone
+
+        client = Client("success")
+        s = client.session
+        socket = Socket()
+
+        class Offline(QwenRealtimeAdapter):
+            async def open(self, prompt):
+                self._ws = socket
+
+        adapter = Offline("offline")
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, audio_gate=speech_gate())
         await agent.start()
         try:
-            for _ in range(4):
-                agent._audio_tx_queue.put_nowait(bytes(640))
+            client.frame(1)
+            agent.feed_audio(_pcm24k_tone(320))
+            await agent.duplex.events.join()
             await asyncio.wait_for(socket.started.wait(), 2)
             # The network never resumes on its own. Stopping must release the
             # in-flight write as well as the queued tail, with no second append.
@@ -1109,7 +1137,8 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
                     await agent.takeover()
                 else:
                     await agent.close()
-                await agent._audio_tx_queue.join()
+                assert agent.duplex.transport._turn is None
+                assert agent.duplex.current is None
             assert socket.appends == 1
             assert adapter._ws is None
         finally:

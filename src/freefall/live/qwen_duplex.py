@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..audio import local_speech
-from ..skydive.adapters.qwen_realtime import HostedError, direct_error, hosted_error
+from ..skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
 from ..skydive.arbiter import BargeInArbiter
 from ..skydive.audio_gate import AudioGate
 from ..skydive.eou import EOUController, EOUState, evaluate_semantic_closure
@@ -63,6 +63,8 @@ class ObserverLane:
 class QwenDuplex:
     def __init__(self, agent: QwenDirectLiveAgent, speaker: SpeakerExecutionLock, gate: AudioGate | None, recognizer):
         self.agent = agent
+        # A custom stream_turn owns the complete request, including its audio.
+        self.native_stream = type(agent.adapter).stream_turn is QwenRealtimeAdapter.stream_turn
         self.speaker = speaker
         self.gate = gate or AudioGate()
         self.calibrate = True
@@ -325,7 +327,9 @@ class QwenDuplex:
             await self.discard(c, "scope_changed")
             return
         if (
-            not c.busy
+            a.stream_audio_live
+            and self.native_stream
+            and not c.busy
             and not c.preview
             and self.speaker.can_upload(*c.key)
             and a.s.ring.newest()
@@ -500,6 +504,11 @@ class QwenDuplex:
         if self.draining:
             await asyncio.gather(self.draining, return_exceptions=True)
             self.draining = None
+        if not self.native_stream:
+            await a.adapter.open(a.context.system_prompt)
+            async for delta in a.adapter.stream_turn(**kwargs):
+                yield delta
+            return
         if c and pcm and c.preview:
             try:
                 outputs = await c.preview

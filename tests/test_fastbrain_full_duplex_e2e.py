@@ -72,7 +72,8 @@ async def live(monkeypatch, peers, lock=None, client=None):
     gate = AudioGate(SileroDetector(probability=lambda samples: 1), clock=lambda: mic.now)
     adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
     a = client.session.live = QwenDirectLiveAgent(
-        client.session, adapter=adapter, db_path=":memory:", audio_gate=gate, speaker_lock=lock, heartbeat_s=0.1
+        client.session, adapter=adapter, db_path=":memory:", audio_gate=gate, speaker_lock=lock,
+        stream_audio_live=True, heartbeat_s=0.1
     )
     mic = a.duplex.recognizer = Mic(a)
     await a.start()
