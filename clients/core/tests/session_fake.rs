@@ -1909,3 +1909,49 @@ fn private_click_capability_requires_windows_owner_private_background_and_backen
         }
     }
 }
+
+#[test]
+fn pixel_diff_capability_and_frame_meta_forward_from_capture() {
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+
+    struct DiffCapture(fakes::FakeCapture);
+
+    impl Capture for DiffCapture {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.0.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.0.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.0.windows()
+        }
+        fn supports_pixel_diff(&self) -> bool {
+            true
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            let mut f = self.0.grab(display, plan)?;
+            f.changed_rect = Some(vec![120, 64, 14, 36]);
+            f.diff_tiles = Some(vec![[34, 142, 210, 14, 36]]);
+            f.diff_tile_overflow = Some(false);
+            Ok(f)
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(None);
+    backends.capture = Box::new(DiffCapture(fakes::FakeCapture::default()));
+    let mut c = Client::new(ClientConfig::new("stardive-windows/0.1"), client_end, backends);
+    c.start(T).unwrap();
+    let create: SessionCreate = serde_json::from_value(brain.expect("session.create")).unwrap();
+    assert!(create.capabilities.iter().any(|cap| cap == "vision.pixel_diff"));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    let meta = brain.expect(ev::FRAME_META);
+    assert_eq!(meta["changed_rect"], json!([120, 64, 14, 36]));
+    assert_eq!(meta["diff_tiles"], json!([[34, 142, 210, 14, 36]]));
+    assert_eq!(meta["diff_tile_overflow"], json!(false));
+}

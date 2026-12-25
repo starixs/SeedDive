@@ -296,3 +296,14 @@ device. The brain validates the payload at the wire boundary and consumes it
 without decoding the JPEG; clients without `vision.tile_grid` keep the existing
 server-side fallback. Multi-display `screen.segments.v1` headers omit these
 fields to stay within their 2048-byte metadata limit.
+
+Clients that advertise `vision.pixel_diff` attach optional sparse lossless
+per-tile pixel diff summaries (`diff_tiles`, up to 32 entries of
+`[tile_idx, changed_px, max_delta, span_w, span_h]` on the 32x32 grid, plus
+`diff_tile_overflow: bool`) alongside `changed_rect` on single-stream
+`media.frame.meta` events. Like `vision.tile_grid`, these summaries are computed
+strictly from privacy-masked raw pixels (never unmasked secure fields or
+out-of-scope windows) against the client's previous committed frame so small UI
+updates (such as a single digit, checkbox tick, or 1px focus ring) are detected
+without JPEG artifacts or server-side JPEG decoding. Multi-display
+`screen.segments.v1` headers omit these fields.

@@ -241,6 +241,10 @@ pub struct FrameMeta {
     pub tile_diff_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_rgb_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_tiles: Option<Vec<[u32; 5]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_tile_overflow: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

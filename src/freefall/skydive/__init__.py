@@ -29,16 +29,19 @@ from .vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
     ClickCalibration,
+    PixelDiffTracker,
     ScaledFrame,
     TileDiffDetector,
     check_roi_mutation,
     decode_tile_grid_rgb,
+    frame_diff_tiles,
     frame_tile_grid_luma,
     frame_tile_grid_rgb,
     logical_to_norm,
     norm_to_logical,
     rgb_grid_to_luma,
     scale_frame,
+    validate_diff_tiles,
 )
 
 __all__ = [
@@ -52,6 +55,7 @@ __all__ = [
     "EnergyVAD",
     "FlywheelRecorder",
     "INSPECT_TOKEN_BUDGET",
+    "PixelDiffTracker",
     "QwenRealtimeASR",
     "RuntimeEvent",
     "ScaledFrame",
@@ -63,6 +67,7 @@ __all__ = [
     "TileDiffDetector",
     "check_roi_mutation",
     "decode_tile_grid_rgb",
+    "frame_diff_tiles",
     "frame_tile_grid_luma",
     "frame_tile_grid_rgb",
     "is_filler_transcript",
@@ -76,4 +81,5 @@ __all__ = [
     "scale_frame",
     "seal_local_bytes",
     "synthesize_mandarin_pcm",
+    "validate_diff_tiles",
 ]

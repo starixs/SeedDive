@@ -74,6 +74,9 @@ impl Capture for FakeCapture {
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
+            changed_rect: None,
+            diff_tiles: None,
+            diff_tile_overflow: None,
         })
     }
     fn has_pending_frame(&mut self) -> bool {

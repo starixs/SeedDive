@@ -375,3 +375,108 @@ def test_submit_text_advances_interrupt_seq_and_clears_stale_barge_in(monkeypatc
             await s.close()
 
     asyncio.run(_run())
+
+
+def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatch):
+    from unittest.mock import Mock
+    import brain_host
+    from freefall.server import windows_click
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def _run():
+        monkeypatch.setattr(auth, "is_official_build", lambda: False)
+        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 200, 0, 0, 1280, 800))
+
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", provider=RAIXIS_SEED, decider="local")
+        s = Session(cfg, ws)
+        holder[0] = s
+        s.owner = True
+        s.desktop = Mock()
+        s.platform = "windows"
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.modes.update({"dry-run", "guide", "drive"})
+        s.consent = True
+        s.displays[1] = {"origin": [0, 0], "width_pt": 1280, "height_pt": 800}
+
+        def push_frame(seq: int, color: tuple[int, int, int], corner_dot: tuple[int, int, int] | None = None) -> None:
+            im = Image.new("RGB", (1280, 800), color)
+            if corner_dot is not None:
+                for x in range(1240, 1275):
+                    for y in range(760, 795):
+                        im.putpixel((x, y), corner_dot)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            s.media(HEADER.pack(1, float(seq), seq) + buf.getvalue())
+
+        async def push_meta(seq: int) -> None:
+            await _send(
+                s,
+                "media.frame.meta",
+                seq=seq,
+                display=1,
+                scale=1.0,
+                region=[0, 0, 1280, 800],
+                mapping_floor=1,
+                captured=float(seq),
+            )
+
+        class _PixelDriftAdapter(_StubAdapter):
+            async def open(self, system_prompt: str) -> None:
+                await super().open(system_prompt)
+                # Fresh frame arrives after _qwen_text_agent is created (like runner.rs during WS dial).
+                push_frame(2, (235, 235, 235))
+                await push_meta(2)
+
+            async def stream_turn(
+                self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None
+            ) -> AsyncIterator[str]:
+                if len(self.turn_texts) == 0:
+                    # Ambient taskbar/clock pixel change far from click point (640, 400) before click dispatches.
+                    push_frame(3, (235, 235, 235), corner_dot=(10, 10, 10))
+                    await push_meta(3)
+                async for ch in super().stream_turn(
+                    context=context,
+                    frame=frame,
+                    user_text=user_text,
+                    audio_pcm=audio_pcm,
+                    audio_wav=audio_wav,
+                    cancel_event=cancel_event,
+                ):
+                    yield ch
+
+        adapter = _PixelDriftAdapter(["click 500 500\n", "done 已点击目标按钮\n"])
+        orig_init = QwenDirectLiveAgent.__init__
+
+        def _patched_init(self, session, spec=RAIXIS_SKYDIVE, **kw):
+            orig_init(self, session, spec, **kw)
+            self.adapter = adapter
+
+        monkeypatch.setattr(QwenDirectLiveAgent, "__init__", _patched_init)
+
+        # Initial frame before text input arrives.
+        push_frame(1, (235, 235, 235))
+        await push_meta(1)
+        assert s.live is None
+        assert s.click_history is None
+
+        await _send(s, "input.text.append", text="点击中间按钮", live_provider=RAIXIS_SKYDIVE)
+        assert s.job is not None
+        await s.job
+
+        cmds = [
+            c["line"]
+            for m in ws.messages
+            if m.get("type") == "computer.commands"
+            for c in (m.get("data") or {}).get("cmds", [])
+        ]
+        says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+        assert cmds == ["click 640 400"]
+        assert says == ["已点击目标按钮"]
+        assert s.click_history is not None
+        await s.close()
+
+    asyncio.run(_run())

@@ -290,6 +290,8 @@ _GENERIC_SECRET_RE = re.compile(
 
 _RECEIPT_ALIASES: dict[str, str] = {
     "dispatched_check_new_frame": "dispatched",
+    "dispatched_no_visual_change": "dispatched",
+    "loop_blocked_nav_no_change": "loop_blocked_same_zone",
     "field_value_verified": "verified",
     "note_in_session": "note_saved",
     "note_duplicate": "note_saved",
@@ -354,6 +356,11 @@ def normalize_receipt(raw: object) -> str:
     return s if s in RECEIPTS else "other"
 
 
+_ERROR_ALIASES: dict[str, str] = {
+    "loop_blocked_nav_no_change": "loop_blocked_same_zone",
+}
+
+
 def normalize_error(raw: object) -> str:
     if not isinstance(raw, str):
         return "other"
@@ -361,6 +368,7 @@ def normalize_error(raw: object) -> str:
     if not s:
         return "other"
     head = s.partition(":")[0].partition("(")[0].strip()
+    head = _ERROR_ALIASES.get(head, head)
     if head in ERROR_CODES:
         return head
     if _EXC_NAME_RE.fullmatch(head):

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, SampleResult};
-use freefall_client_core::pacing::FrameGate;
+use freefall_client_core::pacing::{FrameGate, LosslessTileDiffer};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{
@@ -610,10 +610,14 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
     /// Dense 256x160 3-plane color change gate for zero-encode 30 FPS local sampling.
     gate: FrameGate,
+    /// Lossless 1:1 per-tile pixel differ over privacy-masked wire-sized BGRA frames.
+    pixel_diff: LosslessTileDiffer,
     /// Sample grid and change flag from the most recent `grab`, committed into
     /// `gate` by `commit_sent_frame` ONLY when the frame genuinely changed
     /// (heartbeats never reset the gradual-change baseline).
     pending_commit: Option<(Vec<u8>, bool)>,
+    /// Privacy-masked post-fit BGRA frame awaiting commit into `pixel_diff`.
+    pending_pixel_commit: Option<(Vec<u8>, u32, u32, bool)>,
 }
 
 impl WinCapture {
@@ -651,7 +655,9 @@ impl WinCapture {
             streams: HashMap::new(),
             target,
             gate: FrameGate::default(),
+            pixel_diff: LosslessTileDiffer::default(),
             pending_commit: None,
+            pending_pixel_commit: None,
         })
     }
 
@@ -674,7 +680,9 @@ impl WinCapture {
         }
         self.monitors = fresh;
         self.gate.reset();
+        self.pixel_diff.reset();
         self.pending_commit = None;
+        self.pending_pixel_commit = None;
     }
 
     fn monitor_stream(&mut self, display: u32, upper_bound: Instant) -> Result<(&Bgra, [i32; 4]), String> {
@@ -735,16 +743,27 @@ impl WinCapture {
 
     fn encode(&mut self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let grid = FrameGate::sample_bgra(&img.data, img.width, img.height);
-        let changed = self.gate.diff(&grid, img.width, img.height).is_some();
-        self.pending_commit = Some((grid, changed));
+        let gate_changed = self.gate.diff(&grid, img.width, img.height).is_some();
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
         let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
         let img = frame::fit(img, max_edge);
+        let summary = self.pixel_diff.diff(&img.data, img.width, img.height);
+        let pixel_changed = summary.changed_rect.is_some();
+        // Keep FrameGate and LosslessTileDiffer baseline commits independent so a
+        // localized pixel_diff update never resets FrameGate's gradual-drift baseline.
+        self.pending_commit = Some((grid, gate_changed));
+        let jpeg = self.jpeg.encode(&img)?;
+        let width = img.width;
+        let height = img.height;
+        self.pending_pixel_commit = Some((img.data, width, height, pixel_changed));
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
-            width: img.width,
-            height: img.height,
+            jpeg,
+            width,
+            height,
             owner,
+            changed_rect: Some(summary.changed_rect.map(|r| r.to_vec()).unwrap_or_default()),
+            diff_tiles: Some(summary.diff_tiles),
+            diff_tile_overflow: Some(summary.overflow),
         })
     }
 }
@@ -840,6 +859,16 @@ impl Capture for WinCapture {
         true
     }
 
+    fn supports_pixel_diff(&self) -> bool {
+        true
+    }
+
+    // Deliberate 30 FPS pacing trade-off: `sample_change` uses sparse 256x160
+    // `FrameGate` (~0.05 ms) rather than full-pixel `LosslessTileDiffer` (~0.5 ms).
+    // The first post-action frame is always forced through `encode()` via
+    // `action_boundary` (where exact 1:1 `LosslessTileDiffer` runs); if a delayed
+    // 1 px focus ring arrives on a later frame and falls strictly between 256x160
+    // sample centers, it will surface on the next 1 s heartbeat frame.
     fn sample_change(&mut self, display: u32, plan: &CapturePlan) -> Result<SampleResult, String> {
         let now = Instant::now();
         let Some(keep) = &plan.keep else {
@@ -1010,11 +1039,18 @@ impl Capture for WinCapture {
         {
             self.gate.commit(grid);
         }
+        if let Some((data, w, h, changed)) = self.pending_pixel_commit.take()
+            && (changed || !self.pixel_diff.has_baseline())
+        {
+            self.pixel_diff.commit(data, w, h);
+        }
     }
 
     fn reset_sampling(&mut self) {
         self.gate.reset();
+        self.pixel_diff.reset();
         self.pending_commit = None;
+        self.pending_pixel_commit = None;
     }
 }
 

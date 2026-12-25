@@ -427,6 +427,9 @@ impl Capture for PortalCapture {
             width: canvas.width,
             height: canvas.height,
             owner,
+            changed_rect: None,
+            diff_tiles: None,
+            diff_tile_overflow: None,
         })
     }
 }

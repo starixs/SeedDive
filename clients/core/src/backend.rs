@@ -44,6 +44,12 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// Optional lossless changed bounding box (`Some(vec![])` = unchanged heartbeat).
+    pub changed_rect: Option<Vec<i64>>,
+    /// Optional sparse 32x32 lossless changed tile summaries (`vision.pixel_diff`).
+    pub diff_tiles: Option<Vec<[u32; 5]>>,
+    /// Optional overflow flag when more than 32 tiles changed (`vision.pixel_diff`).
+    pub diff_tile_overflow: Option<bool>,
 }
 
 pub trait Capture {
@@ -87,6 +93,11 @@ pub trait Capture {
     /// True when this backend implements zero-encode local change sampling
     /// (`sample_change`). Defaults to `false`.
     fn supports_local_sampling(&self) -> bool {
+        false
+    }
+    /// True when this backend populates lossless `diff_tiles` and `changed_rect`
+    /// from privacy-masked raw pixels (`vision.pixel_diff`). Defaults to `false`.
+    fn supports_pixel_diff(&self) -> bool {
         false
     }
     /// Lightweight local sample against the last committed baseline without

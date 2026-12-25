@@ -25,6 +25,270 @@ pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time between frames on a completely static screen (1 Hz heartbeat).
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(1);
 
+/// Grid dimensions and bounds for lossless per-tile pixel diff summaries.
+pub const DIFF_TILE_COLS: usize = 32;
+pub const DIFF_TILE_ROWS: usize = 32;
+pub const DIFF_TILE_COUNT: usize = DIFF_TILE_COLS * DIFF_TILE_ROWS;
+pub const MAX_DIFF_TILES: usize = 32;
+/// Per-channel lossless RGB threshold (0..=255). Catches subtle 1px focus rings
+/// while rejecting 1–2 LSB compositor dithering.
+pub const PIXEL_DIFF_THRESHOLD: u8 = 12;
+
+/// Lossless sparse 32x32 tile pixel-diff summary between two privacy-masked
+/// frames in wire frame pixel coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelDiffSummary {
+    /// Bounding box `[x, y, w, h]` of changed pixels, or `None` when unchanged.
+    pub changed_rect: Option<[i64; 4]>,
+    /// Up to `MAX_DIFF_TILES` changed 32x32 tiles sorted by changed pixel count
+    /// descending: `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    pub diff_tiles: Vec<[u32; 5]>,
+    /// True when more than `MAX_DIFF_TILES` tiles changed (or on initial/resized frame).
+    pub overflow: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BaselineBgra {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct TileAccum {
+    count: u32,
+    max_delta: u8,
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+}
+
+impl TileAccum {
+    const EMPTY: Self = Self {
+        count: 0,
+        max_delta: 0,
+        min_x: u32::MAX,
+        max_x: 0,
+        min_y: u32::MAX,
+        max_y: 0,
+    };
+
+    #[inline(always)]
+    fn record(&mut self, x: u32, y: u32, delta: u8) {
+        self.count += 1;
+        if delta > self.max_delta {
+            self.max_delta = delta;
+        }
+        if x < self.min_x {
+            self.min_x = x;
+        }
+        if x > self.max_x {
+            self.max_x = x;
+        }
+        if y < self.min_y {
+            self.min_y = y;
+        }
+        if y > self.max_y {
+            self.max_y = y;
+        }
+    }
+}
+
+/// Lossless 1:1 per-pixel diff engine over privacy-masked BGRA frames.
+///
+/// Unlike 32x32 mean pooling (which dilutes single digits or 1px focus rings
+/// across ~2,040 pixels) or sparse point sampling (which can skip 1px borders),
+/// this scans every pixel with a fast 2-pixel u64 skip path (~0.3-0.8 ms on
+/// 1080p) and reports per-tile changed pixel counts and 2D spans.
+#[derive(Debug, Clone)]
+pub struct LosslessTileDiffer {
+    threshold: u8,
+    baseline: Option<BaselineBgra>,
+}
+
+impl Default for LosslessTileDiffer {
+    fn default() -> Self {
+        Self::new(PIXEL_DIFF_THRESHOLD)
+    }
+}
+
+impl LosslessTileDiffer {
+    pub fn new(threshold: u8) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            baseline: None,
+        }
+    }
+
+    pub fn has_baseline(&self) -> bool {
+        self.baseline.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.baseline = None;
+    }
+
+    /// Commit privacy-masked BGRA pixels as the new baseline ONLY after a
+    /// changed or initial frame is sent (never on unchanged heartbeats).
+    pub fn commit(&mut self, data: Vec<u8>, width: u32, height: u32) {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if width == 0 || height == 0 || data.len() < expected {
+            self.baseline = None;
+            return;
+        }
+        self.baseline = Some(BaselineBgra { width, height, data });
+    }
+
+    /// Compare `bgra` against the last committed baseline without advancing it.
+    pub fn diff(&self, bgra: &[u8], width: u32, height: u32) -> PixelDiffSummary {
+        let w = width as usize;
+        let h = height as usize;
+        let expected = w.saturating_mul(h).saturating_mul(4);
+        if w == 0 || h == 0 || bgra.len() < expected {
+            return PixelDiffSummary {
+                changed_rect: None,
+                diff_tiles: Vec::new(),
+                overflow: false,
+            };
+        }
+        let Some(prev) = self.baseline.as_ref() else {
+            return PixelDiffSummary {
+                changed_rect: Some([0, 0, i64::from(width), i64::from(height)]),
+                diff_tiles: Vec::new(),
+                overflow: true,
+            };
+        };
+        if prev.width != width || prev.height != height || prev.data.len() < expected {
+            return PixelDiffSummary {
+                changed_rect: Some([0, 0, i64::from(width), i64::from(height)]),
+                diff_tiles: Vec::new(),
+                overflow: true,
+            };
+        }
+
+        let mut col_map = Vec::with_capacity(w);
+        for x in 0..w {
+            col_map.push(((x * DIFF_TILE_COLS) / w).min(DIFF_TILE_COLS - 1) as u8);
+        }
+
+        let mut tiles = [TileAccum::EMPTY; DIFF_TILE_COUNT];
+        let mut g_min_x = u32::MAX;
+        let mut g_max_x = 0u32;
+        let mut g_min_y = u32::MAX;
+        let mut g_max_y = 0u32;
+        let mut any_changed = false;
+        let thresh = self.threshold;
+        let row_bytes = w * 4;
+        const RGB_PAIR_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
+
+        for y in 0..h {
+            let row_off = y * row_bytes;
+            let cur_row = &bgra[row_off..row_off + row_bytes];
+            let prev_row = &prev.data[row_off..row_off + row_bytes];
+            let ty = ((y * DIFF_TILE_ROWS) / h).min(DIFF_TILE_ROWS - 1);
+            let tile_row_base = ty * DIFF_TILE_COLS;
+            let y_u32 = y as u32;
+
+            let mut x = 0usize;
+            while x + 1 < w {
+                let off = x * 4;
+                let ca = u64::from_le_bytes(cur_row[off..off + 8].try_into().unwrap());
+                let pa = u64::from_le_bytes(prev_row[off..off + 8].try_into().unwrap());
+                if ((ca ^ pa) & RGB_PAIR_MASK) != 0 {
+                    for dx in 0..2usize {
+                        let px_x = x + dx;
+                        let p_off = px_x * 4;
+                        let db = cur_row[p_off].abs_diff(prev_row[p_off]);
+                        let dg = cur_row[p_off + 1].abs_diff(prev_row[p_off + 1]);
+                        let dr = cur_row[p_off + 2].abs_diff(prev_row[p_off + 2]);
+                        let delta = db.max(dg).max(dr);
+                        if delta >= thresh {
+                            let x_u32 = px_x as u32;
+                            let idx = tile_row_base + col_map[px_x] as usize;
+                            tiles[idx].record(x_u32, y_u32, delta);
+                            any_changed = true;
+                            if x_u32 < g_min_x {
+                                g_min_x = x_u32;
+                            }
+                            if x_u32 > g_max_x {
+                                g_max_x = x_u32;
+                            }
+                            if y_u32 < g_min_y {
+                                g_min_y = y_u32;
+                            }
+                            if y_u32 > g_max_y {
+                                g_max_y = y_u32;
+                            }
+                        }
+                    }
+                }
+                x += 2;
+            }
+            if x < w {
+                let p_off = x * 4;
+                let db = cur_row[p_off].abs_diff(prev_row[p_off]);
+                let dg = cur_row[p_off + 1].abs_diff(prev_row[p_off + 1]);
+                let dr = cur_row[p_off + 2].abs_diff(prev_row[p_off + 2]);
+                let delta = db.max(dg).max(dr);
+                if delta >= thresh {
+                    let x_u32 = x as u32;
+                    let idx = tile_row_base + col_map[x] as usize;
+                    tiles[idx].record(x_u32, y_u32, delta);
+                    any_changed = true;
+                    if x_u32 < g_min_x {
+                        g_min_x = x_u32;
+                    }
+                    if x_u32 > g_max_x {
+                        g_max_x = x_u32;
+                    }
+                    if y_u32 < g_min_y {
+                        g_min_y = y_u32;
+                    }
+                    if y_u32 > g_max_y {
+                        g_max_y = y_u32;
+                    }
+                }
+            }
+        }
+
+        if !any_changed {
+            return PixelDiffSummary {
+                changed_rect: None,
+                diff_tiles: Vec::new(),
+                overflow: false,
+            };
+        }
+
+        let mut out: Vec<[u32; 5]> = Vec::new();
+        for (idx, acc) in tiles.iter().enumerate() {
+            if acc.count > 0 {
+                out.push([
+                    idx as u32,
+                    acc.count,
+                    u32::from(acc.max_delta),
+                    acc.max_x - acc.min_x + 1,
+                    acc.max_y - acc.min_y + 1,
+                ]);
+            }
+        }
+        let overflow = out.len() > MAX_DIFF_TILES;
+        out.sort_unstable_by(|a, b| b[1].cmp(&a[1]).then_with(|| a[0].cmp(&b[0])));
+        out.truncate(MAX_DIFF_TILES);
+
+        PixelDiffSummary {
+            changed_rect: Some([
+                i64::from(g_min_x),
+                i64::from(g_min_y),
+                i64::from(g_max_x - g_min_x + 1),
+                i64::from(g_max_y - g_min_y + 1),
+            ]),
+            diff_tiles: out,
+            overflow,
+        }
+    }
+}
+
 /// Dense 256x160 sample grid (roughly 1 point every ~5 px on a 1280 px frame),
 /// storing all three BGR/RGB color planes so isoluminant status changes
 /// (e.g. red -> green indicator) are still detected.
@@ -649,5 +913,122 @@ mod tests {
         }
         // ~2.97s elapsed -> exactly 2 heartbeats (~1s and ~2s).
         assert_eq!(heartbeats, 2);
+    }
+
+    #[test]
+    fn lossless_tile_differ_catches_single_digit_and_1px_focus_ring() {
+        let (w, h) = (1920u32, 1080u32);
+        let base = solid_bgra(w, h, 240, 240, 240);
+        let mut differ = LosslessTileDiffer::default();
+
+        // First frame has no baseline -> full rect with overflow.
+        let first = differ.diff(&base, w, h);
+        assert_eq!(first.changed_rect, Some([0, 0, 1920, 1080]));
+        assert!(first.overflow);
+        differ.commit(base.clone(), w, h);
+
+        // Identical frame -> unchanged.
+        let same = differ.diff(&base, w, h);
+        assert_eq!(same.changed_rect, None);
+        assert!(same.diff_tiles.is_empty());
+        assert!(!same.overflow);
+
+        // Sub-threshold noise (delta 6 < 12) and alpha-only change -> ignored.
+        let mut noisy = base.clone();
+        for x in 100..120 {
+            let off = (100 * w as usize + x) * 4;
+            noisy[off] = 234; // delta 6
+            noisy[off + 3] = 0; // alpha change
+        }
+        assert_eq!(differ.diff(&noisy, w, h).changed_rect, None);
+
+        // Tiny single digit "1" (12x36 px) on 1920x1080 -> caught in 1-2 tiles.
+        let mut digit = base.clone();
+        paint_patch(&mut digit, w, [400, 120, 12, 36], [20, 20, 20]);
+        let res = differ.diff(&digit, w, h);
+        assert_eq!(res.changed_rect, Some([400, 120, 12, 36]));
+        assert!(!res.overflow);
+        let total_px: u32 = res.diff_tiles.iter().map(|t| t[1]).sum();
+        assert_eq!(total_px, 12 * 36);
+        assert!(res.diff_tiles.iter().all(|t| t[2] == 220));
+
+        // Subtle 1px focus border (200x32 perimeter, delta=18) -> caught cleanly.
+        let mut focus = base.clone();
+        let border = [222, 232, 240]; // delta 18 in B channel
+        paint_patch(&mut focus, w, [500, 400, 200, 1], border);
+        paint_patch(&mut focus, w, [500, 431, 200, 1], border);
+        paint_patch(&mut focus, w, [500, 400, 1, 32], border);
+        paint_patch(&mut focus, w, [699, 400, 1, 32], border);
+        let ring = differ.diff(&focus, w, h);
+        assert_eq!(ring.changed_rect, Some([500, 400, 200, 32]));
+        assert!(!ring.overflow);
+        let ring_px: u32 = ring.diff_tiles.iter().map(|t| t[1]).sum();
+        assert_eq!(ring_px, 200 * 2 + 30 * 2);
+        assert!(ring.diff_tiles.iter().all(|t| t[2] == 18));
+    }
+
+    #[test]
+    fn lossless_tile_differ_caps_overflow_and_resets_on_resize() {
+        let (w, h) = (320u32, 320u32);
+        let base = solid_bgra(w, h, 0, 0, 0);
+        let mut differ = LosslessTileDiffer::default();
+        differ.commit(base.clone(), w, h);
+
+        // Paint 40 distinct tiles with varying pixel counts.
+        let mut many = base.clone();
+        for t in 0..40u32 {
+            let col = t % 32;
+            let row = t / 32;
+            let side = if t == 39 { 6 } else { 2 };
+            paint_patch(&mut many, w, [col * 10 + 1, row * 10 + 1, side, side], [200, 200, 200]);
+        }
+        let res = differ.diff(&many, w, h);
+        assert!(res.overflow);
+        assert_eq!(res.diff_tiles.len(), MAX_DIFF_TILES);
+        // Tile 39 had 36 px and must sort first.
+        assert_eq!(res.diff_tiles[0][0], 39);
+        assert_eq!(res.diff_tiles[0][1], 36);
+
+        // Resize triggers full-rect overflow without panicking.
+        let smaller = solid_bgra(160, 160, 0, 0, 0);
+        let resized = differ.diff(&smaller, 160, 160);
+        assert_eq!(resized.changed_rect, Some([0, 0, 160, 160]));
+        assert!(resized.overflow);
+    }
+
+    #[test]
+    fn frame_gate_and_lossless_differ_commit_independently_for_gradual_drift() {
+        // Fix #4 regression: a localized pixel_diff change must not cause FrameGate
+        // to commit its baseline when gate_changed is false, preserving gradual drift
+        // accumulation across heartbeats.
+        let (w, h) = (320u32, 320u32);
+        let base = solid_bgra(w, h, 100, 100, 100);
+        let mut gate = FrameGate::new(6);
+        let mut differ = LosslessTileDiffer::default();
+        gate.commit(FrameGate::sample_bgra(&base, w, h));
+        differ.commit(base.clone(), w, h);
+
+        // Step 1: whole screen drifts +4 (below FrameGate threshold 6), while a 1px mark
+        // between FrameGate sample centers changes +40 (caught by LosslessTileDiffer only).
+        let mut step1 = solid_bgra(w, h, 104, 104, 104);
+        paint_patch(&mut step1, w, [0, 0, 1, 1], [144, 144, 144]);
+        let g1 = FrameGate::sample_bgra(&step1, w, h);
+        let gate_changed_1 = gate.diff(&g1, w, h).is_some();
+        let pixel_changed_1 = differ.diff(&step1, w, h).changed_rect.is_some();
+        assert!(!gate_changed_1);
+        assert!(pixel_changed_1);
+        // Commit each baseline strictly on its own change flag.
+        if gate_changed_1 {
+            gate.commit(g1);
+        }
+        if pixel_changed_1 {
+            differ.commit(step1, w, h);
+        }
+
+        // Step 2: whole screen drifts another +4 (total +8 > 6 vs original baseline).
+        // Because FrameGate did not commit on step 1, it catches the cumulative drift!
+        let step2 = solid_bgra(w, h, 108, 108, 108);
+        let g2 = FrameGate::sample_bgra(&step2, w, h);
+        assert!(gate.diff(&g2, w, h).is_some());
     }
 }
