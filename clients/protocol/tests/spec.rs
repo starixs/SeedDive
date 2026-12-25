@@ -171,7 +171,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<GuidePoints>(&s, "GuidePoints");
     check::<InputAudioEnd>(&s, "InputAudioEnd");
     check::<InputTextAppend>(&s, "InputTextAppend");
-    check::<Empty>(&s, "Empty");
+    check::<LiveStop>(&s, "LiveStop");
     check::<CommandResults>(&s, "CommandResults");
     check::<CommandResult>(&s, "CommandResult");
     check::<InputNack>(&s, "InputNack");
@@ -272,7 +272,11 @@ fn an_unknown_event_keeps_its_diagnostic_even_with_array_data() {
 fn client_event_data_must_be_an_object() {
     assert_eq!(
         ClientEvent::decode("live.stop", json!({})).unwrap(),
-        ClientEvent::LiveStop
+        ClientEvent::LiveStop(LiveStop { keep_task: None })
+    );
+    assert_eq!(
+        ClientEvent::decode("live.stop", json!({"keep_task": true})).unwrap(),
+        ClientEvent::LiveStop(LiveStop { keep_task: Some(true) })
     );
     assert!(ClientEvent::decode("live.stop", json!([])).is_err());
 

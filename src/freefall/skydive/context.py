@@ -701,12 +701,17 @@ class ColdMemoryStore:
             if db_path.parent.is_symlink() or db_path.is_symlink():
                 raise OSError("refusing symlink for memory database")
             db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db = sqlite3.connect(self.path, timeout=15.0 if self.path != ":memory:" else 5.0, check_same_thread=False)
         if self.path == ":memory:":
             self.db.execute("PRAGMA auto_vacuum=FULL;")
             self.db.execute("PRAGMA cache_size=-4096;")
-        self.db.execute("PRAGMA journal_mode=WAL;")
-        if self.path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL;")
+        else:
+            self.db.execute("PRAGMA busy_timeout=5000;")
+            self.db.execute("PRAGMA synchronous=NORMAL;")
+            cur_mode = self.db.execute("PRAGMA journal_mode;").fetchone()
+            if not cur_mode or str(cur_mode[0]).lower() != "wal":
+                self.db.execute("PRAGMA journal_mode=WAL;")
             self.db.execute("PRAGMA journal_size_limit=16777216;")
             try:
                 os.chmod(self.path, 0o600)
@@ -715,6 +720,12 @@ class ColdMemoryStore:
         self._init_schema()
 
     def _init_schema(self) -> None:
+        existing_tables = {
+            row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if not ({"tasks", "files", "history_items", "history_blobs"} - existing_tables):
+            self._migrate_schema()
+            return
         self.db.executescript(
             """
             CREATE TABLE IF NOT EXISTS tasks (
@@ -1226,7 +1237,8 @@ class ColdMemoryStore:
             return replace(frame, seq=logical_step) if frame is not None else None
 
         if self._read_uri is not None:
-            with closing(sqlite3.connect(self._read_uri, uri=True)) as db:
+            with closing(sqlite3.connect(self._read_uri, uri=True, timeout=2.0)) as db:
+                db.execute("PRAGMA busy_timeout=2000;")
                 return _query(db)
         with self._lock:
             return _query(self.db)
@@ -1238,7 +1250,8 @@ class ColdMemoryStore:
     def load_committed_frame(self, archive_id: int, prefix: str) -> ScaledFrame | None:
         """Use a short-lived WAL reader for an already committed live step."""
         assert self._read_uri is not None and prefix
-        with closing(sqlite3.connect(self._read_uri, uri=True)) as db:
+        with closing(sqlite3.connect(self._read_uri, uri=True, timeout=2.0)) as db:
+            db.execute("PRAGMA busy_timeout=2000;")
             return self._load_frame(db, archive_id, prefix)
 
     def _load_frame(self, db: sqlite3.Connection, step_id: int, prefix: str = "") -> ScaledFrame | None:

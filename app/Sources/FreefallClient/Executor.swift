@@ -112,7 +112,11 @@ public final class Executor {
     /// OS events actually posted (not planned), for proofs and tests.
     public private(set) var postedCount = 0
     /// Only the next command can use a verified background Cmd+A.
-    private(set) var selectedAll: SelectedAll?
+    private var _selectedAll: SelectedAll?
+    private(set) var selectedAll: SelectedAll? {
+        get { stateLock.withLock { _selectedAll } }
+        set { stateLock.withLock { _selectedAll = newValue } }
+    }
     /// Drive mode with a target app refuses clicks that would land on another
     /// app's window. Sessions set this from the capture mode: on in Private
     /// mode, off when the whole screen is shared (the agent may act on any window).
@@ -337,14 +341,15 @@ public final class Executor {
         activePreDispatchCheck = preDispatchCheck
         defer { activePreDispatchCheck = nil }
         let directory = takeFileRowSelection()
-        let binding = stateLock.withLock {
-            defer { clickedField = nil }
-            return clickedField
+        let (binding, selection): (ClickedField?, SelectedAll?) = stateLock.withLock {
+            defer {
+                clickedField = nil
+                _selectedAll = nil
+            }
+            return (clickedField, _selectedAll)
         }
         injected.begin()
         defer { injected.end() }
-        let selection = selectedAll
-        selectedAll = nil
         if let veto = preDispatchCheck?() {
             return ExecOutcome(ok: false, error: veto, via: "none")
         }
@@ -1056,7 +1061,13 @@ public final class Executor {
         guard field.isSettable(kAXSelectedTextRangeAttribute), field.setRange(range), field.readRange() == range else {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "none")
         }
-        selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
+        let newSelection = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
+        let kept = stateLock.withLock { () -> Bool in
+            guard !_cancelled else { return false }
+            _selectedAll = newSelection
+            return true
+        }
+        guard kept else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
     }
 
@@ -1472,6 +1483,7 @@ public final class Executor {
     func waitRunning(_ path: String) -> pid_t? {
         let deadline = Date().addingTimeInterval(launchWait)
         while true {
+            if cancelled { return nil }
             if let pid = runningPID(path) { return pid }
             if Date() >= deadline { return nil }
             usleep(50_000)
@@ -1496,8 +1508,10 @@ public final class Executor {
         _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
-        let selection = selectedAll
-        selectedAll = nil
+        let selection: SelectedAll? = stateLock.withLock {
+            defer { _selectedAll = nil }
+            return _selectedAll
+        }
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
@@ -1677,8 +1691,8 @@ public final class Executor {
     /// held state atomically under `stateLock` before posting events outside the lock.
     @discardableResult
     public func releaseAll() -> [String] {
-        selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
+            _selectedAll = nil
             clickedField = nil
             fileRowSelection = nil
             openedLive = nil

@@ -262,6 +262,21 @@ the user to disambiguate a target page or item. Interactive clients keep voice
 listening active so the user can answer by speech first or click an option pill
 to continue the same session directly. Older clients ignore these fields.
 
+`live.stop` accepts an optional `keep_task: true` flag to decouple ending audio
+recording/upload from task interruption (`computer.input.nack`). When
+`keep_task` is true, the brain discards unsubmitted audio/VAD buffers, stops
+accepting new microphone input, and lets any already running task finish
+uninterrupted (retiring the live stream automatically once the task ends, or
+resuming audio seamlessly if `live.start` arrives again before it finishes).
+To avoid overloading the `Listening` UI label with task-draining retirement,
+`live.state` carries optional `audio_on` and `task_active` booleans: when audio
+stops while a live task continues draining, the brain emits `live.state` with
+`on: false, audio_on: false, task_active: true`, and emits `on: false,
+audio_on: false, task_active: false` once that draining task finishes (or on a
+hard stop). Older clients ignore these optional fields; omitting `keep_task`
+(or setting it false) preserves the full stop for provider changes, sleep,
+scope revocation, and Escape emergency stops.
+
 Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
 summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
 ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)

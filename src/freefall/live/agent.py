@@ -386,6 +386,11 @@ class LiveAgent:
         self.agent_text = ""
         self.user_text = ""
         self.closed = False
+        self.detached_job = False
+        self._audio_paused = False
+        self._paused_notified = False
+        self._retiring = False
+        self._awaiting_model = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
         self.duplex = getattr(backend, "full_duplex", False) is True
@@ -432,9 +437,58 @@ class LiveAgent:
         if not self.closed and self.s.live is self:
             await self.s.live_stop(disconnected=True)
 
-    async def close(self) -> None:
+    @property
+    def audio_paused(self) -> bool:
+        return self._audio_paused
+
+    def is_running_task(self) -> bool:
+        return not self.closed and (
+            self._awaiting_model or any(not t.done() for t in self.tasks) or self.s.acting
+        )
+
+    def _drain_audio_queue(self) -> None:
+        while not self.audio_q.empty():
+            try:
+                item = self.audio_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is None:
+                self.audio_q.put_nowait(None)
+                break
+
+    def pause_audio(self) -> bool:
+        if self.closed or self._retiring or not self.is_running_task():
+            return False
+        self._audio_paused = True
+        self._drain_audio_queue()
+        return True
+
+    def resume_audio(self, spec: str, *, record_replay: bool = False) -> bool:
+        if self.closed or self._retiring or not self._audio_paused or record_replay:
+            return False
+        if spec != self.backend.name:
+            return False
+        self._audio_paused = False
+        self._paused_notified = False
+        return True
+
+    def _maybe_retire_paused(self) -> None:
+        if not self._audio_paused or self.closed or self._retiring or self.is_running_task():
+            return
+        self._retiring = True
+        retire = getattr(self.s, "retire_paused_live", None)
+        if callable(retire):
+            asyncio.create_task(retire(self))
+
+    async def close(self, *, keep_task: bool = False) -> None:
+        if keep_task:
+            self.detached_job = True
+            if self._delegated_job is not None and self._delegated_job is self.s.job and not self._delegated_job.done():
+                detach = getattr(self.s, "detach_voice_job", None)
+                if callable(detach):
+                    detach(self._delegated_job, self.s.current, self.backend.name)
         for watcher in list(self.delegates):
-            watcher.cancel()  # and with it the delegated job
+            watcher.cancel()  # cancels delegated job only when not detached
         self.closed = True
         job = self._delegated_job
         pending = self.cancel_tools()
@@ -443,7 +497,7 @@ class LiveAgent:
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
             t.cancel()
-        if job is not None and not job.done() and job is self.s.job and self.s.live in (None, self):
+        if not keep_task and job is not None and not job.done() and job is self.s.job and self.s.live in (None, self):
             await self.s.stop(notify=False)
         if getattr(self.backend, "wait_for_delegate", False) is True:
             await asyncio.gather(*pending, return_exceptions=True)
@@ -463,6 +517,8 @@ class LiveAgent:
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        if self.closed or self._audio_paused:
+            return
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -474,6 +530,8 @@ class LiveAgent:
             pcm = await self.audio_q.get()
             if pcm is None:
                 return
+            if self._audio_paused:
+                continue
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
@@ -631,7 +689,9 @@ class LiveAgent:
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
-        if ev.kind == "tool_call":
+        if ev.kind == "response_started":
+            self._awaiting_model = True
+        elif ev.kind == "tool_call":
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -644,6 +704,7 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
                 return
+            self._awaiting_model = True
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
             if ev.call_id:
@@ -658,6 +719,7 @@ class LiveAgent:
                     self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
                     if self._tool_tasks.get(cid) is task:
                         self._tool_tasks.pop(cid, None)
+                self._maybe_retire_paused()
 
             t.add_done_callback(_done)
         elif ev.kind == "tool_cancel":
@@ -715,10 +777,16 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)
             self.agent_text = ""
+            if not any(not t.done() for t in self.tasks) and not self.s.acting:
+                self._awaiting_model = False
+            self._maybe_retire_paused()
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            if not any(not t.done() for t in self.tasks) and not self.s.acting:
+                self._awaiting_model = False
+            self._maybe_retire_paused()
 
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
@@ -815,10 +883,14 @@ class LiveAgent:
             self._answered[ev.call_id] = result
             while len(self._answered) > 64:
                 self._answered.pop(next(iter(self._answered)))
+        if not self.closed:
+            self._awaiting_model = True
         try:
             await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
+            self._awaiting_model = False
+            self._maybe_retire_paused()
 
     def _ref(self, target: str, found: Found) -> str:
         # Evicted refs must fail as unknown, never point at a newer target.
@@ -964,6 +1036,7 @@ class LiveAgent:
             # One turn for the whole batch: a typed request, an instant
             # command or a delegated task cannot start between two lines
             # (while the next target is looked up) and act in the middle.
+            dispatched = False
             with self.s.live_turn() as held:
                 if not held:
                     return {
@@ -971,38 +1044,43 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
-                for line in batch:
-                    resolved, err = await self._resolve_line(line.strip())
-                    if isinstance(err, Ambiguous):
-                        return self._clarify(err, done=done)
-                    if err:
-                        return {"ok": False, "done": done, "error": err}
-                    guarded = getattr(getattr(self, "backend", None), "guard_retries", False) is True
-                    if guarded and resolved == self._last_action:
-                        return {
-                            "ok": False,
-                            "done": done,
-                            "not_repeated": True,
-                            "error": "Already acknowledged. Check the visible result before trying again.",
-                        }
-                    out = await self.s.live_act([resolved])
-                    status = out[-1] if out else "no result"
-                    if guarded and "(ok" in status and not resolved.startswith(("wait ", "move ")):
-                        protected = resolved.startswith(("click ", "type ")) or resolved in (
-                            "press enter",
-                            "press return",
-                        )
-                        self._last_action = resolved if protected else None
-                    done.append(status)
-                    failed = act_failed(status)
-                    if failed and act_denied(status):
-                        # Nothing was posted. A later check still belongs to
-                        # the previous action, if any.
-                        self.denials += 1
-                    else:
-                        self.last_act_t = self.s.clock.now()
-                    if failed:
-                        return {"ok": False, "done": done, "error": status}
+                try:
+                    for line in batch:
+                        resolved, err = await self._resolve_line(line.strip())
+                        if isinstance(err, Ambiguous):
+                            return self._clarify(err, done=done)
+                        if err:
+                            return {"ok": False, "done": done, "error": err}
+                        guarded = getattr(getattr(self, "backend", None), "guard_retries", False) is True
+                        if guarded and resolved == self._last_action:
+                            return {
+                                "ok": False,
+                                "done": done,
+                                "not_repeated": True,
+                                "error": "Already acknowledged. Check the visible result before trying again.",
+                            }
+                        dispatched = True
+                        out = await self.s.live_act([resolved])
+                        status = out[-1] if out else "no result"
+                        if guarded and "(ok" in status and not resolved.startswith(("wait ", "move ")):
+                            protected = resolved.startswith(("click ", "type ")) or resolved in (
+                                "press enter",
+                                "press return",
+                            )
+                            self._last_action = resolved if protected else None
+                        done.append(status)
+                        failed = act_failed(status)
+                        if failed and act_denied(status):
+                            # Nothing was posted. A later check still belongs to
+                            # the previous action, if any.
+                            self.denials += 1
+                        else:
+                            self.last_act_t = self.s.clock.now()
+                        if failed:
+                            return {"ok": False, "done": done, "error": status}
+                finally:
+                    if dispatched and not self.s.stopping and not self.s._closed:
+                        await self.s.label("Listening")
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -1105,7 +1183,12 @@ class LiveAgent:
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job
         if job is not None:
-            await asyncio.gather(job, return_exceptions=True)
+            try:
+                await asyncio.gather(asyncio.shield(job), return_exceptions=True)
+            except asyncio.CancelledError:
+                if not self.detached_job and job is self.s.job and not job.done():
+                    job.cancel()
+                raise
         d = self.s.describe_mcp(self.s.tasks.get(task_id))
         if self.s.stopping and self.s.current == task_id:
             # Stop closes the task just after its planner job returns.

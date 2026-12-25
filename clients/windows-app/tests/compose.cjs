@@ -266,10 +266,11 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       };
       return el;
     };
-    const events={}, ids={}, tasks=[], liveTexts=[];
+    const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[];
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
+    const openedMics=[];
     vm.runInNewContext(src,{
       crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
       window:{__TAURI__:{
@@ -279,6 +280,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="island_focus")return Promise.resolve();
           if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(false);}};
           if(name==="live_text"){liveTexts.push(payload);return Promise.resolve();}
+          if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
+          if(name==="panel"){panelCalls.push(payload);return Promise.resolve();}
           if(name==="request"){tasks.push(payload.req);return nextReply(payload.req);}
         }},
         event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
@@ -294,7 +297,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         createMediaStreamSource(){return {connect(){return {connect(){}};}};}
         createBiquadFilter(){return {frequency:{},Q:{},connect(){}};}
       },
-      navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
+      navigator:{mediaDevices:{getUserMedia:async()=>{const m=microphone();openedMics.push(m);return m;}}},
       btoa
     });
 
@@ -336,6 +339,87 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.live({payload:{stream:liveStream,kind:"speech",stage:"understood",text:"第一项"}});
     assert.equal(ids.choices.hidden,true);
     assert.equal(pill.classList.contains("has-choices"),false);
+
+    // Clicking mic during a connected live call mutes/unmutes hardware audio without calling panel("stop").
+    assert.equal(ids.mic.disabled,false,"mic must stay clickable during connected live session to mute");
+    const stopsBeforeMute=panelCalls.filter(x=>x?.action==="stop").length;
+    await ids.mic.onclick({isTrusted:true});
+    assert.equal(openedMics[0].track.readyState,"ended","hardware mic track stopped on mute");
+    assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false}]));
+    assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute,"muting must not trigger panel stop");
+    assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    // Unmuting re-acquires microphone and sends live_audio active=true.
+    await ids.mic.onclick({isTrusted:true});
+    assert.equal(openedMics.length,2,"unmuting opens fresh mic track");
+    assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false},{stream:liveStream,active:true}]));
+    // Backend audio_paused(paused: true, error) stops hardware mic track and shows error without cancelling live.
+    events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});
+    assert.equal(openedMics[1].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
+    assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    // Step progress while muted displays muted status instead of barge-in hint.
+    events.progress({payload:{event:"step",verb:"click"}});
+    assert.equal(ids.caption.firstElementChild.textContent,"执行中");
+    assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
   }
-  console.log("PASS disambiguation options (non-live click, live_text, voice-first clear, untrusted/duplicate guards)");
+  // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
+  {
+    const makeEl=()=>{
+      const classes=new Set();
+      const children=[];
+      const el={
+        value:"",hidden:false,textContent:"",title:"",type:"",children,
+        firstElementChild:{textContent:"",append(){}},lastElementChild:{textContent:""},
+        focus(){},blur(){},dataset:{},setAttribute(){},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        append(...nodes){children.push(...nodes);}
+      };
+      return el;
+    };
+    const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[];
+    const pill=makeEl();
+    const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
+    vm.runInNewContext(src,{
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      window:{__TAURI__:{
+        core:{invoke(name,payload){
+          if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="journal_ui")return Promise.resolve(true);
+          if(name==="island_focus")return Promise.resolve();
+          if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(false);}};
+          if(name==="native_mic_start"){nativeCalls.push(["start",payload.stream]);return Promise.resolve({ok:true});}
+          if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
+          if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
+          if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
+          if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
+        }},
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+      }},
+      document:{getElementById,createElement:()=>makeEl()},
+      addEventListener(name,fn){events[name]=fn;},
+      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      AudioContext:class{
+        constructor(){this.state="running";this.destination={};}
+        async resume(){}
+        close(){this.state="closed";}
+      },
+      navigator:{mediaDevices:{}},
+      btoa
+    });
+    ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    const stream=tasks.at(-1).stream;
+    events.live({payload:{stream,kind:"state",on:true}});
+    await ids.mic.onclick({isTrusted:true});
+    assert.ok(nativeCalls.some(([k,v])=>k==="stop"&&v===stream),"mute must stop native WASAPI mic");
+    assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false}]));
+    await ids.mic.onclick({isTrusted:true});
+    assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"unmute must restart native WASAPI mic");
+    assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
+  }
+  console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 })().catch(error=>{console.error(error);process.exitCode=1});

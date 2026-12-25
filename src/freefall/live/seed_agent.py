@@ -635,11 +635,32 @@ class SeedRealtimeAgent(LiveAgent):
             timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
-    async def close(self) -> None:
+    def is_running_task(self) -> bool:
+        if self.hosted:
+            return False
+        if hasattr(self.backend, "active_task"):
+            return not self.closed and (
+                bool(self.backend.active_task) or any(not t.done() for t in self.tasks) or self.s.acting
+            )
+        return super().is_running_task()
+
+    def pause_audio(self) -> bool:
+        if not super().pause_audio():
+            return False
+        self._pending_bytes = 0
+        discard = getattr(self.backend, "discard_input_audio", None)
+        if callable(discard):
+            discard()
+        self.confirmation = None
+        self._approval_mic = None
+        self._approval_start = None
+        return True
+
+    async def close(self, *, keep_task: bool = False) -> None:
         if self.hosted:
             self.hosted.clear()
         try:
-            await super().close()
+            await super().close(keep_task=keep_task)
         finally:
             try:
                 await self.probe.close("closed" if self.s._closed else self.end_reason)
@@ -667,7 +688,7 @@ class SeedRealtimeAgent(LiveAgent):
         return self._pending_bytes + size > self._pending_limit or self.audio_q.full()
 
     def feed_audio(self, pcm: bytes) -> None:
-        if self.closed or not pcm:
+        if self.closed or self._audio_paused or not pcm:
             return
         # Swift discards pre-ack PCM. Even digital silence is a valid packet.
         self._pending_bytes += len(pcm)
@@ -839,11 +860,14 @@ class SeedRealtimeAgent(LiveAgent):
             # The client owns the microphone watchdog. A gap in capture
             # is not a failed network write. Close cancels this waiter.
             pcm = await self.audio_q.get()
+            if self._audio_paused:
+                self._pending_bytes = max(0, self._pending_bytes - len(pcm or b""))
+                continue
             if not pcm or self._pending_bytes > self._pending_limit:
                 self._record("stream_error", stage="audio")
                 self.metrics.errors.append("_audio: backlog")
                 return  # Recreate the stream without replaying stale commands.
-            self._pending_bytes -= len(pcm)
+            self._pending_bytes = max(0, self._pending_bytes - len(pcm))
             async with asyncio.timeout(3):
                 # Preserve Windows drift control without dropping any voiced audio.
                 if getattr(self.s, "platform", "") == "windows" and self._pending_bytes > 4800 and not any(pcm):
@@ -854,6 +878,7 @@ class SeedRealtimeAgent(LiveAgent):
     def _frame_allowed(self, frame) -> bool:
         return (
             not self.closed
+            and not (self._audio_paused and not self.is_running_task())
             and self.s.live is self
             and not self.s._closed
             and self.s.mode == self._mode
