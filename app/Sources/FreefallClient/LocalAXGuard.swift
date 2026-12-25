@@ -19,13 +19,18 @@ public struct AXTargetSnapshot: Equatable, Sendable {
     public let label: String
     public let value: String
     public let dialog: String
+    /// Title/label of the enclosing dialog/sheet/window default button (`AXDefaultButton`),
+    /// activated when the user or agent presses Return/Enter.
+    public let defaultButton: String
 
-    public init(role: String = "", title: String = "", label: String = "", value: String = "", dialog: String = "") {
+    public init(role: String = "", title: String = "", label: String = "", value: String = "",
+                dialog: String = "", defaultButton: String = "") {
         self.role = role
         self.title = title
         self.label = label
         self.value = value
         self.dialog = dialog
+        self.defaultButton = defaultButton
     }
 
     public var combinedText: String {
@@ -34,6 +39,28 @@ public struct AXTargetSnapshot: Equatable, Sendable {
 
     public var nameText: String {
         [title, label].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+/// Structured result of an Accessibility inspection within the strict 50 ms IPC budget.
+/// Distinguishes clean empty/canvas surfaces (`.empty`) from IPC timeouts (`.timedOut`)
+/// and disabled/failing AX IPC (`.unavailable`), enabling fail-closed behavior on timeout.
+public enum AXReadOutcome: Equatable, Sendable {
+    case resolved(AXTargetSnapshot)
+    case empty
+    case timedOut
+    case unavailable(Int32)
+
+    public var snapshot: AXTargetSnapshot? {
+        if case .resolved(let snap) = self { return snap }
+        return nil
+    }
+
+    public var isFailure: Bool {
+        switch self {
+        case .timedOut, .unavailable: return true
+        case .resolved, .empty: return false
+        }
     }
 }
 
@@ -128,19 +155,56 @@ public final class LocalAXGuard {
     /// triggers the `ClickPacing` countdown prompt only when a high-risk keyword matches.
     public func review(point: CGPoint, verb: String) -> ClickPacingDecision {
         guard let snap = reader(point) else { return .proceed }
-        guard let matched = matchRiskKeyword(in: snap) else { return .proceed }
-        let req = ClickPacingRequest(
-            point: point,
-            verb: verb,
-            matchedKeyword: matched,
-            targetText: snap.combinedText,
-            countdownSeconds: countdownSeconds
-        )
-        return prompt(req)
+        return reviewOutcome(.resolved(snap), point: point, verb: verb)
     }
 
-    public func matchRiskKeyword(in snap: AXTargetSnapshot) -> String? {
-        Self.matchRiskKeyword(in: snap, riskKeywords: riskKeywords, safePhrases: safePhrases)
+    /// Evaluate a structured `AXReadOutcome`. Fails closed into manual `ClickPacing`
+    /// confirmation whenever AX IPC times out (50 ms) or is unavailable, and checks
+    /// enclosing dialog default buttons for Return/Enter submission.
+    public func reviewOutcome(_ outcome: AXReadOutcome, point: CGPoint, verb: String,
+                              forReturnSubmit: Bool = false) -> ClickPacingDecision {
+        switch outcome {
+        case .empty:
+            return .proceed
+        case .timedOut:
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: "ax_timeout",
+                targetText: "AX timeout (50ms)",
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        case .unavailable(let code):
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: "ax_unavailable(\(code))",
+                targetText: "AX unavailable",
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        case .resolved(let snap):
+            guard let matched = Self.matchRiskKeyword(
+                in: snap,
+                riskKeywords: riskKeywords,
+                safePhrases: safePhrases,
+                forReturnSubmit: forReturnSubmit
+            ) else { return .proceed }
+            let req = ClickPacingRequest(
+                point: point,
+                verb: verb,
+                matchedKeyword: matched,
+                targetText: snap.combinedText.isEmpty ? snap.defaultButton : snap.combinedText,
+                countdownSeconds: countdownSeconds
+            )
+            return prompt(req)
+        }
+    }
+
+    public func matchRiskKeyword(in snap: AXTargetSnapshot, forReturnSubmit: Bool = false) -> String? {
+        Self.matchRiskKeyword(in: snap, riskKeywords: riskKeywords, safePhrases: safePhrases,
+                              forReturnSubmit: forReturnSubmit)
     }
 
     public static func isBacksOut(_ snap: AXTargetSnapshot, safePhrases: [String] = defaultSafePhrases) -> Bool {
@@ -151,7 +215,15 @@ public final class LocalAXGuard {
     }
 
     static func matchRiskKeyword(in snap: AXTargetSnapshot, riskKeywords: [String] = defaultRiskKeywords,
-                                 safePhrases: [String] = defaultSafePhrases) -> String? {
+                                 safePhrases: [String] = defaultSafePhrases,
+                                 forReturnSubmit: Bool = false) -> String? {
+        // On Return/Enter inside a macOS dialog/sheet, the default button fires even when
+        // keyboard focus sits on a non-button control or Cancel button.
+        if forReturnSubmit, !snap.defaultButton.isEmpty,
+           let defaultMatch = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
+                                           label: "", riskKeywords: riskKeywords) {
+            return defaultMatch
+        }
         if isBacksOut(snap, safePhrases: safePhrases) { return nil }
         // Never treat user-typed text inside a text field as a high-risk button caption.
         let ownText = AXNode.textRoles.contains(snap.role) ? snap.nameText : snap.combinedText
@@ -216,12 +288,29 @@ public final class LocalAXGuard {
     public static func matchRiskKeyChord(keys: [String], held: Set<String> = []) -> String? {
         let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
         if normalized.contains("cmd") && (normalized.contains("delete") || normalized.contains("forwarddelete")) {
-            return normalized.contains("shift") ? "⌘⇧Delete" : (normalized.contains("option") ? "⌘⌥Delete" : "⌘Delete")
+            if normalized.contains("option") && normalized.contains("shift") { return "⌘⌥⇧Delete" }
+            if normalized.contains("shift") { return "⌘⇧Delete" }
+            if normalized.contains("option") { return "⌘⌥Delete" }
+            return "⌘Delete"
         }
         if normalized.contains("shift") && normalized.contains("forwarddelete") {
             return "⇧ForwardDelete"
         }
         return nil
+    }
+
+    /// True when a keyboard command triggers Return/Enter submission (activating a dialog's default button).
+    public static func isReturnSubmit(_ command: Command, held: Set<String> = []) -> Bool {
+        switch command {
+        case .press(let keys):
+            let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
+            let hasShortcutModifier = normalized.contains("cmd") || normalized.contains("control") || normalized.contains("option")
+            return normalized.contains("return") && !hasShortcutModifier
+        case .type(let text):
+            return text.contains("\n") || text.contains("\r")
+        default:
+            return false
+        }
     }
 
     /// True when a keyboard command can activate the currently focused button or dialog.
@@ -253,66 +342,128 @@ public final class LocalAXGuard {
 
     /// Default macOS system-wide AX hit-test with a strict 50 ms IPC timeout so it never stalls clicks.
     public static func systemAXRead(at point: CGPoint) -> AXTargetSnapshot? {
+        systemAXReadOutcome(at: point).snapshot
+    }
+
+    /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
+    public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
-        guard err == .success, let el = raw else { return nil }
-        return snapshot(AXNode(el))
+        if err == .success, let el = raw {
+            return snapshot(AXNode(el)).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
     }
 
     static func appAXRead(pid: pid_t, at point: CGPoint) -> AXTargetSnapshot? {
+        appAXReadOutcome(pid: pid, at: point).snapshot
+    }
+
+    static func appAXReadOutcome(pid: pid_t, at point: CGPoint) -> AXReadOutcome {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
-        guard let node = app.elementOrDeepest(at: point), node.pid == pid else { return nil }
-        return snapshot(node)
+        var raw: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
+        if err == .cannotComplete { return .timedOut }
+        if err == .apiDisabled { return .unavailable(err.rawValue) }
+        guard let node = app.elementOrDeepest(at: point), node.pid == pid else { return .empty }
+        return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
     }
 
     /// Read the currently focused system-wide AX element with a 50 ms IPC timeout.
     public static func systemFocusedTarget() -> AXTargetSnapshot? {
+        systemFocusedOutcome().snapshot
+    }
+
+    /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
+    public static func systemFocusedOutcome() -> AXReadOutcome {
         let sys = AXNode.systemWide
         AXUIElementSetMessagingTimeout(sys.element, 0.05)
-        guard let node = sys.focused else { return nil }
-        return snapshot(node)
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(sys.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            return snapshot(AXNode(value as! AXUIElement)).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
     }
 
     /// Read the currently focused AX element of a specific application with a 50 ms IPC timeout.
     static func appFocusedTarget(pid: pid_t) -> AXTargetSnapshot? {
-        let app = AXNode.application(pid: pid)
-        AXUIElementSetMessagingTimeout(app.element, 0.05)
-        guard let node = app.focused, node.pid == pid else { return nil }
-        return snapshot(node)
+        appFocusedOutcome(pid: pid).snapshot
     }
 
-    private static func enclosingDialogText(for node: AXNode) -> String {
+    static func appFocusedOutcome(pid: pid_t) -> AXReadOutcome {
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let node = AXNode(value as! AXUIElement)
+            guard node.pid == pid else { return .empty }
+            return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
+        }
+        return classifyAXError(err)
+    }
+
+    static func classifyAXError(_ err: AXError) -> AXReadOutcome {
+        switch err {
+        case .cannotComplete:
+            return .timedOut
+        case .noValue, .attributeUnsupported, .invalidUIElement, .notImplemented, .parameterizedAttributeUnsupported:
+            return .empty
+        default:
+            return .unavailable(err.rawValue)
+        }
+    }
+
+    private static func defaultButtonTitle(on container: AXNode) -> String {
+        AXUIElementSetMessagingTimeout(container.element, 0.05)
+        guard let btn = container.node(kAXDefaultButtonAttribute) else { return "" }
+        AXUIElementSetMessagingTimeout(btn.element, 0.05)
+        let text = [btn.title, btn.label].filter { !$0.isEmpty }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(text.prefix(80))
+    }
+
+    private static func enclosingDialogContext(for node: AXNode) -> (dialog: String, defaultButton: String) {
         var cursor = node.parent
+        var dialogText = ""
+        var defaultBtn = ""
         for _ in 0..<8 {
             guard let parent = cursor else { break }
             AXUIElementSetMessagingTimeout(parent.element, 0.05)
             let role = parent.role
             let subrole = parent.subrole
-            if role == "AXDialog" || role == "AXSheet" || role == "AXPopover"
-                || subrole == "AXDialog" || subrole == "AXSystemDialog" {
-                var parts: [String] = []
-                if !parent.title.isEmpty { parts.append(parent.title) }
-                if !parent.label.isEmpty { parts.append(parent.label) }
-                if parts.isEmpty {
-                    for child in parent.children.prefix(8) where child.role == "AXStaticText" {
-                        AXUIElementSetMessagingTimeout(child.element, 0.05)
-                        let text = (child.value ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !text.isEmpty {
-                            parts.append(text)
-                            if parts.count >= 3 { break }
+            let isDialog = role == "AXDialog" || role == "AXSheet" || role == "AXPopover"
+                || subrole == "AXDialog" || subrole == "AXSystemDialog"
+            if isDialog {
+                if defaultBtn.isEmpty { defaultBtn = defaultButtonTitle(on: parent) }
+                if dialogText.isEmpty {
+                    var parts: [String] = []
+                    if !parent.title.isEmpty { parts.append(parent.title) }
+                    if !parent.label.isEmpty { parts.append(parent.label) }
+                    if parts.isEmpty {
+                        for child in parent.children.prefix(8) where child.role == "AXStaticText" {
+                            AXUIElementSetMessagingTimeout(child.element, 0.05)
+                            let text = (child.value ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !text.isEmpty {
+                                parts.append(text)
+                                if parts.count >= 3 { break }
+                            }
                         }
                     }
+                    let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !joined.isEmpty { dialogText = String(joined.prefix(120)) }
                 }
-                let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !joined.isEmpty { return String(joined.prefix(120)) }
+            } else if role == "AXWindow", defaultBtn.isEmpty {
+                defaultBtn = defaultButtonTitle(on: parent)
             }
             if role == "AXApplication" || role == "AXWindow" { break }
             cursor = parent.parent
         }
-        return ""
+        return (dialogText, defaultBtn)
     }
 
     private static func snapshot(_ node: AXNode) -> AXTargetSnapshot? {
@@ -320,12 +471,14 @@ public final class LocalAXGuard {
         AXUIElementSetMessagingTimeout(el, 0.05)
         let pid = node.pid
         guard pid > 0 else { return nil }
+        let enclosing = enclosingDialogContext(for: node)
         var snapshot = AXTargetSnapshot(
             role: node.role,
             title: node.title,
             label: node.label,
             value: node.isSecure ? "" : node.value ?? "",
-            dialog: enclosingDialogText(for: node)
+            dialog: enclosing.dialog,
+            defaultButton: enclosing.defaultButton
         )
         snapshot.identity = .init(pid: pid, element: el)
         return snapshot

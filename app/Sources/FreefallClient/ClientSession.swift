@@ -301,10 +301,34 @@ public final class ClientSession {
         capturer?.setSkydiveSampling(skydiveSamplingActive)
     }
     private var localReview: (id: String, resolve: (Bool) -> Void)?
-    var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead
-    var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead
-    var readFocusedTarget: () -> AXTargetSnapshot? = LocalAXGuard.systemFocusedTarget
-    var readAppFocusedTarget: (pid_t) -> AXTargetSnapshot? = LocalAXGuard.appFocusedTarget
+    var readClickOutcome: (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome
+    var readAppClickOutcome: (pid_t, CGPoint) -> AXReadOutcome = LocalAXGuard.appAXReadOutcome
+    var readFocusedOutcome: () -> AXReadOutcome = LocalAXGuard.systemFocusedOutcome
+    var readAppFocusedOutcome: (pid_t) -> AXReadOutcome = LocalAXGuard.appFocusedOutcome
+    var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead {
+        didSet {
+            let reader = readClickTarget
+            readClickOutcome = { reader($0).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead {
+        didSet {
+            let reader = readAppClickTarget
+            readAppClickOutcome = { reader($0, $1).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readFocusedTarget: () -> AXTargetSnapshot? = LocalAXGuard.systemFocusedTarget {
+        didSet {
+            let reader = readFocusedTarget
+            readFocusedOutcome = { reader().map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readAppFocusedTarget: (pid_t) -> AXTargetSnapshot? = LocalAXGuard.appFocusedTarget {
+        didSet {
+            let reader = readAppFocusedTarget
+            readAppFocusedOutcome = { reader($0).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
 
     public convenience init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.init(config: config, overlay: overlay, poster: nil)
@@ -2750,6 +2774,8 @@ public final class ClientSession {
         }()
         let reviewFocusKey = reviewAct && keyChordRisk == nil
             && LocalAXGuard.needsFocusReview(command, held: Set(backend.held.keys))
+        let isReturnSubmit = reviewFocusKey
+            && LocalAXGuard.isReturnSubmit(command, held: Set(backend.held.keys))
         let point = reviewClick ? command.point.flatMap { p in
             mapping.map { m in
                 let g = m.toGlobal(Double(p.x), Double(p.y))
@@ -2781,26 +2807,27 @@ public final class ClientSession {
             guard self.generation == ticket else { return }
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
-            let target: AXTargetSnapshot?
+            let axOutcome: AXReadOutcome
             if let point, scopedClick {
                 if let owner, process == nil || owner == process {
-                    target = self.readAppClickTarget(owner.pid, point)
+                    axOutcome = self.readAppClickOutcome(owner.pid, point)
                 } else {
-                    target = nil
+                    axOutcome = .empty
                 }
             } else if let point {
-                target = self.readClickTarget(point)
+                axOutcome = self.readClickOutcome(point)
             } else if reviewFocusKey {
                 if self.config.isPrivate, let bound = backend.boundTarget() {
-                    target = self.readAppFocusedTarget(bound.pid)
+                    axOutcome = self.readAppFocusedOutcome(bound.pid)
                 } else if backend.mode == .background, let pid = backend.targetPID(at: nil, waitForLaunch: false) {
-                    target = self.readAppFocusedTarget(pid)
+                    axOutcome = self.readAppFocusedOutcome(pid)
                 } else {
-                    target = self.readFocusedTarget()
+                    axOutcome = self.readFocusedOutcome()
                 }
             } else {
-                target = nil
+                axOutcome = .empty
             }
+            let target = axOutcome.snapshot
             guard self.generation == ticket else { return }
             let approvedSnapshot: AXTargetSnapshot?
             let wasApproved: Bool
@@ -2828,6 +2855,22 @@ public final class ClientSession {
                 self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
                 (directPixels && !self.liveTargetsUnchanged(command, since: seq)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure {
+                // Fail-closed on 50 ms AX IPC timeout or unavailable AX: never fire an
+                // unreviewed click or submit key without manual countdown confirmation.
+                let summary = reviewClick
+                    ? tr("辅助功能检测超时（50ms），无法确认点击目标是否高危，仍要点击吗？",
+                         "Accessibility check timed out (50 ms) and could not verify the click target. Click anyway?")
+                    : tr("辅助功能检测超时（50ms），无法确认当前焦点是否高危，仍要执行按键吗？",
+                         "Accessibility check timed out (50 ms) and could not verify the focused control. Continue?")
+                let failureCode = axOutcome == .timedOut ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
+                                              refusalError: failureCode) {
+                        session.work.async { dispatch(.approved(nil), process: owner) }
+                    }
+                }
+                return
             } else if !wasApproved, let chord = keyChordRisk {
                 let summary = tr("要执行删除快捷键（\(chord)）吗？", "Run delete shortcut (\(chord))?")
                 self.onMainIfCurrent(ticket) { session in
@@ -2837,7 +2880,7 @@ public final class ClientSession {
                 }
                 return
             } else if !wasApproved, (reviewClick || reviewFocusKey),
-                      let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
+                      let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target, forReturnSubmit: isReturnSubmit) {
                 let summary = reviewClick
                     ? tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
                     : tr("当前焦点含「\(keyword)」，确认执行按键操作吗？",
@@ -2916,8 +2959,10 @@ public final class ClientSession {
         }
     }
 
-    private func askForLocalReview(_ cmd: WireCommand, summary: String, surface: UUID, ticket: UUID, proceed: @escaping () -> Void) {
-        let refusal = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none")
+    private func askForLocalReview(_ cmd: WireCommand, summary: String, surface: UUID, ticket: UUID,
+                                   refusalError: String = "local_ax_guard_cancelled",
+                                   proceed: @escaping () -> Void) {
+        let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
         guard let model = overlay?.model, model.confirm == nil, skydive else {
             finish(cmd, refusal)
             return
