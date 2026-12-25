@@ -303,7 +303,9 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
         replies = (
             ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 18 + ["done checked\n"]
         )
-        agent = session.live = QwenDirectLiveAgent(session, adapter=_StubAdapter(replies), max_steps=20)
+        agent = session.live = QwenDirectLiveAgent(
+            session, adapter=_StubAdapter(replies), max_steps=20, stall_limit=0.0
+        )
         await agent.start()
         try:
             session.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400))

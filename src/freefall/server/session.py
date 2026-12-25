@@ -2717,6 +2717,95 @@ class Session:
         with suppress(Exception):
             await self.label("Listening")
 
+    def _live_strategy_provider(self):
+        """Return a RaixisProvider for text-only strategy confirmation when eligible, else None."""
+        from ..providers.raixis import RaixisProvider
+
+        try:
+            provider = get_provider(self.cfg.provider, self.cfg)
+        except Exception:
+            provider = None
+        if isinstance(provider, RaixisProvider):
+            return provider
+        active_live = self.live or self._qwen_text_agent
+        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_SKYDIVE:
+            try:
+                hosted = get_provider(RAIXIS_SEED, self.cfg)
+            except Exception:
+                return None
+            if isinstance(hosted, RaixisProvider):
+                return hosted
+        return None
+
+    def live_strategy_options(self, text: str) -> dict:
+        """Zero-network check for whether a live voice/text request matches a local strategy."""
+        cleaned = (text or "").strip()
+        if (
+            not cleaned
+            or len(cleaned) > 512
+            or self.local
+            or self.mode in ("dry-run", "guide")
+            or not (
+                resolve_platform(self.platform) == "macos"
+                or (
+                    resolve_platform(self.platform) == "windows"
+                    and self.mode == "background"
+                    and self.private_capture
+                    and "input.single_window" in self.capabilities
+                )
+            )
+        ):
+            return {}
+        options = strategy.candidates(cleaned)
+        if not options:
+            return {}
+        return options if self._live_strategy_provider() is not None else {}
+
+    async def try_live_strategy(self, text: str, *, text_input: bool = False) -> str | None:
+        """Hand off an explicit continuous-strategy request (e.g. 2048) from fast-brain to local strategy.
+
+        Preserves ADR 0001 boundaries: text-only Raixis gateway confirmation (no frame),
+        strict single-window background enforcement, SafetyGate, and immediate stop/takeover release.
+        Returns the strategy status ('done' | 'asked' | 'stopped' | 'unverified') when handled, else None.
+        """
+        cleaned = (text or "").strip()
+        options = self.live_strategy_options(cleaned)
+        if not options:
+            return None
+        provider = self._live_strategy_provider()
+        if provider is None:
+            return None
+        current = asyncio.current_task()
+        if self.job is not None and not self.job.done() and self.job is not current:
+            return None
+        brain = self.brain(planning=True, model=provider)
+        options = strategy.eligible(self, brain, cleaned)
+        if not options:
+            return None
+
+        prev_job = self.job
+        prev_planning = self.planning
+        self.job = current
+        self.planning = brain
+        brain.agent_trace_sink = log
+        try:
+            await self.label("Working")
+            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
+                result = await strategy.execute(brain, cleaned, options, deadline)
+        finally:
+            self.planning = prev_planning
+            self.job = prev_job
+            if not self._closed and not self.stopping:
+                await self.label("Listening")
+
+        reply_text = (result.summary or result.error or "").strip()
+        if reply_text and not (self._closed or self.stopping or brain._stopping()):
+            if text_input:
+                await self.emit("say", text=reply_text)
+            else:
+                await self.emit("live.transcript", role="agent", text=reply_text, final=True)
+        return result.status
+
     async def plan(self, b, t, routine=None, *, options=None):
         from ..windows_timing import mark, planner_run, request_number
 

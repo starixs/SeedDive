@@ -211,6 +211,9 @@ class BrainConfig:
     # (and not in guide or dry-run mode), turns that make verified local
     # progress may extend one turn at a time up to this hard cap.
     max_turns_hard: int | None = None
+    # Early A -> B -> A oscillation breaker for long-horizon runs (when
+    # max_turns exceeds the short default budget). 0 disables early halt.
+    early_oscillation_limit: int = 3
     extend_min_remaining_s: float = EXTEND_MIN_REMAINING_S
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -627,6 +630,7 @@ class Brain:
         self._task_done_count = 0
         self._progress_actions: list[str] = []
         self._state_history: list[tuple[bytes | None, tuple | None, tuple | None]] = []
+        self._oscillation_streak = 0
         self._last_early_checked_turn = 0
         self._app_state_wait_s = 0.0
 
@@ -3598,14 +3602,22 @@ class Brain:
             else max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
         )
         can_auto_extend = hard_limit > self.cfg.max_turns
+        early_osc_enabled = (
+            not self.cfg.guide
+            and not self.cfg.dry_run
+            and self.cfg.early_oscillation_limit > 0
+            and self.cfg.max_turns > 10
+        )
+        track_state_history = can_auto_extend or early_osc_enabled
         self._turn_budget = self.cfg.max_turns
         result.base_max_turns = self.cfg.max_turns
         result.extensions = 0
         result.stop_detail = ""
         self._progress_actions = []
         self._task_done_count = 0
+        self._oscillation_streak = 0
         self._last_early_checked_turn = 0
-        if can_auto_extend:
+        if track_state_history:
             initial_frame = self.ring.newest() or first
             self._state_history = [
                 (
@@ -3935,14 +3947,14 @@ class Brain:
                     break
             if self._after_repeat(changes0, result):
                 break
-            frame_after = self.ring.newest() if can_auto_extend else None
+            frame_after = self.ring.newest() if track_state_history else None
             elem_after = None
             app_after = None
             thumb_after = None
-            if can_auto_extend:
+            if track_state_history:
                 table_after = (
                     await self._wait_elements(frame_after, 0.2)
-                    if frame_after is not None and turn >= self._turn_budget
+                    if can_auto_extend and frame_after is not None and turn >= self._turn_budget
                     else None
                 )
                 if self.killswitch.stopped:
@@ -3951,6 +3963,27 @@ class Brain:
                 elem_after = self._element_signature(frame_after, table=table_after)
                 app_after = self._app_window_signature(frame_after)
                 thumb_after = self._thumb_bytes(frame_after)
+            if early_osc_enabled and turn < self._turn_budget and self._turn_mutated:
+                if self._task_done_count > task_done_before:
+                    self._oscillation_streak = 0
+                elif self._revisited_earlier_state(thumb_after, elem_after, app_after):
+                    self._oscillation_streak += 1
+                    if self._oscillation_streak >= self.cfg.early_oscillation_limit:
+                        result.status = "stuck"
+                        result.stop_detail = "oscillation"
+                        result.error = (
+                            f"Stopped after {turn} turns: screen state oscillated between previous views "
+                            "without new progress."
+                        )
+                        self._log("oscillation_halt", turn=turn, streak=self._oscillation_streak)
+                        self._progress(stuck="oscillation", streak=self._oscillation_streak)
+                        break
+                    self.feedback.append(
+                        "The screen returned to an earlier state without new progress. "
+                        "Do not repeat the same back-and-forth loop; try a different path or ask the user."
+                    )
+                else:
+                    self._oscillation_streak = 0
             if turn >= self._turn_budget:
                 # Before terminating with max_turns (or spending an extra turn
                 # beyond the soft limit), run one read-only completion check on
@@ -4017,7 +4050,7 @@ class Brain:
                         self._progress(extend_denied=reason)
                 elif hard_limit > self.cfg.max_turns:
                     result.stop_detail = "hard_limit"
-            if can_auto_extend:
+            if track_state_history:
                 self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
                     -OSCILLATION_HISTORY_LIMIT:
                 ]

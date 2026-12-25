@@ -21,6 +21,7 @@ from .adapters.base import ModelSessionAdapter, TurnTelemetry
 from .audio import EnergyVAD, SpectralSileroVAD, SpeechOnsetGate, VADUtterance, is_filler_transcript, pcm16_to_wav
 from .context import CompactionPolicy, ContextManager
 from .dsl import ActionCommand, DSLStreamParser, StreamActionEvent
+from .progress import TaskProgress
 from .vision import (
     ClickCalibration,
     ScaledFrame,
@@ -92,6 +93,8 @@ class SkydiveRuntime:
         enable_roi_guard: bool = True,
         roi_threshold: float = 28.0,
         max_steps: int = 8,
+        max_observe_steps: int = 0,
+        stall_limit: float = 0.0,
         settle_delay_s: float = 0.05,
         on_step: Callable[[StepTrace], None] | None = None,
     ) -> None:
@@ -102,6 +105,8 @@ class SkydiveRuntime:
         self.enable_roi_guard = enable_roi_guard
         self.roi_threshold = roi_threshold
         self.max_steps = max_steps
+        self.max_observe_steps = max(0, int(max_observe_steps))
+        self.stall_limit = float(stall_limit)
         self.settle_delay_s = settle_delay_s
         self.on_step = on_step
 
@@ -180,8 +185,15 @@ class SkydiveRuntime:
         last_receipt_str = ""
         pending_text = user_text
         pending_pcm = audio_pcm
+        progress = TaskProgress(stall_limit=self.stall_limit)
+        action_steps = 0
+        observe_steps = 0
+        step_idx = 0
 
-        for _ in range(self.max_steps):
+        while True:
+            if action_steps >= self.max_steps or step_idx >= self.max_steps + self.max_observe_steps:
+                result.final_status = "max_steps"
+                break
             if self._cancel_event.is_set():
                 result.final_status = "cancelled"
                 break
@@ -190,7 +202,13 @@ class SkydiveRuntime:
             if self._cancel_event.is_set():
                 result.final_status = "cancelled"
                 break
-            next_tier = "cruise"
+            if step_idx == 0:
+                progress.seed_initial_state(frame.jpeg)
+            review_hint = progress.next_hint(frame.jpeg) if self.stall_limit > 0 else ""
+            if self.stall_limit > 0 and progress.consume_inspect_flag():
+                next_tier = "inspect"
+            else:
+                next_tier = "cruise"
             cursor = self.env.current_cursor_norm()
             wav = pcm16_to_wav(pending_pcm) if pending_pcm else None
 
@@ -199,6 +217,7 @@ class SkydiveRuntime:
                 frame=frame,
                 audio_wav=wav,
                 cursor_norm=cursor,
+                sei_note=review_hint,
                 receipt=last_receipt_str,
                 recalled_frame=recalled_frame,
             )
@@ -357,8 +376,33 @@ class SkydiveRuntime:
                 break
             if self.settle_delay_s > 0:
                 await self._interruptible(asyncio.sleep(self.settle_delay_s))
-        else:
-            result.final_status = "max_steps"
+
+            last_cmd = commands[-1]
+            progress.observe(last_cmd, frame.jpeg)
+            novel_note = False
+            for c in commands:
+                if c.verb == "note" and progress.record_note_output(str(c.args.get("text", ""))):
+                    novel_note = True
+            is_obs_only = all(c.verb in ("inspect", "load_history") for c in commands)
+            if self.stall_limit > 0:
+                after_frame = await self.env.capture_frame(tier="cruise")
+                verdict = progress.evaluate_step(
+                    verbs=[c.verb for c in commands],
+                    receipts=[r.status for r in receipts],
+                    before_jpeg=frame.jpeg,
+                    after_jpeg=after_frame.jpeg,
+                    novel_note_written=novel_note,
+                    is_pure_observe=is_obs_only,
+                )
+                if verdict.should_halt:
+                    result.final_status = "stuck"
+                    result.final_text = progress.limit_message(f"stall:{verdict.halt_reason}", action_steps=action_steps)
+                    break
+            if is_obs_only and observe_steps < self.max_observe_steps:
+                observe_steps += 1
+            else:
+                action_steps += 1
+            step_idx += 1
 
         await self.flush_writes()
         self.context.set_task(task_id, task_title or user_text or "voice-task", result.final_status)

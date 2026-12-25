@@ -57,7 +57,7 @@ def test_a_blip_before_any_line_is_planned_once_more(exc):
     assert len(provider.calls) == 2
     assert _clicks(backend) == 1
     assert result.status != "error", result.error
-    assert turn_of(provider.calls[0]) == turn_of(provider.calls[1]) == "Turn 1 of 1"
+    assert turn_of(provider.calls[0]) == turn_of(provider.calls[1]) == "Turn 1"
     assert waits == [1.0]
 
 
@@ -146,7 +146,7 @@ def test_a_stop_during_the_wait_ends_the_task_without_planning_again():
 def test_once_per_turn_a_later_turn_may_retry_too():
     blip = ProviderError("HTTP 503 from x", status=503)
     result, provider, backend, waits = run(blip, "click 100 200\n", blip, "click 300 400\n", max_turns=2)
-    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 2", "Turn 1 of 2", "Turn 2 of 2", "Turn 2 of 2"]
+    assert [turn_of(c) for c in provider.calls] == ["Turn 1", "Turn 1", "Turn 2", "Turn 2"]
     assert _clicks(backend) == 2 and waits == [1.0, 1.0]
     assert result.status != "error", result.error
 

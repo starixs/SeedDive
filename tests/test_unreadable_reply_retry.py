@@ -52,7 +52,7 @@ def run(*replies, max_turns=4):
 
 
 def turn_of(call) -> str:
-    """The "Turn N of M" the planner was told in that call."""
+    """The "Turn N" the planner was told in that call (ceiling intentionally hidden)."""
     text = call["messages"][1].content
     return text[text.rindex("Turn ") :].split(".")[0]
 
@@ -70,8 +70,9 @@ def test_an_unreadable_reply_before_any_line_is_planned_once_more():
     assert len(provider.calls) == 2
     assert _clicks(backend) == 1
     assert result.status != "error", result.error
-    # The same turn again, with the reason; it does not use up a turn.
-    assert turn_of(provider.calls[0]) == turn_of(provider.calls[1]) == "Turn 1 of 1"
+    # The same turn again, with the reason; it does not use up a turn, and never leaks countdown ceilings.
+    assert turn_of(provider.calls[0]) == turn_of(provider.calls[1]) == "Turn 1"
+    assert " of " not in turn_of(provider.calls[0])
     note = provider.calls[1]["messages"][1].content
     assert "could not be read by the model server" in note and "plain command lines" in note
     assert result.turns == 1
@@ -108,7 +109,7 @@ def test_once_per_turn_a_later_turn_may_be_planned_again_too():
         "click 300 400\n",  # turn 2, after its own retry
         max_turns=2,
     )
-    assert [turn_of(c) for c in provider.calls] == ["Turn 1 of 2", "Turn 1 of 2", "Turn 2 of 2", "Turn 2 of 2"]
+    assert [turn_of(c) for c in provider.calls] == ["Turn 1", "Turn 1", "Turn 2", "Turn 2"]
     assert _clicks(backend) == 2
     assert result.status != "error", result.error
     assert result.turns == 2

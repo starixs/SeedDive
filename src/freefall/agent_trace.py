@@ -292,6 +292,7 @@ _RECEIPT_ALIASES: dict[str, str] = {
     "dispatched_check_new_frame": "dispatched",
     "field_value_verified": "verified",
     "note_in_session": "note_saved",
+    "note_duplicate": "note_saved",
     "blocked_mode:guide": "blocked_mode_guide",
     "blocked_mode:dry-run": "blocked_readonly",
 }

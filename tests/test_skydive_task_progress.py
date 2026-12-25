@@ -164,11 +164,12 @@ def test_reversal_and_new_utterance_reset_progress(monkeypatch):
 
 
 def test_last_observation_reports_a_limit_without_claiming_success(monkeypatch):
+    # Static wait loop halts early via stall budget without leaking countdown prompts ("最后一步").
     client, requests = asyncio.run(exercise(monkeypatch, ["wait 0"] * 7, limit=7))
-    assert len(requests) == 7
-    assert "最后一步" in requests[-1]
-    assert len(client.answers) == 1 and "步数上限" in client.answers[0] and "尚未确认" in client.answers[0]
-    assert "等待" in client.answers[0]
+    assert len(requests) == 5
+    assert all("最后一步" not in req for req in requests)
+    assert len(client.answers) == 1
+    assert "停滞" in client.answers[0] and "尚未确认" in client.answers[0] and "等待" in client.answers[0]
     assert not client.commands
 
 

@@ -25,7 +25,16 @@ from ..audio import local_speech
 from ..audio.utterance import is_stop
 from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line
-from ..config import RAIXIS_SKYDIVE, Config, split_spec
+from ..config import (
+    LIVE_DEFAULT_MAX_SECONDS,
+    LIVE_DEFAULT_MAX_STEPS,
+    LIVE_DEFAULT_MAX_TOKENS,
+    LIVE_DEFAULT_MILESTONE_INTERVAL,
+    LIVE_DEFAULT_STALL_LIMIT,
+    RAIXIS_SKYDIVE,
+    Config,
+    split_spec,
+)
 from ..providers.base import ProviderError
 from ..redact import batch_redactor
 from ..skydive.adapters.base import ModelSessionAdapter
@@ -85,6 +94,7 @@ from ..skydive.vision import (
     ScaledFrame,
     TileDiffDetector,
     frame_tile_grid_luma,
+    frame_tile_grid_rgb,
     logical_to_norm,
     scale_frame,
 )
@@ -517,7 +527,12 @@ class QwenDirectLiveAgent:
         speak: bool = False,
         adapter: ModelSessionAdapter | None = None,
         bypass_gate: bool = False,
-        max_steps: int = 16,
+        max_steps: int | None = None,
+        max_observe_steps: int | None = None,
+        stall_limit: float | None = None,
+        max_turn_seconds: float | None = None,
+        max_turn_tokens: int | None = None,
+        milestone_interval: int | None = None,
         cruise_budget: int = CRUISE_TOKEN_BUDGET,
         system_prompt: str | None = None,
         db_path: str | Path | None = None,
@@ -539,7 +554,25 @@ class QwenDirectLiveAgent:
         # Fast-brain defaults to Audio In Only (modalities: ["text"], no TTS/voice playback).
         self.speak = False
         self.bypass_gate = bypass_gate
-        self.max_steps = max_steps
+        cfg = getattr(session, "cfg", None)
+        cfg_steps = getattr(cfg, "live_max_steps", LIVE_DEFAULT_MAX_STEPS)
+        self._explicit_max_steps = max_steps is not None
+        self.max_steps = max(1, int(max_steps)) if max_steps is not None else max(1, int(cfg_steps))
+        if max_observe_steps is not None:
+            self.max_observe_steps = max(0, int(max_observe_steps))
+        elif self._explicit_max_steps and self.max_steps <= 4:
+            # Tiny explicit step limits (e.g. unit-test harnesses with max_steps=1..4) stay strict.
+            self.max_observe_steps = 0
+        else:
+            self.max_observe_steps = max(8, self.max_steps // 2)
+        cfg_stall = getattr(cfg, "live_stall_limit", LIVE_DEFAULT_STALL_LIMIT)
+        self.stall_limit = float(cfg_stall) if stall_limit is None else float(stall_limit)
+        cfg_secs = getattr(cfg, "live_max_seconds", LIVE_DEFAULT_MAX_SECONDS)
+        self.max_turn_seconds = float(cfg_secs) if max_turn_seconds is None else float(max_turn_seconds)
+        cfg_toks = getattr(cfg, "live_max_tokens", LIVE_DEFAULT_MAX_TOKENS)
+        self.max_turn_tokens = int(cfg_toks) if max_turn_tokens is None else int(max_turn_tokens)
+        cfg_ms = getattr(cfg, "live_milestone_interval", LIVE_DEFAULT_MILESTONE_INTERVAL)
+        self.milestone_interval = int(cfg_ms) if milestone_interval is None else int(milestone_interval)
         self.cruise_budget = cruise_budget
         self.enable_roi_guard = enable_roi_guard
         self.roi_threshold = roi_threshold
@@ -663,6 +696,7 @@ class QwenDirectLiveAgent:
         self._stalled_click_zones: list[ClickZoneState] = []
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
+        self._checkpoint_paused: bool = False
         self._last_barge_was_stop = False
         self._inspect_next_turn = False
         self._inspect_next_reason = "none"
@@ -713,6 +747,12 @@ class QwenDirectLiveAgent:
             "readonly_blocks": 0,
             "local_fast_lane_hits": 0,
             "local_fast_lane_ms": deque(maxlen=200),
+            "watchdog_fires": 0,
+            "stall_halts": 0,
+            "checkpoint_pauses": 0,
+            "milestones_saved": 0,
+            "observe_steps": 0,
+            "strategy_handoffs": 0,
             "history_recalls": 0,
             "screen_wakes": 0,
             "live_audio_chunks_sent": 0,
@@ -1487,6 +1527,7 @@ class QwenDirectLiveAgent:
         self._stalled_click_zones.clear()
         self._last_reported_goal = None
         self._pending_ask_options.clear()
+        self._checkpoint_paused = False
         self._opened = None
         self._opened_windows_fg = None
         self._clicked_field = None
@@ -1923,6 +1964,53 @@ class QwenDirectLiveAgent:
         self._queue.put_nowait(("text", (cleaned, cursor, selection, authority)))
         return True
 
+    def _current_page_key(self) -> tuple[str, str]:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            return ("", "")
+        front = state.get("frontmost_app")
+        app = front if isinstance(front, str) else ""
+        focus = state.get("ax_focus")
+        ctx = focus.get("context") if isinstance(focus, dict) and isinstance(focus.get("context"), str) else ""
+        return (app, ctx)
+
+    def _can_try_live_strategy(self, text: str) -> bool:
+        if self.bypass_gate or self._closed:
+            return False
+        checker = getattr(self.s, "live_strategy_options", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(text))
+        except Exception:
+            return False
+
+    async def _try_live_strategy(
+        self,
+        text: str,
+        *,
+        text_input: bool = False,
+        authority: _TurnAuthority | None = None,
+        selection: Any = None,
+    ) -> bool:
+        """Hand off an explicit long strategy (e.g. 2048) to the local verified strategy runner."""
+        if selection is not None or not self._can_try_live_strategy(text):
+            return False
+        if authority is not None and (reason := self._turn_block_reason(authority)):
+            await self._reject_blocked(reason, text_input=text_input)
+            return True
+        runner = getattr(self.s, "try_live_strategy", None)
+        if not callable(runner):
+            return False
+        status = await runner(text, text_input=text_input)
+        if status is None:
+            return False
+        self.stats["strategy_handoffs"] += 1
+        self._pending_ask_options.clear()
+        self._checkpoint_paused = False
+        self._trace("turn_end", status=status if status in ("done", "asked") else "cancelled")
+        return True
+
     async def run_text_once(
         self,
         text: str,
@@ -1947,6 +2035,8 @@ class QwenDirectLiveAgent:
         self._opened = None
         self._opened_windows_fg = None
         try:
+            if await self._try_live_strategy(cleaned, text_input=True, authority=authority, selection=selection):
+                return
             if await self._try_local_fast_lane(
                 cleaned,
                 pointer=pointer,
@@ -2460,6 +2550,31 @@ class QwenDirectLiveAgent:
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
 
         fast_lane_text = user_note if text_input else local_transcript
+        if fast_lane_text and not skip_fast_lane:
+            handled_strategy = False
+            try:
+                if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter) and self._can_try_live_strategy(
+                    fast_lane_text
+                ):
+                    with suppress(Exception):
+                        await self.adapter.clear_live_audio()
+                handled_strategy = await self._try_live_strategy(
+                    fast_lane_text,
+                    text_input=text_input,
+                    authority=turn_authority,
+                    selection=selection,
+                )
+            except BaseException:
+                self._busy = False
+                if not self._closed and not self.s.stopping:
+                    with suppress(Exception):
+                        await self.s.label("Listening")
+                    self._arm_idle_disconnect()
+                raise
+            if handled_strategy:
+                self._busy = False
+                self._arm_idle_disconnect()
+                return
         if not skip_fast_lane and fast_lane_text:
             handled_fast_lane = False
             try:
@@ -2515,6 +2630,10 @@ class QwenDirectLiveAgent:
 
         last_compactions = self.context.compactions
         outcome = "incomplete"
+        pause_reason = ""
+        strategy_handoff_text: str | None = None
+        user_transcript_emitted = False
+        was_checkpoint_paused = self._checkpoint_paused
         voice_goal = user_note.strip() if text_input else ""
         pending_options = list(self._pending_ask_options)
         if audio_pcm or text_input:
@@ -2523,14 +2642,29 @@ class QwenDirectLiveAgent:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
             matched_option = bool(prev_goal_text and _matches_pending_option(voice_goal, pending_options))
-            if matched_option:
+            resuming_checkpoint = bool(
+                was_checkpoint_paused
+                and prev_goal_text
+                and (matched_option or classify_utterance(voice_goal, has_active_goal=True) == "steering")
+            )
+            if resuming_checkpoint:
+                self._checkpoint_paused = False
+                self.context.record_user_intent(voice_goal, source="text", force_steering=True, persist=False)
+                pending_text = (
+                    f"[从上次检查点续跑：原目标「{prev_goal_text}」尚未完成，"
+                    "已保留先前的阶段笔记与进度，请从断点直接推进下一步，不要重复已完成操作。]"
+                )
+                voice_goal = prev_goal_text
+            elif matched_option:
                 # Clicking or typing a disambiguation choice answers the pending question
                 # without overwriting the active primary goal.
+                self._checkpoint_paused = False
                 chosen_option = voice_goal
                 self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
                 pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成原目标：{prev_goal_text}"
                 voice_goal = prev_goal_text
             else:
+                self._checkpoint_paused = False
                 self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
             if (had_failures and not self.context.failures) or (
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
@@ -2540,10 +2674,18 @@ class QwenDirectLiveAgent:
                 self._stalled_click_zones.clear()
             if isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
+        elif audio_pcm:
+            self._checkpoint_paused = False
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
-        progress = TaskProgress()
+        progress = TaskProgress(stall_limit=self.stall_limit)
         initial_frame = self.s.ring.newest() or self._latest_frame
+        if initial_frame is not None:
+            progress.seed_initial_state(
+                initial_frame.jpeg,
+                frame_luma=frame_tile_grid_luma(initial_frame),
+                page_key=self._current_page_key(),
+            )
         if self._stalled_click_zones:
             progress.click_zones.extend(self._stalled_click_zones)
         if self.context.failures and initial_frame is not None:
@@ -2557,8 +2699,32 @@ class QwenDirectLiveAgent:
                 anchor_lumas=self._click_anchor_lumas,
             )
 
+        action_steps = 0
+        observe_steps = 0
+        turn_tokens = 0
+        last_milestone_step = 0
+        index = 0
         try:
-            for index in range(self.max_steps):
+            while True:
+                if index > 0:
+                    if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
+                        outcome = "timeout"
+                        turn_err = "timeout"
+                        pause_reason = "time_budget"
+                        break
+                    if self.max_turn_tokens > 0 and turn_tokens >= self.max_turn_tokens:
+                        outcome = "max_steps"
+                        pause_reason = "token_budget"
+                        break
+                    if action_steps >= self.max_steps:
+                        outcome = "max_steps"
+                        pause_reason = "max_steps"
+                        break
+                    if index >= self.max_steps + self.max_observe_steps:
+                        outcome = "max_steps"
+                        pause_reason = "observe_budget"
+                        break
+
                 await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
@@ -2591,6 +2757,7 @@ class QwenDirectLiveAgent:
 
                 review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
                 # Spend the larger image budget once per run of observations or anti-loop trigger.
+                # Runtime guardrails stay invisible to model prompts (no countdown horizon anxiety).
                 if progress.consume_inspect_flag():
                     next_tier = "inspect"
                     if next_inspect_src == "none":
@@ -2603,10 +2770,6 @@ class QwenDirectLiveAgent:
                     next_tier = "inspect"
                     if next_inspect_src == "none":
                         next_inspect_src = "scroll_loop"
-                if index and index == self.max_steps - 1:
-                    review = (
-                        review + "\n最后一步。对照原目标说明已核实与未完成的部分，不能确认时请说明原因。"
-                    ).lstrip()
                 step_hires = "none"
                 if next_tier == "inspect":
                     hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
@@ -2744,7 +2907,7 @@ class QwenDirectLiveAgent:
                 awaiting_asr = False
 
                 def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
-                    nonlocal readonly_intent, display_readonly, readonly_decided, awaiting_asr, sensitive_intent
+                    nonlocal readonly_intent, display_readonly, readonly_decided, awaiting_asr, sensitive_intent, strategy_handoff_text
                     tel = self.adapter.last_telemetry
                     if tel is prev_tel:
                         awaiting_asr = False
@@ -2756,6 +2919,15 @@ class QwenDirectLiveAgent:
                         readonly_intent = readonly_intent or display_readonly or is_readonly_intent(tel.transcript)
                         readonly_decided = True
                         awaiting_asr = False
+                        if (
+                            index == 0
+                            and audio_pcm
+                            and not executed
+                            and strategy_handoff_text is None
+                            and self._can_try_live_strategy(tel.transcript)
+                        ):
+                            strategy_handoff_text = tel.transcript
+                            deferred.clear()
                         prev_goal = self.context.active_primary_goal_text
                         kind = classify_utterance(tel.transcript, has_active_goal=bool(prev_goal))
                         if (
@@ -3082,6 +3254,9 @@ class QwenDirectLiveAgent:
                         if check_speech:
                             continue
                         sync_readonly()
+                        if strategy_handoff_text is not None:
+                            deferred.clear()
+                            break
                         if deferred and not awaiting_asr and control == "continue":
                             pending, deferred[:] = list(deferred), []
                             await consume(pending)
@@ -3097,6 +3272,12 @@ class QwenDirectLiveAgent:
                                 break
                         elif self.replay:
                             self.replay.detail("drained", delta=delta, control=control if not deferred else "deferred")
+                    if strategy_handoff_text is not None:
+                        for cev in parser.cancel("strategy_handoff"):
+                            if self.replay:
+                                self.replay.parsed(cev)
+                            await self._handle_stream_event(cev, raw_frame)
+                        break
                     if self._cancel_event.is_set():
                         for cev in parser.cancel(self._interrupt_reason):
                             if self.replay:
@@ -3286,6 +3467,7 @@ class QwenDirectLiveAgent:
                 self.stats["steps"] += 1
                 if tel.input_tokens > 0:
                     self.context.observe_usage(tel.input_tokens)
+                turn_tokens += max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
                 if tel.ttft_ms > 0:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
                 if tel.transcript and audio_pcm and not voice_goal:
@@ -3314,6 +3496,10 @@ class QwenDirectLiveAgent:
                         final=True,
                         **transcript_extra,
                     )
+                    user_transcript_emitted = True
+                    if not executed and strategy_handoff_text is None and self._can_try_live_strategy(tel.transcript):
+                        strategy_handoff_text = tel.transcript
+                        break
 
                 if tel.error:
                     self.stats["last_error"] = tel.error
@@ -3399,10 +3585,91 @@ class QwenDirectLiveAgent:
                     elif terminal:
                         outcome = "unknown" if control == "done" and unverified_typing else control
                     break
-            else:
-                outcome = "max_steps"
-                if not self._cancel_event.is_set() and not self._closed:
-                    await self._emit_reply(progress.limit_message(), text_input=text_input)
+
+                # Evaluate genuine forward progress vs stall budget & cycle detection.
+                is_pure_observe = control in ("inspect", "recall") or (
+                    control == "observe"
+                    and bool(executed)
+                    and all(
+                        r.endswith(("->stale_target", "->no_command_retry")) or "->skipped_roi_mutated(" in r
+                        for r in executed
+                    )
+                )
+                step_novel_note = any(r.endswith("->note_in_session") for r in executed)
+                step_verified_write = any(r.endswith("->field_value_verified") for r in executed)
+                after_frame = self.s.ring.newest() or self._latest_frame
+                verdict = progress.evaluate_step(
+                    verbs=step_verbs,
+                    receipts=executed,
+                    before_jpeg=raw_frame.jpeg,
+                    after_jpeg=after_frame.jpeg if after_frame is not None else None,
+                    before_luma=frame_tile_grid_luma(raw_frame),
+                    after_luma=frame_tile_grid_luma(after_frame) if after_frame is not None else None,
+                    before_rgb=frame_tile_grid_rgb(raw_frame),
+                    after_rgb=frame_tile_grid_rgb(after_frame) if after_frame is not None else None,
+                    page_key=self._current_page_key(),
+                    novel_note_written=step_novel_note,
+                    verified_write=step_verified_write,
+                    had_failure=False,
+                    is_pure_observe=is_pure_observe,
+                )
+                if verdict.is_observe_only and observe_steps < self.max_observe_steps:
+                    observe_steps += 1
+                    self.stats["observe_steps"] += 1
+                else:
+                    action_steps += 1
+                if verdict.watchdog_hint:
+                    self.stats["watchdog_fires"] += 1
+                if verdict.should_halt:
+                    outcome = "stuck"
+                    turn_err = "stuck"
+                    pause_reason = f"stall:{verdict.halt_reason}"
+                    self.stats["stall_halts"] += 1
+                    break
+                if (
+                    self.milestone_interval > 0
+                    and not self.bypass_gate
+                    and action_steps > 0
+                    and action_steps >= last_milestone_step + self.milestone_interval
+                    and not self._cancel_event.is_set()
+                    and not self._closed
+                ):
+                    last_milestone_step = action_steps
+                    self.stats["milestones_saved"] += 1
+                    self.context._queue_checkpoint(generation=turn_gen)
+                    await self.s.emit(
+                        "live.transcript",
+                        role="agent",
+                        text=f"进展同步：已持续推进 {action_steps} 步，阶段笔记已保存，继续执行中（双击 Esc 可暂停）。",
+                        final=False,
+                    )
+                index += 1
+
+            if strategy_handoff_text is not None and not self._cancel_event.is_set() and not self._closed:
+                if isinstance(self.adapter, QwenRealtimeAdapter):
+                    await self.adapter.retire_socket(abort=True, preserve_goal=True)
+                if not user_transcript_emitted:
+                    await self.s.emit("live.transcript", role="user", text=strategy_handoff_text, final=True)
+                handled = await self._try_live_strategy(
+                    strategy_handoff_text,
+                    text_input=False,
+                    authority=turn_authority,
+                    selection=selection,
+                )
+                if handled:
+                    outcome = "done"
+            elif pause_reason and not self._cancel_event.is_set() and not self._closed:
+                self._checkpoint_paused = True
+                if not pause_reason.startswith("stall:"):
+                    self.stats["checkpoint_pauses"] += 1
+                self.context._queue_checkpoint(generation=turn_gen)
+                msg = progress.limit_message(
+                    pause_reason,
+                    action_steps=action_steps,
+                    elapsed_s=time.monotonic() - turn_t0,
+                    total_tokens=turn_tokens,
+                )
+                await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
             is_steering_barge = (
@@ -3651,8 +3918,10 @@ class QwenDirectLiveAgent:
             return "", "recall"
 
         if cmd.verb == "note":
-            self.context.queue_note(str(cmd.args.get("text", "")), generation=generation)
-            return "note_in_session", "continue"
+            note_text = str(cmd.args.get("text", ""))
+            novel = progress.record_note_output(note_text) if progress is not None else True
+            self.context.queue_note(note_text, generation=generation)
+            return ("note_in_session" if novel else "note_duplicate"), "continue"
 
         if cmd.verb == "done":
             return "done", "done"

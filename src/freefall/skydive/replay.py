@@ -36,6 +36,8 @@ _STATUSES = {
     "done",
     "asked",
     "max_steps",
+    "stuck",
+    "timeout",
     "cancelled",
     "verified",
     "unverified",

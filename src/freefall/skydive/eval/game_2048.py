@@ -549,6 +549,10 @@ async def run_2048_benchmark(
         adapter=adapter,
         bypass_gate=True,
         max_steps=effective_max_steps,
+        stall_limit=0.0,
+        max_turn_seconds=0.0,
+        max_turn_tokens=0,
+        milestone_interval=0,
         cruise_budget=168,
         system_prompt=prompt,
         enable_roi_guard=False,  # 2048 only uses keyboard arrows, never clicks

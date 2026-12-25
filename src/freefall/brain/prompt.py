@@ -366,7 +366,7 @@ def build_context(
     task: str,
     frame: Frame,
     turn: int,
-    max_turns: int,
+    max_turns: int = 0,
     held: str,
     confirmed: list[str],
     feedback: list[str],
@@ -449,5 +449,8 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    # Runtime enforces turn/stall budgets silently; never expose a countdown
+    # ceiling to the model (avoids horizon anxiety and premature shortcuts).
+    _ = max_turns
+    lines.append(f"Turn {turn}. Reply with command lines only.")
     return "\n".join(lines)

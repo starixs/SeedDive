@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..dsl import VERBS
 
-STATUSES = frozenset("no_turn done asked blocked failed error cancelled max_steps incomplete unknown".split())
+STATUSES = frozenset("no_turn done asked blocked failed error cancelled max_steps stuck timeout incomplete unknown".split())
 _TURN_END_STATUSES = STATUSES - {"no_turn"}
 ISSUES = frozenset(
     "none no_turn filler superseded paused no_ack rejected unknown cancelled wait_loop scroll_loop repeat_loop no_evidence".split()
