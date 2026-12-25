@@ -496,8 +496,8 @@ Available commands (coordinates X Y are integers on 0-1000 normalized screen gri
 Operating rules:
 1. Listen to user audio or read user text and inspect the attached screen frame(s). All coordinates X Y MUST be integers on the normalized 0-1000 grid (0,0 top-left; 1000,1000 bottom-right), regardless of image resolution.
 2. If the user corrects themselves mid-sentence (e.g. "不对", "哦不", "改成", "不要X，点Y"), strictly obey the final corrected target and never click the discarded target.
-3. If the target is genuinely ambiguous — such as a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask ...` listing the distinguishing options.
-4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without unnecessary questions.
+3. If the target page, window, or item is genuinely ambiguous — such as multiple open windows/tabs matching the request, a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask QUESTION | Option 1 | Option 2` with 2-4 concise clickable options so the user can reply by voice or click once to continue.
+4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without asking for permission or confirmation.
 5. Use one `click X Y` to click or select an item, including a file. Use `double_click X Y` only for an explicit double-click or to open a file in a list that requires it. Before `type`, click the target input unless visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
 7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text or small controls are hard to read or locate accurately in a cruise frame, output `inspect` for a high-resolution frame before clicking.
@@ -1650,6 +1650,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         source: str = "voice",
         force_new_goal: bool = False,
+        force_steering: bool = False,
         persist: bool = True,
     ) -> Literal["new_goal", "steering", "correction"]:
         """Classify and record user intent without letting mid-task steering erase PrimaryGoal."""
@@ -1659,7 +1660,11 @@ class ContextManager:
         sid = self._step_counter if step_id is None else step_id
         has_active = bool(self.active_primary_goal_text)
         kind: Literal["new_goal", "steering", "correction"] = (
-            "new_goal" if force_new_goal else classify_utterance(cleaned, has_active_goal=has_active)
+            "steering"
+            if force_steering and has_active
+            else "new_goal"
+            if force_new_goal
+            else classify_utterance(cleaned, has_active_goal=has_active)
         )
         now = time.time()
         if kind == "steering" and self._primary_goal is not None:

@@ -85,6 +85,9 @@ struct AgentIsland: View {
                 VStack(alignment: .leading, spacing: 8) {
                     headline
                     if phase == .reply || phase == .problem { reading }
+                    if phase == .reply && !state.questionOptions.isEmpty {
+                        questionOptionRow
+                    }
                     if phase == .problem {
                         Spacer(minLength: 0)
                         problemActions
@@ -395,7 +398,10 @@ struct AgentIsland: View {
                 }()
                 HStack(spacing: 8) {
                     Text(phase == .problem ? problemTitle
-                         : state.turnProgress == .question ? tr("等你回答", "Waiting for your answer")
+                         : state.turnProgress == .question
+                            ? (!state.questionOptions.isEmpty
+                               ? (state.live ? tr("直接说或点选", "Speak or choose") : tr("请选择", "Choose an option"))
+                               : tr("等你回答", "Waiting for your answer"))
                          : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
                         .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
                     if phase == .reply {
@@ -412,7 +418,7 @@ struct AgentIsland: View {
                 }
                 if phase == .reply {
                     if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1) }
-                    if state.turnProgress == .question {
+                    if state.turnProgress == .question && state.questionOptions.isEmpty {
                         Button(tr("回答", "Answer")) { session.send(.edit) }
                             .buttonStyle(SeedActionLink())
                     }
@@ -594,16 +600,42 @@ struct AgentIsland: View {
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
-            .padding(.bottom, phase == .reply ? 16 : 2)
+            .padding(.bottom, phase == .reply && state.questionOptions.isEmpty ? 16 : 2)
         }
         .scrollBounceBehavior(.basedOnSize)
         .overlay(alignment: .bottom) {
-            if phase == .reply && session.size.height >= IslandPhase.reply.size.height - 2 {
+            if phase == .reply && state.questionOptions.isEmpty && session.size.height >= IslandPhase.reply.size.height - 2 {
                 LinearGradient(colors: [P.surface.opacity(0), P.surface], startPoint: .top, endPoint: .bottom)
                     .frame(height: 18)
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private var questionOptionRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(state.questionOptions, id: \.self) { option in
+                    Button {
+                        state.chooseQuestionOption(option)
+                    } label: {
+                        Text(option)
+                            .font(T.headline)
+                            .lineLimit(1)
+                            .foregroundStyle(P.ink)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(P.surfaceSunken, in: Capsule())
+                            .overlay(Capsule().strokeBorder(P.accent.opacity(0.45), lineWidth: 1))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(option)
+                }
+            }
+        }
+        .frame(height: 32)
+        .accessibilityElement(children: .contain)
     }
 
     private var problemActions: some View {

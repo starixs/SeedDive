@@ -595,8 +595,13 @@
     "Say": {
       "x-events": ["say"], "x-direction": "brain-to-client", "x-swift": "SayEvent",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string"}},
-      "examples": [{"text": "This is a dry run."}]
+      "properties": {
+        "text": {"type": "string"},
+        "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
+        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."}
+      },
+      "examples": [{"text": "This is a dry run."},
+                   {"text": "要操作哪个页面？", "kind": "question", "options": ["微信", "浏览器"]}]
     },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",
@@ -658,7 +663,9 @@
       "properties": {
         "role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"},
         "confirm_id": {"type": "string", "minLength": 1},
-        "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+        "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
+        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."}
       },
       "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
       "then": {
@@ -666,6 +673,7 @@
         "properties": {"role": {"const": "user"}, "final": {"const": true}, "text": {"enum": ["允许本次", "allow once"]}}
       },
       "examples": [{"role": "agent", "text": "Opening the search field", "final": false},
+                   {"role": "agent", "text": "要操作哪个页面？", "final": true, "kind": "question", "options": ["微信", "浏览器"]},
                    {"role": "user", "text": "允许本次", "final": true, "confirm_id": "0004", "audio_seq": 73}]
     },
     "LiveActivity": {

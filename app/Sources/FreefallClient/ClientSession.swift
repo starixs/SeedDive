@@ -109,6 +109,8 @@ public struct SessionEvents {
     public var task: (TaskUpdated) -> Void = { _ in }
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
+    /// Structured clarification question with optional clickable choices (`say` with `kind == "question"`).
+    public var sayQuestion: ((String, [String]) -> Void)?
     /// Finder labels belong only in the local UI, never in speech or CLI logs.
     public var directoryClarification: ((String) -> Void)?
     public var error: (ErrorEvent) -> Void = { _ in }
@@ -1933,7 +1935,9 @@ public final class ClientSession {
         case EventType.say:
             readingAnswerID = nil
             guard !liveBlocked else { return }
-            if let s = try? env.payload(SayEvent.self) { say(s.text) }
+            if let s = try? env.payload(SayEvent.self) {
+                say(s.text, question: s.kind == "question", options: s.options ?? [])
+            }
         case EventType.taskUpdated:
             readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
@@ -2197,7 +2201,7 @@ public final class ClientSession {
     }
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
-    func say(_ text: String) {
+    func say(_ text: String, question: Bool = false, options: [String] = []) {
         let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
         let controlHint = visibleControls.flatMap { VisibleControls.question(text, $0.entries.map(\.info)) }
         let hint = clarification ? directoryHint : controlHint
@@ -2210,6 +2214,8 @@ public final class ClientSession {
         if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(controlHint == nil ? text : "请确认小岛上的目标。") }
         if let hint, let show = events.directoryClarification {
             show(hint)
+        } else if question, let show = events.sayQuestion {
+            show(text, options)
         } else {
             events.say(text)
         }

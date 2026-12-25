@@ -561,15 +561,23 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
-    async def emit(self, kind, **data):
+    async def emit(self, kind, /, **data):
         if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
             # Streaming cancellation can clear ink outside the drawing loop.
             return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
-                self.desktop.send("live", kind=kind.split(".")[1], **data)
+                desktop_data = dict(data)
+                if kind == "live.transcript" and "kind" in desktop_data:
+                    desktop_data["question"] = desktop_data.pop("kind") == "question"
+                self.desktop.send("live", kind=kind.split(".")[1], **desktop_data)
             if kind == "say":
-                self.desktop.send("say", text=data["text"])
+                say_extra = {}
+                if data.get("kind") == "question":
+                    say_extra["question"] = True
+                if isinstance(data.get("options"), list):
+                    say_extra["options"] = data["options"]
+                self.desktop.send("say", text=data["text"], **say_extra)
             elif kind == "computer.label.updated":
                 self.desktop.send("status", label=data["label"])
             elif kind == "error":

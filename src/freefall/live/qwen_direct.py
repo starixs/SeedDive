@@ -413,6 +413,53 @@ class _LiveContext(ContextManager):
                 self._pending.pop(step, None)
 
 
+def _matches_pending_option(text: str, options: list[str]) -> bool:
+    """Return True when a short user reply selects one of the pending ask options."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned or not options:
+        return False
+    low = cleaned.casefold()
+    for opt in options:
+        opt_low = opt.casefold()
+        if low == opt_low:
+            return True
+        if len(cleaned) <= 24 and opt_low in low:
+            return True
+    ordinal_map = {
+        "1": 1,
+        "一": 1,
+        "第一个": 1,
+        "第1个": 1,
+        "选第一个": 1,
+        "选第1个": 1,
+        "first": 1,
+        "2": 2,
+        "二": 2,
+        "第二个": 2,
+        "第2个": 2,
+        "选第二个": 2,
+        "选第2个": 2,
+        "second": 2,
+        "3": 3,
+        "三": 3,
+        "第三个": 3,
+        "第3个": 3,
+        "选第三个": 3,
+        "选第3个": 3,
+        "third": 3,
+        "4": 4,
+        "四": 4,
+        "第四个": 4,
+        "第4个": 4,
+        "选第四个": 4,
+        "选第4个": 4,
+        "fourth": 4,
+    }
+    stripped = low.strip("。！？,.!? ")
+    idx = ordinal_map.get(stripped)
+    return idx is not None and 1 <= idx <= len(options)
+
+
 class QwenDirectLiveAgent:
     """First-class StarDive Live agent backed by `qwen3.8-omni-flash-realtime`.
 
@@ -596,6 +643,7 @@ class QwenDirectLiveAgent:
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._stalled_click_zones: list[ClickZoneState] = []
         self._last_reported_goal: tuple[int, str] | None = None
+        self._pending_ask_options: list[str] = []
         self._last_barge_was_stop = False
         self._inspect_next_turn = False
         self._memory_revoked = False
@@ -1216,6 +1264,7 @@ class QwenDirectLiveAgent:
         self._pending_tile_meta.clear()
         self._stalled_click_zones.clear()
         self._last_reported_goal = None
+        self._pending_ask_options.clear()
         self._opened = None
         self._opened_windows_fg = None
         self._clicked_field = None
@@ -1414,13 +1463,27 @@ class QwenDirectLiveAgent:
             else:
                 await self.adapter.close()
 
-    async def _emit_reply(self, text: str, *, text_input: bool) -> None:
+    async def _emit_reply(
+        self,
+        text: str,
+        *,
+        text_input: bool,
+        kind: str | None = None,
+        options: list[str] | None = None,
+    ) -> None:
         if not text:
             return
+        extra: dict[str, Any] = {}
+        if kind == "question":
+            extra["kind"] = "question"
+        if options:
+            clean_opts = [str(o).strip()[:64] for o in options if str(o).strip()][:4]
+            if clean_opts:
+                extra["options"] = clean_opts
         if text_input:
-            await self.s.emit("say", text=text)
+            await self.s.emit("say", text=text, **extra)
         else:
-            await self.s.emit("live.transcript", role="agent", text=text, final=True)
+            await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
 
     async def _loop(self) -> None:
         interrupted_seq = None
@@ -1863,10 +1926,22 @@ class QwenDirectLiveAgent:
         last_compactions = self.context.compactions
         outcome = "incomplete"
         voice_goal = user_note.strip() if text_input else ""
+        pending_options = list(self._pending_ask_options)
+        if audio_pcm or text_input:
+            self._pending_ask_options.clear()
         if voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
-            self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
+            matched_option = bool(prev_goal_text and _matches_pending_option(voice_goal, pending_options))
+            if matched_option:
+                # Clicking or typing a disambiguation choice answers the pending question
+                # without overwriting the active primary goal.
+                chosen_option = voice_goal
+                self.context.record_user_intent(chosen_option, source="text", force_steering=True, persist=False)
+                pending_text = f"[用户已选择目标: {chosen_option}] 请直接继续完成原目标：{prev_goal_text}"
+                voice_goal = prev_goal_text
+            else:
+                self.context.queue_goal(voice_goal, "active", source="text", generation=turn_gen)
             if (had_failures and not self.context.failures) or (
                 prev_goal_text and self.context.active_primary_goal_text != prev_goal_text
             ):
@@ -2040,7 +2115,9 @@ class QwenDirectLiveAgent:
                         awaiting_asr = False
                         prev_goal = self.context.active_primary_goal_text
                         kind = classify_utterance(tel.transcript, has_active_goal=bool(prev_goal))
-                        if kind == "steering" and prev_goal:
+                        if (
+                            kind == "steering" or _matches_pending_option(tel.transcript, pending_options)
+                        ) and prev_goal:
                             sensitive_intent = (
                                 sensitive_intent
                                 or is_sensitive_intent(tel.transcript)
@@ -2431,9 +2508,17 @@ class QwenDirectLiveAgent:
                 if tel.transcript and audio_pcm and not voice_goal:
                     if is_filler_transcript(tel.transcript) and not executed:
                         break
-                    voice_goal = tel.transcript
-                    sync_readonly()
-                    self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
+                    prev_goal_text = self.context.active_primary_goal_text
+                    if prev_goal_text and _matches_pending_option(tel.transcript, pending_options):
+                        voice_goal = prev_goal_text
+                        sync_readonly()
+                        self.context.record_user_intent(
+                            tel.transcript, source="voice", force_steering=True, persist=False
+                        )
+                    else:
+                        voice_goal = tel.transcript
+                        sync_readonly()
+                        self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
                     await self.s.emit("live.transcript", role="user", text=tel.transcript, final=True)
 
                 if tel.error:
@@ -2705,8 +2790,11 @@ class QwenDirectLiveAgent:
 
         if cmd.verb == "ask":
             txt = str(cmd.args.get("text", "")).strip()
+            raw_opts = cmd.args.get("options")
+            opts = [str(o).strip()[:64] for o in raw_opts if str(o).strip()][:4] if isinstance(raw_opts, list) else []
+            self._pending_ask_options = opts
             if txt:
-                await self._emit_reply(txt, text_input=text_input)
+                await self._emit_reply(txt, text_input=text_input, kind="question", options=opts or None)
             return "asked", "asked"
 
         if cmd.verb == "wait":

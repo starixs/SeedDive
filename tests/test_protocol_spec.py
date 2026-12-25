@@ -221,6 +221,20 @@ def test_fastbrain_command_and_ink_control_fields_validate():
     ):
         assert errors(envelope("media.frame.meta", meta | bad)), bad
 
+    for event_type, base in (
+        ("say", {"text": "要操作哪个页面？"}),
+        ("live.transcript", {"role": "agent", "text": "要操作哪个页面？", "final": True}),
+    ):
+        assert not errors(envelope(event_type, base | {"kind": "question", "options": ["微信", "浏览器"]}))
+        for bad in (
+            {"kind": "answer"},
+            {"options": []},
+            {"options": [""]},
+            {"options": ["x" * 65]},
+            {"options": ["A", "B", "C", "D", "E"]},
+        ):
+            assert errors(envelope(event_type, base | bad)), (event_type, bad)
+
 
 def test_bad_frames_are_rejected():
     assert errors(envelope("session.create", {"mode": "turbo", "modes": []}))

@@ -536,6 +536,23 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 }
 
 #[tauri::command]
+async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || !window.is_visible().unwrap_or(false)
+        || stream.len() != 36
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    let payload = trimmed.to_string();
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"text":payload})))
+        .await
+        .map_err(|_| "实时文本传输失败".to_string())
+}
+
+#[tauri::command]
 fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
@@ -737,6 +754,7 @@ fn main() {
             open_external,
             install_update,
             live_pcm,
+            live_text,
             voice_played
         ])
         .setup(|app| {

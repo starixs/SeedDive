@@ -306,6 +306,11 @@ def _receive(msg):
         session, future = _pending[key]
         if session is _session and not future.done():
             future.set_result(msg.get("ok") is True)
+    elif isinstance(msg.get("live_text"), str) and _session and not _session._closed and _session.owner:
+        text = msg["live_text"].strip()[:200]
+        live = getattr(_session, "live", None)
+        if text and live is not None and hasattr(live, "submit_text"):
+            live.submit_text(text)
     elif msg.get("action") == "clear" and _session and not _session._closed:
         _session.draw_event({"kind": "cleared", "by": "user", "ids": []})
 

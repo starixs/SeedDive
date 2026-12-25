@@ -910,6 +910,27 @@ def terminal(output, code):
     return "refused" if results and results[-1] == "SD refused" else "done"
 
 
+def _clean_options(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split()).strip()
+        if not cleaned or len(cleaned) > 64:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= 4:
+            break
+    return out
+
+
 class Task:
     def __init__(self, extra=b""):
         self.extra = extra
@@ -928,6 +949,7 @@ class Task:
         self.prompt_lock = threading.Lock()
         self.pending_prompt = None
         self.needs_input = False
+        self.question_options = []
         self.trace_lock = threading.Lock()
         self.timeline = None
         self.first_pcm = True
@@ -1000,7 +1022,10 @@ class Task:
                 raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
         self.record("needs_input" if self.needs_input else "done")
-        return dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
+        result = dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
+        if self.question_options:
+            result["options"] = list(self.question_options)
+        return result
 
     def reply(self, ident, ok, **extra):
         with self.pipe:
@@ -1025,6 +1050,24 @@ class Task:
                     continue
                 if data.get("played") is True and self.reply_voice and data.get("stream") == self.live_id:
                     self.record("voice_played")
+                    continue
+                if "text" in data:
+                    text = data["text"]
+                    if (
+                        self.live_id
+                        and self.live_ready
+                        and data.get("stream") == self.live_id
+                        and isinstance(text, str)
+                    ):
+                        cleaned = text.strip()
+                        if cleaned and len(cleaned) <= 200:
+                            with self.pipe:
+                                if self.service and self.service.poll() is None:
+                                    try:
+                                        self.service.stdin.write((json.dumps({"live_text": cleaned}) + "\n").encode())
+                                        self.service.stdin.flush()
+                                    except (OSError, ValueError):
+                                        pass
                     continue
                 if "pcm" in data:
                     pcm = data["pcm"]
@@ -1240,7 +1283,22 @@ class Task:
                             self.refusal = None
                             self.failure = ""
                             self.problem_code = None
-                    emit("live", stream=self.live_id, kind=kind, role=msg["role"], final=final, text=text[:400])
+                    question = msg.get("question") is True and msg["role"] == "agent"
+                    options = _clean_options(msg.get("options")) if question else []
+                    extra = {}
+                    if question:
+                        extra["question"] = True
+                        if options:
+                            extra["options"] = options
+                    emit(
+                        "live",
+                        stream=self.live_id,
+                        kind=kind,
+                        role=msg["role"],
+                        final=final,
+                        text=text[:400],
+                        **extra,
+                    )
                 elif kind == "activity" and msg.get("interrupted"):
                     self.voice_answer = ""
                     self.refusal = None
@@ -1366,6 +1424,8 @@ class Task:
                     conversation("error", self.failure)
             elif event == "task":
                 self.needs_input = msg.get("needs_input") is True
+                if msg.get("state") == "active":
+                    self.question_options = []
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
                     if self.live_id:
@@ -1376,7 +1436,9 @@ class Task:
                     self.answers.append(text)
                     self.record("summary_received")
             elif event == "say":
-                self.answer(text)
+                question = msg.get("question") is True
+                options = _clean_options(msg.get("options")) if question else []
+                self.answer(text, question=question, options=options)
             elif event == "step":
                 verb = msg.get("verb")
                 known = ("open", "click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
@@ -1439,16 +1501,24 @@ class Task:
                     text=str(exc) if isinstance(exc, Failure) else "豆包语音播报失败，请检查语音密钥和实时音视频权限。",
                 )
 
-    def answer(self, text, *, drawing=False):
+    def answer(self, text, *, drawing=False, question=False, options=None):
         conversation("agent", text)
+        cleaned = _clean_options(options) if question else []
+        if question:
+            self.needs_input = True
+        if cleaned:
+            self.question_options = cleaned
+        elif not drawing:
+            self.question_options = []
+        extra = {"question": True, **({"options": cleaned} if cleaned else {})} if question else {}
         if self.live_id and self.provider == "raixis":
             self.voice_answer = text.strip()[:400]
             self.record("live_agent")
-            emit("live", stream=self.live_id, kind="transcript", role="agent", final=True, text=text[:400])
+            emit("live", stream=self.live_id, kind="transcript", role="agent", final=True, text=text[:400], **extra)
         else:
             self.answers.append(text)
             if not drawing:
-                emit("answer", text=text)
+                emit("answer", text=text, **extra)
 
     def run(self, req):
         self.pointer = req.get("pointer") is True

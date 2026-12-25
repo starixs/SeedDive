@@ -246,4 +246,96 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(tasks.length,1);
   }
   console.log("PASS screen send receipt and uncertainty, both clear submitted task, no replay");
+
+  // Disambiguation options: non-live click, untrusted click guard, duplicate guard, and live voice-first clear.
+  {
+    const makeEl=()=>{
+      const classes=new Set();
+      const children=[];
+      const el={
+        value:"",hidden:false,textContent:"",title:"",type:"",children,
+        firstElementChild:{textContent:"",append(){}},lastElementChild:{textContent:""},
+        focus(){},blur(){},dataset:{},setAttribute(){},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        append(...nodes){children.push(...nodes);}
+      };
+      return el;
+    };
+    const events={}, ids={}, tasks=[], liveTexts=[];
+    const pill=makeEl();
+    const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
+    let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
+    vm.runInNewContext(src,{
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      window:{__TAURI__:{
+        core:{invoke(name,payload){
+          if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="journal_ui")return Promise.resolve(true);
+          if(name==="island_focus")return Promise.resolve();
+          if(name==="confirmation_default")return {catch(){return this;},then(fn){fn(false);}};
+          if(name==="live_text"){liveTexts.push(payload);return Promise.resolve();}
+          if(name==="request"){tasks.push(payload.req);return nextReply(payload.req);}
+        }},
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+      }},
+      document:{getElementById,createElement:()=>makeEl()},
+      addEventListener(name,fn){events[name]=fn;},
+      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      AudioContext:class{
+        constructor(){this.state="running";this.destination={};}
+        async resume(){}
+        close(){this.state="closed";}
+        createScriptProcessor(){return {connect(){},disconnect(){}};}
+        createMediaStreamSource(){return {connect(){return {connect(){}};}};}
+        createBiquadFilter(){return {frequency:{},Q:{},connect(){}};}
+      },
+      navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
+      btoa
+    });
+
+    // Non-live question with options renders buttons safely and runs once on trusted click.
+    ids.keyboard.onclick();
+    ids.prompt.value="帮我发消息";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.choices.hidden,false);
+    assert.equal(pill.classList.contains("has-choices"),true);
+    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","<img src=x onerror=1>"]);
+    const firstBtn=ids.choices.children[0];
+    nextReply=()=>Promise.resolve({text:"已在微信完成"});
+    await firstBtn.onclick({isTrusted:false});
+    assert.equal(tasks.length,1,"untrusted click must be ignored");
+    await firstBtn.onclick({isTrusted:true});
+    await firstBtn.onclick({isTrusted:true});
+    assert.equal(tasks.length,2,"duplicate click must submit only once");
+    assert.equal(tasks[1].text,"微信");
+    assert.equal(ids.choices.hidden,true);
+
+    // Continuous live voice: question shows choices, trusted click calls live_text, voice understood clears choices.
+    nextReply=()=>new Promise(()=>{});
+    ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    const liveStream=tasks.at(-1).stream;
+    events.live({payload:{stream:liveStream,kind:"state",on:true}});
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"要删哪个窗口的草稿？",question:true,options:["微信","浏览器"]}});
+    events.live({payload:{stream:liveStream,kind:"turn",state:"asked"}});
+    assert.equal(ids.choices.hidden,false,"turn.asked must preserve visible choices");
+    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","浏览器"]);
+    await ids.choices.children[1].onclick({isTrusted:true});
+    assert.equal(JSON.stringify(liveTexts),JSON.stringify([{stream:liveStream,text:"浏览器"}]));
+    assert.equal(ids.choices.hidden,true);
+
+    // Voice-first reply immediately clears choices when user speech is understood.
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪一项？",question:true,options:["第一项","第二项"]}});
+    assert.equal(ids.choices.hidden,false);
+    events.live({payload:{stream:liveStream,kind:"speech",stage:"understood",text:"第一项"}});
+    assert.equal(ids.choices.hidden,true);
+    assert.equal(pill.classList.contains("has-choices"),false);
+  }
+  console.log("PASS disambiguation options (non-live click, live_text, voice-first clear, untrusted/duplicate guards)");
 })().catch(error=>{console.error(error);process.exitCode=1});

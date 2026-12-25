@@ -256,6 +256,12 @@ Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
 coordinates (`coord_space` omitted or `"pixels"`).
 
+`live.transcript` (agent turns) and `say` accept optional `kind: "question"`
+and `options` (1 to 4 concise strings, <= 64 chars each) when the model asks
+the user to disambiguate a target page or item. Interactive clients keep voice
+listening active so the user can answer by speech first or click an option pill
+to continue the same session directly. Older clients ignore these fields.
+
 Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
 summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
 ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)

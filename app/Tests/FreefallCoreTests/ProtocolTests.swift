@@ -120,4 +120,21 @@ import Testing
         let inkBack = try Envelope.decode(try inkEnv.encoded()).payload(InkDraw.self)
         #expect(inkBack == ink)
     }
+
+    @Test func questionKindAndOptionsRoundTrip() throws {
+        let say = SayEvent(text: "要操作哪个页面？", kind: "question", options: ["微信", "浏览器"])
+        let sayEnv = Envelope(type: EventType.say, ts: 14.0, data: try JSONValue.from(say))
+        let sayBack = try Envelope.decode(try sayEnv.encoded()).payload(SayEvent.self)
+        #expect(sayBack == say)
+        #expect(sayBack.kind == "question")
+        #expect(sayBack.options == ["微信", "浏览器"])
+
+        let transcript = LiveTranscript(role: "agent", text: "要操作哪个页面？", final: true,
+                                        kind: "question", options: ["微信", "浏览器"])
+        let trEnv = Envelope(type: EventType.liveTranscript, ts: 14.5, data: try JSONValue.from(transcript))
+        let trBack = try Envelope.decode(try trEnv.encoded()).payload(LiveTranscript.self)
+        #expect(trBack == transcript)
+        #expect(trBack.kind == "question")
+        #expect(trBack.options == ["微信", "浏览器"])
+    }
 }

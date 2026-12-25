@@ -293,6 +293,18 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var kind: String?
+    public var options: [String]?
+    public init(role: String, text: String, final: Bool? = nil, confirm_id: String? = nil,
+                audio_seq: UInt32? = nil, kind: String? = nil, options: [String]? = nil) {
+        self.role = role
+        self.text = text
+        self.final = final
+        self.confirm_id = confirm_id
+        self.audio_seq = audio_seq
+        self.kind = kind
+        self.options = options
+    }
 }
 
 public struct LiveActivity: Codable, Equatable, Sendable {
@@ -797,7 +809,16 @@ public struct InkDraw: Codable, Equatable, Sendable {
     }
 }
 
-public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
+public struct SayEvent: Codable, Equatable, Sendable {
+    public var text: String
+    public var kind: String?
+    public var options: [String]?
+    public init(text: String, kind: String? = nil, options: [String]? = nil) {
+        self.text = text
+        self.kind = kind
+        self.options = options
+    }
+}
 
 public struct RoutineStep: Codable, Equatable, Sendable {
     public var action: String

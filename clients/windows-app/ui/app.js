@@ -1448,11 +1448,58 @@ function island(){
       if(["answer_visible","failure_visible","transcript_visible","preview_visible"].includes(stage)){
         clearTimeout(collapse);
         pill.dataset.reply="true";
-        collapse=setTimeout(()=>delete pill.dataset.reply,8000);
+        if(!choicesActive)collapse=setTimeout(()=>delete pill.dataset.reply,8000);
       }
       visible(stage,caption.lastElementChild);
     }
   };
+  let choicesActive=false, choiceGeneration=0;
+  function clearChoices(){
+    choicesActive=false;
+    choiceGeneration++;
+    const box=$("choices");
+    if(box){
+      box.hidden=true;
+      box.replaceChildren?.();
+    }
+    pill.classList?.toggle("has-choices",false);
+  }
+  function showChoices(options,{liveStream=""}={}){
+    clearChoices();
+    const cleaned=(Array.isArray(options)?options:[])
+      .map(v=>String(v||"").trim())
+      .filter(v=>v&&v.length<=64)
+      .slice(0,4);
+    const box=$("choices");
+    if(!cleaned.length||!box||!box.replaceChildren||typeof document.createElement!=="function")return false;
+    const token=++choiceGeneration;
+    let picked=false;
+    for(const opt of cleaned){
+      const btn=document.createElement("button");
+      btn.type="button";
+      btn.textContent=opt;
+      btn.title=opt;
+      btn.onclick=async event=>{
+        if(!event?.isTrusted||picked||token!==choiceGeneration)return;
+        picked=true;
+        clearChoices();
+        say("正在执行",opt,"transcript_visible");
+        if(liveStream&&live?.connected){
+          try{await invoke("live_text",{stream:liveStream,text:opt});}
+          catch(e){say("未完成",String(e),"failure_visible");}
+        }else{
+          await submitTask(opt,prefs(),{clearInput:false});
+        }
+      };
+      box.append(btn);
+    }
+    choicesActive=true;
+    box.hidden=false;
+    clearTimeout(collapse);
+    pill.dataset.reply="true";
+    pill.classList?.toggle("has-choices",true);
+    return true;
+  }
   const destination=p=>{
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
@@ -1489,6 +1536,7 @@ function island(){
       connected=false;unlisten?.();unlisten=null;
       mic?.getTracks().forEach(t=>t.stop());mic=null;
       if(live!==call)return;
+      clearChoices();
       stopSpeech();reply="";flush();
       if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
       signal?.close();signal=null;voiceSignal("idle");
@@ -1533,6 +1581,7 @@ function island(){
           live.recognizing=m.stage==="recognizing";
           say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
         }else if(m.stage==="understood"){
+          clearChoices();
           live.hearing=false;live.before=null;live.partial="";
           say("已识别 · 可继续说",m.text,"transcript_visible");
         }else if(m.stage==="ignored"){
@@ -1543,12 +1592,14 @@ function island(){
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
+        clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.before=null;
         live.problem=true;
         say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
-        const result=[m.state==="asked"?"需要补充":"本句已结束",live.lastAnswer||"正在听下一句"];
+        if(m.state==="done")clearChoices();
+        const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||"正在听下一句"];
         if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"");
         // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
         const text=reply;reply="";
@@ -1559,13 +1610,20 @@ function island(){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
         else if(m.status==="ready"&&live.stale){live.stale=false;say("画面已更新","正在重新核对目标");}
       }else if(m.kind==="interrupted"){
+        clearChoices();
         stopSpeech();reply="";
         flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="transcript"){
-        if(m.role==="user"&&m.final){stopSpeech();reply="";live.stale=false;live.lastAnswer="";}
+        if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";}
         if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
         if(!gateway&&live.planning&&m.role==="user")return;
+        if(m.role==="agent"&&m.final&&m.question&&Array.isArray(m.options)&&m.options.length){
+          const shown=showChoices(m.options,{liveStream:id});
+          if(!live.hearing)say(shown?"直接说或点选 · "+m.text:"需要补充",m.text,"answer_visible");
+          return;
+        }
+        if(m.role==="agent"&&m.final)clearChoices();
         if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
           m.role==="user"?"transcript_visible":m.final?"answer_visible":"");
       }else if(m.kind==="audio"&&connected&&!gateway&&prefs().read){
@@ -1632,6 +1690,7 @@ function island(){
   });
   let editing=null;
   function edit(open){
+    if(open)clearChoices();
     editing=open?prefs():null;
     $("editor").hidden=input.hidden=!open; caption.hidden=open;
     if(open){
@@ -1662,6 +1721,7 @@ function island(){
       return false;
     }
     const gen=++generation;
+    clearChoices();
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在准备",p.label);panel("clear");
     try{
@@ -1671,9 +1731,11 @@ function island(){
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       if(clearInput)input.value="";
-      say(answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
+      const hasOptions=answer?.needs_input&&Array.isArray(answer?.options)&&answer.options.length>0;
+      const shown=hasOptions&&showChoices(answer.options);
+      say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
       readReply(answer.text,prefs(),error=>{
-        if(error&&gen===generation)say(answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
+        if(error&&gen===generation)say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
       });
       return true;
     }catch(e){
@@ -1700,6 +1762,7 @@ function island(){
     if(!busy)return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
+      clearChoices();
       const verb=String(m.verb||"").toLowerCase();
       const status=[verb==="wait"?"等待中 · 可插话":verb==="done"?"正在核对结果":"执行中 · 可插话",verbs[verb]||m.verb||"正在核对画面"];
       if(live.hearing)live.before=status;else say(...status,"action_visible");
@@ -1710,7 +1773,7 @@ function island(){
   });
   listen("input",openInput);
   listen("cancel",()=>{
-    generation++;stopSpeech();
+    generation++;clearChoices();stopSpeech();
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
@@ -1766,6 +1829,7 @@ function island(){
       return;
     }
     if(busy)return;
+    clearChoices();
     stopSpeech();
     if(continuous(prefs()))return liveCall(prefs());
     edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
