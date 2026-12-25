@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="290" viewBox="0 0 900 290">
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#E4E4E7" opacity="0.65"/>
+    </pattern>
+  </defs>
+  <rect x="0.75" y="0.75" width="898.5" height="288.5" rx="14" fill="#FAF9F6" stroke="#E4E4E7" stroke-width="1.2"/>
+  <rect x="1" y="1" width="898" height="288" rx="14" fill="url(#dots)"/>
+  <text x="28" y="34" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11" font-weight="700" letter-spacing="0.8" fill="#1D4ED8">ARCHITECTURE SLOT · EVOLVING</text>
+  <rect x="688" y="17" width="184" height="24" rx="12" fill="#F1F5F9" stroke="#E4E4E7"/>
+  <text x="780" y="33" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600" fill="#1D4ED8">结构位预留 · 后续补齐</text>
+  <text x="28" y="66" font-family="-apple-system,BlinkMacSystemFont,PingFang SC,sans-serif" font-size="19" font-weight="700" fill="#111827">StarDive 三层结构骨架（随架构定型补充完整细节图）</text>
+  
+        <rect x="28" y="96" width="268" height="144" rx="12" fill="#FFFFFF" stroke="#E4E4E7"/>
+        <text x="46" y="124" font-size="11" font-weight="800" fill="#1D4ED8" font-family="ui-monospace,monospace">01 · 感知与语音交互层</text>
+        <text x="46" y="150" font-size="13" font-weight="700" fill="#111827" font-family="-apple-system,PingFang SC,sans-serif">Agent Island · 双端采样</text>
+        <text x="46" y="176" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 豆包 / 千问实时语音 &amp; 本机转写</text>
+        <text x="46" y="198" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 10 秒声纹与小岛歧义点选</text>
+        <text x="46" y="220" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• Metal 32×32 / Win 30fps 帧差</text>
+
+        <path d="M 299 168 L 313 168" stroke="#1D4ED8" stroke-width="1.8" stroke-linecap="round"/>
+
+        <rect x="316" y="96" width="268" height="144" rx="12" fill="#FFFFFF" stroke="#E4E4E7"/>
+        <text x="334" y="124" font-size="11" font-weight="800" fill="#F04E23" font-family="ui-monospace,monospace">02 · 快脑记忆与安全门禁</text>
+        <text x="334" y="150" font-size="13" font-weight="700" fill="#111827" font-family="-apple-system,PingFang SC,sans-serif">统一记忆 · 审批裁决</text>
+        <text x="334" y="176" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 主目标保护与 16px 防打转</text>
+        <text x="334" y="198" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 单应用共享与四级权限校验</text>
+        <text x="334" y="220" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 四表加密 · 断连续接 · 全链路撤权</text>
+
+        <path d="M 587 168 L 601 168" stroke="#1D4ED8" stroke-width="1.8" stroke-linecap="round"/>
+
+        <rect x="604" y="96" width="268" height="144" rx="12" fill="#FFFFFF" stroke="#E4E4E7"/>
+        <text x="622" y="124" font-size="11" font-weight="800" fill="#0F766E" font-family="ui-monospace,monospace">03 · 跨端原生执行层</text>
+        <text x="622" y="150" font-size="13" font-weight="700" fill="#111827" font-family="-apple-system,PingFang SC,sans-serif">macOS · Windows · Linux</text>
+        <text x="622" y="176" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 原生 AX / 控件通道后台执行</text>
+        <text x="622" y="198" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• 覆盖层隐身防自拍与回读核验</text>
+        <text x="622" y="220" font-size="11.5" fill="#52525B" font-family="-apple-system,PingFang SC,sans-serif">• Esc×2 急停释放 / 架构演进槽位</text>
+        
+  <text x="28" y="272" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" fill="#52525B">架构模块持续演进中：待快脑与跨端协议稳定后，可直接替换为 Mermaid 详图或高清架构图</text>
+</svg>
