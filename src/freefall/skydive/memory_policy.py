@@ -1,0 +1,157 @@
+"""Unified managed 4-table memory policy for hosted and open-source fast-brain sessions (Lane C / G7).
+
+Ensures startup, mid-session toggle-on (`memory_on: False -> True`), process
+restart resume, and full revocation behave symmetrically across both official
+hosted (`raixis-realtime:*`) and open-source builds while preserving strict
+async write thread isolation.
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from .context import ColdMemoryStore
+
+MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
+
+
+@dataclass(frozen=True)
+class ManagedMemoryPolicy:
+    """Single source of truth for whether a fast-brain session persists to disk."""
+
+    use_disk: bool
+    managed_disk: bool
+    db_path: str | Path
+    encrypt: bool
+
+
+def resolve_managed_memory_policy(
+    session: Any,
+    *,
+    explicit_db: str | Path | None = None,
+    encrypt_memory: bool = False,
+) -> ManagedMemoryPolicy:
+    """Resolve storage target identically at startup and on mid-session toggle-on.
+
+    Both official hosted and open-source sessions authorize the encrypted
+    managed disk store whenever `session.owner`, `session.memory_on`, and
+    `session.cfg.data_dir` are set (and no explicit override DB is supplied).
+    """
+    if explicit_db is not None:
+        return ManagedMemoryPolicy(
+            use_disk=str(explicit_db) != ":memory:",
+            managed_disk=False,
+            db_path=explicit_db,
+            encrypt=encrypt_memory or (str(explicit_db) != ":memory:"),
+        )
+
+    data_dir = getattr(getattr(session, "cfg", None), "data_dir", "") or ""
+    authorized = (
+        bool(getattr(session, "owner", False)) and bool(getattr(session, "memory_on", False)) and bool(data_dir)
+    )
+    if authorized:
+        disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
+        return ManagedMemoryPolicy(
+            use_disk=True,
+            managed_disk=True,
+            db_path=disk_path,
+            encrypt=True,
+        )
+
+    return ManagedMemoryPolicy(
+        use_disk=False,
+        managed_disk=False,
+        db_path=":memory:",
+        encrypt=encrypt_memory,
+    )
+
+
+def upgrade_context_to_managed_disk(
+    context: Any,
+    *,
+    disk_path: Path,
+    scope_key: str,
+    pending_purge: bool = False,
+) -> tuple[ColdMemoryStore, bool]:
+    """Safely upgrade a live `:memory:` context onto the encrypted managed SQLite store.
+
+    Drains any queued `:memory:` closures before swapping so `_drain_writes`
+    never touches a closed `:memory:` connection, then either hydrates existing
+    durable state (if RAM is fresh) or enqueues current RAM goal/notes/turns
+    onto the new disk store so restart resume is 100% symmetric with startup-on.
+
+    Returns `(old_store, purged_pending)`.
+    """
+    old_store: ColdMemoryStore = context.store
+    new_store = ColdMemoryStore(disk_path, encrypt=True, reuse_frames=True)
+    purged = False
+    if pending_purge:
+        with suppress(Exception):
+            new_store.purge_scope("", vacuum=False)
+            purged = True
+
+    # Drain any pending writes that captured `old_store` (`:memory:` writes run
+    # synchronously on the event loop, never in a worker thread, so draining
+    # them here eliminates any race before closing `old_store`).
+    shutdown_pending = False
+    while not context.writes.empty():
+        item = context.writes.get_nowait()
+        context.writes.task_done()
+        if item is None:
+            shutdown_pending = True
+
+    # Bump generation so any in-flight closure referencing `old_store` becomes a no-op.
+    context._rev += 1
+    context.store = new_store
+    context._prefix = scope_key if scope_key.endswith("/") else scope_key + "/"
+    context._stable_scope = True
+    context._persistence_enabled = True
+    context._hydration_error = ""
+
+    has_ram_state = bool(
+        context._primary_goal is not None or context._live_notes or context._window_turns or context._compacted_summary
+    )
+    if not has_ram_state:
+        context._hydrate_from_store()
+    else:
+        gen = context._rev
+        if context._primary_goal is not None and context._primary_goal.text:
+            context._enqueue_write(
+                None,
+                partial(
+                    new_store.upsert_task,
+                    context._prefix + "voice_goal",
+                    context._primary_goal.text,
+                    context._primary_goal.status,
+                ),
+                generation=gen,
+            )
+        if notes := context._live_notes.strip():
+            context._enqueue_write(
+                None,
+                partial(new_store.write_file, context._prefix + "vfs/notes.md", notes),
+                generation=gen,
+            )
+        if compacted := context._compacted_summary.strip():
+            context._enqueue_write(
+                None,
+                partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted),
+                generation=gen,
+            )
+        for turn in list(context._window_turns):
+            record = replace(turn, recalled_frame=None)
+            context._enqueue_write(
+                turn.step_id,
+                partial(new_store._archive_turn, record, context._prefix),
+                generation=gen,
+            )
+        context._queue_checkpoint(generation=gen)
+
+    if shutdown_pending:
+        context.writes.put_nowait(None)
+
+    return old_store, purged
