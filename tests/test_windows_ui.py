@@ -178,7 +178,12 @@ def test_windows_speech_reuses_clip_locally_once_after_cloud_failure(monkeypatch
 
 def test_windows_ui_receive_forwards_live_text_only_for_open_owner_session(monkeypatch):
     submitted = []
-    live = SimpleNamespace(submit_text=lambda text: submitted.append(text))
+
+    def accept(text):
+        submitted.append(text)
+        return True  # Accepted directly, never enqueue a second copy.
+
+    live = SimpleNamespace(submit_text=accept)
     owner_session = SimpleNamespace(_closed=False, owner=True, live=live)
     monkeypatch.setattr(ui, "_session", owner_session)
 

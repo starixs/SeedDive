@@ -29,6 +29,8 @@ class Fixture:
     def __init__(self):
         self.ring = FrameRing()
         self.clock = self
+        self.acting = self.stopping = self._closed = False
+        self.labels = []
         self.actions = []
         self.final = []
         self.events = []
@@ -39,6 +41,9 @@ class Fixture:
 
     def now(self):
         return len(self.events) / 1000
+
+    async def label(self, value):
+        self.labels.append(value)
 
     async def emit(self, kind, **data):
         self.events.append(kind)
