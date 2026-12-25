@@ -178,3 +178,8 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
     yield
     if problems:
         pytest.fail("this test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))
+
+
+@pytest.fixture(autouse=True)
+def isolate_mac_speaker_store(monkeypatch):
+    monkeypatch.setattr("freefall.server.session._default_mac_speaker_store", lambda: None)

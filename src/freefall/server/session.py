@@ -390,6 +390,31 @@ class _DetachedVoiceTask:
     provider: str
 
 
+def _default_mac_speaker_store():
+    from ..audio.speaker_profile import MacSpeakerProfileStore
+
+    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+
+
+def _mac_speaker_encoder(store):
+    from ..audio import speaker_embedding as speaker
+
+    local = store is None
+    if local:
+        store = _default_mac_speaker_store()
+    if store is None:
+        return None
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    if profile is None or not profile.enabled:
+        return None
+    root = speaker.default_speaker_models_root()
+    if local:
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise speaker.SpeakerModelUnavailableError("Missing speaker models")
+    return profile, speaker.SpeakerEncoder(root)
+
+
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -3452,14 +3477,18 @@ class Session:
                         await self.live_stop()
                         return
                     speaker_lock = None
-                    if self.platform == "macos" and self.owner and self.mac_speaker_store is not None:
-                        from ..audio.speaker_embedding import MODEL_SHA256
+                    if self.owner and resolve_platform(self.platform) == "macos":
                         from ..live.speaker_lock import SpeakerExecutionLock
 
-                        profile = await asyncio.to_thread(self.mac_speaker_store.load, expected_model_sha256=MODEL_SHA256)
+                        try:
+                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._skydive_start != opening:
                             return
-                        speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile)
+                        if loaded:
+                            profile, encoder = loaded
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -3596,7 +3625,7 @@ class Session:
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
-                if not isinstance(exc, MissingLiveKey) and n + 1 < len(candidates):
+                if not isinstance(exc, (MissingLiveKey, LiveStartError)) and n + 1 < len(candidates):
                     continue
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)

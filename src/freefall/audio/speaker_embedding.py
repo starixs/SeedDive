@@ -57,10 +57,28 @@ def checked(root: Path, name: str) -> Path:
     raise SpeakerModelUnavailableError(f"SHA-256 mismatch: {name}")
 
 
-def prepare_models(root: Path) -> None:
+def default_speaker_models_root() -> Path:
+    from ..config import Config
+
+    override = os.getenv("FREEFALL_MODELS_DIR")
+    return Path(override) if override else Path(Config().data_dir) / "models"
+
+
+def models_ready(root: Path) -> bool:
+    try:
+        for name in MODELS:
+            checked(root, name)
+    except SpeakerModelUnavailableError:
+        return False
+    return True
+
+
+def prepare_models(root: Path, progress: Callable[[float], None] | None = None) -> None:
     directory = model_dir(root)
     directory.mkdir(parents=True, exist_ok=True)
-    for name, (digest, _) in MODELS.items():
+    for index, (name, (digest, _)) in enumerate(MODELS.items()):
+        if progress:
+            progress(index / len(MODELS))
         try:
             checked(root, name)
             continue
@@ -77,6 +95,10 @@ def prepare_models(root: Path) -> None:
                                 raise ValueError("Oversized model")
                             sha.update(chunk)
                             out.write(chunk)
+                            total = getattr(response, "length", None)
+                            if progress and total:
+                                fraction = out.tell() / (out.tell() + total)
+                                progress((index + fraction) / len(MODELS))
                     if sha.hexdigest() == digest:
                         path.replace(directory / name)
                         break
@@ -84,6 +106,8 @@ def prepare_models(root: Path) -> None:
                 continue
         else:
             raise SpeakerModelUnavailableError(f"No verified download for {name}")
+    if progress:
+        progress(1.0)
 
 
 class Extractor(Protocol):

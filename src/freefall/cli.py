@@ -1807,6 +1807,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=cmd_serve)
+    speaker = sub.add_parser("speaker-profile", help="Manage the optional Mac voiceprint")
+    speaker.set_defaults(func=cmd_speaker_profile)
+    actions = speaker.add_subparsers(dest="action", required=True)
+    for action in ("status", "prepare", "delete"):
+        actions.add_parser(action)
+    actions.add_parser("toggle").add_argument("value", choices=("on", "off"))
+    actions.add_parser("enroll").add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
     speech.add_argument(
@@ -2257,6 +2265,74 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+
+
+def cmd_speaker_profile(args):
+    import signal
+    from importlib.util import find_spec
+
+    from .audio import speaker_embedding as speaker
+    from .audio.sources import resample
+    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError
+
+    root = speaker.default_speaker_models_root()
+    runtime = find_spec("sherpa_onnx") is not None
+    expected = {"expected_model_sha256": speaker.MODEL_SHA256}
+    needs_model = args.action in ("prepare", "enroll") or (args.action == "toggle" and args.value == "on")
+    if needs_model and not runtime:
+        print("error 需要先安装本机声纹组件（sherpa-onnx）。", flush=True)
+        return 1
+
+    def cancel(*_):
+        raise SystemExit(1)
+
+    try:
+        if args.action == "prepare":
+            previous = signal.signal(signal.SIGTERM, cancel)
+            try:
+                speaker.prepare_models(root, progress=lambda n: print(f"progress {n:.2f}", flush=True))
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            print("ready", flush=True)
+        elif needs_model and not speaker.models_ready(root):
+            print("error 请先准备声纹模型。", flush=True)
+            return 1
+
+        store = MacSpeakerProfileStore()
+        if args.action == "enroll":
+            limit = args.rate * 2 * 16
+            pcm = sys.stdin.buffer.read(limit + 1)
+            if len(pcm) > limit or len(pcm) % 2 or len(pcm) < args.rate * 2 * 4:
+                raise ValueError
+            vector = speaker.SpeakerEncoder(root).enroll_16k(resample(pcm, args.rate, speaker.RATE))
+            store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=False)
+        elif args.action == "toggle":
+            store.set_enabled(args.value == "on", **expected)
+        elif args.action == "delete":
+            store.delete()
+
+        error = ""
+        try:
+            state = store.status(**expected)
+        except SpeakerProfileError:
+            state = "broken"
+            error = "无法读取声纹。请检查钥匙串，若模板损坏或模型不匹配，请删除并重录。"
+        print(json.dumps({
+            "runtime": runtime, "models_ready": speaker.models_ready(root),
+            "enrolled": state in ("enabled", "disabled"), "enabled": state == "enabled",
+            "broken": state == "broken", "error": error,
+        }, ensure_ascii=False), flush=True)
+        return 0
+    except SpeakerProfileError:
+        message = "请检查本机钥匙串和声纹录入状态，必要时删除并重录。"
+    except ValueError:
+        message = "录音时长或有效语音不足，请清晰朗读 10 秒后重试。"
+    except speaker.SpeakerModelUnavailableError:
+        message = "声纹模型不可用，请检查网络和本机组件后重新准备。"
+    except Exception:
+        message = "声纹操作失败，请检查本机组件和钥匙串后重试。"
+    print(f"error {message}", flush=True)
+    return 1
 
 
 def cmd_speech_model(args):
