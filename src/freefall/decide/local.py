@@ -325,8 +325,14 @@ def _whole_label(text: str, label: str) -> bool:
 
 
 # AXElement.label() names an option as "<role> <repr(name)>", e.g.
-# "Group '项目2'". Score the visible name but keep the full option as the key.
-_AX_LABEL = re.compile(r"^(?:element|[A-Z][A-Za-z0-9]*) (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+# "Group '项目2'". The live resolver numbers its choices ("1. AXButton '项目2'")
+# and appends a value (" = '草稿'"). Score the visible name, never the role,
+# the list number or the value, but keep the full option as the key.
+_AX_LABEL = re.compile(
+    r"^(?:\d+\.\s+)?(?:element|[A-Z][A-Za-z0-9]*)\s+"
+    r"('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
+    r"(?:\s+=\s+.*)?$"
+)
 
 
 def _choice_name(option: str) -> str:
@@ -334,7 +340,7 @@ def _choice_name(option: str) -> str:
     if not match:
         return option
     try:
-        name = ast.literal_eval(option.strip().split(" ", 1)[1])
+        name = ast.literal_eval(match[1])
     except (ValueError, SyntaxError):
         return option
     return name if isinstance(name, str) and name else option
@@ -365,8 +371,10 @@ class LocalDecider:
                     overlap = len(words & _choice_tokens(o))
                     # A whole-label match outweighs any partial bigram overlap:
                     # with ["项目记录2", "项目2"] the text "项目2" must not tie.
+                    # It also counts without a shared token: a single-character
+                    # CJK label ("是", "否") has no bigram to appear in "点击是".
                     name = _choice_name(o)
-                    bonus = len(words) if overlap and _whole_label(text, name) else 0
+                    bonus = len(words) if _whole_label(text, name) else 0
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of

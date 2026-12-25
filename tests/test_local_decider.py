@@ -216,6 +216,53 @@ def test_choice_uses_ax_element_names_for_role_prefixed_options():
     assert a.probabilities["Group 'Ask for clarification'"] > a.probabilities["Button 'Left Search'"]
 
 
+@pytest.mark.parametrize(
+    "text,options,expected",
+    [
+        ("点击是", ["1. AXButton '否'", "2. AXButton '是'", "none of these"], "2. AXButton '是'"),
+        ("点是", ["1. AXButton '否'", "2. AXButton '是'", "none of these"], "2. AXButton '是'"),
+        ("选否", ["1. AXButton '是'", "2. AXButton '否'", "none of these"], "2. AXButton '否'"),
+        (
+            "点击保存",
+            ["1. AXButton '保存并发送'", "2. AXButton '保存'", "none of these"],
+            "2. AXButton '保存'",
+        ),
+        ("点击项目2", ["1. AXButton '项目记录2'", "2. AXButton '项目2'", "none of these"], "2. AXButton '项目2'"),
+        ("点击Save", ["1. AXButton 'Save As'", "2. AXButton 'Save'", "none of these"], "2. AXButton 'Save'"),
+        (
+            "点击名称",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '草稿'", "none of these"],
+            "1. AXTextField '名称' = '草稿'",
+        ),
+        ("点击好", ["1. AXButton '好'", "2. AXButton '不好'", "none of these"], "1. AXButton '好'"),
+        ("点击是", ["否", "是"], "是"),
+        ("点是", ["否", "是"], "是"),
+        ("点击删", ["保留", "删"], "删"),
+        ("选好", ["不好", "好"], "好"),
+    ],
+)
+def test_choice_reads_numbered_ax_options_and_single_character_cjk_labels(text, options, expected):
+    # The live resolver numbers and role-prefixes its options; a one-character
+    # CJK label has no bigram token inside a longer request.
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text=text)
+    assert a.choice == expected
+
+
+def test_single_character_cjk_bonus_keeps_number_and_token_boundaries():
+    q = Question(
+        "target",
+        "choice",
+        "Which?",
+        options=["1. AXButton '项目2'", "2. AXButton '项目20'", "none of these"],
+    )
+    (a,) = decide(q, text="点击项目20")
+    assert a.choice == "2. AXButton '项目20'"
+    q = Question("target", "choice", "Which?", options=["1. AXButton 'Save'", "none of these"])
+    (b,) = decide(q, text="Publish")
+    assert b.choice == "none of these"
+
+
 def test_choice_without_options_has_no_answer():
     (a,) = decide(Question("target", "choice", "Which?"), text="anything")
     assert a.choice is None and a.probabilities == {}
