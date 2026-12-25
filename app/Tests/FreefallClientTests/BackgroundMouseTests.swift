@@ -43,6 +43,9 @@ import FreefallCore
         ex.targetAlive = { $0 == owner }
         ex.preferAX = false
         session.readAppClickTarget = { _, _ in nil }
+        // This process exists only in the fixture. Its Return key has no
+        // focused AX control. Never query a host app or depend on TCC.
+        session.readAppFocusedTarget = { _ in nil }
         session.startLive(provider: provider)
         session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
 

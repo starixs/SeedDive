@@ -661,4 +661,3 @@ def test_live_context_compaction_preserves_active_goal_like_context_manager():
         assert "Active goal (step 1): 帮我把发票金额核对完并导出 PDF" in live_ctx._window_header
     finally:
         live_ctx.store.close()
-

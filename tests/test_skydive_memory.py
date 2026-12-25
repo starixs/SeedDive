@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import io
+import os
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 
-import pytest
 from PIL import Image
 
 from freefall.skydive.context import (
@@ -172,6 +173,7 @@ def test_primary_goal_survives_ten_steps_with_three_steering_notes():
 
 def test_sensitive_secrets_are_redacted_before_memory_or_sqlite(tmp_path):
     """Passwords, OTPs, Bearer tokens, and API keys never land in RAM snapshots or SQLite."""
+    sample_key = "sk-proj-" + "secret1234567890"
     db_path = tmp_path / "plain.sqlite"
     with closing(ColdMemoryStore(db_path, encrypt=False)) as store:
         ctx = ContextManager(store=store, scope_key=workspace_scope_key("redaction-test"))
@@ -180,10 +182,17 @@ def test_sensitive_secrets_are_redacted_before_memory_or_sqlite(tmp_path):
         ctx.remember_action("type Bearer sk-live-secret9876543210", "dispatched_check_new_frame")
         ctx.remember_action("type password=MyHiddenPass123", "dispatched_check_new_frame")
         turn = ctx.start_turn(user_text="验证码 482910", frame=None)
-        ctx.finish_turn(turn, "type sk-proj-secret1234567890", "ok")
+        ctx.finish_turn(turn, f"type {sample_key}", "ok")
 
         snap = ctx.build_recovery_packet()
-        for leak in ("SuperSecret9988", "eyJhbGciOiJIUzI1NiJ9", "sk-live-secret9876543210", "MyHiddenPass123", "482910", "sk-proj-secret1234567890"):
+        for leak in (
+            "SuperSecret9988",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sk-live-secret9876543210",
+            "MyHiddenPass123",
+            "482910",
+            sample_key,
+        ):
             assert leak not in snap
         assert sanitize_action_for_memory("type Bearer tok_secret_1234567890") == "type [redacted]"
         redacted_pw = redact_memory_text("我的密码是 123456")
@@ -191,13 +200,22 @@ def test_sensitive_secrets_are_redacted_before_memory_or_sqlite(tmp_path):
         assert store.read_file(ctx._prefix + CHECKPOINT_VFS_PATH) is not None
 
     raw = db_path.read_bytes()
-    for leak in (b"SuperSecret9988", b"eyJhbGciOiJIUzI1NiJ9", b"sk-live-secret9876543210", b"MyHiddenPass123", b"482910"):
+    for leak in (
+        b"SuperSecret9988",
+        b"eyJhbGciOiJIUzI1NiJ9",
+        b"sk-live-secret9876543210",
+        b"MyHiddenPass123",
+        b"482910",
+    ):
         assert leak not in raw
 
 
 def test_keychain_key_load_create_race_and_fallback(tmp_path, monkeypatch):
     """macOS Keychain reads existing key, creates via stdin on exit 44, never passes secrets on argv, falls back when locked."""
     monkeypatch.delenv("SKYDIVE_MEMORY_KEY", raising=False)
+    # Use the simulated macOS branch, never the host's real home or DPAPI.
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "platform", "darwin")
     calls: list[tuple[list[str], str | None]] = []
     stored_b64: dict[str, str] = {}
 
@@ -223,11 +241,12 @@ def test_keychain_key_load_create_race_and_fallback(tmp_path, monkeypatch):
     def locked_runner(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 36, stdout="", stderr="user canceled")
 
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     k3 = load_or_create_local_key(use_keychain=True, keychain_service="com.starixs.Test", security_runner=locked_runner)
     assert len(k3) == 32
     key_file = tmp_path / ".local" / "share" / "stardive" / ".skydive_mem.key"
-    assert key_file.exists() and (key_file.stat().st_mode & 0o777) == 0o600
+    assert key_file.read_bytes() == k3
+    if os.name == "posix":
+        assert (key_file.stat().st_mode & 0o777) == 0o600
 
 
 def test_memory_ring_cap_200_turns_and_disk_quota_ttl_gc(tmp_path):
@@ -250,9 +269,7 @@ def test_memory_ring_cap_200_turns_and_disk_quota_ttl_gc(tmp_path):
     # 2. Disk DB TTL + shared-blob-safe orphan GC + quota enforcement + VACUUM.
     db_path = tmp_path / "quota.sqlite"
     shared_frame = _frame(1, (10, 200, 10), size=(640, 400))
-    with closing(
-        ColdMemoryStore(db_path, reuse_frames=True, max_db_bytes=120 * 1024, ttl_seconds=60.0)
-    ) as disk:
+    with closing(ColdMemoryStore(db_path, reuse_frames=True, max_db_bytes=120 * 1024, ttl_seconds=60.0)) as disk:
         # Archive two turns sharing the exact same JPEG blob; expire only turn 1.
         t1 = TurnRecord(1, 1.0, "old", frame=shared_frame, assistant_text="wait 0", receipt="ok")
         t2 = TurnRecord(2, 2.0, "fresh", frame=shared_frame, assistant_text="wait 0", receipt="ok")
@@ -275,9 +292,12 @@ def test_memory_ring_cap_200_turns_and_disk_quota_ttl_gc(tmp_path):
         assert gc_res["quota_items"] > 0 or disk.db_size_bytes() <= disk.max_db_bytes
         assert gc_res["vacuumed"] == 1
         assert disk.db_size_bytes() <= disk.max_db_bytes
-        assert disk.table_counts()["history_blobs"] == disk.db.execute(
-            "SELECT COUNT(DISTINCT frame_blob_id) FROM history_items WHERE frame_blob_id IS NOT NULL"
-        ).fetchone()[0]
+        assert (
+            disk.table_counts()["history_blobs"]
+            == disk.db.execute(
+                "SELECT COUNT(DISTINCT frame_blob_id) FROM history_items WHERE frame_blob_id IS NOT NULL"
+            ).fetchone()[0]
+        )
 
 
 def test_observe_usage_triggers_compaction_on_real_cloud_tokens():
@@ -361,8 +381,12 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
             )
             assert "偏好乙-仅要点列表" in sent_texts
             task_msgs = [m["data"] for m in ws.messages if m.get("type") == "task.updated"]
-            assert any(t["origin"] == "user" and t["state"] == "active" and t["title"] == "帮我回复老板邮件" for t in task_msgs)
-            assert any(t["origin"] == "user" and t["state"] == "done" and t["title"] == "帮我回复老板邮件" for t in task_msgs)
+            assert any(
+                t["origin"] == "user" and t["state"] == "active" and t["title"] == "帮我回复老板邮件" for t in task_msgs
+            )
+            assert any(
+                t["origin"] == "user" and t["state"] == "done" and t["title"] == "帮我回复老板邮件" for t in task_msgs
+            )
             assert sum(agent.context.store.table_counts().values()) > 0
 
             # 3. memory.set("") MUST clear RAM state, retire warm WS, purge all 4 SQLite tables to 0,
@@ -411,7 +435,9 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
     async def run():
         # 1. App A archives frame 1; App B on same DB must NEVER recall App A's frame.
         h1: list[Session | None] = [None]
-        s_a = h1[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h1))
+        s_a = h1[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h1)
+        )
         s_a.owner = True
         s_a.capture_mode = "app"
         s_a.target_app = "AppA"
@@ -423,7 +449,9 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
         await a.close()
 
         h2: list[Session | None] = [None]
-        s_b = h2[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h2))
+        s_b = h2[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h2)
+        )
         s_b.owner = True
         s_b.capture_mode = "app"
         s_b.target_app = "AppB"
@@ -437,7 +465,9 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
             await b.close()
 
         # 2. Non-owner session cannot use or purge managed disk DB.
-        s_guest = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS([None]))
+        s_guest = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS([None])
+        )
         s_guest.owner = False
         s_guest.set_memory("Stated preferences: guest")
         g = QwenDirectLiveAgent(s_guest, adapter=_StubAdapter([]), idle_disconnect_s=None)
@@ -524,7 +554,9 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         d1 = tmp_path / "stopped"
         d1.mkdir()
         h1: list[Session | None] = [None]
-        s1 = h1[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d1)), _FakeWS(h1))
+        s1 = h1[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d1)), _FakeWS(h1)
+        )
         s1.owner = True
         s1.mode = "drive"
         s1.modes.add("drive")
@@ -557,7 +589,9 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         d2 = tmp_path / "enable"
         d2.mkdir()
         h2: list[Session | None] = [None]
-        s2 = h2[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d2)), _FakeWS(h2))
+        s2 = h2[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d2)), _FakeWS(h2)
+        )
         s2.owner = True
         s2.mode = "drive"
         s2.modes.add("drive")
@@ -576,7 +610,9 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         d3 = tmp_path / "queued"
         d3.mkdir()
         h3: list[Session | None] = [None]
-        s3 = h3[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d3)), _FakeWS(h3))
+        s3 = h3[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d3)), _FakeWS(h3)
+        )
         s3.owner = True
         s3.mode = "drive"
         s3.modes.add("drive")
@@ -597,20 +633,32 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         d4 = tmp_path / "failed_purge"
         d4.mkdir()
         h4: list[Session | None] = [None]
-        s4 = h4[0] = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d4)), _FakeWS(h4))
+        s4 = h4[0] = Session(
+            Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(d4)), _FakeWS(h4)
+        )
         s4.owner = True
         s4.mode = "drive"
         s4.modes.add("drive")
         s4.consent = True
         s4.set_memory("偏好")
-        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[_Peer([_Turn(reply="ask ok")]), _Peer([_Turn(reply="done ok")])]))
-        a4 = s4.live = QwenDirectLiveAgent(s4, adapter=QwenRealtimeAdapter("offline", max_hot_ws_turns=4), idle_disconnect_s=None)
+        monkeypatch.setattr(
+            qwen_realtime,
+            "ws_connect",
+            AsyncMock(side_effect=[_Peer([_Turn(reply="ask ok")]), _Peer([_Turn(reply="done ok")])]),
+        )
+        a4 = s4.live = QwenDirectLiveAgent(
+            s4, adapter=QwenRealtimeAdapter("offline", max_hot_ws_turns=4), idle_disconnect_s=None
+        )
         await a4.start()
         s4.media(HEADER.pack(1, 1.0, 1) + _frame(1).jpeg)
         await a4._run_utterance(None, "旧任务", text_input=True)
         await a4._write_queue.join()
         with monkeypatch.context() as mp:
-            mp.setattr(ColdMemoryStore, "purge_scope", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+            mp.setattr(
+                ColdMemoryStore,
+                "purge_scope",
+                lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+            )
             s4.set_memory("")
             await a4._write_queue.join()
         assert s4._pending_fastbrain_purge is True
@@ -678,4 +726,3 @@ def test_200_turn_agent_soak_bounded_ttfts_and_rss_under_30mib():
             await agent.close()
 
     asyncio.run(run())
-

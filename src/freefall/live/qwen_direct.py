@@ -26,6 +26,7 @@ from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line
 from ..config import RAIXIS_SKYDIVE, Config, split_spec
 from ..providers.base import ProviderError
+from ..redact import batch_redactor
 from ..skydive.adapters.base import ModelSessionAdapter
 from ..skydive.adapters.qwen_realtime import (
     QwenRealtimeAdapter,
@@ -228,10 +229,11 @@ class _LiveContext(ContextManager):
         if generation is not None and generation != self._rev:
             return
         sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
-        turn.user_text = sanitize_memory_text(turn.user_text)
-        turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive)
-        turn.receipt = sanitize_memory_text(receipt)
-        self._record_step_summary(turn)
+        scrub = batch_redactor()
+        turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
+        turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
+        turn.receipt = sanitize_memory_text(receipt, scrub=scrub)
+        self._record_step_summary(turn, scrub=scrub)
         if not self._persistence_enabled:
             return
         if turn.frame is not None:

@@ -474,9 +474,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._recovery_allowed = recoverable_drop
                 await self._retire_socket(preserve_goal=recoverable_drop)
 
-    def _apply_transcript_intent(
-        self, context: ContextManager, transcript: str, candidate_prev_goal: str
-    ) -> None:
+    def _apply_transcript_intent(self, context: ContextManager, transcript: str, candidate_prev_goal: str) -> None:
         text = transcript.strip()
         if not text:
             return
@@ -552,7 +550,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         candidate_prev_goal = ""
         if has_audio:
             ctx_goal_obj = getattr(context, "primary_goal", None)
-            ctx_active_goal = getattr(context, "active_primary_goal_text", "") if (self._recovery_allowed and same_context) else ""
+            ctx_active_goal = (
+                getattr(context, "active_primary_goal_text", "") if (self._recovery_allowed and same_context) else ""
+            )
             prior_still_active = ctx_goal_obj is None or ctx_goal_obj.status not in ("done", "cancelled")
             candidate_prev_goal = (self._active_voice_goal if prior_still_active else "") or ctx_active_goal
             # Clear current WS pin before new audio; if ASR classifies this as a
@@ -880,12 +880,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     tel.error = _extract_error_code(raw_err)
                     break
         except Exception:
-            if (
-                has_audio
-                and not acc
-                and tel.transcript
-                and (cancel_event is None or not cancel_event.is_set())
-            ):
+            if has_audio and not acc and tel.transcript and (cancel_event is None or not cancel_event.is_set()):
                 prev_candidate, self._pending_prev_goal = self._pending_prev_goal, ""
                 self._goal_context = weakref.ref(context)
                 self._goal_step = context.step_count
@@ -919,14 +914,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._pending_prev_goal = ""
                     self._active_voice_audio_id = None
                 self._active_voice_source_in_window = bool(
-                    window_enabled and cur_item_ids and (not self._active_voice_goal or self._active_voice_goal == tel.transcript)
+                    window_enabled
+                    and cur_item_ids
+                    and (not self._active_voice_goal or self._active_voice_goal == tel.transcript)
                 )
             if window_enabled and cur_item_ids:
                 self._ws_turn_items.append(
                     _WsTurn(
                         item_ids=cur_item_ids,
                         snapshot_key=sent_snapshot_key,
-                        is_voice_source=has_audio and (not self._active_voice_goal or self._active_voice_goal == tel.transcript),
+                        is_voice_source=has_audio
+                        and (not self._active_voice_goal or self._active_voice_goal == tel.transcript),
                     )
                 )
 

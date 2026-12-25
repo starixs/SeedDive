@@ -73,11 +73,13 @@ _SENSITIVE_INTENT_RE = re.compile(
 _TYPE_LINE_RE = re.compile(r"^(\s*(?:type|输入)\s+)(.+)$", re.I | re.M)
 
 
-def sanitize_memory_text(text: str, *, redact_type_lines: bool = False) -> str:
+def sanitize_memory_text(
+    text: str, *, redact_type_lines: bool = False, scrub: Callable[[str], str] = _redact_secrets
+) -> str:
     """Scrub API keys, tokens, passwords, OTPs, and sensitive credentials before memory storage."""
     if not text:
         return text
-    cleaned = _redact_secrets(text)
+    cleaned = scrub(text)
     cleaned = _SENSITIVE_KV_RE.sub(r"\1" + REDACT_MARK, cleaned)
     cleaned = _SENSITIVE_SPACED_RE.sub(r"\1" + REDACT_MARK, cleaned)
     if redact_type_lines:
@@ -140,22 +142,22 @@ def _looks_secret_word(word: str) -> bool:
     )
 
 
-def contains_sensitive_secret(text: str) -> bool:
+def contains_sensitive_secret(text: str, *, scrub: Callable[[str], str] = _redact_secrets) -> bool:
     """Return True if text contains passwords, OTPs, bearer tokens, or API keys."""
     if not isinstance(text, str) or not text:
         return False
     if _contains_sensitive_intent(text) or _BEARER_PATTERN.search(text) or _SECRET_PREFIXES.search(text):
         return True
-    if _redact_secrets(text) != text:
+    if scrub(text) != text:
         return True
     return any(_looks_secret_word(w) for w in text.split())
 
 
-def redact_memory_text(text: str, *, limit: int | None = None) -> str:
+def redact_memory_text(text: str, *, limit: int | None = None, scrub: Callable[[str], str] = _redact_secrets) -> str:
     """Scrub credentials and sensitive payloads before writing to RAM or SQLite."""
     if not isinstance(text, str) or not text:
         return ""
-    cleaned = sanitize_memory_text(text)
+    cleaned = sanitize_memory_text(text, scrub=scrub)
     scrubbed_lines: list[str] = []
     for line in cleaned.splitlines():
         if _contains_sensitive_intent(line) and REDACT_MARK not in line:
@@ -167,14 +169,14 @@ def redact_memory_text(text: str, *, limit: int | None = None) -> str:
     return out[:limit] if limit is not None else out
 
 
-def sanitize_action_for_memory(raw_line: str) -> str:
+def sanitize_action_for_memory(raw_line: str, *, scrub: Callable[[str], str] = _redact_secrets) -> str:
     """Redact sensitive typed values while keeping harmless commands inspectable."""
     line = (raw_line or "").strip()
     if not line:
         return ""
-    if line.lower().startswith("type ") and contains_sensitive_secret(line[5:]):
+    if line.lower().startswith("type ") and contains_sensitive_secret(line[5:], scrub=scrub):
         return "type [redacted]"
-    return redact_memory_text(line, limit=160)
+    return redact_memory_text(line, limit=160, scrub=scrub)
 
 
 def workspace_scope_key(workspace_id: str) -> str:
@@ -1942,16 +1944,18 @@ class ContextManager:
         self._maybe_compact()
         return rec
 
-    def _record_step_summary(self, turn: TurnRecord) -> None:
+    def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
         act = " ; ".join(
-            sanitize_action_for_memory(line) for line in (turn.assistant_text or "").splitlines() if line.strip()
+            sanitize_action_for_memory(line, scrub=scrub)
+            for line in (turn.assistant_text or "").splitlines()
+            if line.strip()
         )[:120]
         self._step_index.append(
             StepSummary(
                 step_id=turn.step_id,
                 has_frame=turn.frame is not None,
                 action=act,
-                receipt=redact_memory_text(turn.receipt, limit=80),
+                receipt=redact_memory_text(turn.receipt, limit=80, scrub=scrub),
                 ts=turn.ts,
             )
         )

@@ -267,8 +267,20 @@ def test_local_key_uses_macos_keychain_migrates_legacy_file_and_writes_atomic_06
     # 3. Explicit key_path uses atomic 0o600 creation without touching Keychain.
     before_calls = len(calls)
     explicit = tmp_path / "explicit" / "mem.key"
-    key_file = load_or_create_local_key(explicit)
+    modes = []
+    real_open = os.open
+
+    def record_open(path, flags, mode=0o777, **kwargs):
+        if Path(path).parent == explicit.parent:
+            modes.append((flags, mode))
+        return real_open(path, flags, mode, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", record_open)
+        key_file = load_or_create_local_key(explicit)
     assert len(key_file) == 32
     assert len(calls) == before_calls
-    assert stat.S_IMODE(os.stat(explicit).st_mode) == 0o600
+    assert modes == [(os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)]
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(explicit).st_mode) == 0o600
     assert load_or_create_local_key(explicit) == key_file

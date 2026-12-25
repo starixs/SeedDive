@@ -95,6 +95,22 @@ def test_hfs_alias_v2_embeds_only_volume_relative_metadata():
     assert b"/Users/" not in alias and b"/home/" not in alias
 
 
+def test_wide_host_file_ids_use_relative_alias_without_truncation():
+    mod = _load_dmg_layout()
+    alias = mod.build_hfs_alias_v2(
+        volname="StarDive",
+        rel_path=".background/background.tiff",
+        vol_crtime_unix=1_700_000_000,
+        target_crtime_unix=1_700_000_010,
+        parent_cnid=(1 << 64) + 17,
+        target_cnid=(1 << 80) + 23,
+        cnid_path=[(1 << 64) + 17],
+    )
+    assert struct.unpack_from(">I", alias, 46)[0] == 0xFFFFFFFF
+    assert struct.unpack_from(">I", alias, 114)[0] == 0xFFFFFFFF
+    assert b".background/background.tiff" in alias
+
+
 def test_apply_and_verify_cli_offline_without_leaking_host_paths(tmp_path):
     vol = tmp_path / "Users" / "someone" / "dmgmnt"
     (vol / "StarDive.app").mkdir(parents=True)

@@ -190,11 +190,54 @@ public enum CommandParser {
         return out
     }
 
-    static func clean(_ line: String) -> String {
-        var s = line
-        for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'")] {
-            s = s.replacingOccurrences(of: a, with: b)
+    // Keep quoted user text intact, including nested Chinese punctuation.
+    // Match the delimiters recognized by freefall.commands._normalize_smart_quotes.
+    static func normalizeSmartQuotes(_ line: String) -> String {
+        guard line.unicodeScalars.contains(where: { "“”„‘’".unicodeScalars.contains($0) }) else { return line }
+        var output = String.UnicodeScalarView()
+        var closing: Unicode.Scalar?
+        var depth = 0
+        var escaped = false
+        var boundary = true
+        for ch in line.unicodeScalars {
+            defer { boundary = " \t:(,=".unicodeScalars.contains(ch) }
+            if let end = closing {
+                if depth == 0 {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == end { closing = nil }
+                } else if ch == end {
+                    depth -= 1
+                    if depth == 0 {
+                        closing = nil
+                        output.append(ch == "”" ? "\"" : "'")
+                        continue
+                    }
+                } else if end == "”" && (ch == "“" || ch == "„") || end == "’" && ch == "‘" {
+                    depth += 1
+                }
+                output.append(ch)
+                continue
+            }
+            if boundary {
+                switch ch {
+                case "\"", "'": closing = ch
+                case "“", "„": closing = "”"; depth = 1
+                case "‘": closing = "’"; depth = 1
+                default: break
+                }
+            }
+            switch ch {
+            case "“", "”", "„": output.append("\"")
+            case "‘", "’": output.append("'")
+            default: output.append(ch)
+            }
         }
+        return String(output)
+    }
+
+    static func clean(_ line: String) -> String {
+        var s = normalizeSmartQuotes(line)
         s = s.trimmingCharacters(in: .whitespaces)
         // strip one prefix: bullets, "1." / "1)", or backticks
         if let r = s.range(of: #"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)"#, options: .regularExpression) {

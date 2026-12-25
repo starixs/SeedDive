@@ -261,15 +261,64 @@ fn unterminated_quote(text: &str) -> bool {
     true
 }
 
-fn clean(line: &str) -> String {
-    let s: String = line
-        .chars()
-        .map(|c| match c {
+/// Match Python's _normalize_smart_quotes. Only the outer delimiter of
+/// a quoted argument is syntax. Inner punctuation is part of its value.
+fn normalize_smart_quotes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut closing = None;
+    let mut depth = 0;
+    let mut escaped = false;
+    let mut boundary = true;
+    for ch in line.chars() {
+        let at_boundary = boundary;
+        boundary = " \t:(,=".contains(ch);
+        if let Some(end) = closing {
+            if depth == 0 {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == end {
+                    closing = None;
+                }
+            } else if ch == end {
+                depth -= 1;
+                if depth == 0 {
+                    closing = None;
+                    out.push(if ch == '”' { '"' } else { '\'' });
+                    continue;
+                }
+            } else if (end == '”' && matches!(ch, '“' | '„')) || (end == '’' && ch == '‘') {
+                depth += 1;
+            }
+            out.push(ch);
+            continue;
+        }
+        if at_boundary {
+            match ch {
+                '"' | '\'' => closing = Some(ch),
+                '“' | '„' => {
+                    closing = Some('”');
+                    depth = 1;
+                }
+                '‘' => {
+                    closing = Some('’');
+                    depth = 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(match ch {
             '“' | '”' | '„' => '"',
             '‘' | '’' => '\'',
             c => c,
-        })
-        .collect();
+        });
+    }
+    out
+}
+
+fn clean(line: &str) -> String {
+    let s = normalize_smart_quotes(line);
     let r = res();
     let s = strip(&s).to_string();
     let s = r.prefix.sub(&s, 1, |_| String::new());

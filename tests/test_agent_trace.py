@@ -188,7 +188,7 @@ def test_qwen_direct_emits_per_step_inspect_and_2048_traces_without_private_text
         adapter = _InspectStubAdapter(
             [
                 "inspect\n",
-                f"click 500 500\n",
+                "click 500 500\n",
                 f"type {secret_typed}\n",
                 f"draw_box 100 100 50 50 {secret_label}\ndone 已帮张三完成机密提交\n",
             ]
@@ -365,7 +365,7 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
         ttft_ms=25,
         dur_ms=110,
     )
-    secret = "sk-proj-winsecret1234567890"
+    secret = "sk-proj-" + "winsecret1234567890"
     (log_dir / "desktop-service.log").write_text(
         "\n".join(
             [
@@ -429,7 +429,7 @@ def test_planner_brain_emits_sanitized_per_turn_and_end_traces():
 
     traces: list[str] = []
     brain, _, _, _ = make(
-        ['inspect 10 10 200 120\n', 'type "SecretPassword99"\ndone "Paid Dana 420"\n'],
+        ["inspect 10 10 200 120\n", 'type "SecretPassword99"\ndone "Paid Dana 420"\n'],
         max_turns=4,
     )
     brain.ring.push(Frame(_jpeg(1280, 800), 1280, 800, brain.clock.now(), display=DISPLAY))

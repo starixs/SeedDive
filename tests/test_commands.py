@@ -50,7 +50,10 @@ def test_lenient_forms():
     assert cmd("`press cmd+l`").args["keys"] == ["cmd", "l"]
     assert cmd("click 10.6 20.2").args == {"x": 11, "y": 20, "button": "left", "count": 1}
     assert cmd("type “smart quotes”").args["text"] == "smart quotes"
-    assert cmd('answer "已在必应学术搜索“核废水 论文”，结果如下"').args["text"] == "已在必应学术搜索“核废水 论文”，结果如下"
+    assert (
+        cmd('answer "已在必应学术搜索“核废水 论文”，结果如下"').args["text"]
+        == "已在必应学术搜索“核废水 论文”，结果如下"
+    )
     assert cmd('box 10 20 100 50 "点击“确认”按钮" color=red').args["label"] == "点击“确认”按钮"
     assert cmd('done "已完成“核废水”检索"').args["text"] == "已完成“核废水”检索"
     assert cmd("answer “已在必应学术搜索“核废水 论文””").args["text"] == "已在必应学术搜索“核废水 论文”"
