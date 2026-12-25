@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
 import sqlite3
+import sys
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -2083,15 +2083,12 @@ class QwenDirectLiveAgent:
 
     @staticmethod
     def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float | None:
+        # Compare before converting: even isfinite() first coerces a large
+        # integer to a float. Never substitute a server-clock timestamp.
         client_ts = frame.meta.get("client_ts")
-        if (
-            type(client_ts) in (int, float)
-            and not isinstance(client_ts, bool)
-            and math.isfinite(client_ts)
-            and client_ts >= 0
-        ):
-            return float(client_ts)
-        return None
+        if type(client_ts) is not int and type(client_ts) is not float:
+            return None
+        return float(client_ts) if 0 <= client_ts <= sys.float_info.max else None
 
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None

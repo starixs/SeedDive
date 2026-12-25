@@ -542,6 +542,11 @@ def test_fastbrain_frame_wire_ts_omits_when_client_ts_missing():
 
     raw_with_client_ts = Frame(jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=2, meta={"client_ts": 12.75})
     assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == pytest.approx(12.75)
+    for value in (None, True, False, "1.5", -1, float("inf"), float("-inf"), float("nan"), 10**400):
+        raw_with_client_ts.meta["client_ts"] = value
+        assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) is None
+    raw_with_client_ts.meta["client_ts"] = 0
+    assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == 0.0
 
 
 @pytest.mark.parametrize("pause_first", [False, True])
