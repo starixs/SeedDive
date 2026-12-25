@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, redact as _redact_secrets
+from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -1091,12 +1091,15 @@ class ColdMemoryStore:
         frame_blob_id = audio_blob_id = None
         now = time.time()
         sensitive = _contains_sensitive_intent(turn.user_text)
-        safe_user = redact_memory_text(turn.user_text, limit=200)
-        safe_assistant = sanitize_memory_text(turn.assistant_text, redact_type_lines=sensitive)
+        # Take a fresh snapshot on the writer, separate from the enqueue
+        # pass. Avoid repeated environment and proxy lookups for each field.
+        scrub = batch_redactor()
+        safe_user = redact_memory_text(turn.user_text, limit=200, scrub=scrub)
+        safe_assistant = sanitize_memory_text(turn.assistant_text, redact_type_lines=sensitive, scrub=scrub)
         safe_assistant = "\n".join(
-            sanitize_action_for_memory(line) for line in safe_assistant.splitlines() if line.strip()
+            sanitize_action_for_memory(line, scrub=scrub) for line in safe_assistant.splitlines() if line.strip()
         )[:200]
-        safe_receipt = redact_memory_text(turn.receipt, limit=200)
+        safe_receipt = redact_memory_text(turn.receipt, limit=200, scrub=scrub)
         with self._lock, self.db:
             if frame is not None:
                 size = (frame.width, frame.height, frame.src_width, frame.src_height)

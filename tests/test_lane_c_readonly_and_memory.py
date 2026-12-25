@@ -548,21 +548,21 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         max_callback_jitter_ms = 0.0
         enqueue_max_ms = 0.0
 
-        async def _probe_loop_jitter():
-            nonlocal max_callback_jitter_ms
-            while not done_flag:
-                t_sched = time.perf_counter()
-                fut = loop.create_future()
-                loop.call_soon(fut.set_result, None)
-                await fut
-                gap_ms = (time.perf_counter() - t_sched) * 1000.0
-                if gap_ms > max_callback_jitter_ms:
-                    max_callback_jitter_ms = gap_ms
-                await asyncio.sleep(0)
+        callbacks = 0
 
-        probe = asyncio.create_task(_probe_loop_jitter())
+        def probe(scheduled: float) -> None:
+            # Timestamp at callback entry. Completing a Future and timing
+            # its awaiting task instead folds in a second scheduling turn.
+            nonlocal max_callback_jitter_ms, callbacks
+            now = time.perf_counter()
+            max_callback_jitter_ms = max(max_callback_jitter_ms, (now - scheduled) * 1000.0)
+            callbacks += 1
+            if not done_flag:
+                loop.call_soon(probe, now)
+
         try:
             agent.context.queue_goal("连续 25 帧加密写入稳定性压测", "active")
+            loop.call_soon(probe, time.perf_counter())
             for idx, sf in enumerate(frames, 1):
                 t0 = time.perf_counter()
                 rec = agent.context.start_turn(user_text=f"步骤 {idx}", frame=sf, cursor_norm=(500, 500))
@@ -576,9 +576,10 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
             await agent.context.writes.join()
         finally:
             done_flag = True
-            await probe
+            await asyncio.sleep(0)  # drain the final scheduled callback
             await agent.close()
 
+        assert callbacks >= len(frames)
         assert agent.stats["write_failures"] == 0
         assert agent.stats["async_writes_completed"] >= 25
         counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
