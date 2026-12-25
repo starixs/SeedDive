@@ -945,6 +945,11 @@ class QwenDirectLiveAgent:
                 self.flywheel = self.replay
                 if isinstance(self.adapter, QwenRealtimeAdapter):
                     self.adapter.wire_observer = self.replay.wire
+            # Adapter selection can change before start. Never dial a transport
+            # bound to a different backend.
+            if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
+                await self.duplex.close()
+                self.duplex = None
             if not self.duplex:
                 await self.adapter.open(self.context.system_prompt)
         except BaseException as exc:
@@ -2055,6 +2060,11 @@ class QwenDirectLiveAgent:
             ):
                 return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
+            # Adapter selection can change before start. Never dial a transport
+            # bound to a different backend.
+            if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
+                await self.duplex.close()
+                self.duplex = None
             if not self.duplex:
                 await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(

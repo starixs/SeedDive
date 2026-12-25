@@ -337,7 +337,7 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
             if isinstance(raw, str):
                 self.messages.append(json.loads(raw))
 
-    peer1 = _Peer([_Turn(reply="done 邮件已发送", transcript="帮我回复老板邮件")])
+    peer1 = _Peer([_Turn(reply="done ok"), _Turn(reply="done 邮件已发送", transcript="帮我回复老板邮件")])
     peer2 = _Peer([_Turn(reply="done ok")])
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer1, peer2]))
 
@@ -361,6 +361,8 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
         try:
             assert agent.context.store.path == str(tmp_path / "fastbrain-memory.sqlite")
             # 1. live_context() (Memory preferences + AppNotes) reached session.update instructions!
+            assert not peer1.sent
+            await agent._run_utterance(None, "检查当前画面", text_input=True)
             session_upd = next(ev for ev in peer1.sent if ev.get("type") == "session.update")
             instructions = session_upd["session"]["instructions"]
             assert MEMORY_START in instructions

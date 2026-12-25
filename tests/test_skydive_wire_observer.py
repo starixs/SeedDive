@@ -117,7 +117,8 @@ def test_failed_send_and_cancelled_handshake_then_reopen(monkeypatch):
         with pytest.raises(OSError):
             await adapter.open("sample")
         failed.send.assert_awaited_once()
-        failed.close.assert_awaited_once()
+        failed.transport.abort.assert_called_once_with()
+        failed.close.assert_not_awaited()
         assert observed == [(1, "recv", CREATED)]
         with pytest.raises(asyncio.CancelledError):
             await adapter.open("sample")

@@ -32,21 +32,23 @@ def test_cold_stop_ack_before_restart(gateway, monkeypatch, late_failure, provid
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def connect(*args, **kwargs):
+        start = QwenDirectLiveAgent.start
+
+        async def paused(agent):
+            await start(agent)
             started.set()
             await release.wait()
             if late_failure:
                 raise OSError("stale upgrade")
-            return await gateway.connect(*args, **kwargs)
 
-        monkeypatch.setattr(wire, "hosted_connect" if provider == SPEC else "ws_connect", connect)
+        monkeypatch.setattr(QwenDirectLiveAgent, "start", paused)
         opening = asyncio.create_task(s.live_start(provider))
         await asyncio.wait_for(started.wait(), 2)
         await s.live_stop()
         await s.live_stop()
         assert states == [off]
 
-        monkeypatch.setattr(wire, "hosted_connect" if provider == SPEC else "ws_connect", gateway.connect)
+        monkeypatch.setattr(QwenDirectLiveAgent, "start", start)
         await s.live_start(provider)
         current = s.live
         assert current is not None
@@ -55,8 +57,7 @@ def test_cold_stop_ack_before_restart(gateway, monkeypatch, late_failure, provid
         await opening
         assert s.live is current and len(states) == 2
         assert not gateway.client.commands
-        if not late_failure:
-            assert gateway.calls[-1][2].closed
+        assert not gateway.calls
         await s.live_stop()
         await s.live_stop()
         assert states[2:] == [off]
@@ -99,7 +100,7 @@ def test_unpublished_agent_released(gateway, monkeypatch, provider, end):
             await opening
         assert s.live is None
         (agent,) = agents
-        assert gateway.calls[0][2].closed
+        assert not gateway.calls and agent.duplex.transport._closed
         assert agent._worker.done() and agent._write_worker.done()
         if provider == DIRECT:
             assert agent.flywheel._worker.done()
@@ -129,7 +130,7 @@ def test_cancel_during_live_ack(gateway, monkeypatch, provider):
         opening.cancel()
         with pytest.raises(asyncio.CancelledError):
             await opening
-        assert s.live is None and gateway.calls[0][2].closed
+        assert s.live is None and not gateway.calls and agent.duplex.transport._closed
         assert agent._worker.done()
         assert gateway.client.states == [{"on": False, "provider": provider}]
 
