@@ -1,0 +1,119 @@
+from types import SimpleNamespace
+
+import pytest
+
+from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
+
+
+def frame(c, pcm=b"", ms=20, epoch=1):
+    return c.on_frame(
+        voiced=bool(pcm), chunk_ms=ms, pcm_chunk=pcm or b"_", now_ts=2.0, epoch=epoch, frame_ts=1.5
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "点确定", "关闭这个窗口", "往下滑", "发给张三", "屏幕上写了什么", "行！", "click OK", "What is this?",
+])
+def test_complete(text):
+    c = EOUController()
+    frame(c, b"a")
+    [probe] = frame(c, ms=200)
+    assert probe.kind == "probe_asr"
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure(text))
+    assert not frame(c, ms=80)
+    start, commit = frame(c)
+    assert (start.kind, commit.kind) == ("start_speculation", "commit_utterance")
+    assert c.state == EOUState.COMMITTED
+
+
+@pytest.mark.parametrize("text", [
+    "帮我打开飞书，然后…", "我想发给张三但是…", "打开然后", "帮我", "打开", "点一下那个", "发送，",
+    "打开（文档", "输入“文字", "open notes and", "click but", "then", "so", "because", "帮我把",
+])
+def test_extend(text):
+    c = EOUController()
+    frame(c, b"a")
+    [probe] = frame(c, ms=200)
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure(text))
+    assert not frame(c, ms=680)
+    [commit] = frame(c)
+    assert commit.kind == "commit_utterance" and commit.spec_id is None
+
+
+def speculate(c):
+    [probe] = frame(c, ms=200)
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure("这份文件"))
+    [start] = frame(c, ms=100)
+    assert start.kind == "start_speculation"
+    return start
+
+
+def test_release_once_only_for_matching_run():
+    c = EOUController()
+    frame(c, b"a")
+    start = speculate(c)
+    assert c.hold_mutating_action("write")
+    assert c.hold_mutating_action("dangerous click")
+    assert c.hold_mutating_action(SimpleNamespace(spec_id=start.spec_id + 1))
+    assert c.hold_mutating_action(SimpleNamespace(epoch=0))
+    assert not frame(c, ms=280)
+    [commit] = frame(c)
+    assert commit.released_actions == ("write", "dangerous click")
+    assert not c.hold_mutating_action("next")
+    assert not frame(c)
+
+
+def test_resume_then_late_probe_and_action():
+    c = EOUController()
+    frame(c, b"first")
+    first = speculate(c)
+    old = c.run
+    assert c.hold_mutating_action("click")
+    [cancel] = frame(c, b"second")
+    assert cancel.kind == "cancel_speculation_and_merge" and cancel.spec_id == first.spec_id
+    assert old.status == "cancelled_for_resume" and not old.held_actions
+    second = speculate(c)
+    assert not c.on_semantic_probe(first.utterance_id, evaluate_semantic_closure("停"))
+    assert c.hold_mutating_action(first)
+    [commit] = frame(c, ms=300)
+    assert commit.spec_id == second.spec_id != first.spec_id
+    assert commit.pcm16 == b"first__second___" and not commit.released_actions
+    assert not frame(c)
+
+
+def test_fast_stop_drops_writes():
+    c = EOUController()
+    frame(c, b"x")
+    start = speculate(c)
+    assert c.hold_mutating_action("delete")
+    [commit] = c.on_semantic_probe(start.utterance_id, evaluate_semantic_closure("住手"))
+    assert not commit.released_actions and c.run.status == "aborted"
+
+
+def test_hard_cap_and_epoch_change():
+    c = EOUController()
+    frame(c, b"x")
+    start = speculate(c)
+    assert c.hold_mutating_action("delete")
+    assert not frame(c, b"new", epoch=2)
+    assert not frame(c, b"old", epoch=1)
+    assert not c.on_semantic_probe(start.utterance_id, evaluate_semantic_closure("stop"))
+    for _ in range(1248):
+        assert not frame(c, b"a", epoch=2)
+    [commit] = frame(c, b"b", epoch=2)
+    assert commit.pcm16 == b"new" + b"a" * 1248 + b"b"
+    assert not commit.released_actions
+
+
+def test_no_transcript_and_pre_probe_hold():
+    c = EOUController()
+    frame(c, b"a")
+    assert c.hold_mutating_action("write")
+    assert c.hold_mutating_action({"epoch": 0})
+    [probe] = frame(c, ms=200)
+    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure(""))
+    [start] = frame(c, ms=100)
+    assert not frame(c, ms=280)
+    [commit] = frame(c)
+    assert commit.released_actions == ("write",)
+    assert c.hold_mutating_action({"spec_id": start.spec_id + 1})

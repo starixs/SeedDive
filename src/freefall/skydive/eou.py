@@ -1,0 +1,195 @@
+"""Synchronous speech endpoint detection. Callers own ASR and model I/O."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import Any, Literal
+
+from freefall.audio.utterance import clean_transcript, is_stop
+
+from .mailbox import is_epoch_valid
+
+EOUActionKind = Literal["probe_asr", "start_speculation", "cancel_speculation_and_merge", "commit_utterance"]
+
+
+class EOUState(Enum):
+    IDLE = auto()
+    SPEAKING = auto()
+    PAUSE_PROBING = auto()
+    SPECULATIVE_RUNNING = auto()
+    COMMITTED = auto()
+
+
+@dataclass(frozen=True)
+class SemanticClosure:
+    tier: Literal["complete", "default", "extend"]
+    target_silence_ms: int
+    partial_text: str
+    reason: str
+    is_stop_fastpath: bool = False
+
+
+_STOP = re.compile(r"别点了?|住手|别动了?|取消任务|算了不弄了|cancel (?:the )?task|don't click")
+_HANGING = re.compile(
+    r"(?:但是|不过|然后|而且|并且|或者|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
+)
+_FRAGMENT = re.compile(r"(?:请)?(?:帮我)?(?:打开|点一下|点击|关闭|发给|把|点|发送)?|open|click|send to")
+_COMMAND = re.compile(
+    r"^(?:请)?(?:帮我)?(?:(?:打开|关闭|点|发给|发送|输入|搜索|删除|复制|选择).+|保存|提交|往[上下左右]滑)"
+    r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:save|submit)$"
+)
+_QUERY = re.compile(r"什么|怎么|哪里|哪个|多少|[吗呢]$|^(?:what|where|how|when|why|who)\b")
+
+
+def is_abort_phrase(text: str) -> bool:
+    return is_stop(text) or bool(_STOP.fullmatch(text.casefold().strip(" ，。！？,.!?")))
+
+
+def evaluate_semantic_closure(
+    text: str, *, complete_ms: int = 300, default_ms: int = 600, extend_ms: int = 900
+) -> SemanticClosure:
+    partial = clean_transcript(text)
+    if is_abort_phrase(partial):
+        return SemanticClosure("complete", complete_ms, partial, "stop", True)
+    words = partial.casefold().rstrip("。！？!? ")
+    unclosed = any(words.count(a) > words.count(b) for a, b in ("()", "（）", "[]", "“”", "‘’", "「」", "《》"))
+    if unclosed or words.count('"') % 2 or len(re.findall(r"(?<!\w)'|'(?!\w)", words)) % 2:
+        return SemanticClosure("extend", extend_ms, partial, "unclosed_delimiter")
+    if words.endswith(("，", ",", "、", "…", "...")) or _HANGING.search(words):
+        return SemanticClosure("extend", extend_ms, partial, "trailing_connector")
+    if words and _FRAGMENT.fullmatch(words):
+        return SemanticClosure("extend", extend_ms, partial, "missing_object")
+    if partial.endswith(("。", "！", "？", "!", "?")) or _COMMAND.match(words) or _QUERY.search(words):
+        return SemanticClosure("complete", complete_ms, partial, "closed_clause")
+    return SemanticClosure("default", default_ms, partial, "uncertain")
+
+
+@dataclass
+class SpeculativeRun:
+    epoch: int
+    spec_id: int
+    utterance_id: int
+    speech_start_ts: float
+    frame_ts: float
+    pcm_prefix_bytes: int
+    held_actions: list[Any] = field(default_factory=list)
+    status: Literal["running", "committed", "cancelled_for_resume", "aborted"] = "running"
+
+
+@dataclass(frozen=True)
+class EOUAction:
+    kind: EOUActionKind
+    utterance_id: int
+    epoch: int
+    spec_id: int | None
+    pcm16: bytes
+    released_actions: tuple[Any, ...] = ()
+
+
+class EOUController:
+    def __init__(self, *, probe_ms: int = 200, speculate_ms: int = 300, max_utterance_ms: int = 25_000):
+        self.probe_ms = probe_ms
+        self.speculate_ms = speculate_ms
+        self.max_utterance_ms = max_utterance_ms
+        self.state = EOUState.IDLE
+        self.epoch = self.utterance_id = self.spec_id = 0
+        self.pcm_buf = bytearray()
+        self._held: list[Any] = []
+        self.run: SpeculativeRun | None = None
+        self.closure = evaluate_semantic_closure("")
+        self._elapsed = self._silence = 0
+
+    def _event(self, kind: EOUActionKind, released: tuple[Any, ...] = ()) -> EOUAction:
+        spec_id = self.run.spec_id if self.run else None
+        return EOUAction(kind, self.utterance_id, self.epoch, spec_id, bytes(self.pcm_buf), released)
+
+    def on_frame(
+        self, *, voiced: bool, chunk_ms: int, pcm_chunk: bytes, now_ts: float, epoch: int, frame_ts: float
+    ) -> list[EOUAction]:
+        events = []
+        if not is_epoch_valid(epoch, self.epoch):
+            return []
+        if epoch != self.epoch:
+            if self.run and self.run.status == "running":
+                self.run.status = "aborted"
+            self._held.clear()
+            self.epoch = epoch
+            self.state = EOUState.IDLE
+            self.run = None
+            self.pcm_buf.clear()
+        if self.state in (EOUState.IDLE, EOUState.COMMITTED):
+            if not voiced:
+                return []
+            self.pcm_buf.clear()
+            self._elapsed = 0
+            self.speech_start_ts = now_ts
+            self.frame_ts = frame_ts
+        if voiced:
+            if self.state == EOUState.SPECULATIVE_RUNNING:
+                assert self.run
+                self.run.status = "cancelled_for_resume"
+                self.run.held_actions.clear()
+                events.append(self._event("cancel_speculation_and_merge"))
+            if self.state != EOUState.SPEAKING:
+                # Rotate the probe token on resume, retaining the original audio and onset.
+                self._held = []
+                self.utterance_id += 1
+                self.run = None
+                self.closure = evaluate_semantic_closure("")
+            self.state = EOUState.SPEAKING
+            self._silence = 0
+        else:
+            self._silence += chunk_ms
+        self.pcm_buf.extend(pcm_chunk)
+        self._elapsed += chunk_ms
+        if self._elapsed >= self.max_utterance_ms:
+            return [*events, self._commit()]
+        if self.state == EOUState.SPEAKING and self._silence >= self.probe_ms:
+            self.state = EOUState.PAUSE_PROBING
+            events.append(self._event("probe_asr"))
+        if self.state == EOUState.PAUSE_PROBING and self._silence >= self.speculate_ms and self.closure.tier != "extend":
+            self.spec_id += 1
+            self.run = SpeculativeRun(
+                epoch, self.spec_id, self.utterance_id, self.speech_start_ts, self.frame_ts, len(self.pcm_buf), self._held
+            )
+            self.state = EOUState.SPECULATIVE_RUNNING
+            events.append(self._event("start_speculation"))
+        if self._silence >= self.closure.target_silence_ms:
+            events.append(self._commit())
+        return events
+
+    def on_semantic_probe(self, utterance_id: int, closure: SemanticClosure) -> list[EOUAction]:
+        if utterance_id != self.utterance_id or self.state in (EOUState.IDLE, EOUState.COMMITTED):
+            return []
+        self.closure = closure
+        if closure.is_stop_fastpath or self._silence >= closure.target_silence_ms:
+            return [self._commit()]
+        return []
+
+    def hold_mutating_action(self, action: Any) -> bool:
+        """Untagged actions belong to the current stream. Reject late tagged callbacks."""
+        run = self.run
+        spec_id = run.spec_id if run else None
+        for key, expected in (("epoch", self.epoch), ("spec_id", spec_id), ("utterance_id", self.utterance_id)):
+            value = action.get(key, expected) if isinstance(action, Mapping) else getattr(action, key, expected)
+            if value != expected:
+                return True
+        if self.state == EOUState.COMMITTED:
+            return self.closure.is_stop_fastpath or (run is not None and run.status != "committed")
+        if self.state != EOUState.IDLE:
+            self._held.append(action)
+        return True
+
+    def _commit(self) -> EOUAction:
+        valid = not self.closure.is_stop_fastpath
+        run = self.run
+        if run:
+            valid = valid and run.status == "running" and (run.epoch, run.spec_id) == (self.epoch, self.spec_id)
+            run.status = "committed" if valid else "aborted"
+        released = tuple(self._held) if valid else ()
+        self._held.clear()
+        self.state = EOUState.COMMITTED
+        return self._event("commit_utterance", released)
