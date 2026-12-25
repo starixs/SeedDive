@@ -209,7 +209,7 @@ def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
     def run(outputs, inputs):
         features.append(inputs["feat"][0])
         states = [inputs[f"cache_{i}"] for i in range(8)]
-        assert all(s.shape == (1, 128, 10) and np.all(s == (len(features) - 1) % 2) for s in states)
+        assert all(s.shape == (1, 128, 10) and np.all(s == len(features) - 1) for s in states)
         return [np.ones((1, 2, 1)), *(s + 1 for s in states)]
 
     runtime = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=lambda *a, **kw: SimpleNamespace(run=run))
@@ -221,9 +221,17 @@ def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
         assert detector.feed(packet) == 1
     expected = _fbank(np.frombuffer(bytes(480) + first + second, "<i2").astype(np.float32))
     np.testing.assert_allclose(np.vstack(features), expected, atol=1e-5)
+    initial = features[0]
+    features.clear()
     detector.reset()
     detector.feed(first)
-    np.testing.assert_array_equal(features[0], features[-1])
+    np.testing.assert_array_equal(initial, features[-1])
+
+    features.clear()
+    g = AudioGate(detector)
+    for _ in range(4):
+        assert not g.feed_packet(first)
+    assert g.feed_packet(first)[0].kind == "open"
 
     monkeypatch.setattr(silero, "SHA256", emb.MODELS[emb.VAD][0])
     monkeypatch.setattr(silero, "_Sherpa", lambda path: lambda samples: 0.75)

@@ -138,7 +138,10 @@ class AudioGate:
             threshold = max(300, self.noise_floor * 1.5)
             self._hits = self._hits + 1 if voice and self._levels[-1] >= threshold else 0
             # The first 32 ms verdict covers the entire first 20 ms packet too.
-            if self._hits and self.detector.available and len(self._pre) == 1280 and self._levels[-2] >= threshold:
+            if (
+                self._hits == 1 and self.detector.available and self.detector.backend != "firered"
+                and len(self._pre) == 1280 and self._levels[-2] >= threshold
+            ):
                 self._hits += 1
             if self._hits >= 5:
                 levels = list(self._levels)[-5:]
