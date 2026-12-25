@@ -35,6 +35,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
      if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
+     if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
      if(name==="request"&&args.req.op==="live"){
@@ -229,6 +231,25 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.evaluate(()=>handlers["island-hover"]({payload:false}));
    await checkShape([186,5,354,41]);
    assert.deepEqual(await surface(),[0,255,true]);
+   // Overlay visibility and voice shortcut updates sync without interrupting an active live session.
+   assert.deepEqual(await page.evaluate(()=>window.overlayCalls),[false]);
+   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
+   await page.evaluate(()=>{
+     window.req=null;
+     handlers["voice-toggle"]();
+   });
+   await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   await page.evaluate(()=>{
+     const oldValue=localStorage.prefs;
+     localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
+     dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+   });
+   await page.waitForFunction(()=>window.overlayCalls.at(-1)===true&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V");
+   assert.equal(await page.evaluate(()=>panels.includes("stop")),false,"overlayVisible and voiceShortcut must not stop an active live call");
+   await page.evaluate(()=>handlers["voice-toggle"]());
+   assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
+   await page.evaluate(()=>{handlers.cancel();finishLive();});
+   await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
    assert.deepEqual(errors,[]);
    console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
    await page.close();

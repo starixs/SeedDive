@@ -8,6 +8,7 @@ mod audio;
 mod draw;
 mod island;
 mod journal;
+mod voice_shortcut;
 #[allow(dead_code)]
 #[path = "../../../windows/src/win/audio.rs"]
 mod native_audio;
@@ -107,6 +108,64 @@ fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
             notify(&app, json!({"ink":"ink_follow_elapsed","serial":id}));
         }
     });
+}
+
+fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE},
+    };
+    let Ok(raw) = window.hwnd() else {
+        return false;
+    };
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(HWND(raw.0), affinity).is_ok() }
+}
+
+/// Apply capture visibility to StarDive's floating island and annotation overlays.
+/// The Settings (`main`) window intentionally remains capturable for feedback screenshots.
+fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) -> bool {
+    let exclude = !visible_to_model;
+    let mut ok = true;
+    if let Some(island) = app.get_webview_window("island") {
+        ok &= set_window_capture_excluded(&island, exclude);
+    }
+    if let Some(ink) = app.get_webview_window("ink") {
+        ok &= set_window_capture_excluded(&ink, exclude);
+    }
+    app.state::<native_overlay::NativeOverlayService>()
+        .set_exclude_capture(exclude);
+    ok
+}
+
+#[tauri::command]
+fn set_overlay_visible(app: AppHandle, window: WebviewWindow, visible: bool) -> Result<bool, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    let _ = apply_overlay_visibility(&app, visible);
+    Ok(visible)
+}
+
+#[tauri::command]
+fn set_voice_shortcut(window: WebviewWindow, spec: String) -> Result<String, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    voice_shortcut::set_binding(&spec)
+}
+
+#[tauri::command]
+fn set_voice_shortcut_suspended(window: WebviewWindow, suspended: bool) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    voice_shortcut::set_suspended(suspended);
+    Ok(())
 }
 
 fn show(app: &AppHandle, label: &str) {
@@ -902,6 +961,9 @@ fn main() {
             journal::journal_ui,
             journal_enabled,
             panel,
+            set_overlay_visible,
+            set_voice_shortcut,
+            set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
             painted,
@@ -956,6 +1018,16 @@ fn main() {
                     .unwrap()
                     .set_title("StarDive · 指令快捷键已占用");
             }
+            let voice_handle = handle.clone();
+            voice_shortcut::start(move || {
+                if let Some(island) = voice_handle.get_webview_window("island") {
+                    let _ = island.unminimize();
+                    let _ = island.show();
+                }
+                let _ = voice_handle.emit_to("island", "voice-toggle", ());
+            });
+            // Match macOS default: keep island and annotation overlays hidden from capture.
+            let _ = apply_overlay_visibility(&handle, false);
             island::start(island.clone())?;
             island.show()?;
             show(&handle, "main");

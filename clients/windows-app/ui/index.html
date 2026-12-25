@@ -16,6 +16,7 @@
 <p id="memorySummary">本机记忆默认开启。开启时会将记忆摘要发给所选模型，可在「隐私与共享」中关闭。</p>
 <button class="row" data-jump="5">系统权限<span>查看授权　〉</span></button>
 <button class="row" data-jump="1">打开指令框<span>Ctrl Shift Space　〉</span></button>
+<button class="row" data-jump="1">连续语音开关<span id="voiceShortcutSummary">左 Shift + Z　〉</span></button>
 <h3>操作模式</h3><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
@@ -38,7 +39,8 @@
 <section hidden>
 <h3>唤起与输入</h3>
 <label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
-<label>按住说话<span class="badge muted">Windows目前未实现（请点小岛麦克风）</span></label>
+<label>连续语音开关<button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button></label>
+<p id="voiceShortcutNote" class="shortcutNote" role="status" hidden></p>
 <h3>中断与取消</h3>
 <label>立即停止所有任务<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
@@ -143,7 +145,8 @@
 <p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
 </div>
 <label>多屏联动<span class="badge muted">Windows目前未实现</span></label>
-<label>让模型看到 StarDive 浮层<span class="badge muted">Windows目前未实现</span></label>
+<label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
+<p>关闭后，系统截屏、录屏和模型抓屏均看不到小岛与标注浮层（设置页仍可截屏反馈）。</p>
 <h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
 <div id="memoryPanel">

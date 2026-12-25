@@ -6,7 +6,61 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,...options},op) {return {...options,op};}
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,overlayVisible,voiceShortcut,...options},op) {return {...options,op};}
+const DEFAULT_VOICE_SHORTCUT="LeftShift+Z";
+const SHORTCUT_KEY_NAMES={
+  Space:"Space",Enter:"Enter",Tab:"Tab",Backspace:"Backspace",Delete:"Delete",
+  Home:"Home",End:"End",PageUp:"PageUp",PageDown:"PageDown",
+  Up:"↑",Down:"↓",Left:"←",Right:"→",
+  Backquote:"`",Minus:"-",Equal:"=",BracketLeft:"[",BracketRight:"]",
+  Backslash:"\\",Semicolon:";",Quote:"'",Comma:",",Period:".",Slash:"/"
+};
+const BLOCKED_WIN_SHORTCUTS=new Set([
+  "Ctrl+Shift+Space","Ctrl+C","Ctrl+V","Ctrl+X","Ctrl+Z","Ctrl+Y","Ctrl+A","Ctrl+S",
+  "Ctrl+P","Ctrl+N","Ctrl+O","Ctrl+F","Ctrl+W","Ctrl+T","Ctrl+Tab","Ctrl+Shift+Z",
+  "Ctrl+Shift+Esc","Ctrl+Alt+Delete","Alt+F4","Alt+Tab","Win+L","Win+D","Win+E",
+  "Win+R","Win+Tab","Win+V","Win+Shift+S","Win+Space"
+]);
+function voiceShortcutDisplay(spec){
+  if(!spec)return "未设置";
+  return spec.split("+").map(part=>part==="LeftShift"?"左 Shift":(SHORTCUT_KEY_NAMES[part]||part)).join(" + ");
+}
+function codeToShortcutKey(code){
+  if(!code)return "";
+  if(/^Key[A-Z]$/.test(code))return code.slice(3);
+  if(/^Digit[0-9]$/.test(code))return code.slice(5);
+  if(/^F([1-9]|1[0-2])$/.test(code))return code;
+  if(/^Arrow(Up|Down|Left|Right)$/.test(code))return code.slice(5);
+  if(Object.hasOwn(SHORTCUT_KEY_NAMES,code))return code;
+  return "";
+}
+function voiceShortcutConflict(spec){
+  if(!spec)return null;
+  const parts=spec.split("+");
+  const key=parts[parts.length-1];
+  const mods=new Set(parts.slice(0,-1));
+  if(key==="Escape"||key==="Esc")return {blocking:true,message:"Esc 固定用于急停（双击停止所有任务）。"};
+  if(spec==="Ctrl+Shift+Space")return {blocking:true,message:"与「打开指令框（Ctrl + Shift + Space）」冲突，请更换组合键。"};
+  const isFn=/^F([1-9]|1[0-2])$/.test(key);
+  const hasStrong=mods.has("Ctrl")||mods.has("Alt")||mods.has("Win")||mods.has("LeftShift");
+  if(!hasStrong&&!isFn){
+    return {blocking:true,message:"请加上 Ctrl、Alt、Win 或使用左 Shift（也支持 F1–F12），避免正常打字时误触。"};
+  }
+  if(BLOCKED_WIN_SHORTCUTS.has(spec)){
+    return {blocking:true,message:voiceShortcutDisplay(spec)+" 已被系统或常用应用占用，请更换组合键。"};
+  }
+  if(spec==="Ctrl+Space"){
+    return {blocking:false,message:"Ctrl + Space 也可能用于切换输入法，如有冲突可更换其他组合键。"};
+  }
+  return null;
+}
+function normalizeVoiceShortcut(value){
+  if(typeof value!=="string")return DEFAULT_VOICE_SHORTCUT;
+  const trimmed=value.trim();
+  if(!trimmed)return "";
+  const conflict=voiceShortcutConflict(trimmed);
+  return conflict?.blocking?DEFAULT_VOICE_SHORTCUT:trimmed;
+}
 const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
 const providers = {
   ollama:"本机 Ollama",
@@ -64,11 +118,13 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"dry-run",scope:"screen",target:"pointer",label:"鼠标所在屏幕",
-  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false};
+  drive:false,confirmRisky:true,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"session",speech:"raixis",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
   p.read=p.read===true;
   p.dailyUpdates=p.dailyUpdates===true;
+  p.overlayVisible=p.overlayVisible===true;
+  p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut);
   p.confirmTimeout=Number.isFinite(Number(p.confirmTimeout))?Math.max(1,Math.min(10,Math.round(Number(p.confirmTimeout)))):5;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -534,6 +590,7 @@ function settings(){
   function page(i){
     stopPreview();
     voiceCtrl.stop();
+    stopShortcutRecord?.();
     if(!official)clearKey();
     voiceCtrl.refresh(i===3);
     if(i===3)updateModel();
@@ -682,6 +739,8 @@ function settings(){
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
     $("dailyUpdates").checked=!!p.dailyUpdates;
+    if($("overlayVisible"))$("overlayVisible").checked=!!p.overlayVisible;
+    renderShortcutUI?.();
   }
   for (const [mode,label] of Object.entries(names)){
     const b=document.createElement("button");
@@ -709,6 +768,120 @@ function settings(){
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10){p.confirmTimeout++;save(p);render();}};
   $("sharingDetailsBtn").onclick=()=>{$("sharingDetails").hidden=!$("sharingDetails").hidden;};
   $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
+  if($("overlayVisible")){
+    $("overlayVisible").checked=!!p.overlayVisible;
+    invoke("set_overlay_visible",{visible:!!p.overlayVisible}).catch(()=>{});
+    $("overlayVisible").onchange=()=>{
+      p.overlayVisible=$("overlayVisible").checked;
+      save(p);
+      invoke("set_overlay_visible",{visible:p.overlayVisible}).catch(()=>{});
+    };
+  }
+  let recordingShortcut=false, shortcutProblem=null, recLeftShift=false, recRightShift=false;
+  function renderShortcutUI(previewText=""){
+    const display=voiceShortcutDisplay(p.voiceShortcut);
+    if($("voiceShortcutSummary"))$("voiceShortcutSummary").textContent=display+"　〉";
+    const cap=$("voiceShortcutCap"), note=$("voiceShortcutNote");
+    if(!cap)return;
+    cap.textContent=recordingShortcut?(previewText||"请按键…"):display;
+    cap.classList.toggle("recording",recordingShortcut);
+    if(note){
+      const shown=shortcutProblem||voiceShortcutConflict(p.voiceShortcut);
+      note.hidden=!shown;
+      note.textContent=shown?.message||"";
+      note.classList.toggle("blocking",Boolean(shown?.blocking));
+      note.classList.toggle("warning",Boolean(shown&&!shown.blocking));
+    }
+  }
+  async function applyVoiceShortcut(spec){
+    const normalized=await Promise.resolve(invoke("set_voice_shortcut",{spec})).catch(err=>{
+      shortcutProblem={blocking:true,message:String(err||"快捷键设置失败")};
+      renderShortcutUI();
+      return null;
+    });
+    if(normalized===null)return false;
+    p.voiceShortcut=typeof normalized==="string"?normalized:spec;
+    save(p);
+    renderShortcutUI();
+    return true;
+  }
+  function onShortcutKeyUp(e){
+    if(e.code==="ShiftLeft")recLeftShift=false;
+    if(e.code==="ShiftRight")recRightShift=false;
+  }
+  async function onShortcutKeyDown(e){
+    if(!recordingShortcut)return;
+    e.preventDefault();
+    e.stopPropagation();
+    if(e.code==="ShiftLeft")recLeftShift=true;
+    if(e.code==="ShiftRight")recRightShift=true;
+    if(["ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight","MetaLeft","MetaRight"].includes(e.code)){
+      const mods=[];
+      if(e.ctrlKey||e.code.startsWith("Control"))mods.push("Ctrl");
+      if(e.altKey||e.code.startsWith("Alt"))mods.push("Alt");
+      if(e.metaKey||e.code.startsWith("Meta"))mods.push("Win");
+      if(e.shiftKey||e.code.startsWith("Shift")){
+        mods.push(mods.length===0&&recLeftShift&&!recRightShift?"左 Shift":"Shift");
+      }
+      renderShortcutUI(mods.join(" + ")+" + …");
+      return;
+    }
+    if(e.code==="Escape"&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey){
+      stopShortcutRecord();
+      return;
+    }
+    const key=codeToShortcutKey(e.code);
+    if(!key){
+      shortcutProblem={blocking:true,message:"暂不支持该按键，请使用字母、数字、方向键或 F1–F12。"};
+      stopShortcutRecord(true);
+      return;
+    }
+    const mods=[];
+    if(e.ctrlKey)mods.push("Ctrl");
+    if(e.altKey)mods.push("Alt");
+    if(e.metaKey)mods.push("Win");
+    if(e.shiftKey){
+      mods.push(mods.length===0&&recLeftShift&&!recRightShift?"LeftShift":"Shift");
+    }
+    const candidate=[...mods,key].join("+");
+    const conflict=voiceShortcutConflict(candidate);
+    shortcutProblem=conflict;
+    stopShortcutRecord(true);
+    if(!conflict?.blocking){
+      await applyVoiceShortcut(candidate);
+    }
+  }
+  function stopShortcutRecord(keepProblem=false){
+    if(!recordingShortcut){
+      if(!keepProblem)shortcutProblem=null;
+      renderShortcutUI();
+      return;
+    }
+    recordingShortcut=false;
+    recLeftShift=recRightShift=false;
+    removeEventListener("keydown",onShortcutKeyDown,true);
+    removeEventListener("keyup",onShortcutKeyUp,true);
+    invoke("set_voice_shortcut_suspended",{suspended:false}).catch(()=>{});
+    if(!keepProblem)shortcutProblem=null;
+    renderShortcutUI();
+  }
+  function startShortcutRecord(){
+    stopPreview();
+    shortcutProblem=null;
+    recordingShortcut=true;
+    recLeftShift=recRightShift=false;
+    invoke("set_voice_shortcut_suspended",{suspended:true}).catch(()=>{});
+    addEventListener("keydown",onShortcutKeyDown,true);
+    addEventListener("keyup",onShortcutKeyUp,true);
+    renderShortcutUI();
+  }
+  if($("voiceShortcutCap")){
+    invoke("set_voice_shortcut",{spec:p.voiceShortcut}).catch(()=>{});
+    $("voiceShortcutCap").onclick=()=>recordingShortcut?stopShortcutRecord():startShortcutRecord();
+    addEventListener("blur",()=>stopShortcutRecord());
+    addEventListener("pagehide",()=>stopShortcutRecord());
+    renderShortcutUI();
+  }
   invoke("launch_at_login",{action:"get"}).then(on=>{if(typeof on==="boolean")$("launchAtLogin").checked=on;}).catch(()=>{});
   $("launchAtLogin").onchange=async()=>{
     const target=$("launchAtLogin").checked;
@@ -1930,6 +2103,26 @@ function island(){
       m.event==="answer"?"answer_visible":"action_visible");
   });
   listen("input",openInput);
+  listen("voice-toggle",async ()=>{
+    if(live){
+      panel("stop");
+      return;
+    }
+    if(recording){
+      if(!recording.recorder){generation++;recording.cancel();ready();}
+      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      return;
+    }
+    if(busy)return;
+    if(quickOpen)setQuickMenu(false);
+    clearChoices();
+    stopSpeech();
+    const cur=prefs();
+    const livePrefs=continuous(cur)
+      ?cur
+      :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
+    await liveCall(livePrefs);
+  });
   listen("cancel",()=>{
     generation++;clearChoices();stopSpeech();
     live?.close();
@@ -1940,6 +2133,12 @@ function island(){
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
+    if(before.overlayVisible!==after.overlayVisible){
+      invoke("set_overlay_visible",{visible:!!after.overlayVisible}).catch(()=>{});
+    }
+    if(before.voiceShortcut!==after.voiceShortcut){
+      invoke("set_voice_shortcut",{spec:after.voiceShortcut}).catch(()=>{});
+    }
     if(!after.read)stopSpeech();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}
@@ -2058,6 +2257,8 @@ function island(){
       say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
     }
   };
+  invoke("set_overlay_visible",{visible:!!prefs().overlayVisible}).catch(()=>{});
+  invoke("set_voice_shortcut",{spec:prefs().voiceShortcut}).catch(()=>{});
   ready();edit(false);
 }
 invoke("official_build").then(value=>{

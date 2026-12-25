@@ -28,9 +28,13 @@ const assets=path.resolve(__dirname,"../ui");
         {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}],
       speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
     })});
-    window.__TAURI__={event:{listen(){}},core:{invoke:async(name,{req}={})=>{
+    window.__TAURI__={event:{listen(){}},core:{invoke:async(name,args={})=>{
+      const {req}=args||{};
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="confirmation_default")return true;
+      if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
+      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
+      if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -262,6 +266,31 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-jump="2"]');
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
+  await page.click('[data-page="0"]');
+  await page.click("#tabs button:last-child");
+  assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
+  await page.click("#voiceShortcutCap");
+  assert.equal(await page.innerText("#voiceShortcutCap"),"请按键…");
+  assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),true);
+  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyV",ctrlKey:true,altKey:true,bubbles:true,cancelable:true})));
+  await page.waitForFunction(()=>document.querySelector("#voiceShortcutCap").textContent==="Ctrl + Alt + V");
+  assert.equal(await page.evaluate(()=>window.shortcutSuspended.at(-1)),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+  assert.equal(await page.evaluate(()=>window.shortcutCalls.at(-1)),"Ctrl+Alt+V");
+  // Blocking system shortcut must be refused without overwriting saved shortcut.
+  await page.click("#voiceShortcutCap");
+  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyC",ctrlKey:true,bubbles:true,cancelable:true})));
+  await page.waitForFunction(()=>!document.querySelector("#voiceShortcutNote").hidden);
+  assert.equal(await page.innerText("#voiceShortcutCap"),"Ctrl + Alt + V");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"Ctrl+Alt+V");
+  // Re-record default Left Shift + Z by clicking the keycap again.
+  await page.click("#voiceShortcutCap");
+  await page.evaluate(()=>{
+    window.dispatchEvent(new KeyboardEvent("keydown",{code:"ShiftLeft",shiftKey:true,bubbles:true,cancelable:true}));
+    window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyZ",shiftKey:true,bubbles:true,cancelable:true}));
+  });
+  await page.waitForFunction(()=>document.querySelector("#voiceShortcutCap").textContent==="左 Shift + Z");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).voiceShortcut),"LeftShift+Z");
   await page.setViewportSize({width:750,height:550});
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
@@ -272,11 +301,25 @@ const assets=path.resolve(__dirname,"../ui");
     }
   }
   await page.click('[data-page="2"]');
+  assert.equal(await page.isChecked("#overlayVisible"),false);
+  await page.check("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
+  await page.uncheck("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),true);
   await page.uncheck("#memoryOn");
   await page.click('[data-page="0"]');
   await page.click('[data-page="2"]');
+  assert.equal(await page.isChecked("#overlayVisible"),false);
+  await page.check("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
+  await page.uncheck("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),false);
   await page.check("#memoryOn");

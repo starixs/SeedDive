@@ -1090,6 +1090,7 @@ pub fn foreground_hwnd_raw() -> isize {
 /// Command sent to the persistent background DirectComposition overlay thread.
 enum OverlayMsg {
     Draw(crate::draw::RawDrawEvent, mpsc::SyncSender<bool>),
+    SetExcludeCapture(bool),
     Clear,
     #[allow(dead_code)]
     Shutdown,
@@ -1125,6 +1126,11 @@ impl NativeOverlayService {
     /// Clear all drawings and hide the overlay window without activating anything.
     pub fn clear(&self) {
         let _ = self.tx.send(OverlayMsg::Clear);
+    }
+
+    /// Update `WDA_EXCLUDEFROMCAPTURE` dynamically for active and future overlays.
+    pub fn set_exclude_capture(&self, exclude: bool) {
+        let _ = self.tx.send(OverlayMsg::SetExcludeCapture(exclude));
     }
 }
 
@@ -1171,7 +1177,7 @@ impl PendingFrame {
     }
 }
 
-fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool, indicator: isize) {
+fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool, indicator: isize) {
     let t0 = Instant::now();
     let mut board = DrawBoard::new([0.0, 0.0, 1920.0, 1080.0]);
     let mut overlay: Option<NativeOverlay> = None;
@@ -1209,6 +1215,12 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, exclude_capture: bool, in
                 OverlayMsg::Draw(ev, ack) => {
                     pending.draw(&mut board, ev, ack, t0.elapsed());
                     dirty = true;
+                }
+                OverlayMsg::SetExcludeCapture(exclude) => {
+                    exclude_capture = exclude;
+                    if let Some(ref mut ov) = overlay {
+                        let _ = ov.set_capture_excluded(exclude);
+                    }
                 }
                 OverlayMsg::Clear => {
                     board.items.clear();

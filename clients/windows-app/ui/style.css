@@ -162,6 +162,12 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .unimplCard p{margin-top:4px;color:#66737a}
 .inlineActions{display:flex;align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap}
 .linkBtn{color:var(--accent);padding:4px 6px;font-size:13px;text-decoration:underline;border:0}
+.shortcutCapBtn{border:1px solid #d6d5d1;border-radius:5px;padding:4px 7px;color:#48565a;background:transparent;font:12px Consolas;font-weight:400;line-height:normal;cursor:pointer;transition:border-color .15s,background .15s,color .15s}
+.shortcutCapBtn:hover{border-color:#9bbac2;background:#f2f7f8;color:#1b242a}
+.shortcutCapBtn.recording{border-color:var(--accent);background:var(--wash);color:var(--accent)}
+.shortcutNote{margin-top:4px;font-size:12px;line-height:1.5}
+.shortcutNote.blocking{color:#ae1733}
+.shortcutNote.warning{color:#8a4c00}
 .infoBox{margin-top:10px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f7f6f3;font-size:13px}
 .infoBox p{margin-top:6px}
 .stepper{display:inline-flex;align-items:center;gap:6px}
