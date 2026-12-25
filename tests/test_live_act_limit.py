@@ -25,7 +25,16 @@ def recording_agent():
         turns.append("taken")
         yield True
 
-    session = SimpleNamespace(ring=FrameRing(), clock=SessionClock(), live_act=act, live_turn=live_turn)
+    session = SimpleNamespace(
+        ring=FrameRing(),
+        clock=SessionClock(),
+        live_act=act,
+        live_turn=live_turn,
+        acting=False,
+        stopping=False,
+        _closed=False,
+        label=AsyncMock(),
+    )
     agent = LiveAgent(session, FakeLiveBackend(), None, None)
     resolve = AsyncMock(side_effect=lambda line: (line, None))
     agent._resolve_line = resolve

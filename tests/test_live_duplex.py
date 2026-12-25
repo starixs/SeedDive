@@ -451,6 +451,10 @@ def _duplex_agent(model="gemini-live-duplex-1"):
         emit_media=AsyncMock(),
         live_act=live_act,
         live_turn=live_turn,
+        acting=False,
+        stopping=False,
+        _closed=False,
+        label=AsyncMock(),
     )
     agent = LiveAgent(s, b, None, None, speak=True)
     agent._resolve_line = AsyncMock(side_effect=lambda line: (line, None))
