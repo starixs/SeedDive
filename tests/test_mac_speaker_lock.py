@@ -1,0 +1,304 @@
+import asyncio
+import hashlib
+import io
+import sys
+import threading
+
+import numpy as np
+import pytest
+
+from freefall.audio import speaker_embedding as emb
+from freefall.audio.speaker_embedding import MODEL_SHA256, SpeakerEncoder, SpeakerModelUnavailableError
+from freefall.audio.speaker_profile import (
+    KeychainProfileBackend,
+    MacSpeakerProfileStore,
+    MemoryProfileBackend,
+    SpeakerProfileError,
+)
+from freefall.live.speaker_lock import SpeakerExecutionLock
+
+OWNER, OTHER = np.eye(192, dtype=np.float32)[:2]
+FRAME = b"\x00\x20" * 320
+SECOND = FRAME * 50
+KEY = (1, "one")
+EXPECTED = dict(expected_model_sha256=MODEL_SHA256)
+
+
+def test_manifest_and_install(tmp_path, monkeypatch):
+    assert MODEL_SHA256 == "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+    assert emb.MODELS[emb.VAD][0] == "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
+    monkeypatch.setenv("FREEFALL_VOICE_MODEL_BASE", "https://local.invalid/")
+    calls = []
+
+    def fetch(url, timeout):
+        calls.append(url)
+        return io.BytesIO(b"ok" if "github" in url else b"wrong")
+
+    monkeypatch.setattr(emb, "urlopen", fetch)
+    for name, (_, upstream) in emb.MODELS.items():
+        assert emb.model_urls(name) == [
+            f"https://local.invalid/{name}",
+            f"https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/{name}",
+            upstream,
+        ]
+        monkeypatch.setitem(emb.MODELS, name, (hashlib.sha256(b"ok").hexdigest(), upstream))
+    voice = tmp_path / "windows-voice"
+    voice.mkdir()
+    (voice / emb.VAD).write_bytes(b"ok")
+    with pytest.raises(SpeakerModelUnavailableError):
+        emb.checked(tmp_path, emb.VAD)
+    emb.prepare_models(tmp_path)
+    assert calls == emb.model_urls(emb.CAM) + emb.model_urls(emb.VAD)
+    path = emb.checked(tmp_path, emb.VAD)
+    assert path.parent == tmp_path / "speaker-cam-v1"
+    path.write_bytes(b"bad")
+    with pytest.raises(SpeakerModelUnavailableError, match="SHA-256"):
+        emb.checked(tmp_path, emb.VAD)
+
+
+def test_missing_runtime(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", None)
+    with pytest.raises(SpeakerModelUnavailableError, match="sherpa_onnx"):
+        SpeakerEncoder(tmp_path).extract_16k(SECOND)
+
+
+def test_trim_normalize_and_enroll():
+    seen = []
+
+    def extract(samples):
+        seen.append(samples)
+        return OWNER * 3
+
+    encoder = SpeakerEncoder(extractor=extract, voiced_samples=lambda x: 32000)
+    quiet = bytes(6400)
+    assert encoder.extract_16k(quiet + FRAME * 42 + quiet) is None
+    assert encoder.extract_16k(quiet) is None
+    assert not seen
+    np.testing.assert_array_equal(encoder.extract_16k(quiet + SECOND + quiet), OWNER)
+    assert seen[0].shape == (16000,) and np.all(seen[0] == 0.25)
+    assert encoder.cosine_similarity(OWNER * 2, OTHER) == 0
+    np.testing.assert_array_equal(encoder.enroll_16k(np.ones(64000, np.float32)), OWNER)
+    for pcm in (SECOND * 3, SECOND * 16, b"x"):
+        with pytest.raises(ValueError):
+            encoder.enroll_16k(pcm)
+    with pytest.raises(ValueError, match="Insufficient"):
+        SpeakerEncoder(extractor=extract, voiced_samples=lambda x: 31999).enroll_16k(SECOND * 4)
+
+
+@pytest.mark.parametrize("bad", [np.zeros(192), np.ones(191), np.full(192, np.nan), np.full(192, np.inf)])
+def test_invalid_embeddings(bad):
+    assert SpeakerEncoder(extractor=lambda x: bad).extract_16k(SECOND) is None
+    with pytest.raises(SpeakerProfileError):
+        MacSpeakerProfileStore(MemoryProfileBackend()).save_enrollment(bad, model_sha256=MODEL_SHA256)
+
+
+def test_store_round_trip_and_revocation():
+    assert KeychainProfileBackend.service == "com.starixs.StarDive.speaker-profile"
+    assert KeychainProfileBackend.account == "owner-cam-v1"
+    backend = MemoryProfileBackend()
+    store = MacSpeakerProfileStore(backend)
+    assert store.status(**EXPECTED) == "missing"
+    saved = store.save_enrollment(OWNER, model_sha256=MODEL_SHA256)
+    assert not saved.enabled and store.status(**EXPECTED) == "disabled"
+    loaded = MacSpeakerProfileStore(backend).load(**EXPECTED)
+    np.testing.assert_array_equal(loaded.vector, OWNER)
+    assert loaded.dim == 192 and loaded.version == 1 and not loaded.enabled
+    active = store.set_enabled(True, **EXPECTED)
+    assert not saved.vector.any() and store.status(**EXPECTED) == "enabled"
+    current = store.load(**EXPECTED)
+    store.delete()
+    assert not current.vector.any() and not active.vector.any()
+    assert backend.data is None and store.load(**EXPECTED) is None
+
+
+def test_store_fail_closed(monkeypatch):
+    backend = MemoryProfileBackend()
+    store = MacSpeakerProfileStore(backend)
+    with pytest.raises(SpeakerProfileError):
+        store.save_enrollment(OWNER * 2, model_sha256=MODEL_SHA256)
+    store.save_enrollment(OWNER, model_sha256=MODEL_SHA256)
+    with pytest.raises(SpeakerProfileError, match="mismatch"):
+        store.load(expected_model_sha256="0" * 64)
+    raw = backend.data
+    payload = raw[:-800] + (OWNER * 2).tobytes()
+    for bad in (raw[:-1], bytes(len(raw)), payload + hashlib.sha256(payload).digest()):
+        backend.data = bad
+        with pytest.raises(SpeakerProfileError):
+            store.load(**EXPECTED)
+
+    def locked():
+        raise SpeakerProfileError("locked")
+
+    monkeypatch.setattr(backend, "read", locked)
+    with pytest.raises(SpeakerProfileError, match="locked"):
+        store.status(**EXPECTED)
+
+
+def make_lock(extract, **kwargs):
+    profile = MacSpeakerProfileStore(MemoryProfileBackend()).save_enrollment(
+        OWNER, model_sha256=MODEL_SHA256, enabled=True
+    )
+    return SpeakerExecutionLock("session", profile, encoder=SpeakerEncoder(extractor=extract), **kwargs)
+
+
+def test_disabled():
+    lock = SpeakerExecutionLock("s", None, encoder=SpeakerEncoder(extractor=lambda x: pytest.fail()))
+    lock.begin_utterance(*KEY)
+    assert lock.state.status == "disabled" and lock.can_dispatch_action(*KEY) and lock.can_upload(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, SECOND, voiced=True)) == "disabled"
+
+
+@pytest.mark.parametrize("policy", ["strict_zero_upload", "speculative_lock"])
+def test_upload_and_execution(policy):
+    calls = []
+
+    def extract(x):
+        calls.append(len(x))
+        return OWNER
+
+    lock = make_lock(extract, upload_policy=policy)
+    assert lock.state.status == "idle" and not calls
+    lock.begin_utterance(*KEY)
+    strict = policy == "strict_zero_upload"
+    assert lock.can_upload(*KEY) == (not strict)
+
+    async def run():
+        await lock.feed_16k(*KEY, FRAME, voiced=False)
+        for _ in range(49):
+            assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "pending"
+        assert not calls and not lock.can_dispatch_action(*KEY)
+        assert lock.take_buffered_audio(*KEY) == b""
+        assert await lock.feed_16k(*KEY, FRAME, voiced=True) == "verified"
+        assert lock.can_dispatch_action(*KEY) and lock.can_upload(*KEY)
+        assert lock.take_buffered_audio(*KEY) == (FRAME * 51 if strict else b"")
+        assert lock.take_buffered_audio(*KEY) == b""
+        await lock.feed_16k(*KEY, SECOND, voiced=True)
+        assert calls == [16000]
+        lock.begin_utterance(1, "two")
+        assert not lock.can_dispatch_action(*KEY) and not lock.can_dispatch_action(1, "two")
+        assert await lock.feed_16k(1, "two", FRAME, voiced=True, final=True) == "cancel_to_closed"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("score,decision", [(0.44, "cancel_to_closed"), (0.46, "verified")])
+def test_threshold(score, decision):
+    lock = make_lock(lambda x: OWNER * score + OTHER * np.sqrt(1 - score**2), verify_window_s=0.85)
+    lock.begin_utterance(*KEY)
+    assert not lock.can_upload(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, FRAME * 43, voiced=True)) == decision
+    assert lock.state.similarity == pytest.approx(score)
+    if decision == "cancel_to_closed":
+        assert lock.state.reason == "mismatch" and not lock.can_dispatch_action(*KEY)
+        assert not lock.can_upload(*KEY) and not lock.take_buffered_audio(*KEY)
+
+
+def test_failure_preserves_main_task():
+    def fail(x):
+        raise SpeakerModelUnavailableError()
+
+    async def run():
+        main = asyncio.create_task(asyncio.Event().wait())
+        for extract in (fail, lambda x: OTHER):
+            lock = make_lock(extract, upload_policy="speculative_lock")
+            lock.begin_utterance(*KEY)
+            assert await lock.feed_16k(*KEY, SECOND, voiced=True) == "cancel_to_closed"
+            assert not lock.can_upload(*KEY) and not lock.can_dispatch_action(*KEY)
+            assert not main.done() and not main.cancelling()
+        main.cancel()
+        await asyncio.gather(main, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("new", [(2, "one"), (1, "two")])
+def test_serial_late_result(new):
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        calls = []
+
+        def extract(x):
+            calls.append(1)
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+                return OWNER
+            return OTHER
+
+        lock = make_lock(extract)
+        lock.begin_utterance(*KEY)
+        old = asyncio.create_task(lock.feed_16k(*KEY, SECOND, voiced=True))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not lock.can_dispatch_action(*KEY)
+        assert await lock.feed_16k(*KEY, SECOND, voiced=True) == "pending"
+        lock.begin_utterance(*new)
+
+        async def unblock():
+            assert lock.state.status == "verifying" and len(calls) == 1
+            release.set()
+
+        unblocker = asyncio.create_task(unblock())
+        assert await lock.feed_16k(*new, SECOND, voiced=True) == "cancel_to_closed"
+        await unblocker
+        assert await old == "cancel_to_closed"
+        assert len(calls) == 2 and lock.state.reason == "mismatch"
+        assert not lock.can_dispatch_action(*new)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text,duration,stop",
+    [
+        ("停", 0.799, True),
+        ("停", 0.8, False),
+        ("确认", 0.5, False),
+        ("点它", 0.5, False),
+        ("停止然后点击", 0.4, False),
+        ("选择", 0.6, False),
+    ],
+)
+def test_stop_only(text, duration, stop):
+    lock = make_lock(lambda x: pytest.fail())
+    lock.begin_utterance(*KEY)
+    result = lock.check_fast_stop(*KEY, text, duration_s=duration)
+    assert (result == "fast_stop") == stop
+    assert not lock.state.verified and not lock.can_dispatch_action(*KEY)
+    assert asyncio.run(lock.feed_16k(*KEY, FRAME, voiced=True, final=True)) == "cancel_to_closed"
+
+
+@pytest.mark.parametrize("event", ["delete", "cancel", "stop"])
+def test_revoke_in_flight(event):
+    async def run():
+        store = MacSpeakerProfileStore(MemoryProfileBackend())
+        profile = store.save_enrollment(OWNER, model_sha256=MODEL_SHA256, enabled=True)
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def extract(samples):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return OWNER
+
+        lock = SpeakerExecutionLock("s", profile, encoder=SpeakerEncoder(extractor=extract))
+        lock.begin_utterance(*KEY)
+        task = asyncio.create_task(lock.feed_16k(*KEY, SECOND, voiced=True))
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            if event == "delete":
+                store.delete()
+            elif event == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert lock.check_fast_stop(*KEY, "停", duration_s=0.5) == "fast_stop"
+        finally:
+            release.set()
+        if event != "cancel":
+            assert await task == "cancel_to_closed"
+        assert not lock.can_dispatch_action(*KEY)
+        assert not lock.take_buffered_audio(*KEY)
+
+    asyncio.run(run())
