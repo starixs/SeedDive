@@ -10,7 +10,10 @@ def decide(text, busy=True, options=()):
     )
 
 
-@pytest.mark.parametrize("text", ["停", "别点", "住手", "别动了", "取消任务", "算了不弄了", "stop!", "cancel"])
+@pytest.mark.parametrize("text", [
+    "停", "别点", "住手", "别动了", "取消任务", "算了不弄了", "stop!", "cancel",
+    "先别点", "只看不动", "不要动手", "停，别点", "别点了算了", "停一下别点", "Stop clicking",
+])
 def test_abort(text):
     d = decide(text)
     assert d.branch == "abort" and d.cancel_inflight_step and d.clear_mailbox
@@ -21,11 +24,15 @@ def test_abort(text):
 @pytest.mark.parametrize("text", [
     "不对点右边", "不是这个", "改发李总", "换第二个", "等一下点上面", "no, click the right one", "not that",
     "第二个", "second", "李总",
+    "别点这个", "不要点取消", "别发给张三", "先问我", "点错了，不要点那个", "Don't click that", "Don't send it",
+    "不是，改发李总", "发错人了，发给李总", "Don't click cancel, click OK", "Actually, click the right one",
+    "等我确认", "等我确认后再点", "然后先问我", "停一下别点取消改点确定", "屏幕上有什么，别点那个", "Don’t send it",
 ])
 def test_steer(text):
     d = decide(text, options=("张三", "李总"))
     assert d.branch == "steer" and d.force_steering and d.cancel_inflight_step
     assert not d.clear_mailbox and d.keep_live_connection and not d.enqueue_mailbox
+    assert d.observer_reply_hint is None
     assert d.anchor == TemporalAnchor(1, 2, 3, 1)
 
 
@@ -39,14 +46,21 @@ def test_follow_up(text, slot):
     assert d.keep_live_connection and not d.cancel_inflight_step and not d.clear_mailbox
 
 
-@pytest.mark.parametrize("text", ["嗯", "好", "干得不错", "挺快的", "可以继续", "good job", "uh", ""])
+@pytest.mark.parametrize("text", [
+    "嗯", "好", "干得不错", "挺快的", "可以继续", "good job", "uh", "",
+    "干得不错啊", "挺快的呀", "好的，继续", "嗯，好的", "谢谢",
+])
 def test_silent(text):
     d = decide(text)
     assert d.branch == "absorb" and d.observer_reply_hint is None
     assert not d.cancel_inflight_step and not d.enqueue_mailbox and d.keep_live_connection
 
 
-@pytest.mark.parametrize("text", ["屏幕上有什么", "做到哪了", "现在在干嘛", "还要多久", "how much longer?", "what are you doing?"])
+@pytest.mark.parametrize("text", [
+    "屏幕上有什么", "做到哪了", "现在在干嘛", "还要多久", "how much longer?", "what are you doing?",
+    "你做到哪了", "现在做到哪了", "你现在在干嘛", "大概还要多久", "那个做到哪了", "What are you doing right now?",
+    "怎么点这个按钮", "How do I click that?",
+])
 def test_observer(text):
     d = decide(text)
     assert d.branch == "absorb" and d.observer_reply_hint == "status_progress"
@@ -55,7 +69,7 @@ def test_observer(text):
 
 def test_idle():
     assert decide("嗯", False).branch == "absorb"
-    for text in ("打开飞书", "click OK", "屏幕上写了什么", "可以继续"):
+    for text in ("帮我打开设置", "打开飞书", "click OK", "屏幕上写了什么", "可以继续"):
         d = decide(text, False)
         assert d.branch == "follow_up" and not d.enqueue_mailbox and not d.cancel_inflight_step
 

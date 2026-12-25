@@ -32,11 +32,19 @@ class SemanticClosure:
     is_stop_fastpath: bool = False
 
 
-_STOP = re.compile(r"别点了?|住手|别动了?|取消任务|算了不弄了|cancel (?:the )?task|don't click")
+_STOP = re.compile(
+    r"(?:(?:停(?:一下)?|住手)[，,。！!\s]*)?(?:请)?(?:先)?(?:别|不要|请勿)(?:再)?"
+    r"(?:点击?|动手?|操作)了?(?:[，,\s]*算了)?|"
+    r"只看(?:不[动点]|不操作|别动)|光看不动|禁止(?:一切|所有)?操作|住手|取消任务|算了(?:不弄了)?|"
+    r"cancel (?:the )?task|(?:don['’]?t|do not) click|stop (?:clicking|typing|sending)"
+)
 _HANGING = re.compile(
     r"(?:但是|不过|然后|而且|并且|或者|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
 )
-_FRAGMENT = re.compile(r"(?:请)?(?:帮我)?(?:打开|点一下|点击|关闭|发给|把|点|发送)?|open|click|send to")
+_FRAGMENT = re.compile(
+    r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)?|输入|搜索|删除|选择)?|"
+    r"(?:please )?(?:open|close|click|send(?: to)?|type)"
+)
 _COMMAND = re.compile(
     r"^(?:请)?(?:帮我)?(?:(?:打开|关闭|点|发给|发送|输入|搜索|删除|复制|选择).+|保存|提交|往[上下左右]滑)"
     r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:save|submit)$"

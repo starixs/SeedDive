@@ -12,7 +12,7 @@ def frame(c, pcm=b"", ms=20, epoch=1):
 
 
 @pytest.mark.parametrize("text", [
-    "点确定", "关闭这个窗口", "往下滑", "发给张三", "屏幕上写了什么", "行！", "click OK", "What is this?",
+    "点确定", "关闭这个窗口", "往下滑", "发给张三", "请帮我发送给张三", "屏幕上写了什么", "行！", "click OK", "What is this?",
 ])
 def test_complete(text):
     c = EOUController()
@@ -29,12 +29,15 @@ def test_complete(text):
 @pytest.mark.parametrize("text", [
     "帮我打开飞书，然后…", "我想发给张三但是…", "打开然后", "帮我", "打开", "点一下那个", "发送，",
     "打开（文档", "输入“文字", "open notes and", "click but", "then", "so", "because", "帮我把",
+    "发送给", "帮我发送给", "请帮我发送给", "转发给", "请帮我分享给", "复制到", "please send to",
 ])
 def test_extend(text):
     c = EOUController()
     frame(c, b"a")
     [probe] = frame(c, ms=200)
-    assert not c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure(text))
+    closure = evaluate_semantic_closure(text)
+    assert (closure.tier, closure.target_silence_ms) == ("extend", 900)
+    assert not c.on_semantic_probe(probe.utterance_id, closure)
     assert not frame(c, ms=680)
     [commit] = frame(c)
     assert commit.kind == "commit_utterance" and commit.spec_id is None
@@ -81,12 +84,13 @@ def test_resume_then_late_probe_and_action():
     assert not frame(c)
 
 
-def test_fast_stop_drops_writes():
+@pytest.mark.parametrize("text", ["住手", "停一下别点", "停，别点", "Stop clicking", "别点了算了"])
+def test_fast_stop_drops_writes(text):
     c = EOUController()
     frame(c, b"x")
     start = speculate(c)
     assert c.hold_mutating_action("delete")
-    [commit] = c.on_semantic_probe(start.utterance_id, evaluate_semantic_closure("住手"))
+    [commit] = c.on_semantic_probe(start.utterance_id, evaluate_semantic_closure(text))
     assert not commit.released_actions and c.run.status == "aborted"
 
 

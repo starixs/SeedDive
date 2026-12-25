@@ -12,7 +12,7 @@ from freefall.audio.utterance import clean_transcript
 from .audio import is_filler_transcript
 from .context import classify_utterance
 from .eou import is_abort_phrase
-from .intent import is_readonly_intent
+from .intent import _NEGATED_OR_HOWTO, _NO_TOUCH, _WAIT_FOR_USER, is_readonly_intent
 from .mailbox import TemporalAnchor
 
 ArbitrationBranch = Literal["abort", "steer", "follow_up", "absorb"]
@@ -33,17 +33,19 @@ class ArbitrationDecision:
 
 
 _FEEDBACK = re.compile(
-    r"好[的啊]?|干得不错|挺快的|(?:可以|好的?)继续|真棒|不错|嗯+|原来如此|"
+    r"(?:嗯+[，, ]*)?(?:好[的啊]?|干得不错|挺快的|(?:可以|好的?)[，, ]*继续|真棒|不错|谢谢|原来如此)[啊呀哦呢]?|嗯+|"
     r"uh+|um+|hmm*|ok(?:ay)?|nice|great|good job|well done|keep going|go ahead|thanks"
 )
 _PROGRESS = re.compile(
-    r"做到哪[里儿]?了|现在在干嘛|还要多久|进度怎么样了?|进度如何|屏幕上写了什么|"
-    r"how(?:'s| is) it going|how much longer|what are you doing(?: now)?|"
+    r"(?:那个[，, ]*)?你?(?:现在)?(?:做到哪[里儿]?了|在干嘛|(?:大概)?还要多久|进度怎么样了?|进度如何)[啊呀呢]?|"
+    r"屏幕上写了什么|"
+    r"how(?:'s| is) it going|how much longer|what are you doing(?: (?:right )?now)?|"
     r"where are you (?:at|up to)|status(?: update)?|any (?:progress|updates?)"
 )
 _CHANGE = re.compile(
-    r"不对|不是这个|改[成为发用到]|换|等一下|点(?:一下)?[上下左右](?:边|面|侧)|"
-    r"(?:no|wrong|instead|wait|not that|switch to|change to|click (?:the )?(?:left|right))\b"
+    r"不对|不是|(?:点|发|选|弄)错|停(?:一下)?(?=[，, ]|别|不要)|"
+    r"改[成为发用到]|换|等一下|点(?:一下)?[上下左右](?:边|面|侧)|"
+    r"(?:no|actually|wrong|instead|wait|not that|switch to|change to|click (?:the )?(?:left|right))\b"
 )
 _APPEND = re.compile(r"顺便|待会|弄完|然后|接着|另外|再帮我|(?:also|then|after that|next|when you're done)\b")
 _SLOTS = {
@@ -65,6 +67,19 @@ def _matches_option(words: str, options: Sequence[str]) -> bool:
     return False
 
 
+def _restricts_action(words: str) -> bool:
+    # Planning treats both constraints and how-to questions as read-only.
+    # Only constraints revoke permission for the step already in flight.
+    return bool(
+        _NO_TOUCH.search(words)
+        or any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(words))
+        or any(
+            not match[0].startswith(("怎么", "如何", "how "))
+            for match in _NEGATED_OR_HOWTO.finditer(words)
+        )
+    )
+
+
 class BargeInArbiter:
     def __init__(self) -> None:
         self._utterance_id = 0
@@ -75,7 +90,7 @@ class BargeInArbiter:
     ) -> ArbitrationDecision:
         self._utterance_id += 1
         anchor = TemporalAnchor(frame_ts, speech_ts, epoch, self._utterance_id)
-        words = clean_transcript(text).casefold().strip(" ，。！？,.!?…")
+        words = clean_transcript(text).casefold().replace("’", "'").strip(" ，。！？,.!?…")
         branch: ArbitrationBranch
         hint = slot = None
         if is_abort_phrase(words):
@@ -88,7 +103,7 @@ class BargeInArbiter:
             branch, reason = "absorb", "feedback"
         elif not is_busy:
             branch, reason = "follow_up", "new_turn"
-        elif _CHANGE.match(words) or words.endswith(" instead"):
+        elif _restricts_action(words) or _CHANGE.match(words) or words.endswith(" instead"):
             branch, reason = "steer", "change"
         elif _APPEND.match(words):
             branch, reason = "follow_up", "append"
