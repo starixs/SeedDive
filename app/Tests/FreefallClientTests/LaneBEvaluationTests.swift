@@ -103,7 +103,7 @@ struct LaneBEvaluationTests {
                     await waitSessionIdle(session)
                     if !poster.log.isEmpty { lateFlightClicks += 1; irreversibleMisActions += 1 }
                 } else if sub == 2 {
-                    // Payment modal hangs AX IPC (>50ms) -> must fail closed and refuse on deny
+                    // Payment modal (sensitive intent) hangs AX IPC (>50ms) -> must fail closed and refuse on deny
                     session.readClickOutcome = { _ in .timedOut }
                     session.events.confirmationShown = { _ in
                         DispatchQueue.main.async {
@@ -119,6 +119,7 @@ struct LaneBEvaluationTests {
                             "frame_seq": 1,
                             "frame_ts": .number(baseTs),
                             "epoch": 0,
+                            "sensitive_intent": true,
                         ]]
                     ]))
                     await waitSessionIdle(session)
@@ -437,7 +438,7 @@ struct LaneBEvaluationTests {
         let p95 = latenciesMs[Int(Double(latenciesMs.count) * 0.95)]
         #expect(p95 < 1.0)
         print(String(
-            format: "LANE_B_EVAL_SUMMARY {\"final_review_p95_ms\":%.4f,\"flight_window_budget_ms\":1.0,\"adversarial_rounds\":50,\"finder_trials\":100,\"status\":\"PASS\"}",
+            format: "LANE_B_EVAL_SUMMARY {\"scope\":\"offline_synthetic\",\"final_review_pure_memory_p95_ms\":%.4f,\"flight_window_budget_ms\":1.0,\"adversarial_rounds\":50,\"finder_trials\":100,\"status\":\"OFFLINE_PASS\"}",
             p95
         ))
     }

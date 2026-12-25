@@ -37,6 +37,6 @@ trap 'rm -f "$LOG_FILE"' EXIT
 app/scripts/test.sh --no-parallel --filter "$LANE_B_FILTER" 2>&1 | tee "$LOG_FILE"
 
 echo ""
-echo "=== [4/4] Lane B Go/No-Go Scorecard ==="
+echo "=== [4/4] Lane B Offline Synthetic Scorecard (Real-App Verification Required Separately) ==="
 grep -E "FinalReviewGate latency|LANE_B_EVAL_SUMMARY|Test run with" "$LOG_FILE" || true
-echo "Lane B Offline Evaluation: PASS"
+echo "Lane B Offline Synthetic Suite: PASS (does not replace real-app verification)"
