@@ -82,6 +82,10 @@ class AudioGate:
         self.shadow_open = False
         self.shadow_hits = self._shadow_silent = self._shadow_age = 0
 
+    def close_utterance(self):
+        if self.state == "open":
+            self._close()
+
     def _close(self):
         if self.state == "open" and not self._actual_overlapped:
             self._stats["calibrated_only_opens"] += 1

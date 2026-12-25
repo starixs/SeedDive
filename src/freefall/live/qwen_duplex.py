@@ -241,7 +241,7 @@ class QwenDuplex:
 
     def flush(self):
         if self.gate.state == "open":
-            self.gate.reset()
+            self.gate.close_utterance()
             self.put("flush", ("flush", self.gate.last_utterance_metrics() if self.audio_eval else {}))
 
     def release(self, c):
@@ -358,7 +358,7 @@ class QwenDuplex:
         if c.probe:
             c.probe.cancel()
         if self.gate.utterance_id == int(c.key[1]):
-            self.gate.reset()
+            self.gate.close_utterance()
         self.current = None
         self.release(c)
         if self.owner is c or (not c.busy and self.owner is None):
@@ -479,8 +479,8 @@ class QwenDuplex:
 
     async def finish(self, c):
         a = self.agent
-        if self.gate.utterance_id == int(c.key[1]) and self.gate.state == "open":
-            self.gate.reset()
+        if self.gate.utterance_id == int(c.key[1]):
+            self.gate.close_utterance()
         if c.eou.state != EOUState.COMMITTED:
             c.released = c.eou.commit().released_actions
         pcm = bytes(c.eou.pcm_buf)

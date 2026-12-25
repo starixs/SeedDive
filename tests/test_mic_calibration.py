@@ -310,3 +310,34 @@ def test_fallback_fan_gust(tmp_path):
     ))
     log.write("window", metrics)
     assert summarize_eval_log(log.path)[0]["noise_bucket"] == "日常"
+
+
+@pytest.mark.parametrize("action", ["semantic", "discard", "flush"])
+def test_utterance_preserves_room(monkeypatch, action):
+    async def run():
+        async with live(monkeypatch, [_Peer([_Turn("done 好", "停")])]) as (a, _, mic, _):
+            duplex = a.duplex
+            prob = 0
+            g = duplex.gate = AudioGate(
+                SileroDetector(probability=lambda _: prob), clock=lambda: mic.now, profile=gate_profile_for(None)
+            )
+            await mic.feed(100, tone(849))
+            floor = g.noise_floor
+            assert floor == pytest.approx(600, abs=2)
+            prob = 1
+            mic.text = "停"
+            await mic.feed(12)
+            assert g.state == "open"
+            if action == "semantic":
+                prob = 0
+                await mic.feed(11, SILENCE)
+                await until(lambda: g.state == "closed")
+            elif action == "discard":
+                await duplex.discard(duplex.current, "speaker_rejected")
+            else:
+                a.flush_audio()
+                await duplex.events.join()
+            assert g.state == "closed" and g.shadow_open
+            assert g.noise_floor == floor
+
+    asyncio.run(run())
