@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
 #
-# macOS 14+: downloads StarDive-macOS.dmg (prefers the official China OSS mirror
+# macOS 14+ (Apple silicon): downloads StarDive-macOS.dmg (prefers the official China OSS mirror
 # and falls back to www.starixs.com and GitHub Releases), checks it against
 # SHA256SUMS from the same source, copies StarDive.app to /Applications (or
 # ~/Applications when /Applications is not writable), and opens it with the
@@ -19,7 +19,7 @@
 #   FREEFALL_NO_OPEN=1     do not open the app when done
 #   FREEFALL_RELEASE_URL   fetch release files from here instead (mirrors, tests)
 #   FREEFALL_MIRROR        auto (default: China OSS -> starixs.com -> GitHub), cn, or github
-#   FREEFALL_OS, FREEFALL_ARCH   override uname (tests)
+#   FREEFALL_OS, FREEFALL_ARCH, FREEFALL_MACOS_VERSION   override host detection (tests)
 set -eu
 
 REPO='starixs/StarDive'
@@ -169,9 +169,17 @@ download_checked() {
 }
 
 install_macos() {
-  ver=$(sw_vers -productVersion 2>/dev/null || echo 0)
+  ver=${FREEFALL_MACOS_VERSION:-$(sw_vers -productVersion 2>/dev/null || echo 0)}
   major=${ver%%.*}
-  [ "$major" -ge 14 ] 2>/dev/null || fail "StarDive needs macOS 14 or newer (this Mac has $ver)."
+  [ "$major" -ge 14 ] 2>/dev/null \
+    || fail "StarDive for Mac currently only supports macOS 14 or later on Apple silicon (this Mac has macOS $ver). Intel Mac (macOS 14+) support is planned starting January 2027; contributors welcome at https://github.com/starixs/StarDive."
+  arch=${FREEFALL_ARCH:-$(uname -m)}
+  case "$arch" in
+    arm64 | aarch64) ;;
+    *)
+      fail "StarDive for Mac currently only supports Apple silicon on macOS 14+ (this Mac is $arch). Intel Mac (macOS 14+) support is planned starting January 2027; contributors welcome at https://github.com/starixs/StarDive."
+      ;;
+  esac
   command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found"
 
   if [ -n "${FREEFALL_INSTALL_DIR:-}" ]; then
