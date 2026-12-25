@@ -770,11 +770,11 @@ function settings(){
   $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
   if($("overlayVisible")){
     $("overlayVisible").checked=!!p.overlayVisible;
-    invoke("set_overlay_visible",{visible:!!p.overlayVisible}).catch(()=>{});
+    Promise.resolve(invoke("set_overlay_visible",{visible:!!p.overlayVisible})).catch(()=>{});
     $("overlayVisible").onchange=()=>{
       p.overlayVisible=$("overlayVisible").checked;
       save(p);
-      invoke("set_overlay_visible",{visible:p.overlayVisible}).catch(()=>{});
+      Promise.resolve(invoke("set_overlay_visible",{visible:p.overlayVisible})).catch(()=>{});
     };
   }
   let recordingShortcut=false, shortcutProblem=null, recLeftShift=false, recRightShift=false;
@@ -861,7 +861,7 @@ function settings(){
     recLeftShift=recRightShift=false;
     removeEventListener("keydown",onShortcutKeyDown,true);
     removeEventListener("keyup",onShortcutKeyUp,true);
-    invoke("set_voice_shortcut_suspended",{suspended:false}).catch(()=>{});
+    Promise.resolve(invoke("set_voice_shortcut_suspended",{suspended:false})).catch(()=>{});
     if(!keepProblem)shortcutProblem=null;
     renderShortcutUI();
   }
@@ -870,13 +870,13 @@ function settings(){
     shortcutProblem=null;
     recordingShortcut=true;
     recLeftShift=recRightShift=false;
-    invoke("set_voice_shortcut_suspended",{suspended:true}).catch(()=>{});
+    Promise.resolve(invoke("set_voice_shortcut_suspended",{suspended:true})).catch(()=>{});
     addEventListener("keydown",onShortcutKeyDown,true);
     addEventListener("keyup",onShortcutKeyUp,true);
     renderShortcutUI();
   }
   if($("voiceShortcutCap")){
-    invoke("set_voice_shortcut",{spec:p.voiceShortcut}).catch(()=>{});
+    Promise.resolve(invoke("set_voice_shortcut",{spec:p.voiceShortcut})).catch(()=>{});
     $("voiceShortcutCap").onclick=()=>recordingShortcut?stopShortcutRecord():startShortcutRecord();
     addEventListener("blur",()=>stopShortcutRecord());
     addEventListener("pagehide",()=>stopShortcutRecord());
@@ -2134,10 +2134,10 @@ function island(){
     if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
     if(before.overlayVisible!==after.overlayVisible){
-      invoke("set_overlay_visible",{visible:!!after.overlayVisible}).catch(()=>{});
+      Promise.resolve(invoke("set_overlay_visible",{visible:!!after.overlayVisible})).catch(()=>{});
     }
     if(before.voiceShortcut!==after.voiceShortcut){
-      invoke("set_voice_shortcut",{spec:after.voiceShortcut}).catch(()=>{});
+      Promise.resolve(invoke("set_voice_shortcut",{spec:after.voiceShortcut})).catch(()=>{});
     }
     if(!after.read)stopSpeech();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
@@ -2257,8 +2257,8 @@ function island(){
       say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
     }
   };
-  invoke("set_overlay_visible",{visible:!!prefs().overlayVisible}).catch(()=>{});
-  invoke("set_voice_shortcut",{spec:prefs().voiceShortcut}).catch(()=>{});
+  Promise.resolve(invoke("set_overlay_visible",{visible:!!prefs().overlayVisible})).catch(()=>{});
+  Promise.resolve(invoke("set_voice_shortcut",{spec:prefs().voiceShortcut})).catch(()=>{});
   ready();edit(false);
 }
 invoke("official_build").then(value=>{
