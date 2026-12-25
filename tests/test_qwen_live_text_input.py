@@ -209,6 +209,39 @@ def test_paused_typed_command_runs_qwen_live_without_mic_and_closes_socket(monke
     asyncio.run(_run())
 
 
+def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s, ws = _make_session(monkeypatch)
+        s.platform = "macos"
+        s.capabilities.add("seed.direct")
+        spec = "qwen-direct:qwen3.8-omni-flash-realtime"
+        live = s.live = QwenDirectLiveAgent(s, spec, adapter=_StubAdapter([]))
+        live.cancel_tools()
+        live.cancel_tools()
+        await s.live_stop()
+        original = QwenDirectLiveAgent.__init__
+
+        def init(self, session, spec, **kwargs):
+            original(self, session, spec, adapter=_StubAdapter(["click 250 500\n", "done ok\n"]), **kwargs)
+
+        monkeypatch.setattr(QwenDirectLiveAgent, "__init__", init)
+        try:
+            await _send(s, "input.text.append", text="把这个文件删掉", live_provider=spec)
+            await s.job
+            assert s.live is None
+            (item,) = [m["data"]["cmds"][0] for m in ws.messages if m["type"] == "computer.commands"]
+            assert item["sensitive_intent"] is True
+            assert item["epoch"] > 2
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_paused_typed_command_readonly_and_stop_cancellation(monkeypatch):
     async def _run():
         s, ws = _make_session(monkeypatch)

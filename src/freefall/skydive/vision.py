@@ -416,16 +416,19 @@ class TileDiffDetector:
         changed = sum(abs(a - b) >= self.pixel_threshold for a, b in zip(before, after))
         return changed / max(1, len(after))
 
-    def frame_change_ratio(self, before: Any, after: Any) -> float:
+    def frame_change_ratio(self, before: Any, after: Any, *, interior_only: bool = False) -> float:
         """Compute global 32x32 RGB tile change ratio without mutating live state.
 
         Consumes client-computed Metal tile diff ratios (consecutive frames) or
         32x32 RGB tile grids (arbitrary frame pairs) with zero JPEG decoding,
-        falling back to Pillow only when client grids are absent.
+        falling back to Pillow only when client grids are absent. For small
+        off-target repaint evidence, exclude the outer two rows and columns
+        where menu-bar and clock updates can bleed into adjacent tiles.
         """
         thresh = max(8, self.pixel_threshold)
         if (
-            self.grid_cols == TILE_GRID_COLS
+            not interior_only
+            and self.grid_cols == TILE_GRID_COLS
             and self.grid_rows == TILE_GRID_ROWS
             and thresh == 12
             and hasattr(before, "seq")
@@ -444,6 +447,10 @@ class TileDiffDetector:
         changed = sum(
             max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh
             for i in range(0, len(ga), 3)
+            if not interior_only
+            or (
+                2 <= i // 3 % self.grid_cols < self.grid_cols - 2 and 2 <= i // 3 // self.grid_cols < self.grid_rows - 2
+            )
         )
         return changed / max(1, total)
 

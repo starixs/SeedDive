@@ -1594,7 +1594,7 @@ class QwenDirectLiveAgent:
             await self.s.live_act(planned.lines, step=step)
         finally:
             self.stats["commands_dispatched"] += int(step.sent)
-            if step.sent:
+            if step.sent and not step.not_executed:
                 for cmd in planned.commands:
                     self._mark_ai_pointer_move(cmd.verb, cmd.args, raw_frame)
 
@@ -2488,6 +2488,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     deferred=deferred,
                     executed=executed,
+                    step_verbs=step_verbs,
                 ):
                     nonlocal \
                         control, \
@@ -3490,7 +3491,7 @@ class QwenDirectLiveAgent:
                 await self.s.live_act([line], step=step)
             finally:
                 self.stats["commands_dispatched"] += int(step.sent)
-                if step.sent:
+                if step.sent and not step.not_executed:
                     self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 # Cancellation can land during the ACK or subsequent frame
                 # wait. Only unknown/delivered outcomes poison replay; an explicit
@@ -3519,11 +3520,13 @@ class QwenDirectLiveAgent:
                     # Wait briefly for a newer frame so the re-observe step sees updated pixels instead
                     # of planning again on the already-stale frame_seq.
                     self._stale_observe_count = getattr(self, "_stale_observe_count", 0) + 1
-                    self._unconfirmed = ""
-                    await self.s.ring.wait_for(
+                    fresh = await self.s.ring.wait_for(
                         lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
                         min(self.heartbeat_s, 0.5),
                     )
+                    if fresh is None:
+                        return step.error, "failed"
+                    self._unconfirmed = ""
                     return step.error, "observe"
                 return step.error, "failed"
             if parsed.verb not in MUTATING:
@@ -3593,9 +3596,9 @@ class QwenDirectLiveAgent:
                         max(0, deadline - self.s.clock.now()),
                     )
 
-                def _click_change_meaningful(candidate: Frame) -> bool:
+                def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
-                        return True
+                        return True, False
                     # Zero-decode <0.1ms check: accept immediately if click ROI
                     # changed or a meaningful fraction of screen tiles changed;
                     # ignore tiny unrelated noise (e.g. menu-bar clock tick).
@@ -3608,9 +3611,17 @@ class QwenDirectLiveAgent:
                         mean_diff_threshold=4.0,
                     )
                     if roi.mutated:
-                        return True
+                        return True, False
                     ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
-                    return ratio >= self.diff_detector.changed_tile_ratio
+                    if ratio >= self.diff_detector.changed_tile_ratio:
+                        return True, False
+                    # A small change elsewhere in a window (e.g. a result
+                    # digit) may merit observing, but a clock tick cannot.
+                    small = (
+                        ratio >= 0.001
+                        and self.diff_detector.frame_change_ratio(raw_frame, candidate, interior_only=True) >= 0.001
+                    )
+                    return False, small
 
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
@@ -3621,18 +3632,17 @@ class QwenDirectLiveAgent:
                 while changed is not None:
                     latest = self.s.ring.newest()
                     if latest is not None and latest.jpeg == raw_frame.jpeg:
+                        fallback_changed = None
                         changed = await next_change(latest.seq, obs_deadline)
                         continue
-                    if not _click_change_meaningful(changed):
-                        if self.diff_detector.frame_change_ratio(raw_frame, changed) >= 0.001:
+                    meaningful, small = click_change(changed)
+                    if not meaningful:
+                        if small:
                             fallback_changed = changed
                             small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
-                            nxt = await next_change(changed.seq, small_deadline)
-                            if nxt is None:
-                                changed = fallback_changed
-                                break
-                            changed = nxt
+                            changed = await next_change(changed.seq, small_deadline)
                             continue
+                        fallback_changed = None
                         changed = await next_change(changed.seq, obs_deadline)
                         continue
                     break

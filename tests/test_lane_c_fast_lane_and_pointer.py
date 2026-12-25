@@ -54,7 +54,7 @@ def _frame(seq: int = 1, t: float = 10.0, w: int = 1280, h: int = 800, display: 
         jpeg=_jpeg(w, h),
         width=w,
         height=h,
-        meta={"display": display, "scale": 1, "meta_received": True},
+        meta={"display": display, "scale": 1, "meta_received": True, "client_ts": seq / 10},
     )
 
 
@@ -102,7 +102,7 @@ class _AckWS:
                     jpeg=_jpeg(*self._size, color=((seq * 41) % 255, 110, 170)),
                     width=self._size[0],
                     height=self._size[1],
-                    meta={"display": self._display, "scale": 1, "meta_received": True},
+                    meta={"display": self._display, "scale": 1, "meta_received": True, "client_ts": seq / 10},
                 )
                 self.session.ring.push(next_frame)
 
@@ -356,7 +356,8 @@ def test_qwen_direct_fast_lane_runs_typed_and_voice_local_commands_with_zero_clo
             for env in cmd_msgs:
                 VALIDATOR.validate(env)
                 wire = env["data"]["cmds"][0]
-                assert "frame_ts" in wire and "epoch" in wire
+                assert wire["frame_ts"] == pytest.approx(wire["frame_seq"] / 10)
+                assert "epoch" in wire
             assert cmd_msgs[0]["data"]["cmds"][0]["line"].startswith("scroll ")
             assert cmd_msgs[1]["data"]["cmds"][0]["line"].startswith("scroll ")
             assert cmd_msgs[2]["data"]["cmds"][0]["line"] == "press cmd+r"

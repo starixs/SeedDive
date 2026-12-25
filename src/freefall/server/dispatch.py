@@ -1566,7 +1566,12 @@ class WireSink(Executor):
             if step and reply:
                 step.error = error_code(error)
                 observed_err = reply.get("observed")
-                if isinstance(observed_err, dict) and observed_err.get("via") == "none":
+                if (
+                    reply.get("ok") is False
+                    and isinstance(observed_err, dict)
+                    and observed_err.get("via") == "none"
+                    and observed_err.get("posted", "0") == "0"
+                ):
                     step.not_executed = True
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]

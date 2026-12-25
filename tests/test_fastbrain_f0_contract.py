@@ -434,7 +434,8 @@ def test_fastbrain_ask_options_and_choice_continuation_preserves_sensitive_inten
     asyncio.run(run())
 
 
-def test_fastbrain_zero_delivery_stale_refusal_reobserves_without_poisoning_unknown_lines(monkeypatch):
+@pytest.mark.parametrize("case", ["fresh", "frozen", "partial", "contradictory"])
+def test_fastbrain_stale_refusal_requires_zero_delivery_and_a_fresh_frame(monkeypatch, case):
     import brain_host
 
     brain_host.as_brain_host(monkeypatch, "macos")
@@ -454,11 +455,17 @@ def test_fastbrain_zero_delivery_stale_refusal_reobserves_without_poisoning_unkn
                 for item in (msg.get("data") or {}).get("cmds") or []:
                     self._attempts += 1
                     if self._attempts == 1:
-                        # Client rejected before posting any OS input (via="none")
+                        observed = {"via": "none"}
+                        if case == "partial":
+                            observed = {"via": "pid-events", "posted": "1"}
+                        if case == "contradictory":
+                            observed["posted"] = "1"
                         s.resolve(
                             item["cmd_id"],
-                            {"ok": False, "error": "stale_target", "observed": {"via": "none"}},
+                            {"ok": False, "error": "stale_target", "observed": observed},
                         )
+                        if case == "frozen":
+                            continue
                     else:
                         s.resolve(item["cmd_id"], {"ok": True, "at": 20.5, "observed": {"via": "hid-events"}})
                     seq = s.ring.seq + 1
@@ -474,7 +481,7 @@ def test_fastbrain_zero_delivery_stale_refusal_reobserves_without_poisoning_unkn
         s.consent = True
         s.platform = "macos"
         adapter = _StubAdapter(["click 500 500\n", "click 500 500\n", "done 已点击\n"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=4, stream_dsl_deltas=False)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=4, stream_dsl_deltas=False, heartbeat_s=0.1)
         await agent.start()
         try:
             s.media(HEADER.pack(1, 10.0, 1) + _jpeg(1280, 800))
@@ -483,7 +490,11 @@ def test_fastbrain_zero_delivery_stale_refusal_reobserves_without_poisoning_unkn
             await agent.close()
 
         cmds = [m for m in ws.messages if m.get("type") == "computer.commands"]
-        assert len(cmds) == 2, f"Expected zero-delivery stale_target to allow bounded re-observe, got {len(cmds)}"
+        if case != "fresh":
+            assert len(cmds) == 1
+            assert ("click 640 400" in agent._unknown_lines) == (case != "frozen")
+            return
+        assert [m["data"]["cmds"][0]["frame_seq"] for m in cmds] == [1, 2]
         assert "click 640 400" not in agent._unknown_lines
         says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
         assert any("已点击" in t for t in says), f"Expected clean completion, got {says}"
@@ -529,7 +540,5 @@ def test_fastbrain_frame_wire_ts_omits_when_client_ts_missing():
     raw_no_client_ts = Frame(jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=1, meta={})
     assert QwenDirectLiveAgent._frame_wire_ts(raw_no_client_ts, 99999.0) is None
 
-    raw_with_client_ts = Frame(
-        jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=2, meta={"client_ts": 12.75}
-    )
+    raw_with_client_ts = Frame(jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=2, meta={"client_ts": 12.75})
     assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == pytest.approx(12.75)

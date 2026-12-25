@@ -3408,8 +3408,14 @@ class Session:
             raise
 
     async def live_stop(self, notify=True, *, disconnected=False):
+        from ..live.qwen_direct import QwenDirectLiveAgent
+
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
+        if isinstance(agent, QwenDirectLiveAgent):
+            # Turning off the mic does not reset the client's epoch floor. A
+            # subsequent typed turn must also supersede late live packets.
+            self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
         self.click_history = None
         self.private_table_span = None
         if agent is None:
