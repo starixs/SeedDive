@@ -677,6 +677,10 @@ pub struct LiveTranscript {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

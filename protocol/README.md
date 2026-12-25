@@ -262,6 +262,15 @@ the user to disambiguate a target page or item. Interactive clients keep voice
 listening active so the user can answer by speech first or click an option pill
 to continue the same session directly. Older clients ignore these fields.
 
+`live.transcript` (final user turns, `role: "user"` and `final: true`) also
+accepts optional boolean flags `after_reply` and `acting`. When `after_reply`
+is true, the user's delayed ASR transcript arrived after an agent reply in the
+same turn, so clients preserve the visible reply, question options, and overlay
+bubble instead of wiping them or triggering a new capture boundary. When
+`acting` is true, the same turn is already dispatching desktop actions, so
+clients may retire stale previous-turn replies while preserving in-turn task
+feedback. Older clients ignore these fields.
+
 `live.stop` accepts an optional `keep_task: true` flag to decouple ending audio
 recording/upload from task interruption (`computer.input.nack`). When
 `keep_task` is true, the brain discards unsubmitted audio/VAD buffers, stops

@@ -136,5 +136,18 @@ import Testing
         #expect(trBack == transcript)
         #expect(trBack.kind == "question")
         #expect(trBack.options == ["微信", "浏览器"])
+
+        let lateUser = LiveTranscript(
+            role: "user",
+            text: "打开黄金矿工",
+            final: true,
+            after_reply: true,
+            acting: false
+        )
+        let lateEnv = Envelope(type: EventType.liveTranscript, ts: 14.6, data: try JSONValue.from(lateUser))
+        let lateBack = try Envelope.decode(try lateEnv.encoded()).payload(LiveTranscript.self)
+        #expect(lateBack == lateUser)
+        #expect(lateBack.after_reply == true)
+        #expect(lateBack.acting == false)
     }
 }

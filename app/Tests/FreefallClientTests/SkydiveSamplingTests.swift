@@ -538,7 +538,8 @@ import Testing
         var config = SessionConfig()
         config.captureEnabled = false
         config.inputTap = false
-        let session = ClientSession(config: config)
+        let overlay = OverlayController()
+        let session = ClientSession(config: config, overlay: overlay)
         defer { session.close() }
         let box = TraceBox()
         var now = 0.0
@@ -618,6 +619,27 @@ import Testing
         #expect(snapshotCalls == 2)
         #expect(capturer.framesSent == 4)
         #expect(box.frames.last?.captured == 0.14)
+
+        // Same-turn delayed user transcript (`after_reply: true`) must neither overwrite the
+        // agent reply bubble nor trigger a redundant capture boundary.
+        session.handle(Envelope(type: EventType.liveTranscript, ts: 0.15, data: [
+            "role": "agent", "text": "已完成回复。", "final": true,
+        ]))
+        #expect(overlay.model.bubble?.text == "已完成回复。")
+        capturer.queue.sync {
+            now = 0.16
+            currentScreen = try! Self.buffer(fill: Self.grayBGRA(90))
+            capturer.process(currentScreen, status: .complete, displayTime: nil, captured: 0.16)
+        }
+        #expect(capturer.framesSent == 4 && capturer.queue.sync { capturer.hasPending })
+        now = 0.17
+        session.handle(Envelope(type: EventType.liveTranscript, ts: 0.17, data: [
+            "role": "user", "text": "延迟转写文本", "final": true, "after_reply": true,
+        ]))
+        capturer.queue.sync {}
+        #expect(overlay.model.bubble?.text == "已完成回复。")
+        #expect(snapshotCalls == 2)
+        #expect(capturer.framesSent == 4)
     }
 
     @MainActor

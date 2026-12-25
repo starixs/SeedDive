@@ -2258,12 +2258,12 @@ public final class ClientSession {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user", t.final == true {
+                if t.role == "user", t.final == true, t.after_reply != true {
                     linkedCapture?.prioritize(t.text)
                     if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
                 }
                 if t.role == "user" {
-                    if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
+                    if t.after_reply != true, acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
                 } else {
                     overlay?.model.say(t.text)
                 }

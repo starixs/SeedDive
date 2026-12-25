@@ -188,4 +188,86 @@ struct ContinuityTests {
         #expect(state.questionOptions.isEmpty)
         #expect(state.answer == nil)
     }
+
+    @Test func qwenLiveAfterReplyUserTranscriptPreservesAgentReplyAndQuestionOptions() {
+        _ = NSApplication.shared
+        let state = onboardingState()
+        state.onboarded = true
+        state.quietSessions = true
+        state.status = .connected
+        state.provider = Doubao.name
+        state.skydiveForArk = true
+        state.consent.accept(state.recipients(includeLive: true))
+        state.live = true
+        state.liveReady = true
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.session = client
+        state.wire(client)
+
+        // 1. Single-step voice `done` reply arrives BEFORE the delayed final user ASR transcript (`after_reply: true`).
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 10, data: [
+            "role": "agent",
+            "text": "当前是网页游戏列表，无法自动通关实时操作类游戏。",
+            "final": true,
+        ]))
+        #expect(state.answer == "当前是网页游戏列表，无法自动通关实时操作类游戏。")
+        #expect(state.overlay.model.bubble?.text == "当前是网页游戏列表，无法自动通关实时操作类游戏。")
+
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 10.01, data: [
+            "role": "user",
+            "text": "去玩黄金矿工，并且把它通关。",
+            "final": true,
+            "after_reply": true,
+        ]))
+        // Same-turn delayed user transcript MUST NOT wipe the agent reply or overwrite the overlay bubble!
+        #expect(state.answer == "当前是网页游戏列表，无法自动通关实时操作类游戏。")
+        #expect(state.overlay.model.bubble?.text == "当前是网页游戏列表，无法自动通关实时操作类游戏。")
+
+        // 2. Single-step `ask` disambiguation card also survives same-turn `after_reply: true`.
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 11, data: [
+            "role": "agent",
+            "text": "要打开哪个页面？",
+            "final": true,
+            "kind": "question",
+            "options": ["黄金矿工", "双人版"],
+        ]))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 11.01, data: [
+            "role": "user",
+            "text": "打开黄金矿工",
+            "final": true,
+            "after_reply": true,
+        ]))
+        #expect(state.answer == "要打开哪个页面？")
+        #expect(state.overlay.model.bubble?.text == "要打开哪个页面？")
+        #expect(state.questionOptions == ["黄金矿工", "双人版"])
+        #expect(state.turnProgress == .question)
+
+        // 3. When a new turn has already dispatched actions (`acting: true`) and emitted in-turn
+        // task feedback, the delayed user transcript retires stale previous-turn Q&A cards while
+        // preserving the current turn's task feedback.
+        client.handle(Envelope(type: EventType.error, ts: 11.5, data: [
+            "code": "voice_task",
+            "message": "目标按钮暂不可点，正在核对窗口。",
+        ]))
+        #expect(state.barDetail == "目标按钮暂不可点，正在核对窗口。")
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 11.51, data: [
+            "role": "user",
+            "text": "点第一个",
+            "final": true,
+            "acting": true,
+        ]))
+        #expect(state.answer == nil)
+        #expect(state.questionOptions.isEmpty)
+        #expect(state.barDetail == "目标按钮暂不可点，正在核对窗口。")
+
+        // 4. A genuinely new subsequent user utterance (without `after_reply` / `acting`) clears feedback too.
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 12, data: [
+            "role": "user",
+            "text": "算了看别的",
+            "final": true,
+        ]))
+        #expect(state.answer == nil)
+        #expect(state.questionOptions.isEmpty)
+        #expect(state.barDetail.isEmpty)
+    }
 }

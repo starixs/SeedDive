@@ -315,8 +315,11 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var audio_seq: UInt32?
     public var kind: String?
     public var options: [String]?
+    public var after_reply: Bool?
+    public var acting: Bool?
     public init(role: String, text: String, final: Bool? = nil, confirm_id: String? = nil,
-                audio_seq: UInt32? = nil, kind: String? = nil, options: [String]? = nil) {
+                audio_seq: UInt32? = nil, kind: String? = nil, options: [String]? = nil,
+                after_reply: Bool? = nil, acting: Bool? = nil) {
         self.role = role
         self.text = text
         self.final = final
@@ -324,6 +327,8 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
         self.audio_seq = audio_seq
         self.kind = kind
         self.options = options
+        self.after_reply = after_reply
+        self.acting = acting
     }
 }
 

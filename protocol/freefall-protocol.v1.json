@@ -671,15 +671,30 @@
         "confirm_id": {"type": "string", "minLength": 1},
         "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
-        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."}
+        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."},
+        "after_reply": {"type": "boolean", "description": "Optional marker on a final user transcript emitted after an agent reply in the same turn so clients keep that reply visible."},
+        "acting": {"type": "boolean", "description": "Optional marker on a final user transcript emitted while the same turn is already dispatching desktop actions."}
       },
-      "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
-      "then": {
-        "required": ["confirm_id", "audio_seq", "final"],
-        "properties": {"role": {"const": "user"}, "final": {"const": true}, "text": {"enum": ["允许本次", "allow once"]}}
-      },
+      "allOf": [
+        {
+          "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
+          "then": {
+            "required": ["confirm_id", "audio_seq", "final"],
+            "properties": {"role": {"const": "user"}, "final": {"const": true}, "text": {"enum": ["允许本次", "allow once"]}}
+          }
+        },
+        {
+          "if": {"anyOf": [{"required": ["after_reply"]}, {"required": ["acting"]}]},
+          "then": {
+            "required": ["final"],
+            "properties": {"role": {"const": "user"}, "final": {"const": true}}
+          }
+        }
+      ],
       "examples": [{"role": "agent", "text": "Opening the search field", "final": false},
                    {"role": "agent", "text": "要操作哪个页面？", "final": true, "kind": "question", "options": ["微信", "浏览器"]},
+                   {"role": "user", "text": "打开黄金矿工", "final": true, "after_reply": true},
+                   {"role": "user", "text": "打开浏览器", "final": true, "acting": true},
                    {"role": "user", "text": "允许本次", "final": true, "confirm_id": "0004", "audio_seq": 73}]
     },
     "LiveActivity": {

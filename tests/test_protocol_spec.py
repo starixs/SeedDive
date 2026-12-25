@@ -571,3 +571,36 @@ def test_swift_codable_fields_agree_with_the_spec():
         if schema["x-direction"] == C2B:
             always = {f for f, (_, opt) in fields.items() if not opt}
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
+
+
+def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
+    for payload in (
+        {"role": "user", "text": "打开黄金矿工", "final": True, "after_reply": True},
+        {"role": "user", "text": "帮我点确定", "final": True, "acting": True},
+    ):
+        env = {
+            "type": "live.transcript",
+            "id": "e1",
+            "session": "s1",
+            "ts": 1.0,
+            "data": payload,
+        }
+        assert not errors(env), errors(env)
+
+    # `after_reply` and `acting` are restricted to final user transcripts.
+    for invalid in (
+        {"role": "agent", "text": "已回复", "final": True, "after_reply": True},
+        {"role": "agent", "text": "正在执行", "final": True, "acting": True},
+        {"role": "user", "text": "打开黄金矿工", "final": False, "after_reply": True},
+        {"role": "user", "text": "打开黄金矿工", "after_reply": True},
+        {"role": "user", "text": "帮我点确定", "final": False, "acting": True},
+        {"role": "user", "text": "帮我点确定", "acting": True},
+    ):
+        env = {
+            "type": "live.transcript",
+            "id": "e1",
+            "session": "s1",
+            "ts": 1.0,
+            "data": invalid,
+        }
+        assert errors(env), f"expected schema error for {invalid!r}"

@@ -2682,9 +2682,9 @@ final class AppState: ObservableObject {
             // Retire the visible answer and pending options without deleting conversation history.
             if line.role == "user" {
                 guard listeningReady else { return }
-                if (self.hostedVoice || self.usesSkydive), line.final == true {
+                if (self.hostedVoice || self.usesSkydive), line.final == true, line.after_reply != true {
                     partialReply = nil
-                    self.clearTaskFeedback()
+                    if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
                     if self.turnProgress == .question { self.progress(.thinking) }
