@@ -1840,7 +1840,10 @@ class ContextManager:
             return ""
         parts = ["[MEMORY SNAPSHOT]"]
         if has_goal and self._primary_goal is not None:
-            parts.append(f"Primary goal (step {self._primary_goal.step_id}): {self._primary_goal.text[:600]}")
+            goal_source = ", voice ASR; spoken names may be homophones" if self._primary_goal.source == "voice" else ""
+            parts.append(
+                f"Primary goal (step {self._primary_goal.step_id}{goal_source}): {self._primary_goal.text[:600]}"
+            )
         if self._steering_notes:
             parts.append("Steering notes: " + " | ".join(f"[step {n.step_id}] {n.text}" for n in self._steering_notes))
         if self._live_tasks:

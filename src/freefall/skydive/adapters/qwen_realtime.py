@@ -619,11 +619,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await ws.send(json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
 
+            goal_source = getattr(getattr(context, "primary_goal", None), "source", "voice")
+            pin_prefix = "[Active text goal]:" if goal_source == "text" else "[Active voice goal]:"
+            pin_text = f"{pin_prefix} {self._active_voice_goal}" if self._active_voice_goal else ""
             if (
                 not has_audio
-                and self._active_voice_goal
+                and pin_text
                 and not self._active_voice_source_in_window
-                and self._goal_pinned_text != self._active_voice_goal
+                and self._goal_pinned_text != pin_text
                 and (bool(self._ws_turn_items) or reopened)
             ):
                 if self._goal_item_id:
@@ -637,14 +640,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             "item": {
                                 "type": "message",
                                 "role": "user",
-                                "content": [
-                                    {"type": "input_text", "text": f"[Active voice goal]: {self._active_voice_goal}"}
-                                ],
+                                "content": [{"type": "input_text", "text": pin_text}],
                             },
                         }
                     )
                 )
-                self._goal_pinned_text = self._active_voice_goal
+                self._goal_pinned_text = pin_text
                 pending_pin_create = True
 
             has_urgent_memory = bool(getattr(context, "failures", None)) or bool(
@@ -839,7 +840,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     iid = str(item.get("id") or "")
                     content_list = item.get("content") or []
                     is_pinned = any(
-                        isinstance(c, dict) and str(c.get("text", "")).startswith("[Active voice goal]:")
+                        isinstance(c, dict)
+                        and str(c.get("text", "")).startswith(("[Active voice goal]:", "[Active text goal]:"))
                         for c in content_list
                     )
                     if (
