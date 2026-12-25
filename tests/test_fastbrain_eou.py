@@ -147,17 +147,18 @@ def test_correction(ending):
     c = EOUController()
     frame(c, b"a", ms=2000)
     [probe] = frame(c, ms=200)
+    assert not frame(c, ms=120)  # ASR is still pending at the speculative deadline.
     closure = evaluate_semantic_closure("帮我打开第二张，" + ending)
     assert closure.tier == "extend"
     assert not c.on_semantic_probe(probe.utterance_id, closure)
-    assert not frame(c, ms=600)
+    assert not frame(c, ms=480)
     assert not frame(c, b"b", ms=2000)
     [probe] = frame(c, ms=200)
     full = evaluate_semantic_closure("帮我打开第二张，不对，第三张照片，先别收藏")
     assert full.tier == "complete"
     assert not c.on_semantic_probe(probe.utterance_id, full)
     [commit] = frame(c, ms=900)
-    assert commit.pcm16 == b"a__b__"
+    assert commit.pcm16 == b"a___b__"
 
 
 def test_long_stop():

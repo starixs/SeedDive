@@ -19,6 +19,7 @@ class EOUState(Enum):
     IDLE = auto()
     SPEAKING = auto()
     PAUSE_PROBING = auto()
+    PAUSE_EVALUATED = auto()
     SPECULATIVE_RUNNING = auto()
     COMMITTED = auto()
 
@@ -181,7 +182,7 @@ class EOUController:
             self.state = EOUState.PAUSE_PROBING
             events.append(self._event("probe_asr"))
         if (
-            self.state == EOUState.PAUSE_PROBING
+            self.state == EOUState.PAUSE_EVALUATED
             and not self.long_speech
             and self._silence >= self.speculate_ms
             and self.closure.tier != "extend"
@@ -199,6 +200,8 @@ class EOUController:
     def on_semantic_probe(self, utterance_id: int, closure: SemanticClosure) -> list[EOUAction]:
         if utterance_id != self.utterance_id or self.state in (EOUState.IDLE, EOUState.COMMITTED):
             return []
+        if self.state == EOUState.PAUSE_PROBING:
+            self.state = EOUState.PAUSE_EVALUATED
         self.closure = self._adapt(closure)
         if closure.is_stop_fastpath or self._silence >= self.closure.target_silence_ms:
             return [self.commit()]
