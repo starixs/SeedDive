@@ -799,42 +799,56 @@ def test_voice_correction_prepares_only_the_connection(without_local_asr, monkey
         s = client.session
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=0.05)
+        agent.duplex.gate = speech_gate()
         await agent.start()
         try:
+            assert not sockets
             client.frame(1)
             agent._queue.put_nowait(("utterance", (bytes(640), False)))
             async with asyncio.timeout(2):
                 await reading.wait()
+                old = agent.turn
                 pcm = _pcm24k_tone(320)
                 agent.feed_audio(pcm)
-                await opening.wait()  # The user has not finished speaking yet.
-                assert agent.vad.is_speaking and sockets[0].closed
-                assert [m["type"] for m in sockets[1].sent] == ["session.update"]
-                if case == "stop":
-                    await agent.close()
-                    assert sockets[1].closed and agent._worker.done()
-                    return
-                if case == "takeover":
-                    await agent.takeover()
-                    assert sockets[1].closed and not agent.vad.is_speaking
-                    agent.feed_audio(pcm)
-                if case in {"hold", "stalled_hold"}:
+                await asyncio.gather(old, return_exceptions=True)
+                await agent.duplex.events.join()
+                assert agent.duplex.gate.state == "open" and sockets[0].closed
+                assert len(sockets) == 1 and agent.stats["barge_ins"] == 1
+                if case == "hold":
                     s.note_frames_held("private")
                 if case == "ready":
                     release.set()
-                    await agent._active_turn
-                    assert [m["type"] for m in sockets[1].sent] == ["session.update"]
                 agent.flush_audio()
-                if case != "stalled_hold":
-                    release.set()
+                await agent.duplex.events.join()
+                if case == "hold":
+                    assert agent.stats["last_error"] == "frame_held" and len(client.answers) == 1
+                    assert len(sockets) == 1 and not client.commands
+                    return
+                await opening.wait()
+                if case != "ready":
+                    assert [m["type"] for m in sockets[1].sent] == ["session.update"]
+                if case == "stop":
+                    await agent.close()
+                    assert sockets[1].closed and agent._worker.done()
+                    assert len(sockets[1].sent) == 1 and not client.commands
+                    return
+                if case == "takeover":
+                    await agent.takeover()
+                    assert sockets[1].closed and agent.duplex.gate.state == "closed"
+                    assert len(sockets[1].sent) == 1
+                    agent.feed_audio(pcm)
+                    agent.flush_audio()
+                if case == "stalled_hold":
+                    s.note_frames_held("private")
+                release.set()
                 await delivered.wait()
                 await agent.turn
                 assert not client.commands and agent.stats["barge_ins"] == 1
-                if case in {"reject", "hold", "stalled_hold"}:
+                if case in {"reject", "stalled_hold"}:
                     assert len(sockets) == 2 and sockets[1].closed
                     assert [m["type"] for m in sockets[1].sent] == ["session.update"]
                     assert agent.stats["last_error"] == ("RuntimeError" if case == "reject" else "frame_held")
-                    assert len(client.answers) == 1
+                    assert len(client.answers) == 1 and "corrected" not in client.answers
                     return
                 assert len(sockets) == (3 if case == "takeover" else 2)
                 messages = sockets[-1].sent
@@ -883,7 +897,7 @@ def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(wit
                 yield "click 500 500\n"
 
         client = Desktop("takeover")
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=Model("offline"))
+        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=Model("offline"), audio_gate=speech_gate())
         await agent.start()
         try:
             client.frame(1)
@@ -1776,7 +1790,7 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
                 self._ws = Wire()
 
         s = client.session
-        agent = s.live = QwenDirectLiveAgent(s, adapter=Offline("offline"), stream_audio_live=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=Offline("offline"), stream_audio_live=True, audio_gate=speech_gate())
         await agent.start()
         try:
             async with asyncio.timeout(3):

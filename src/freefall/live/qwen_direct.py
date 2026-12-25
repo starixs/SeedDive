@@ -2189,19 +2189,12 @@ class QwenDirectLiveAgent:
                     await asyncio.gather(self._active_turn, return_exceptions=True)
                 self._cancel_event.clear()
                 interrupted = interrupted_seq is not None and interrupted_seq == self._interrupt_seq
-                barge_note = (
-                    "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
-                    "Never repeat a previous action with an unknown result.]"
-                    if interrupted
-                    else ""
-                )
                 interrupted_seq = None
                 self._busy = True
                 self._starting_speech = speech
                 self._active_turn = asyncio.create_task(
                     self._run_utterance(
                         pcm,
-                        barge_note,
                         prestreamed_audio=prestreamed,
                         interrupted=interrupted,
                         stop=interrupted and stop,
@@ -2479,6 +2472,11 @@ class QwenDirectLiveAgent:
         selection: Any = None,
         skip_fast_lane: bool = False,
     ) -> None:
+        if interrupted and not user_note:
+            user_note = (
+                "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
+                "Never repeat a previous action with an unknown result.]"
+            )
         self._busy = True
         self._stale_observe_count = 0
         self._invalid_open_retries = 0

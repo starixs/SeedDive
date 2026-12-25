@@ -273,6 +273,7 @@ def test_busy_stop_without_local_transcript(monkeypatch, missing):
             main = a.turn
             await mic.feed(15)
             assert not a._speech_ready.is_set()
+            assert bool(main.cancelling() or main.done()) == missing
             await mic.feed(35, SILENCE)
             assert main.cancelling() or main.done()
             client.release.set()

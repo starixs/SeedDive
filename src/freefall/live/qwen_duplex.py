@@ -30,6 +30,7 @@ class Speech:
     key: tuple[int, str]
     onset: float
     busy: bool
+    interrupted_on_open: bool = False
     eou: EOUController = field(default_factory=EOUController)
     released: tuple = ()
     voiced_ms: int = 0
@@ -141,13 +142,21 @@ class QwenDuplex:
                 continue
             if event.kind == "open":
                 busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
+                speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
                 if busy:
                     self.holds.add(event.utterance_id)
                     a._speech_ready.clear()
-                self.put(
-                    "begin",
-                    Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy),
-                )
+                    if (
+                        self.speaker.state.status == "disabled"
+                        and self.recognizer is None
+                        and not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT)
+                        and not a._authority_block_reason(speech.authority)
+                    ):
+                        # No local verdict can arrive. Keep recording for upstream
+                        # verification, but stop the old input at confirmed onset.
+                        speech.interrupted_on_open = True
+                        a._interrupt_for_voice()
+                self.put("begin", speech)
             self.put(event.kind, (event, seq))
 
     def put(self, kind, value):
@@ -393,8 +402,13 @@ class QwenDuplex:
             # Snapshot the immutable verdict, retaining profile revocation checks
             # even when begin_utterance replaces the candidate on the live lock.
             c.permit = copy(self.speaker)
-            if not c.authorized() or a._authority_block_reason(c.authority):
+            if not c.authorized():
                 await self.discard(c, "speaker_rejected")
+                return
+            if reason := a._authority_block_reason(c.authority):
+                await self.discard(c, reason)
+                if c.interrupted_on_open and reason != "cancelled":
+                    await a._reject_blocked(reason)
                 return
         decision = self.arbiter.decide(
             text,
@@ -430,7 +444,7 @@ class QwenDuplex:
             # Unknown speech needs upstream ASR. Cancel before releasing the
             # dispatch hold, but only after the speaker and scope checks above.
             c.steering = decision.force_steering
-            if decision.cancel_inflight_step or (c.busy and c.transcript is None):
+            if not c.interrupted_on_open and (decision.cancel_inflight_step or (c.busy and c.transcript is None)):
                 self.keep_live_connection = c.steering and decision.keep_live_connection
                 a._interrupt_for_voice()
             if decision.enqueue_mailbox:
@@ -546,13 +560,19 @@ class QwenDuplex:
             while (delta := await queue.get()) is not None:
                 yield delta
             await task
+        except PermissionError:
+            # Let the caller report the precise scope change after the handshake.
+            if not a._turn_block_reason(authority):
+                raise
         finally:
             if not task.done():
-                if a._interrupt_reason == "voice_barge_in" and not a._last_barge_was_stop and a._cancel_event.is_set():
+                if self.keep_live_connection and a._cancel_event.is_set():
                     # A partial response cannot be reused. Discard its tail before
                     # submitting the correction on the same socket.
                     self.draining = task
                 else:
+                    if a._interrupt_reason == "voice_barge_in" and a._cancel_event.is_set() and not a._closed:
+                        await a.s.label("Listening")
                     await self.retire("interrupted")
                     await asyncio.gather(task, return_exceptions=True)
             if self.wire_epoch == epoch:
