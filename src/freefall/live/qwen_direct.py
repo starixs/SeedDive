@@ -2119,7 +2119,7 @@ class QwenDirectLiveAgent:
                     payload = intent.speech
                     if intent.nack_rebound:
                         payload.rebound_ts = intent.anchor.frame_ts
-                        self._queue.put_nowait(("mailbox", None))
+                    self._queue.put_nowait(("mailbox", None))
                 self._cancel_event.clear()
                 self._busy = True
                 self.turn = self._active_turn = asyncio.create_task(self.duplex.run(payload))
@@ -2739,6 +2739,9 @@ class QwenDirectLiveAgent:
                 await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
+                if self.duplex and pending_pcm:
+                    await self.duplex.prepare_preview()
+                    pending_prestreamed = bool(self.duplex.active and self.duplex.active.sent)
                 raw_frame = await self._get_latest_frame(authority=turn_authority)
                 if raw_frame is None:
                     reason = getattr(self, "_no_frame_reason", "") or (

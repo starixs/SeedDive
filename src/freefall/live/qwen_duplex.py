@@ -65,7 +65,7 @@ class QwenDuplex:
         self.agent = agent
         self.speaker = speaker
         self.gate = gate or AudioGate()
-        self.calibrate = gate is None
+        self.calibrate = True
         self.recognizer = recognizer
         self.arbiter = BargeInArbiter()
         self.mailbox = IntentMailbox()
@@ -120,8 +120,7 @@ class QwenDuplex:
     def feed(self, packet, seq, ts):
         if self.calibrate and ts is not None:
             # Swift uptime and the gateway can have different clock origins.
-            offset = self.gate.clock() - ts
-            self.gate.clock_offset_s = offset if abs(offset) > 5 else 0
+            self.gate.clock_offset_s = self.gate.clock() - ts
             self.calibrate = False
         a = self.agent
         target = self.current.eou.closure.target_silence_ms if self.current else 600
@@ -132,6 +131,10 @@ class QwenDuplex:
             pending_bytes=self.events.qsize() * len(packet) if ts is not None else 0,
         ):
             if event.kind in ("reset", "drop_stale", "overflow"):
+                if event.reason == "clock":
+                    self.calibrate = ts is None
+                    if ts is not None:
+                        self.gate.clock_offset_s = self.gate.clock() - ts
                 self.reset_candidate(event.kind)
                 continue
             if event.kind == "open":
@@ -198,6 +201,7 @@ class QwenDuplex:
 
     def reset(self, *, takeover=False):
         self.gate.reset()
+        self.calibrate = True
         previous = self.wire_epoch
         self.reset_candidate("reset")
         self.epoch += 1
@@ -397,7 +401,7 @@ class QwenDuplex:
             speech_ts=c.onset,
             frame_ts=self.frame_ts(),
         )
-        if fast or decision.branch == "abort":
+        if fast or decision.clear_mailbox:
             self.epoch += 1
             self.mailbox.clear_stale(self.epoch)
             a._interrupt_for_voice(stop=True)
@@ -419,23 +423,40 @@ class QwenDuplex:
                 else:
                     self.mailbox.clear_stale(self.epoch)
                 self.rebind = False
-            if decision.force_steering:
-                c.steering = True
-                self.epoch += 1
-                if decision.cancel_inflight_step:
-                    self.keep_live_connection = decision.keep_live_connection
-                    a._interrupt_for_voice()
-            if decision.enqueue_mailbox or (c.busy and c.transcript is None):
+            # Unknown speech needs upstream ASR. Cancel before releasing the
+            # dispatch hold, but only after the speaker and scope checks above.
+            c.steering = decision.force_steering
+            if decision.cancel_inflight_step or (c.busy and c.transcript is None):
+                self.keep_live_connection = c.steering and decision.keep_live_connection
+                a._interrupt_for_voice()
+            if decision.enqueue_mailbox:
                 self.mailbox.enqueue(
                     PendingSpeech(decision.anchor, text, pcm, decision.slot_key, "follow_up", speech=c)
                 )
                 a._queue.put_nowait(("mailbox", None))
             else:
                 a._queue.put_nowait(("duplex", c))
-            if resume:
+            if resume or (c.steering and decision.cancel_inflight_step):
                 a._queue.put_nowait(("mailbox", None))
         self.current = None
         self.release(c)
+
+    async def prepare_preview(self):
+        # Resolve speculation before binding the execution step to its frame.
+        # stream() consumes the result (including any transport error) only
+        # when the preview is still usable.
+        c = self.active
+        if not c or not c.preview:
+            return
+        latest = self.agent.s.ring.newest()
+        if latest and c.frame.jpeg == latest.jpeg:
+            await asyncio.wait([c.preview])
+            latest = self.agent.s.ring.newest()
+        if not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
+            await self.retire("frame_changed")
+            c.preview = None
+            c.released = ()
+            c.sent = 0
 
     async def run(self, c):
         a = self.agent
@@ -482,9 +503,6 @@ class QwenDuplex:
         if c and pcm and c.preview:
             try:
                 outputs = await c.preview
-                latest = a.s.ring.newest()
-                if latest is None or c.frame.jpeg != latest.jpeg:
-                    raise RuntimeError("speculative frame changed")
                 for delta in (*c.released, *outputs):
                     yield delta
             finally:

@@ -10,11 +10,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from freefall.audio import local_speech
 from freefall.audio.silero import SileroDetector
 from freefall.live.base import resample_pcm16
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.skydive.adapters import qwen_realtime
 from freefall.skydive.audio_gate import AudioGate
+from freefall.skydive.vision import scale_frame
 from test_mac_speaker_lock import OWNER, OTHER, make_lock
 from test_qwen_live_control import Client
 from test_skydive_ws_window import _Peer, _Turn, _created
@@ -221,7 +223,18 @@ def test_busy_arbitration(monkeypatch, branch):
                     await until(lambda: peer._turn == 4 and a.turn.done())
                     assert client.commands == ["click 320 200"]
                     assert a.stats["turns"] == 3
-                    # Distinguish the replacement PCM from the superseded 12 packets.
+                elif branch == "steer":
+                    await mic.say("改成右边")
+                    await until(lambda: a.turn is not main and a.turn.done())
+                    assert "改成右边" in "\n".join(_created(peer))
+                    assert a.context.primary_goal.text == "整理清单"
+                    assert not peer.closed and not client.commands
+                    await until(lambda: peer._turn == 3 and a.turn.done())
+                    assert a.duplex.mailbox.pop_next(a.duplex.epoch) is None
+                else:
+                    await mic.say("停")
+                if branch in ("steer", "follow_up"):
+                    # The replacement save has 17 packets, the correction and open have 12.
                     commits = []
                     size = 0
                     for event in peer.sent:
@@ -230,20 +243,85 @@ def test_busy_arbitration(monkeypatch, branch):
                         if event["type"] == "input_audio_buffer.commit":
                             commits.append(size)
                             size = 0
-                    assert commits == [1280, 1280, 17 * 640, 12 * 640]
-                elif branch == "steer":
-                    await mic.say("改成右边")
-                    await until(lambda: a.turn is not main and a.turn.done())
-                    assert "改成右边" in "\n".join(_created(peer))
-                    assert a.context.primary_goal.text == "整理清单"
-                    assert not peer.closed and not client.commands
-                else:
-                    await mic.say("停")
+                    if branch == "steer":
+                        assert commits == [1280, 12 * 640, 17 * 640]
+                    else:
+                        assert commits == [1280, 1280, 17 * 640, 12 * 640]
             if branch in ("abort", "fast_stop"):
                 await until(main.done)
                 assert not client.commands and not a.s.pending
                 assert a.duplex.mailbox.pop_next(a.duplex.epoch) is None
             assert dial.call_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_busy_stop_without_local_transcript(monkeypatch, missing):
+    async def run():
+        main_peer = _Peer([_Turn("click 100 100"), _Turn("click 200 200"), _Turn("done 好")])
+        stop_peer = _Peer([_Turn("click 300 300", "停")])
+        async with live(monkeypatch, [main_peer, stop_peer], client=BusyClient()) as (a, client, mic, dial):
+            if missing:
+                monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+                a.duplex.recognizer = None
+            else:
+                mic.transcribe = AsyncMock(side_effect=RuntimeError("ASR failed"))
+            a.submit_text("连续点击两个按钮")
+            await client.waiting.wait()
+            main = a.turn
+            await mic.feed(15)
+            assert not a._speech_ready.is_set()
+            await mic.feed(35, SILENCE)
+            assert main.cancelling() or main.done()
+            client.release.set()
+            await until(lambda: stop_peer._turn == 1 and a.turn.done())
+            assert main.done() and main_peer._turn == 1 and not client.commands
+            assert uploaded(stop_peer) and not a.stats["last_error"]
+            assert a.duplex.mailbox.pop_next(a.duplex.epoch) is None
+
+    asyncio.run(run())
+
+
+def test_preview_frame_change_recommits_latest(monkeypatch):
+    async def run():
+        old = _Peer([_Turn("click 500 500", "原指令")])
+        new = _Peer([_Turn("click 250 500", "原指令"), _Turn("done 好")])
+        async with live(monkeypatch, [old, new]) as (a, client, mic, dial):
+            mic.text = "原指令"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            c = a.duplex.current
+            await until(lambda: c.preview and c.preview.done())
+            client.frame(2)
+            # The receipt must advance beyond the intervening frame.
+            monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
+            frame = a.s.ring.newest()
+            expected = scale_frame(
+                frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget
+            )
+            await mic.feed(15, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            assert client.commands == ["click 160 200"] and not a.stats["last_error"]
+            assert old.transport.abort.called and dial.call_count == 2
+            assert next(e["image"] for e in new.sent if "image" in e) == expected.b64()
+            assert uploaded(new) == bytes(c.eou.pcm_buf) + bytes(1280)
+            assert all("连接失败" not in answer for answer in client.answers)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("age_ms", [499, 500, 501])
+def test_session_clock_offset(monkeypatch, age_ms):
+    async def run():
+        async with live(monkeypatch, [_Peer()]) as (a, client, mic, dial):
+            gate = a.duplex.gate
+            gate.clock = lambda: mic.now + 2.0
+            await mic.feed(6)
+            assert gate.state == "open" and dial.called
+            mic.now = 0.62
+            a.feed_audio_packet(VOICE, 7, mic.now - age_ms / 1000)
+            assert gate.state == ("closed" if age_ms > 500 else "open")
 
     asyncio.run(run())
 
