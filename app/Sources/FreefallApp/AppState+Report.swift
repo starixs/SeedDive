@@ -6,8 +6,8 @@ import FreefallCore
 /// What goes in, and what never does, is `DiagnosticReport`'s job; this
 /// gathers the app's side of it.
 extension AppState {
-    /// The last 64 KB of each brain log, current first. Missing files are skipped.
-    func brainLogsForReport(maxBytes: Int = 64 * 1024) -> [(name: String, text: String)] {
+    /// The last 128 KB of each brain log, current first. Missing files are skipped.
+    func brainLogsForReport(maxBytes: Int = 128 * 1024) -> [(name: String, text: String)] {
         let urls = [brain.logURL] + BrainLogs.previous(brain.logURL)
         return urls.compactMap { url in
             guard let data = try? Data(contentsOf: url) else { return nil }

@@ -111,15 +111,49 @@ fi
 
 # ---------------------------------------------------------------- dmg
 # UDZO (zlib) cuts DMG packing from ~3 min (ULMO/LZMA over 228 MiB ONNX) to ~20 s.
+# HFS+ + deterministic .DS_Store (scripts/dmg_layout.py) lays out StarDive.app on
+# the left and Applications on the right with a Retina left-to-right drag guide,
+# without invoking Finder AppleScript (works headless on CI and developer Macs).
 DMG_FORMAT="${FREEFALL_DMG_FORMAT:-UDZO}"
 step "StarDive.dmg ($DMG_FORMAT)"
 ROOTDIR="$WORK/dmgroot"
-rm -rf "$ROOTDIR" "$DMG"
-mkdir -p "$ROOTDIR"
+RW_DMG="$WORK/StarDive-rw.dmg"
+DMG_MNT="$WORK/dmgmnt"
+cleanup_dmg_mount() {
+  if [ -n "${DMG_MNT:-}" ] && [ -d "$DMG_MNT" ]; then
+    hdiutil detach -quiet "$DMG_MNT" 2>/dev/null || hdiutil detach -force -quiet "$DMG_MNT" 2>/dev/null || true
+  fi
+}
+trap cleanup_dmg_mount EXIT INT TERM
+
+cleanup_dmg_mount
+rm -rf "$ROOTDIR" "$RW_DMG" "$DMG_MNT" "$DMG"
+mkdir -p "$ROOTDIR/.background" "$DMG_MNT"
 ditto "$APP" "$ROOTDIR/StarDive.app"
 ln -s /Applications "$ROOTDIR/Applications"
-hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs APFS -format "$DMG_FORMAT" -ov "$DMG"
-rm -rf "$ROOTDIR" "$STAGE"
+swift "$ROOT/scripts/make_dmg_background.swift" "$ROOTDIR/.background/background.tiff"
+# Pre-allocate 64 KiB so writing .DS_Store in place on the HFS+ volume never hits ENOSPC.
+dd if=/dev/zero of="$ROOTDIR/.DS_Store" bs=1024 count=64 2>/dev/null
+
+hdiutil create -quiet -volname StarDive -srcfolder "$ROOTDIR" -fs HFS+ -format UDRW -ov "$RW_DMG"
+hdiutil attach -quiet -nobrowse -readwrite -noverify -noautoopen -mountpoint "$DMG_MNT" "$RW_DMG"
+"$HOST_PY" "$ROOT/scripts/dmg_layout.py" apply --volume "$DMG_MNT" --volname StarDive
+bless --folder "$DMG_MNT" --openfolder "$DMG_MNT" >/dev/null 2>&1 || true
+rm -rf "$DMG_MNT/.fseventsd" "$DMG_MNT/.Trashes" 2>/dev/null || true
+sync
+DETACHED=0
+for _ in 1 2 3 4 5; do
+  if hdiutil detach -quiet "$DMG_MNT" 2>/dev/null; then
+    DETACHED=1
+    break
+  fi
+  sleep 1
+done
+[ "$DETACHED" = 1 ] || hdiutil detach -force -quiet "$DMG_MNT"
+trap - EXIT INT TERM
+
+hdiutil convert -quiet "$RW_DMG" -format "$DMG_FORMAT" -ov -o "$DMG"
+rm -rf "$ROOTDIR" "$RW_DMG" "$DMG_MNT" "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 fi

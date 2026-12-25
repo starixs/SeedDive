@@ -13,7 +13,7 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, TextIO, Protocol
 
@@ -546,6 +546,8 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self._turn_zooms: dict[tuple, Frame] | None = None
+        self.agent_trace_sink: Callable[[str], None] | None = None
+        self._trace_task_id: str = ""
         self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -2109,6 +2111,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
+        zoom_count = len(self.extra_images)
         images = list(frames) + references + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
@@ -2448,6 +2451,37 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        if self.agent_trace_sink is not None:
+            from ..agent_trace import emit_agent_trace, format_dim
+
+            mode = (
+                "guide"
+                if self.cfg.guide
+                else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
+            )
+            step_fields: dict[str, object] = {
+                "agent": "planner",
+                "task": self._trace_task_id or None,
+                "turn": turn,
+                "ev": "step",
+                "mode": mode,
+                "model": getattr(self.provider, "name", None),
+                "src": format_dim(frame.width, frame.height),
+                "zooms": zoom_count,
+                "verbs": sorted(self._turn_verbs) if self._turn_verbs else ["none"],
+                "cmds": n_cmds,
+                "dur_ms": round(max(0.0, (self.clock.now() - request_t) * 1000)),
+            }
+            if ttft is not None and ttft >= 0:
+                step_fields["ttft_ms"] = round(ttft)
+            in_tok = getattr(pt, "input_tokens", None)
+            out_tok = getattr(pt, "output_tokens", None)
+            if isinstance(in_tok, int) and in_tok > 0:
+                step_fields["in_tok"] = in_tok
+            if isinstance(out_tok, int) and out_tok > 0:
+                step_fields["out_tok"] = out_tok
+            with suppress(Exception):
+                emit_agent_trace(sink=self.agent_trace_sink, **step_fields)
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -3485,6 +3519,29 @@ class Brain:
                 extensions=result.extensions,
                 stop_detail=result.stop_detail,
             )
+            if self.agent_trace_sink is not None:
+                from ..agent_trace import emit_agent_trace
+
+                mode = (
+                    "guide"
+                    if self.cfg.guide
+                    else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
+                )
+                end_fields: dict[str, object] = {
+                    "agent": "planner",
+                    "task": self._trace_task_id or None,
+                    "ev": "turn_end",
+                    "mode": mode,
+                    "model": getattr(self.provider, "name", None),
+                    "turns": result.turns,
+                    "cmds": result.commands,
+                    "outcome": result.status,
+                    "dur_ms": round(max(0.0, (self.clock.now() - self._trace_start) * 1000)),
+                }
+                if result.status in ("error", "timeout", "stuck", "stopped", "unverified"):
+                    end_fields["err"] = result.status
+                with suppress(Exception):
+                    emit_agent_trace(sink=self.agent_trace_sink, **end_fields)
             return result
 
     def acting(self):

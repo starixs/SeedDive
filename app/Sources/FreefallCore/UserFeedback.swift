@@ -218,6 +218,8 @@ public enum UserFeedback {
 
     /// Keeps the full redacted facts header plus the newest log lines within `maxChars`
     /// so backend `actual_result` (2000-char limit) never truncates away system facts.
+    /// When multiple rotated log sections exist (`brain.log` before `brain.1.log`),
+    /// prioritize the newest lines of the current `brain.log` section first.
     public static func compactDiagnosticReport(_ fullReport: String, maxChars: Int = maxCompactReportLength) -> String {
         let trimmed = fullReport.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > maxChars else { return trimmed }
@@ -227,20 +229,41 @@ public enum UserFeedback {
         if header.count >= maxChars {
             return String(header.prefix(maxChars - 1)) + "…"
         }
-        let logLines = Array(lines[splitIdx...])
-        var tail: [String] = []
+        var sections: [[String]] = []
+        for line in lines[splitIdx...] {
+            if line.hasPrefix("--- ") || sections.isEmpty {
+                sections.append([line])
+            } else {
+                sections[sections.count - 1].append(line)
+            }
+        }
         let notice = "\n…(older lines omitted)…\n"
         var budget = maxChars - header.count - notice.count
-        for line in logLines.reversed() {
-            let cost = line.count + (tail.isEmpty ? 0 : 1)
-            guard cost <= budget else { break }
-            tail.append(line)
-            budget -= cost
+        var keptSections: [String] = []
+        for section in sections {
+            guard budget > 0 else { break }
+            var tail: [String] = []
+            var truncated = false
+            for line in section.reversed() {
+                if line.isEmpty && tail.isEmpty { continue }
+                let sep = tail.isEmpty ? (keptSections.isEmpty ? 0 : 1) : 1
+                let cost = line.count + sep
+                guard cost <= budget else {
+                    truncated = true
+                    break
+                }
+                tail.append(line)
+                budget -= cost
+            }
+            if !tail.isEmpty {
+                keptSections.append(tail.reversed().joined(separator: "\n"))
+            }
+            if truncated { break }
         }
-        if tail.isEmpty {
+        if keptSections.isEmpty {
             return header
         }
-        return header + notice + tail.reversed().joined(separator: "\n")
+        return header + notice + keptSections.joined(separator: "\n")
     }
 
     /// Builds a validated payload matching Raixis `POST /api/feedback/bug`.

@@ -552,6 +552,9 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        from ..skydive.pointer_trail import HumanPointerTrail
+
+        self.pointer_trail = HumanPointerTrail()
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # the most recent talk-key release for on-device transcription
         self._start_pointer = None  # handed to start() once, immediately before the call
@@ -561,15 +564,23 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
-    async def emit(self, kind, **data):
+    async def emit(self, kind, /, **data):
         if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
             # Streaming cancellation can clear ink outside the drawing loop.
             return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
-                self.desktop.send("live", kind=kind.split(".")[1], **data)
+                desktop_data = dict(data)
+                if kind == "live.transcript" and "kind" in desktop_data:
+                    desktop_data["question"] = desktop_data.pop("kind") == "question"
+                self.desktop.send("live", kind=kind.split(".")[1], **desktop_data)
             if kind == "say":
-                self.desktop.send("say", text=data["text"])
+                say_extra = {}
+                if data.get("kind") == "question":
+                    say_extra["question"] = True
+                if isinstance(data.get("options"), list):
+                    say_extra["options"] = data["options"]
+                self.desktop.send("say", text=data["text"], **say_extra)
             elif kind == "computer.label.updated":
                 self.desktop.send("status", label=data["label"])
             elif kind == "error":
@@ -1391,6 +1402,22 @@ class Session:
                     if not self.display_inbox.contains_pointer(d.get("pointer")):
                         self.state.pop("pointer", None)
                 self.state_t = time.monotonic()
+                kept_pointer = self.state.get("pointer")
+                if (
+                    isinstance(kept_pointer, dict)
+                    and type(kept_pointer.get("x")) in (int, float)
+                    and type(kept_pointer.get("y")) in (int, float)
+                ):
+                    self.pointer_trail.record_pointer(
+                        float(kept_pointer["x"]),
+                        float(kept_pointer["y"]),
+                        ts=self.state_t,
+                        source=str(kept_pointer.get("source", "human")),
+                        injected=bool(kept_pointer.get("injected", False)),
+                        from_client_state=True,
+                    )
+                else:
+                    self.pointer_trail.clear_current(ts=self.state_t)
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
@@ -1645,6 +1672,7 @@ class Session:
             self,
             decision,
             direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
+            live_step=live_step,
         )
         sink.gate = gate
         b = SessionBrain(
@@ -1789,20 +1817,23 @@ class Session:
             if had_memory:
                 self.guide_history.clear()
                 self._guide_history_times.clear()
-            revoked_live = False
+            revoked_disk = False
             if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
                 self.live.revoke_memory()
             elif self.live is not None and hasattr(self.live, "revoke_memory"):
+                if getattr(self.live, "_managed_disk_db", False):
+                    revoked_disk = True
                 self.live.revoke_memory()
-                revoked_live = True
             if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
+                if getattr(self._qwen_text_agent, "_managed_disk_db", False):
+                    revoked_disk = True
                 self._qwen_text_agent.revoke_memory()
-                revoked_live = True
             for retiring in list(self._retiring_live_agents):
                 if hasattr(retiring, "revoke_memory"):
+                    if getattr(retiring, "_managed_disk_db", False):
+                        revoked_disk = True
                     retiring.revoke_memory()
-                    revoked_live = True
-            if not revoked_live and (had_memory or self._pending_fastbrain_purge):
+            if not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
@@ -2633,6 +2664,8 @@ class Session:
                 if trace:
                     trace("planning")
                 self.planning = b
+                b.agent_trace_sink = log
+                b._trace_task_id = str(t.id)
                 try:
                     if options:
                         result = await strategy.execute(b, t.title, options, deadline)
@@ -2648,6 +2681,8 @@ class Session:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
                             b = self.planning = self.brain(planning=True)
+                            b.agent_trace_sink = log
+                            b._trace_task_id = str(t.id)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
@@ -3528,6 +3563,9 @@ class Session:
                         windows_click=windows_step and lines[0].startswith("click "),
                         private_click=windows_step and is_plain_left_click_line(lines[0]),
                         typing=windows_step and lines[0].startswith("type "),
+                        windows_open=windows_step and lines[0].startswith("open "),
+                        windows_drive_input=windows_step
+                        and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
                     )
                 ):
                     return ["denied: stale_view"]

@@ -13,7 +13,6 @@ import pytest
 from brain_host import as_brain_host
 
 from freefall.config import RAIXIS_SKYDIVE, Config
-from freefall.decide.base import Answer
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_click, windows_ui
 from freefall.server.dispatch import LiveStep, WireGate
@@ -339,9 +338,9 @@ def test_identical_jpegs_25_to_29_require_private_click_seq_for_native_hwnd_proo
         "missing_all_tables",
         "missing_middle_table",
         "missing_latest_table",
-        "send_button_confirmed",
-        "send_button_confirmations_off",
-        "high_risk_decider_confirmed",
+        "delete_button_confirmed",
+        "delete_button_confirmations_off",
+        "sensitive_intent_icon_confirmed",
         "seq_gap",
         "live_cancelled",
         "live_stopped",
@@ -349,32 +348,16 @@ def test_identical_jpegs_25_to_29_require_private_click_seq_for_native_hwnd_proo
 )
 def test_identical_jpegs_25_to_29_never_fall_back_on_missing_table_confirmation_or_invalid_state(monkeypatch, refusal):
     async def run():
-        confirmations = refusal != "send_button_confirmations_off"
+        confirmations = refusal != "delete_button_confirmations_off"
         s, ws = await _make_session(monkeypatch, confirmations=confirmations)
         ask_ui = AsyncMock(return_value=True)
         monkeypatch.setattr(windows_ui, "ask_ui", ask_ui)
         img = _frame_jpeg(badge=(10, 20, 30))
         els = (
-            [{"n": 1, "role": "AXButton", "title": "Send", "x": 90, "y": 75, "w": 140, "h": 40}]
-            if refusal.startswith("send_button")
+            [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
+            if refusal.startswith("delete_button")
             else []
         )
-        if refusal == "high_risk_decider_confirmed":
-
-            class HighRiskDecider:
-                name = "stub-high-risk"
-
-                async def decide(self, questions, **kwargs):
-                    return [Answer(q.name, q.kind, choice=4, backend=self.name) for q in questions]
-
-            orig_brain = s.brain
-
-            def make_brain(*args, **kwargs):
-                b = orig_brain(*args, **kwargs)
-                b.gate.decider = HighRiskDecider()
-                return b
-
-            s.brain = make_brain
 
         source = await _push_frame(
             s, 25, img, t=100.0, elements=els, table="t1", send_elements=(refusal != "missing_all_tables")
@@ -393,9 +376,13 @@ def test_identical_jpegs_25_to_29_never_fall_back_on_missing_table_confirmation_
         elif refusal == "live_stopped":
             s.live = None
 
-        step = LiveStep(source, "background")
+        step = LiveStep(
+            source,
+            "background",
+            sensitive_intent=True if refusal == "sensitive_intent_icon_confirmed" else None,
+        )
         await s.live_act(["click 150 95"], step=step)
-        if refusal in ("send_button_confirmed", "high_risk_decider_confirmed"):
+        if refusal in ("delete_button_confirmed", "sensitive_intent_icon_confirmed"):
             ask_ui.assert_awaited_once()
         assert step.sent is False
         assert ws.commands == []
@@ -1153,39 +1140,22 @@ def test_uia_table_missing_or_changed_is_rejected(monkeypatch, table_case):
 @pytest.mark.parametrize(
     "risk_case",
     [
-        "send_button_confirmed",
-        "send_button_confirmations_off",
-        "high_risk_decider_confirmed",
+        "delete_button_confirmed",
+        "delete_button_confirmations_off",
+        "sensitive_intent_icon_confirmed",
         "held_modifier",
         "held_mouse",
     ],
 )
 def test_high_risk_confirmed_or_held_click_is_rejected(monkeypatch, risk_case):
     async def run():
-        confirmations = risk_case != "send_button_confirmations_off"
+        confirmations = risk_case != "delete_button_confirmations_off"
         s, ws = await _make_session(monkeypatch, confirmations=confirmations)
         monkeypatch.setattr(windows_ui, "ask_ui", AsyncMock(return_value=True))
-        if risk_case.startswith("send_button"):
-            els = [{"n": 1, "role": "AXButton", "title": "Send", "x": 90, "y": 75, "w": 140, "h": 40}]
+        if risk_case.startswith("delete_button"):
+            els = [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
         else:
             els = []
-        if risk_case == "high_risk_decider_confirmed":
-
-            class HighRiskDecider:
-                name = "stub-high-risk"
-
-                async def decide(self, questions, **kwargs):
-                    return [Answer(q.name, q.kind, choice=4, backend=self.name) for q in questions]
-
-            s.brain = partial(s.brain, decider=None)
-            orig_brain = s.brain
-
-            def make_brain(*args, **kwargs):
-                b = orig_brain(*args, **kwargs)
-                b.gate.decider = HighRiskDecider()
-                return b
-
-            s.brain = make_brain
 
         source = await _push_frame(s, 1, _frame_jpeg(badge=(10, 10, 10)), t=100.0, elements=els, table="t1")
         await _push_frame(s, 2, _frame_jpeg(badge=(220, 20, 20)), t=100.229, table="t1", unchanged=True)
@@ -1194,7 +1164,11 @@ def test_high_risk_confirmed_or_held_click_is_rejected(monkeypatch, risk_case):
         elif risk_case == "held_mouse":
             await s.receive(json.dumps({"type": "client.state", "data": {"held": ["mouse_left"]}}))
 
-        step = LiveStep(source, "background")
+        step = LiveStep(
+            source,
+            "background",
+            sensitive_intent=True if risk_case == "sensitive_intent_icon_confirmed" else None,
+        )
         await s.live_act(["click 150 95"], step=step)
         assert step.sent is False
         assert ws.commands == []
@@ -1852,7 +1826,7 @@ def test_rollover_wait_never_downgrades_on_occlusion_table_change_missing_table_
         "double_click_at_rollover_age",
         "right_click_at_rollover_age",
         "key_press_at_rollover_age",
-        "confirmed_send_at_rollover_age",
+        "confirmed_delete_at_rollover_age",
         "legacy_client_at_rollover_age",
     ],
 )
@@ -1862,8 +1836,8 @@ def test_fresh_same_frame_and_non_eligible_commands_never_wait_for_rollover(monk
         s, ws = await _make_session(monkeypatch, capabilities=caps)
         monkeypatch.setattr(windows_ui, "ask_ui", AsyncMock(return_value=True))
         els = (
-            [{"n": 1, "role": "AXButton", "title": "Send", "x": 90, "y": 75, "w": 140, "h": 40}]
-            if case == "confirmed_send_at_rollover_age"
+            [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
+            if case == "confirmed_delete_at_rollover_age"
             else []
         )
         source = await _push_frame(s, 25, _frame_jpeg(badge=(10, 10, 10)), t=100.0, elements=els, table="t1")
@@ -1882,7 +1856,7 @@ def test_fresh_same_frame_and_non_eligible_commands_never_wait_for_rollover(monk
             "double_click_at_rollover_age": "double 150 95",
             "right_click_at_rollover_age": "click 150 95 right",
             "key_press_at_rollover_age": "press tab",
-            "confirmed_send_at_rollover_age": "click 150 95",
+            "confirmed_delete_at_rollover_age": "click 150 95",
             "legacy_client_at_rollover_age": "click 150 95",
         }[case]
         step = LiveStep(source, "background")

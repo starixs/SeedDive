@@ -242,9 +242,10 @@ final class IslandSession: ObservableObject {
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
         let decisionHint: CGFloat = decision && state.live && state.pendingDecision?.voice != true ? 27 : 0
-        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 : 114)
-        result.height += decisionHint
-        result.height = min(result.height, max(decision ? 142 : 116, ceil(measured.height) + chrome))
+        let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
+        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 114)
+        result.height += decisionHint + optionRow
+        result.height = min(result.height, max(decision ? 142 : 116 + optionRow, ceil(measured.height) + chrome))
         return result
     }
 
@@ -590,7 +591,7 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         guard changed || replaced else {
-            if next == .ready && panelSize != size { panelSize = size; didChange(next) }
+            if (next == .ready || next == .reply) && panelSize != size { panelSize = size; didChange(next) }
             if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }

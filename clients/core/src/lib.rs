@@ -13,6 +13,7 @@ pub mod fakes;
 pub mod lines;
 pub mod media;
 pub mod owner;
+pub mod pacing;
 pub mod plan;
 pub mod privacy;
 pub use freefall_protocol as protocol;

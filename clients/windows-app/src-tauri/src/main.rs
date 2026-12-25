@@ -1,10 +1,16 @@
 #![windows_subsystem = "windows"]
 
 #[allow(dead_code)]
+#[path = "../../../windows/src/audio.rs"]
+mod audio;
+#[allow(dead_code)]
 #[path = "../../../windows/src/draw.rs"]
 mod draw;
 mod island;
 mod journal;
+#[allow(dead_code)]
+#[path = "../../../windows/src/win/audio.rs"]
+mod native_audio;
 #[allow(dead_code)]
 #[path = "../../../windows/src/win/overlay.rs"]
 mod native_overlay;
@@ -15,14 +21,20 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{ChildStdin, Command, Stdio},
-    sync::Mutex,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
+
+#[derive(Default)]
+struct NativeMicGate {
+    open: Arc<AtomicBool>,
+    stream: Mutex<Option<String>>,
+}
 
 // Python exits after each submitted task. Keep recent outcomes in the native
 // process only. Never expose them to the webviews or include them in progress.
@@ -119,6 +131,8 @@ fn notify(app: &AppHandle, msg: Value) {
 
 fn stop(app: &AppHandle) {
     MOTION.fetch_add(1, Ordering::AcqRel);
+    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    app.state::<native_audio::NativeAudioService>().stop(None);
     notify(app, json!({"stop": true}));
     let _ = app.emit("cancel", ());
     app.state::<native_overlay::NativeOverlayService>().clear();
@@ -536,6 +550,149 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
 }
 
 #[tauri::command]
+async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || !window.is_visible().unwrap_or(false)
+        || stream.len() != 36
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    let payload = trimmed.to_string();
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"text":payload})))
+        .await
+        .map_err(|_| "实时文本传输失败".to_string())
+}
+
+#[tauri::command]
+async fn native_mic_devices(app: AppHandle, window: WebviewWindow) -> Result<Vec<Value>, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let devices = app.state::<native_audio::NativeAudioService>().list_devices()?;
+        Ok(devices
+            .into_iter()
+            .map(|d| json!({"id": d.id, "name": d.name, "isDefault": d.is_default}))
+            .collect())
+    })
+    .await
+    .map_err(|_| "无法枚举原生麦克风".to_string())?
+}
+
+#[tauri::command]
+async fn native_mic_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    stream: String,
+    device_id: Option<String>,
+    device_label: Option<String>,
+    echo_cancel: Option<bool>,
+) -> Result<Value, String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate_state = app.state::<NativeMicGate>();
+        gate_state.open.store(false, Ordering::Release);
+        if let Ok(mut s) = gate_state.stream.lock() {
+            *s = Some(stream.clone());
+        }
+        let gate_open = gate_state.open.clone();
+        let app_pkt = app.clone();
+        let app_status = app.clone();
+        let last_emit = Arc::new(AtomicU64::new(0));
+        let started_at = std::time::Instant::now();
+        let cfg = native_audio::CaptureConfig {
+            stream_id: stream.clone(),
+            device_id,
+            device_label,
+            echo_cancel: echo_cancel.unwrap_or(true),
+            process_loopback: None,
+        };
+        let on_packet: native_audio::PacketCallback = Arc::new(move |sid, b64, rms| {
+            if !gate_open.load(Ordering::Acquire) {
+                return;
+            }
+            notify(&app_pkt, json!({"stream": sid, "pcm": b64}));
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let prev = last_emit.load(Ordering::Relaxed);
+            if elapsed_ms.saturating_sub(prev) >= 85 {
+                last_emit.store(elapsed_ms, Ordering::Relaxed);
+                let _ = app_pkt.emit_to(
+                    "island",
+                    "native-mic",
+                    json!({"stream": sid, "kind": "level", "rms": rms}),
+                );
+            }
+        });
+        let on_status: native_audio::StatusCallback = Arc::new(move |sid, kind, detail| {
+            let _ = app_status.emit_to(
+                "island",
+                "native-mic",
+                json!({"stream": sid, "kind": kind, "detail": detail}),
+            );
+        });
+        match app
+            .state::<native_audio::NativeAudioService>()
+            .start(cfg, on_packet, Some(on_status))
+        {
+            Ok(info) => Ok(json!({
+                "ok": true,
+                "mode": info.mode,
+                "deviceId": info.device_id,
+                "device": info.device_name,
+                "sampleRate": info.sample_rate,
+                "lowLatency": info.low_latency,
+                "loopback": info.loopback_mode,
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error": err,
+            })),
+        }
+    })
+    .await
+    .map_err(|_| "原生麦克风启动失败".to_string())?
+}
+
+#[tauri::command]
+fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: bool) {
+    if window.label() != "island" || stream.len() != 36 {
+        return;
+    }
+    let gate = app.state::<NativeMicGate>();
+    if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
+        gate.open.store(open, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<String>) {
+    if !matches!(window.label(), "island" | "main") {
+        return;
+    }
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<NativeMicGate>();
+        let matches_active = match (stream.as_deref(), gate.stream.lock().ok().and_then(|s| s.clone())) {
+            (Some(req), Some(cur)) => req == cur,
+            (None, _) => true,
+            _ => false,
+        };
+        if matches_active {
+            gate.open.store(false, Ordering::Release);
+            if let Ok(mut s) = gate.stream.lock() {
+                *s = None;
+            }
+        }
+        app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
+    })
+    .await;
+}
+
+#[tauri::command]
 fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
@@ -573,7 +730,9 @@ fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>)
         return Ok(false);
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(stdout.to_ascii_lowercase().contains(&exe.display().to_string().to_ascii_lowercase()))
+    Ok(stdout
+        .to_ascii_lowercase()
+        .contains(&exe.display().to_string().to_ascii_lowercase()))
 }
 
 #[tauri::command]
@@ -605,7 +764,11 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
         return Err("拒绝请求".into());
     }
     let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit())) {
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err("无效的版本号".into());
     }
     {
@@ -709,6 +872,8 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 fn main() {
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(NativeMicGate::default())
+        .manage(native_audio::NativeAudioService::new())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
         .manage(Context::default())
@@ -737,6 +902,11 @@ fn main() {
             open_external,
             install_update,
             live_pcm,
+            live_text,
+            native_mic_devices,
+            native_mic_start,
+            native_mic_gate,
+            native_mic_stop,
             voice_played
         ])
         .setup(|app| {

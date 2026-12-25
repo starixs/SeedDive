@@ -242,20 +242,26 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
-    out = bytearray()
-    ctr = 0
-    while len(out) < length:
-        out.extend(hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
-        ctr += 1
-    return bytes(out[:length])
+    if length <= 0:
+        return b""
+    digest = hmac.digest
+    blocks = (length + 31) // 32
+    chunks = [digest(key, nonce + ctr.to_bytes(4, "big"), "sha256") for ctr in range(blocks)]
+    return b"".join(chunks)[:length]
+
+
+def _xor_bytes(data: bytes, mask: bytes) -> bytes:
+    if not data:
+        return b""
+    return (int.from_bytes(data, "little") ^ int.from_bytes(mask, "little")).to_bytes(len(data), "little")
 
 
 def seal_local_bytes(plain: bytes, key: bytes) -> bytes:
     """Authenticated local encryption-at-rest (HMAC-SHA256 CTR + EtM MAC, stdlib only)."""
     nonce = os.urandom(16)
     ks = _keystream(key, nonce, len(plain))
-    ct = bytes(a ^ b for a, b in zip(plain, ks))
-    tag = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    ct = _xor_bytes(plain, ks)
+    tag = hmac.digest(key, _ENC_MAGIC + nonce + ct, "sha256")
     return _ENC_MAGIC + nonce + tag + ct
 
 
@@ -269,11 +275,11 @@ def open_local_bytes(blob: bytes, key: bytes) -> bytes:
     nonce = blob[off : off + 16]
     tag = blob[off + 16 : off + 48]
     ct = blob[off + 48 :]
-    expected = hmac.new(key, _ENC_MAGIC + nonce + ct, hashlib.sha256).digest()
+    expected = hmac.digest(key, _ENC_MAGIC + nonce + ct, "sha256")
     if not hmac.compare_digest(tag, expected):
         raise ValueError("MAC verification failed on encrypted memory blob")
     ks = _keystream(key, nonce, len(ct))
-    return bytes(a ^ b for a, b in zip(ct, ks))
+    return _xor_bytes(ct, ks)
 
 
 def _keychain_service() -> str:
@@ -496,8 +502,8 @@ Available commands (coordinates X Y are integers on 0-1000 normalized screen gri
 Operating rules:
 1. Listen to user audio or read user text and inspect the attached screen frame(s). All coordinates X Y MUST be integers on the normalized 0-1000 grid (0,0 top-left; 1000,1000 bottom-right), regardless of image resolution.
 2. If the user corrects themselves mid-sentence (e.g. "不对", "哦不", "改成", "不要X，点Y"), strictly obey the final corrected target and never click the discarded target.
-3. If the target is genuinely ambiguous — such as a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask ...` listing the distinguishing options.
-4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without unnecessary questions.
+3. If the target page, window, or item is genuinely ambiguous — such as multiple open windows/tabs matching the request, a bare pronoun with nothing selected, a spoken name plus a format word (e.g. "XX PDF") WITHOUT explicitly qualifying folder vs file when BOTH a folder whose literal name includes that format word AND a real file with that extension appear side-by-side on screen, or multiple contacts sharing a name without a qualifier — do NOT guess or click. Output `ask QUESTION | Option 1 | Option 2` with 2-4 concise clickable options so the user can reply by voice or click once to continue.
+4. If the target is uniquely identified (by an explicit type qualifier such as "真正的PDF文档" or "文件夹", by an existing highlighted selection when referring to the selected item, or by a unique role/department qualifier), act directly without asking for permission or confirmation.
 5. Use one `click X Y` to click or select an item, including a file. Use `double_click X Y` only for an explicit double-click or to open a file in a list that requires it. Before `type`, click the target input unless visibly focused.
 6. Never emit `done` in the same response as an unverified UI action (`click`, `double_click`, `type`, `key`). Execute the action first, inspect the next frame to visually confirm every requested effect (opened content/viewer, dropdown selection, typed text, save confirmation), and only then output `done REASON`.
 7. If an expected control has not appeared yet (e.g. loading / delayed options), output `wait 500` rather than clicking empty space. If dense small text or small controls are hard to read or locate accurately in a cruise frame, output `inspect` for a high-resolution frame before clicking.
@@ -1265,10 +1271,14 @@ class ColdMemoryStore:
             n = len(prefix)
             return {
                 "tasks": int(
-                    self.db.execute("SELECT COUNT(*) FROM tasks WHERE substr(task_id, 1, ?) = ?", (n, prefix)).fetchone()[0]
+                    self.db.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE substr(task_id, 1, ?) = ?", (n, prefix)
+                    ).fetchone()[0]
                 ),
                 "files": int(
-                    self.db.execute("SELECT COUNT(*) FROM files WHERE substr(path, 1, ?) = ?", (n, prefix)).fetchone()[0]
+                    self.db.execute("SELECT COUNT(*) FROM files WHERE substr(path, 1, ?) = ?", (n, prefix)).fetchone()[
+                        0
+                    ]
                 ),
                 "history_items": int(
                     self.db.execute("SELECT COUNT(*) FROM history_items WHERE scope_key = ?", (prefix,)).fetchone()[0]
@@ -1332,9 +1342,7 @@ class ColdMemoryStore:
         with self._lock, self.db:
             if self.ttl_seconds > 0:
                 cutoff = ts_now - self.ttl_seconds
-                cur = self.db.execute(
-                    "DELETE FROM history_items WHERE archived_at > 0 AND archived_at < ?", (cutoff,)
-                )
+                cur = self.db.execute("DELETE FROM history_items WHERE archived_at > 0 AND archived_at < ?", (cutoff,))
                 expired_items += max(0, cur.rowcount or 0)
                 cur_tasks = self.db.execute("DELETE FROM tasks WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
                 expired_items += max(0, cur_tasks.rowcount or 0)
@@ -1381,7 +1389,9 @@ class ColdMemoryStore:
                 self._prune_frame_refs()
         vacuumed = False
         if self.path != ":memory:":
-            need_vacuum = vacuum or quota_items > 0 or (self.max_db_bytes > 0 and self.db_size_bytes() > self.max_db_bytes)
+            need_vacuum = (
+                vacuum or quota_items > 0 or (self.max_db_bytes > 0 and self.db_size_bytes() > self.max_db_bytes)
+            )
             if need_vacuum:
                 vacuumed = self._checkpoint_and_vacuum(force=vacuum or quota_items > 0)
         return {
@@ -1537,15 +1547,21 @@ class ContextManager:
                         if not (ttl > 0 and note.ts > 0 and (now - note.ts) > ttl):
                             self._steering_notes.append(note)
                             restored_any = True
-                for item in data.get("failures") or ():
-                    if isinstance(item, dict) and (fail := FailureRecord.from_dict(item)) is not None:
-                        if not (ttl > 0 and fail.ts > 0 and (now - fail.ts) > ttl):
-                            self._failures.append(fail)
+                keep_actions = self._primary_goal is None or self._primary_goal.status not in (
+                    "done",
+                    "cancelled",
+                    "error",
+                )
+                if keep_actions:
+                    for item in data.get("failures") or ():
+                        if isinstance(item, dict) and (fail := FailureRecord.from_dict(item)) is not None:
+                            if not (ttl > 0 and fail.ts > 0 and (now - fail.ts) > ttl):
+                                self._failures.append(fail)
+                                restored_any = True
+                    for act in data.get("live_actions") or ():
+                        if isinstance(act, str) and act.strip():
+                            self._live_actions.append(act.strip()[:220])
                             restored_any = True
-                for act in data.get("live_actions") or ():
-                    if isinstance(act, str) and act.strip():
-                        self._live_actions.append(act.strip()[:220])
-                        restored_any = True
 
         try:
             tasks = self.store.list_tasks(prefix=self._prefix)
@@ -1650,6 +1666,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         source: str = "voice",
         force_new_goal: bool = False,
+        force_steering: bool = False,
         persist: bool = True,
     ) -> Literal["new_goal", "steering", "correction"]:
         """Classify and record user intent without letting mid-task steering erase PrimaryGoal."""
@@ -1659,7 +1676,11 @@ class ContextManager:
         sid = self._step_counter if step_id is None else step_id
         has_active = bool(self.active_primary_goal_text)
         kind: Literal["new_goal", "steering", "correction"] = (
-            "new_goal" if force_new_goal else classify_utterance(cleaned, has_active_goal=has_active)
+            "steering"
+            if force_steering and has_active
+            else "new_goal"
+            if force_new_goal
+            else classify_utterance(cleaned, has_active_goal=has_active)
         )
         now = time.time()
         if kind == "steering" and self._primary_goal is not None:
@@ -1671,6 +1692,8 @@ class ContextManager:
             is_continuation = bool(_STEERING_SHORT_ACK.fullmatch(cleaned) or _STEERING_ZH_CONSTRAINT.match(cleaned))
             self._primary_goal = PrimaryGoal(text=cleaned, step_id=sid, status="active", updated_at=now, source=source)
             self._steering_notes.clear()
+            if kind == "new_goal":
+                self._live_actions.clear()
             if kind == "correction" or not is_continuation:
                 self._failures.clear()
             self._goal = (sid, cleaned, audio_wav)

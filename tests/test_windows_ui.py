@@ -174,3 +174,21 @@ def test_windows_speech_reuses_clip_locally_once_after_cloud_failure(monkeypatch
     model = "raixis:doubao-seed-2-2-turbo"
     assert asyncio.run(ui.transcribe(model, clip)) == "测试文字"
     assert calls == [model, "sensevoice:small"]
+
+
+def test_windows_ui_receive_forwards_live_text_only_for_open_owner_session(monkeypatch):
+    submitted = []
+    live = SimpleNamespace(submit_text=lambda text: submitted.append(text))
+    owner_session = SimpleNamespace(_closed=False, owner=True, live=live)
+    monkeypatch.setattr(ui, "_session", owner_session)
+
+    ui._receive({"live_text": "  微信  "})
+    ui._receive({"live_text": "   "})
+    assert submitted == ["微信"]
+
+    # Non-owner or closed sessions must ignore live_text.
+    monkeypatch.setattr(ui, "_session", SimpleNamespace(_closed=False, owner=False, live=live))
+    ui._receive({"live_text": "浏览器"})
+    monkeypatch.setattr(ui, "_session", SimpleNamespace(_closed=True, owner=True, live=live))
+    ui._receive({"live_text": "浏览器"})
+    assert submitted == ["微信"]

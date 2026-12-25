@@ -154,6 +154,35 @@ def _strip_quotes(s: str) -> str:
     return _unquote(q) if _quoted(q) else s.strip()
 
 
+def parse_ask_payload(raw_text: str) -> tuple[str, list[str]]:
+    """Split an optional pipe-delimited choice list from an `ask` question.
+
+    Format: `Question text | Option A | Option B` (2-4 concise options).
+    Falls back cleanly to plain question text with empty options when fewer
+    than 2 distinct options are present.
+    """
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return "", []
+    if "|" not in cleaned and "｜" not in cleaned:
+        return cleaned, []
+    parts = [p.strip() for p in re.split(r"[|｜]", cleaned)]
+    question = parts[0]
+    seen: set[str] = set()
+    options: list[str] = []
+    for item in parts[1:]:
+        opt = _strip_quotes(item).strip()[:64]
+        key = opt.casefold()
+        if opt and key not in seen:
+            seen.add(key)
+            options.append(opt)
+            if len(options) >= 4:
+                break
+    if not question or len(options) < 2:
+        return cleaned, []
+    return question, options
+
+
 def resolve_overlay_color(cmd: ActionCommand) -> str | None:
     """Return wire #rrggbb color for a tone-tagged overlay or callout, else None."""
     if tone := cmd.args.get("tone"):
@@ -366,25 +395,27 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb == "open":
         # Mac OpenTarget.resolve checks these home folders before installed apps.
-        tail = raw[5:].strip()
-        name = ((_parse_single_quoted(tail) or "") if tail[:1].translate(_SMART) in "\"'" else tail).strip()
-        if (
-            not raw.startswith("open ")
-            or not re.fullmatch(r"[^\W_][\w +()-]{0,199}", name)
-            or " ".join(name.split()).casefold()
-            in {
-                "home",
-                "home folder",
-                "desktop",
-                "documents",
-                "downloads",
-                "pictures",
-                "music",
-                "movies",
-                "public",
-                "applications",
-            }
-        ):
+        # Allow lowercase `open` even after list/backtick stripping (`1. open Foo`, `` `open Foo` ``)
+        # or quoted `Open "Foo"`, while rejecting unquoted capitalized prose ("Open the window").
+        if verb_word.lower() != "open" or (verb_word[:1].isupper() and rest[:1].translate(_SMART) not in "\"'"):
+            return None
+        name = ((_parse_single_quoted(rest) or "") if rest[:1].translate(_SMART) in "\"'" else rest).strip()
+        # Tolerate a bare Windows `.exe` suffix (`open chrome.exe` -> `chrome`) without admitting
+        # paths, URLs, or other extensions like `.org` / `.sh`.
+        if name.lower().endswith(".exe") and len(name) > 4:
+            name = name[:-4].strip()
+        if not re.fullmatch(r"[^\W_][\w +()-]{0,199}", name) or " ".join(name.split()).casefold() in {
+            "home",
+            "home folder",
+            "desktop",
+            "documents",
+            "downloads",
+            "pictures",
+            "music",
+            "movies",
+            "public",
+            "applications",
+        }:
             return None
         return ActionCommand(verb, {"text": name}, raw=raw)
 
@@ -430,7 +461,16 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
     if verb in ("draw_box", "draw_arrow", "draw_circle", "draw_label", "callout"):
         return _parse_overlay_command(verb, rest, raw)
 
-    if verb in ("ask", "note", "done"):
+    if verb == "ask":
+        if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
+            return None
+        question, options = parse_ask_payload(_strip_quotes(rest))
+        args: dict[str, Any] = {"text": question}
+        if options:
+            args["options"] = options
+        return ActionCommand("ask", args, raw=raw)
+
+    if verb in ("note", "done"):
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
             return None
         return ActionCommand(verb, {"text": _strip_quotes(rest)}, raw=raw)
