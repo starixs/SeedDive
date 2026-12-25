@@ -126,7 +126,9 @@ ORDINALS = {
 # "第20个" is twenty, not the tenth and second controls. Read the whole
 # numeral after 第 so a longer number can never be mistaken for a shorter one.
 _ZH_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千"
-_ZH_ORDINAL_RE = re.compile(rf"(第(?:[0-9]+|[{_ZH_NUMERAL_CHARS}]+)|首个|头一个|最后一个|最后)(?:个|条|项|行)?")
+_ZH_ORDINAL_RE = re.compile(
+    rf"((?:倒数)?第(?:[0-9]+|[{_ZH_NUMERAL_CHARS}]+)|首个|头一个|最后一个|最后)(?:个|条|项|行)?"
+)
 _ZH_DIGITS = {
     "零": 0,
     "〇": 0,
@@ -193,13 +195,16 @@ def _zh_ordinal_value(phrase: str) -> int | None:
         return -1
     if phrase in ("首个", "头一个"):
         return 1
-    if not phrase.startswith("第"):
+    countdown = phrase.startswith("倒数第")
+    if countdown:
+        phrase = phrase[2:]  # count backwards from the end: 倒数第二 -> -2
+    elif not phrase.startswith("第"):
         return None
     tail = phrase[1:]
-    if tail.isascii() and tail.isdigit():
-        number = int(tail)
-        return number or None
-    return _zh_number(tail)
+    number = int(tail) if tail.isascii() and tail.isdigit() else _zh_number(tail)
+    if not number:
+        return None
+    return -number if countdown else number
 
 
 _ZH_STOP_PREFIX = re.compile(r"^(?:请|帮我|麻烦)?(?:点击|点一下|按一下|按下|点|按|打开|选择|选中)?(?:这个|那个)?")
@@ -404,7 +409,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
         value = _zh_ordinal_value(m_ord.group(1)) if m_ord else None
         if m_ord and value is not None:
             ordinal = value
-            content = [c for c in content if c not in {"第", str(ordinal)}]
+            content = [c for c in content if c not in {"第", "倒数第", "倒数", str(abs(ordinal))}]
     return toks, ordinal, roles, content
 
 
@@ -763,9 +768,10 @@ def _match_ax(
         if len({c.get("role") for c in tied}) != 1 or len({round(c["y"] / 8) for c in tied}) != len(tied):
             return Ambiguous(target)
         rows = sorted(tied, key=lambda c: c["y"])
-        if ordinal > len(rows):
+        index = len(rows) + ordinal if ordinal < 0 else ordinal - 1
+        if not 0 <= index < len(rows):
             return None
-        return rows[-1 if ordinal == -1 else ordinal - 1], best
+        return rows[index], best
     if not explicit_role:
         # Prefer the most common role, counting each center once. If no
         # leading role has enough records, this is still an ordinary miss.
@@ -796,7 +802,9 @@ def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> t
     for c in sorted(tied, key=order):
         points.setdefault(_center(c), []).append(c)
     groups = list(points.values())
-    i = len(groups) - 1 if ordinal == -1 else ordinal - 1
+    i = len(groups) + ordinal if ordinal < 0 else ordinal - 1
+    if i < 0:
+        return None
     if i >= len(groups):
         # Duplicate records don't authorize a fallback click on the first.
         return Ambiguous(target) if i < len(tied) else None

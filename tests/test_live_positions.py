@@ -89,6 +89,42 @@ def test_chinese_positions_still_use_the_local_parser(target):
     assert match_ax(target, rows[::-1])[0] is rows[6]
 
 
+@pytest.mark.parametrize(
+    "target, position, label",
+    [
+        ("倒数第一个按钮", 7, "下载"),
+        ("倒数第二个按钮", 6, "下载"),
+        ("倒数第3个按钮", 5, "下载"),
+        ("倒数第八个按钮", 0, "下载"),
+        ("倒数第二个保存按钮", 6, "保存"),
+    ],
+)
+def test_chinese_countdown_positions_read_from_the_end(target, position, label):
+    rows = [row(i, "AXButton", label) for i in range(8)]
+    assert match_ax(target, rows)[0] is rows[position]
+    assert match_ax(target, rows[::-1])[0] is rows[position]
+
+
+def test_chinese_countdown_skips_other_roles_and_rejects_missing_positions():
+    rows = [row(i, "AXButton", "下载") for i in range(8)]
+    link = row(0, "AXLink", "下载")
+    assert match_ax("倒数第二个按钮", [link, *rows])[0] is rows[6]
+    assert match_ax("倒数第二个链接", rows) is None
+    assert match_ax("倒数第二个按钮", rows[:1]) is None
+    assert match_ax("倒数第九个按钮", rows) is None
+    assert match_ax("倒数第0个按钮", rows) is None
+    assert match_ax("倒数第一百个按钮", rows) is None
+
+
+def test_chinese_countdown_position_keeps_the_alias_guard():
+    rows = [row(i) for i in range(1, 9)]
+    # The proxy shares the center of the seventh link (second from last).
+    proxy = dict(rows[6], y=106, h=80)
+    for controls in (rows + [proxy], [proxy, *reversed(rows)]):
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup("倒数第二个链接", wait_s=0)), Ambiguous)
+
+
 def test_overlapping_aliases_cannot_change_the_position_by_input_order():
     rows = [row(i) for i in range(1, 9)]
     # A larger rectangle shares row seven's center but sorts before row six.
