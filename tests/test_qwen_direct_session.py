@@ -969,4 +969,3 @@ def test_qwen_direct_inspect_requests_high_res_frame_and_reaches_2048_budget():
     msgs_old, seen_old = asyncio.run(_run(with_cap=False))
     assert not any(m.get("type") == "frame.request" for m in msgs_old)
     assert seen_old[1][0] == "inspect" and seen_old[1][1:3] == (1280, 800)
-

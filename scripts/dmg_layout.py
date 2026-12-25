@@ -325,8 +325,8 @@ def build_hfs_alias_v2(
 ) -> bytes:
     """Build a macOS Alias v2 record for a file inside an HFS+ DMG volume.
 
-    Contains only volume-relative paths and CNIDs — never any local workstation
-    mount path or /Users/... directory.
+    Contains only volume-relative paths and CNIDs. Excludes the build
+    machine's mount point and home directory.
     """
     parts = [p for p in rel_path.strip("/").split("/") if p]
     if not parts:
@@ -349,6 +349,12 @@ def build_hfs_alias_v2(
     tags += pack_tag(0, parent_name.encode("mac_roman", errors="replace"))
     # Tag 1: ancestor CNID path (uint32 BE each)
     ancestors = cnid_path if cnid_path is not None else ([parent_cnid] if len(parts) >= 2 else [])
+    # Alias v2 can encode only HFS 32-bit catalog IDs. A host file ID
+    # (notably on NTFS) can be wider. Use the unknown ID and the relative
+    # path instead of truncating an unrelated file's ID into the alias.
+    if any(not 0 <= n < 0xFFFFFFFF for n in [parent_cnid, target_cnid, *ancestors]):
+        parent_cnid = target_cnid = 0xFFFFFFFF
+        ancestors = []
     if ancestors:
         tags += pack_tag(1, struct.pack(f">{len(ancestors)}I", *ancestors))
     # Tag 2: Carbon colon-delimited path (VolName:dir:file)

@@ -9,7 +9,7 @@ from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
 from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import AVOID_RADIUS_PX, TaskProgress
+from freefall.skydive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter, _jpeg
 from test_qwen_live_control import Client
 
@@ -147,7 +147,9 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         # 1. stale_target refusal
         c_refused = Client("refused")
         s1 = c_refused.session
-        a1 = s1.live = QwenDirectLiveAgent(s1, adapter=_StubAdapter(["click 400 300\n"]), heartbeat_s=0.08, idle_disconnect_s=None)
+        a1 = s1.live = QwenDirectLiveAgent(
+            s1, adapter=_StubAdapter(["click 400 300\n"]), heartbeat_s=0.08, idle_disconnect_s=None
+        )
         await a1.start()
         c_refused.frame(1)
         try:
@@ -161,7 +163,9 @@ def test_structured_failures_recorded_for_roi_stale_and_effect_unknown():
         # 2. effect_unknown (frozen screen)
         c_frozen = Client("frozen")
         s2 = c_frozen.session
-        a2 = s2.live = QwenDirectLiveAgent(s2, adapter=_StubAdapter(["click 250 750\n"]), heartbeat_s=0.08, idle_disconnect_s=None)
+        a2 = s2.live = QwenDirectLiveAgent(
+            s2, adapter=_StubAdapter(["click 250 750\n"]), heartbeat_s=0.08, idle_disconnect_s=None
+        )
         await a2.start()
         c_frozen.frame(1)
         try:

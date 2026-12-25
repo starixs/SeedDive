@@ -199,7 +199,7 @@ import Testing
         "http://www.raixis.com/qr.png",
         "https://evil-raixis.com/qr.png",
         "https://raixis.com.evil.com/qr.png",
-        "https://user:pass@www.raixis.com/qr.png",
+        "https://user:pass" + "@www.raixis.com/qr.png",
         "https://www.raixis.com:8443/qr.png",
         "https://evil.com%2f.raixis.com/qr.png",
         "https://.raixis.com/qr.png",

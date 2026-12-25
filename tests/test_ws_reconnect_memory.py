@@ -241,9 +241,7 @@ def test_ws_load_history_includes_text_anchor_and_step_index(monkeypatch):
             f2 = _frame(2)
             ctx.start_turn(user_text="", frame=f2, recalled_frame=recalled)
             before = len(peer.sent)
-            async for _ in adapter.stream_turn(
-                context=ctx, frame=f2, user_text="", recalled_frame=recalled
-            ):
+            async for _ in adapter.stream_turn(context=ctx, frame=f2, user_text="", recalled_frame=recalled):
                 pass
             created_texts = "\n".join(_created(peer, before))
             assert "[Recalled history frame step=1]" in created_texts
@@ -386,5 +384,3 @@ def test_post_asr_pre_delta_drop_and_voice_barge_in_steering_preserve_primary_go
             await agent.close()
 
     asyncio.run(run_barge())
-
-
