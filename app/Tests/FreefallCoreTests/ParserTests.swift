@@ -41,6 +41,14 @@ import Testing
         #expect(cmd(#"note "remember this""#) == .note(text: "remember this"))
     }
 
+    @Test func preservesQuotedContentAcrossPlatforms() {
+        #expect(cmd("type “外层“内层”保留”") == .type(text: "外层“内层”保留"))
+        #expect(cmd(#"type "保留‘原文’中的“符号”""#) == .type(text: "保留‘原文’中的“符号”"))
+        #expect(cmd("type ‘标题‘内容’结束’") == .type(text: "标题‘内容’结束"))
+        #expect(cmd("type „low “nested” high”") == .type(text: "low “nested” high"))
+        #expect(cmd(#"type "ok \"“quoted”\" end""#) == .type(text: #"ok "“quoted”" end"#))
+    }
+
     @Test func lenientForms() {
         #expect(cmd("- click 10, 20") == .click(x: 10, y: 20, button: .left, count: 1))
         #expect(cmd("1. click 10 20") == .click(x: 10, y: 20, button: .left, count: 1))
