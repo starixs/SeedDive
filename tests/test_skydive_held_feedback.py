@@ -14,7 +14,7 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER
 from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
 from test_qwen_direct_session import _StubAdapter, _pcm24k_tone
-from test_qwen_live_control import Client
+from test_qwen_live_control import Client, speech_gate
 
 
 class _MockWire:
@@ -68,13 +68,14 @@ class _MockWSAdapter(QwenRealtimeAdapter):
         return sum(1 for wire in self.wires for msg in wire.sent if msg.get("type") == "input_audio_buffer.append")
 
 
-def _feed_vad_speech(session, *, voiced_ms: int = 160, silence_ms: int = 0, seq_start: int = 1) -> int:
+async def _feed_vad_speech(session, *, voiced_ms: int = 160, silence_ms: int = 0, seq_start: int = 1) -> int:
     pcm = _pcm24k_tone(voiced_ms) + (bytes(int(24000 * 2 * silence_ms / 1000)) if silence_ms else b"")
     step = 960  # 20ms @ 24kHz
     seq = seq_start
     for i in range(0, len(pcm), step):
-        session.media(HEADER.pack(2, 0.1 + i / 48000.0, seq) + pcm[i : i + step])
+        session.media(HEADER.pack(2, time.monotonic(), seq) + pcm[i : i + step])
         seq += 1
+        await asyncio.sleep(0)
     return seq
 
 
@@ -470,13 +471,13 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
             await _create_scope(s)
 
         adapter = _MockWSAdapter([_ws_reply("click 500 500\n"), _ws_reply("done fresh_scope\n")])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate())
         await agent.start()
         try:
             client.frame(1)
-            seq = _feed_vad_speech(s, voiced_ms=160, seq_start=1)
-            await agent._audio_tx_queue.join()
-            assert agent.vad.is_speaking
+            seq = await _feed_vad_speech(s, voiced_ms=160, seq_start=1)
+            await agent.duplex.events.join()
+            assert agent.duplex.gate.state == "open"
             assert adapter.audio_appends() >= 1
 
             # Mutate scope / generation AFTER speech onset via real Session messages.
@@ -498,11 +499,9 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
                 client.frame(2)
 
             # Finish the original utterance via real VAD silence endpointing.
-            seq = _feed_vad_speech(s, voiced_ms=40, silence_ms=750, seq_start=seq)
+            seq = await _feed_vad_speech(s, voiced_ms=40, silence_ms=750, seq_start=seq)
             async with asyncio.timeout(2):
-                while agent.turn is None:
-                    await asyncio.sleep(0)
-                await agent.turn
+                await agent.duplex.events.join()
 
             assert adapter.response_creates() == 0
             assert adapter.wires[0].closed
@@ -513,7 +512,7 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
             # A fresh utterance spoken under the new scope runs normally.
             adapter._batches = [_ws_reply("done fresh_scope\n")]
             old_turn = agent.turn
-            _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq)
+            await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq)
             async with asyncio.timeout(2):
                 while agent.turn is old_turn:
                     await asyncio.sleep(0)
@@ -537,6 +536,8 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
         if stage == "pending_recognition":
 
             async def fake_transcribe(self, pcm, rate):
+                if not turn1_started.is_set():
+                    return "查询状态"
                 checking.set()
                 await release_rec.wait()
                 return "点保存"
@@ -557,17 +558,19 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
                     yield "click 500 500\n"
 
         adapter = _GateAdapter()
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5, audio_gate=speech_gate())
         await agent.start()
         try:
             client.frame(1)
-            seq = _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
+            seq = await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
             async with asyncio.timeout(2):
                 await turn1_started.wait()
                 turn1 = agent.turn
                 if stage == "queued":
-                    # 60ms speech crosses VAD onset (3 chunks) without tripping 100ms barge-in gate.
-                    _feed_vad_speech(s, voiced_ms=60, silence_ms=750, seq_start=seq)
+                    # Queue an already segmented request behind the active model turn.
+                    from freefall.skydive.audio import VADUtterance
+
+                    agent._enqueue_utterance(VADUtterance(bytes(3200), 0, 100, 100), seq)
                     assert not agent._queue.empty()
                     await _create_scope(s, capture="app", target_app="Mail")
                     release_turn1.set()
@@ -576,14 +579,13 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
                         await asyncio.sleep(0)
                     await agent.turn
                 else:
-                    _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq)
+                    await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq)
                     await checking.wait()
                     await _create_scope(s, capture="app", target_app="Mail")
                     release_turn1.set()
                     release_rec.set()
                     await asyncio.gather(turn1, return_exceptions=True)
-                    while agent._speech_checks:
-                        await asyncio.sleep(0)
+                    await agent.duplex.events.join()
 
             assert adapter.calls == [1]
             assert client.commands == []
@@ -632,7 +634,7 @@ def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, mon
             [_ws_reply("click 500 500\n"), _ws_reply("done ok_after\n")],
             before_event=None if case == "before_live_act_send" else mutate_mid_stream,
         )
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5, audio_gate=speech_gate())
         await agent.start()
         try:
             client.frame(1)
@@ -654,10 +656,10 @@ def test_first_frame_startup_and_fast_audio_path_still_work():
         s = client.session
         await _create_scope(s)
         adapter = _MockWSAdapter([_ws_reply("done first_frame\n"), _ws_reply("done fast_path\n")])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate())
         await agent.start()
         try:
-            seq = _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
+            seq = await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
             async with asyncio.timeout(2):
                 while agent.turn is None:
                     await asyncio.sleep(0)
@@ -668,10 +670,11 @@ def test_first_frame_startup_and_fast_audio_path_still_work():
             assert adapter.response_creates() == 1
 
             old_turn = agent.turn
-            seq = _feed_vad_speech(s, voiced_ms=160, seq_start=seq)
-            await agent._audio_tx_queue.join()
-            assert adapter.audio_appends() >= 1
-            _feed_vad_speech(s, voiced_ms=40, silence_ms=750, seq_start=seq)
+            previous_appends = adapter.audio_appends()
+            seq = await _feed_vad_speech(s, voiced_ms=160, seq_start=seq)
+            await agent.duplex.events.join()
+            assert adapter.audio_appends() > previous_appends
+            await _feed_vad_speech(s, voiced_ms=40, silence_ms=750, seq_start=seq)
             async with asyncio.timeout(2):
                 while agent.turn is old_turn:
                     await asyncio.sleep(0)

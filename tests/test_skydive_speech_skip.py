@@ -14,8 +14,8 @@ from freefall.skydive import __main__ as cli
 from freefall.skydive.eval.trace_cases import extract_cases
 from freefall.skydive.private_replay import replay_root
 from test_qwen_direct_session import _StubAdapter, _jpeg, _pcm24k_tone
-from test_qwen_live_control import Client
-from test_skydive_private_replay import read_index, setup, start
+from test_qwen_live_control import Client, speech_gate
+from test_skydive_private_replay import Peer, read_index, setup, start
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +28,14 @@ def isolate_replays(tmp_path, monkeypatch):
 def _feed_vad_speech(
     session, *, voiced_ms: int = 160, silence_ms: int = 750, seq_start: int = 1, amp: int = 2400
 ) -> int:
+    agent = session.live
+    if agent.duplex:
+        if seq_start == 1:
+            agent.duplex.gate = speech_gate()
+        agent.feed_audio(_pcm24k_tone(voiced_ms, amp=amp))
+        if silence_ms:
+            agent.flush_audio()
+        return seq_start + voiced_ms // 20
     pcm = _pcm24k_tone(voiced_ms, amp=amp) + (bytes(int(24000 * 2 * silence_ms / 1000)) if silence_ms else b"")
     step = 960  # 20ms @ 24kHz
     seq = seq_start
@@ -35,6 +43,21 @@ def _feed_vad_speech(
         session.media(HEADER.pack(2, 0.1 + i / 48000.0, seq) + pcm[i : i + step])
         seq += 1
     return seq
+
+
+def _second_turn_session(monkeypatch):
+    from freefall.skydive.adapters import qwen_realtime
+
+    session, _, _ = setup(monkeypatch)
+
+    async def connect(*args, **kwargs):
+        # Each connection must supply its own session.created handshake.
+        peer = Peer()
+        peer.answers = iter(["done second\n"])
+        return peer
+
+    monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
+    return session
 
 
 def _replay_cases(replay_dir, capsys) -> list[dict]:
@@ -62,7 +85,7 @@ def test_real_writer_filler_barge_in_records_speech_skip_once_without_leaking_te
         peer.send = gated_send
 
         async def fake_transcribe(self, pcm, rate):
-            if asyncio.current_task() not in s.live._speech_checks:
+            if asyncio.current_task() is not s.live.duplex.worker:
                 return "后台复核文本"
             checking.set()
             await release_rec.wait()
@@ -82,7 +105,7 @@ def test_real_writer_filler_barge_in_records_speech_skip_once_without_leaking_te
                 _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2700)
                 await checking.wait()
                 release_rec.set()
-                while s.live._speech_checks:
+                while s.live.holding_input():
                     await asyncio.sleep(0.005)
                 release_turn1.set()
                 while s.live.stats["turns"] < 1 or s.live._busy:
@@ -146,7 +169,7 @@ def test_real_writer_superseded_pending_check_records_once_even_when_uncooperati
 
         async def fake_transcribe(self, pcm, rate):
             nonlocal check_n
-            if asyncio.current_task() not in s.live._speech_checks:
+            if asyncio.current_task() is not s.live.duplex.worker:
                 return "回放本地转写"
             check_n += 1
             if check_n == 1:
@@ -157,7 +180,7 @@ def test_real_writer_superseded_pending_check_records_once_even_when_uncooperati
                     pass
                 check2_retired.set()
                 return "改点这里"
-            return "帮我点确定"
+            return "改成点确定"
 
         monkeypatch.setattr(local_speech, "is_bundled", lambda _: True)
         monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", fake_transcribe)
@@ -174,6 +197,9 @@ def test_real_writer_superseded_pending_check_records_once_even_when_uncooperati
                 # Speech 3 finishes first and supersedes speech 2.
                 _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2900)
                 await check2_retired.wait()
+                # Steering cancels the turn but drains its reply on the same socket.
+                await s.live._cancel_event.wait()
+                release_turn1.set()
                 while s.live.stats["turns"] < 2 or s.live._busy:
                     await asyncio.sleep(0.005)
             await s.live_stop()
@@ -199,8 +225,7 @@ def test_real_writer_superseded_pending_check_records_once_even_when_uncooperati
 
 def test_real_writer_voice_burst_supersedes_queued_utterance(monkeypatch, capsys):
     async def run():
-        s, _, peer = setup(monkeypatch)
-        peer.answers = iter(["done second\n"])
+        s = _second_turn_session(monkeypatch)
         monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
         try:
@@ -254,7 +279,7 @@ def test_real_writer_takeover_and_stop_cancel_only_unstarted_speech(monkeypatch,
         else:
 
             async def fake_transcribe(self, pcm, rate):
-                if asyncio.current_task() not in s.live._speech_checks:
+                if asyncio.current_task() is not s.live.duplex.worker:
                     return "回放本地转写"
                 checking.set()
                 await release_rec.wait()
@@ -271,8 +296,9 @@ def test_real_writer_takeover_and_stop_cancel_only_unstarted_speech(monkeypatch,
             async with asyncio.timeout(3):
                 await cmd_sent.wait()
                 if case == "queued_takeover":
-                    # 60ms speech crosses VAD without tripping 100ms barge-in onset gate.
-                    _feed_vad_speech(s, voiced_ms=60, silence_ms=750, seq_start=seq)
+                    from freefall.skydive.audio import VADUtterance
+
+                    s.live._enqueue_utterance(VADUtterance(bytes(3200), 0, 100, 100), seq)
                     assert not s.live._queue.empty()
                 else:
                     _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2700)
@@ -333,7 +359,7 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
         peer.send = gated_send
 
         async def fake_transcribe(self, pcm, rate):
-            if asyncio.current_task() not in s.live._speech_checks:
+            if asyncio.current_task() is not s.live.duplex.worker:
                 return "回放本地转写"
             checking.set()
             await release_rec.wait()
@@ -364,7 +390,7 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
                         s.target_app = "Mail"
                 release_turn1.set()
                 release_rec.set()
-                while s.live._speech_checks or s.live._busy:
+                while s.live.holding_input() or s.live._busy:
                     await asyncio.sleep(0.005)
             await s.live_stop()
             rows = read_index(replay.dir)["events"]
@@ -399,24 +425,24 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
 @pytest.mark.parametrize("interrupt", ["takeover", "voice_barge_in"])
 def test_real_writer_pre_utterance_cancel_records_speech_skip(monkeypatch, capsys, interrupt):
     async def run():
-        s, _, peer = setup(monkeypatch)
-        peer.answers = iter(["done second\n"])
+        s = _second_turn_session(monkeypatch)
         monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
         try:
             await start(s, True)
             replay = s.live.replay
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg())
-            # Force _run_utterance to pause inside _audio_tx_queue.join() before emitting utterance.
+            # Pause after dequeue but before the first utterance event.
             joined = asyncio.Event()
             release_join = asyncio.Event()
-            s.live._audio_tx_worker = asyncio.create_task(asyncio.sleep(0))
+            run_turn = s.live._run_utterance
 
-            async def blocked_join():
+            async def paused(*args, **kwargs):
                 joined.set()
                 await release_join.wait()
+                await run_turn(*args, **kwargs)
 
-            monkeypatch.setattr(s.live._audio_tx_queue, "join", blocked_join)
+            monkeypatch.setattr(s.live, "_run_utterance", paused)
 
             seq = _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
             async with asyncio.timeout(3):
@@ -439,6 +465,8 @@ def test_real_writer_pre_utterance_cancel_records_speech_skip(monkeypatch, capsy
         expected_reason = "cancelled" if interrupt == "takeover" else "superseded"
         assert [(e["speech"], e["reason"]) for e in skips] == [(1, expected_reason)]
         cases = _replay_cases(replay.dir, capsys)
+        if interrupt == "voice_barge_in":
+            assert [(case["speech"], case["status"]) for case in cases] == [(1, "no_turn"), (2, "done")]
         assert (cases[0]["speech"], cases[0]["turn"], cases[0]["status"], cases[0]["issue"]) == (
             1,
             None,

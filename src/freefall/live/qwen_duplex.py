@@ -43,6 +43,8 @@ class Speech:
     transcript: str | None = None
     steering: bool = False
     seq: int | None = None
+    replay_id: int | None = None
+    sample_end: int = 0
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -51,6 +53,29 @@ class Speech:
 @dataclass
 class PendingSpeech(QueuedIntent):
     speech: Speech | None = None
+
+
+class SpeechMailbox(IntentMailbox):
+    """Account for unstarted speech removed by slot replacement or epoch changes."""
+
+    def __init__(self, skip):
+        super().__init__()
+        self.skip = skip
+
+    def enqueue(self, intent):
+        previous = tuple(self._pending)
+        super().enqueue(intent)
+        retained = {id(item) for item in self._pending}
+        for item in (*previous, intent):
+            if id(item) not in retained:
+                self.skip(item.speech.replay_id, "superseded")
+
+    def clear_stale(self, min_valid_epoch):
+        if min_valid_epoch > self._min_epoch:
+            for item in self._pending:
+                if item.anchor.epoch < min_valid_epoch:
+                    self.skip(item.speech.replay_id, "cancelled")
+        super().clear_stale(min_valid_epoch)
 
 
 class ObserverLane:
@@ -71,7 +96,7 @@ class QwenDuplex:
         self.calibrate = True
         self.recognizer = recognizer
         self.arbiter = BargeInArbiter()
-        self.mailbox = IntentMailbox()
+        self.mailbox = SpeechMailbox(agent._skip_speech)
         self.observer = ObserverLane(agent.s.emit)
         # One semantic epoch can span several WS generations (including a
         # discarded preview). Retiring a generation must not retire the mailbox.
@@ -141,6 +166,9 @@ class QwenDuplex:
                 self.reset_candidate(event.kind)
                 continue
             if event.kind == "open":
+                # A finished segment may still be awaiting local recognition.
+                if self.current and self.current.eou.state == EOUState.COMMITTED:
+                    self.reset_candidate("superseded")
                 busy = a._busy or not a._queue.empty() or not self.events.empty() or self.current is not None
                 speech = Speech(a._capture_authority(), (self.epoch, str(event.utterance_id)), event.speech_ts, busy)
                 if busy:
@@ -203,6 +231,8 @@ class QwenDuplex:
             self.worker = None
         self.events = asyncio.Queue()
         c, self.current = self.current, None
+        if c:
+            self.agent._skip_speech(c.replay_id, "superseded" if reason == "superseded" else "cancelled")
         if c and c.probe:
             c.probe.cancel()
         if c and c is self.owner:
@@ -231,10 +261,13 @@ class QwenDuplex:
 
     async def process(self):
         queue = self.events
-        while not queue.empty():
+        while queue is self.events and not queue.empty():
             kind, value = queue.get_nowait()
             try:
                 if kind == "begin":
+                    if value.interrupted_on_open:
+                        # A prior segment can have queued its turn since feed().
+                        self.agent._discard_queued_turns("superseded")
                     self.current = value
                     self.speaker.begin_utterance(*value.key)
                 elif (c := self.current) is not None:
@@ -262,7 +295,16 @@ class QwenDuplex:
             finally:
                 queue.task_done()
 
+    def record_voice(self, c, pcm):
+        if self.agent.replay:
+            remaining = (self.gate.sample_pos - c.sample_end) * 2
+            c.replay_id = self.agent.replay.voice(pcm, c.seq, remaining_bytes=remaining)
+
     async def discard(self, c, reason):
+        if self.current is not c:
+            return
+        skip_reason = reason if reason in ("frame_held", "sharing_disabled", "scope_changed") else "cancelled"
+        self.agent._skip_speech(c.replay_id, skip_reason)
         if c.probe:
             c.probe.cancel()
         if self.gate.utterance_id == int(c.key[1]):
@@ -303,6 +345,7 @@ class QwenDuplex:
     async def audio(self, c, event, seq):
         a = self.agent
         c.seq = seq
+        c.sample_end = event.sample_end
         voiced = not event.silent_ms
         if voiced:
             c.transcript = None
@@ -332,8 +375,11 @@ class QwenDuplex:
         if result == "cancel_to_closed":
             await self.discard(c, "speaker_rejected")
             return
-        if a._authority_block_reason(c.authority):
-            await self.discard(c, "scope_changed")
+        if reason := a._authority_block_reason(c.authority):
+            self.record_voice(c, bytes(c.eou.pcm_buf))
+            await self.discard(c, reason)
+            if not c.busy and reason != "cancelled" and self.speaker.can_dispatch_action(*c.key):
+                await a._reject_blocked(reason)
             return
         if (
             a.stream_audio_live
@@ -389,15 +435,20 @@ class QwenDuplex:
             )
             c.released = forced[-1].released_actions
         pcm = bytes(c.eou.pcm_buf)
+        self.record_voice(c, pcm)
         if c.probe:
             c.transcript = await c.probe
         elif c.busy or self.rebind or self.speaker.state.status == "collecting":
             c.transcript = await self.transcribe(pcm)
+        if self.current is not c:  # A cancelled recognizer may still return text.
+            return
         text = c.transcript or ""
         fast = self.speaker.check_fast_stop(*c.key, text, duration_s=c.voiced_ms / 1000) == "fast_stop"
         if not fast:
             if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
                 await self.discard(c, "speaker_rejected")
+                return
+            if self.current is not c:
                 return
             # Snapshot the immutable verdict, retaining profile revocation checks
             # even when begin_utterance replaces the candidate on the live lock.
@@ -420,12 +471,16 @@ class QwenDuplex:
             frame_ts=self.frame_ts(),
         )
         if fast or decision.clear_mailbox:
+            a._skip_speech(c.replay_id, "cancelled")
+            self.current = None
             self.epoch += 1
             self.mailbox.clear_stale(self.epoch)
             a._interrupt_for_voice(stop=True)
             await a.s.label("Listening")
             await self.retire("abort")
         elif c.transcript is not None and decision.branch == "absorb":
+            a._skip_speech(c.replay_id, "filler")
+            self.current = None
             if c.sent:
                 await self.retire("absorb")
             if decision.observer_reply_hint:
@@ -456,7 +511,8 @@ class QwenDuplex:
                 a._queue.put_nowait(("duplex", c))
             if resume or (c.steering and decision.cancel_inflight_step):
                 a._queue.put_nowait(("mailbox", None))
-        self.current = None
+        if self.current is c:
+            self.current = None
         self.release(c)
 
     async def prepare_preview(self):
@@ -491,14 +547,13 @@ class QwenDuplex:
                 a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
                 note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
             pcm = bytes(c.eou.pcm_buf)
-            speech = a.replay.voice(pcm, c.seq, remaining_bytes=0) if a.replay else None
             await a._run_utterance(
                 pcm,
                 note,
                 interrupted=c.busy or c.steering or c.rebound_ts is not None,
                 authority=c.authority,
                 local_transcript=c.transcript or "",
-                speech=speech,
+                speech=c.replay_id,
                 audio_seq=c.seq,
                 speech_cursor=a._cursor_from_pointer(),
                 prestreamed_audio=bool(c.sent),

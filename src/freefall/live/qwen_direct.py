@@ -1382,12 +1382,15 @@ class QwenDirectLiveAgent:
             return
         if self.duplex:
             self._pcm16_buf.extend(payload)
+            complete = len(self._pcm16_buf) // 960 * 960
+            if self.flywheel and complete:
+                self.flywheel.record_audio(
+                    time.monotonic(), resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
+                    seq=seq, client_ts=client_ts,
+                )
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
                 del self._pcm16_buf[:960]
-                if self.flywheel:
-                    self.flywheel.record_audio(time.monotonic(), resample_pcm16(packet, self.rate, SAMPLE_RATE),
-                                                seq=seq, client_ts=client_ts)
                 self.duplex.feed(packet, seq, client_ts)
             return
         now = time.monotonic()
@@ -1628,6 +1631,10 @@ class QwenDirectLiveAgent:
                 continue
             if kind == "utterance" and isinstance(payload, tuple) and len(payload) > 4:
                 self._skip_speech(payload[4], reason)
+            elif kind == "duplex":
+                self._skip_speech(payload.replay_id, reason)
+                if self.duplex and self.duplex.owner is payload:
+                    self.duplex.retire(reason)
         for item in preserved:
             self._queue.put_nowait(item)
 
@@ -2134,13 +2141,18 @@ class QwenDirectLiveAgent:
                     self._queue.put_nowait(("mailbox", None))
                 self._cancel_event.clear()
                 self._busy = True
+                self._starting_speech = payload.replay_id
                 self.turn = self._active_turn = asyncio.create_task(self.duplex.run(payload))
                 try:
                     await self.turn
                 except asyncio.CancelledError:
-                    pass
+                    reason = "superseded" if self._interrupt_reason == "voice_barge_in" else "cancelled"
+                else:
+                    reason = self._authority_block_reason(payload.authority) or "cancelled"
                 finally:
                     self._busy = False
+                self._skip_speech(self._starting_speech, reason)
+                self._starting_speech = None
                 continue
             if kind == "screen_wake":
                 reason, ratio = payload
