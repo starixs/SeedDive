@@ -285,3 +285,28 @@ def test_session(monkeypatch, tmp_path):
             store.path.write_text("{broken")
 
     asyncio.run(run())
+
+
+def test_fallback_fan_gust(tmp_path):
+    def fan(rms, count, seed):
+        x = np.random.default_rng(seed).standard_normal(count * 320 + 20)
+        y = np.convolve(x, np.ones(12) / 12, mode="valid")[: count * 320]
+        pcm = np.round(y / np.sqrt(np.mean(y**2)) * rms).clip(-32768, 32767).astype("<i2")
+        return [frame.tobytes() for frame in pcm.reshape(-1, 320)]
+
+    frames = fan(450, 150, 42) + fan(305, 1, 1) + fan(630, 5, 2) + fan(450, 50, 3)
+    for profile in (None, gate_profile_for(None, mode_override="auto")):
+        g = AudioGate(SileroDetector(tmp_path / "missing"), profile=profile)
+        assert not g.detector.available
+        for i, frame in enumerate(frames, 1):
+            assert not g.feed_packet(frame)
+            if i == 38:
+                assert g.noise_floor > 350
+        assert g.noise_floor == pytest.approx(444, abs=2)
+    metrics = g.drain_window_metrics()
+    assert metrics["ambient_rms_p50"] > 350
+    log = AudioEvalLog(tmp_path / "eval", meta=dict(
+        mic_uid="test", device_name="mic", calibrated=False, sensitivity_mode="auto", vad_backend="fallback"
+    ))
+    log.write("window", metrics)
+    assert summarize_eval_log(log.path)[0]["noise_bucket"] == "日常"

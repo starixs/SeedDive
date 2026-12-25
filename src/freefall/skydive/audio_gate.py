@@ -178,7 +178,12 @@ class AudioGate:
             detected = False
         self._stats["frames_total"] += 1
         self._stats["frames_vad_pos"] += int(detected)
-        if self.state == "closed" and not detected:
+        # Steady fan noise can pass the fallback zero-crossing test indefinitely.
+        if self.state == "closed" and p.adaptive_floor and not neural and steady:
+            self.noise_floor = mean
+            self._ambient.append(level)
+            self._room.append(level)
+        elif self.state == "closed" and not detected:
             self._ambient.append(level)
             if p.adaptive_floor:
                 self._track(level)
@@ -209,7 +214,7 @@ class AudioGate:
             )
             return detected
         voice = detected and level >= p.hold_min_rms
-        if not neural and not p.adaptive_floor:
+        if not neural:
             voice = voice and level >= self.noise_floor * p.noise_margin
         if voice:
             self._voiced.append(level)
