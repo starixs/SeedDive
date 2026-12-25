@@ -82,6 +82,11 @@ class AudioGate:
         self.shadow_open = False
         self.shadow_hits = self._shadow_silent = self._shadow_age = 0
 
+    def close_intervals(self):
+        """Settle both gates before the final window loses its room baseline."""
+        self.close_utterance()
+        self._close_shadow()
+
     def close_utterance(self):
         if self.state == "open":
             self._close()

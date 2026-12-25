@@ -213,7 +213,7 @@ class QwenDuplex:
         self._packets = 0
         if self.audio_eval:
             data = self.gate.drain_window_metrics()
-            if data["frames_total"]:
+            if data["frames_total"] or data["shadow_only_opens"] or data["calibrated_only_opens"]:
                 self.audio_eval.write("window", data)
 
     def _evaluate(self, c, outcome, reason):
@@ -276,9 +276,17 @@ class QwenDuplex:
             self.cleanup.add(self.worker)
             self.worker.add_done_callback(self.cleanup.discard)
             self.worker = None
+        # A gate can open just before cancellation, before process() sees begin.
+        if self.audio_eval:
+            while not self.events.empty():
+                kind, value = self.events.get_nowait()
+                self.events.task_done()
+                if kind == "begin":
+                    self._evaluate(value, "discarded", "cancelled")
         self.events = asyncio.Queue()
         c, self.current = self.current, None
         if c:
+            self._evaluate(c, "discarded", "cancelled")
             self.agent._skip_speech(c.replay_id, "superseded" if reason == "superseded" else "cancelled")
         if c and c.probe:
             c.probe.cancel()
@@ -300,6 +308,8 @@ class QwenDuplex:
             self.retire("cancelled")
 
     async def close(self):
+        if self.audio_eval:
+            self.gate.close_intervals()
         self._window()
         self.reset()
         await asyncio.gather(*self.cleanup, return_exceptions=True)

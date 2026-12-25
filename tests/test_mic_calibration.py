@@ -360,3 +360,36 @@ def test_eval_partial_tail_and_device_privacy(tmp_path):
     assert group["opens"] == 2 and group["speaker_rejections"] == 1
     assert group["snr_db_live"] == 12
     assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_close_during_speech(monkeypatch, tmp_path, queued):
+    path = tmp_path / "audio-eval.jsonl"
+    secret = "敏感转写内容"
+
+    async def run():
+        async with live(monkeypatch, [_Peer([])]) as (a, _, mic, _):
+            a.duplex.audio_eval = AudioEvalLog(
+                path,
+                meta=dict(mic_uid="private-uid", device_name="mic", calibrated=False,
+                          sensitivity_mode="quiet", vad_backend="injected"),
+            )
+            a.duplex.gate.profile = gate_profile_for(None, mode_override="quiet")
+            if queued:
+                for seq in range(1, 13):
+                    a.feed_audio_packet(tone(300), seq, 0.0)
+                assert a.duplex.current is None and a.duplex.gate.state == "open"
+                await a.duplex.close()
+                return
+            await mic.feed(12, tone(300))
+            assert a.duplex.gate.state == "open"
+            a.duplex.current.transcript = secret
+
+    asyncio.run(run())
+    raw = path.read_text()
+    assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    (u,) = [r for r in rows if r["kind"] == "utterance"]
+    assert (u["outcome"], u["close_reason"]) == ("discarded", "cancelled")
+    (window,) = [r for r in rows if r["kind"] == "window"]
+    assert window["opens"] == window["calibrated_only_opens"] == 1
