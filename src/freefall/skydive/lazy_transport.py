@@ -1,0 +1,188 @@
+"""Single-owner, single-turn realtime uplink. All methods run on one event loop."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .adapters.base import TurnTelemetry
+from .adapters.qwen_realtime import QwenRealtimeAdapter
+from .context import ContextManager
+from .vision import ScaledFrame
+
+
+@dataclass
+class _Commit:
+    audio_pcm: bytes | None
+    frame: ScaledFrame | None
+    user_text: str
+    on_delta: Callable[[str], None] | None
+
+
+@dataclass
+class _Turn:
+    key: tuple[int, int]
+    end: int
+    deadline: float
+    queue: asyncio.Queue[bytes | _Commit] = field(default_factory=asyncio.Queue)
+    size: int = 0
+    committing: bool = False
+    failure: Exception | None = None
+    task: asyncio.Task = field(init=False)
+
+
+class LazyTransport:
+    """Increasing (epoch, utterance_id) pairs. Cancel retires the entire epoch."""
+
+    def __init__(
+        self,
+        adapter: QwenRealtimeAdapter,
+        context: ContextManager,
+        *,
+        hot_tail_s: float = 30,
+        allowed: Callable[[int, int], bool] = lambda epoch, utterance_id: True,
+    ):
+        if not 15 <= hot_tail_s <= 30:
+            raise ValueError("hot tail must be 15–30 seconds")
+        self._adapter = adapter
+        self._context = context
+        self._allowed = allowed
+        self._tail = hot_tail_s
+        self._turn: _Turn | None = None
+        self._last = (-1, -1)
+        self._cancelled = -1
+        self._idle: asyncio.Task | None = None
+        self._closed = False
+        self._lock = asyncio.Lock()
+
+    def _check(self, t: _Turn):
+        if self._turn is not t or self._closed or t.key[0] <= self._cancelled:
+            raise asyncio.CancelledError
+        if not self._allowed(*t.key):
+            raise PermissionError("audio scope expired")
+
+    def _begin(self, key, start):
+        if self._closed or key[0] <= self._cancelled or key <= self._last:
+            raise ValueError("retired turn")
+        if not self._allowed(*key):
+            raise PermissionError("audio scope expired")
+        if self._idle:
+            self._idle.cancel()
+            self._idle = None
+        self._last = key
+        self._turn = t = _Turn(key, start, asyncio.get_running_loop().time() + 1.5)
+        t.task = asyncio.create_task(self._pump(t))
+        return t
+
+    async def send(self, epoch: int, utterance_id: int, sample_start: int, pcm16: bytes):
+        if not pcm16 or len(pcm16) > 800000 or len(pcm16) % 2 or sample_start < 0:
+            raise ValueError("invalid PCM interval")
+        key = (epoch, utterance_id)
+        async with self._lock:
+            t = self._turn or self._begin(key, sample_start)
+            if key != t.key or t.committing:
+                raise ValueError("inactive turn")
+            if t.failure:
+                raise t.failure
+            self._check(t)
+            if sample_start != t.end or t.size + len(pcm16) > 800000:
+                raise ValueError("non-contiguous or oversized utterance")
+            t.size += len(pcm16)
+            t.end += len(pcm16) // 2
+            t.queue.put_nowait(pcm16)
+
+    async def _pump(self, t):
+        try:
+            self._check(t)
+            if asyncio.get_running_loop().time() >= t.deadline:
+                raise TimeoutError("handshake expired")
+            async with asyncio.timeout_at(t.deadline):
+                await self._adapter.open(self._context.system_prompt)
+            if asyncio.get_running_loop().time() >= t.deadline:
+                raise TimeoutError("handshake expired")
+            self._check(t)
+            while isinstance(packet := await t.queue.get(), bytes):
+                self._check(t)
+                if not await self._adapter.push_live_audio(packet):
+                    raise ConnectionError("audio socket retired")
+            return await self._finish(t, packet)
+        except asyncio.CancelledError:
+            await self._adapter.retire_socket(abort=True)
+            raise
+        except Exception as exc:
+            t.failure = exc
+            await self._adapter.retire_socket(abort=True)
+
+    async def commit(
+        self,
+        epoch: int,
+        utterance_id: int,
+        *,
+        audio_pcm: bytes | None = None,
+        frame: ScaledFrame | None = None,
+        user_text: str = "",
+        on_delta: Callable[[str], None] | None = None,
+    ) -> TurnTelemetry:
+        key = (epoch, utterance_id)
+        async with self._lock:
+            t = self._turn
+            if t is None and user_text and not audio_pcm:
+                t = self._begin(key, 0)
+            if not t or t.key != key or t.committing:
+                raise ValueError("inactive turn")
+            t.committing = True
+            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta))
+        try:
+            result = await t.task
+            if t.failure:
+                raise t.failure
+            self._check(t)
+            return result
+        finally:
+            if self._turn is t:
+                self._turn = None
+                if not t.failure and not t.task.cancelled():
+                    self._idle = asyncio.create_task(self._expire(t.key))
+
+    async def _finish(self, t: _Turn, request: _Commit):
+        self._check(t)
+        audio_pcm = request.audio_pcm
+        if audio_pcm is not None and (len(audio_pcm) % 2 or len(audio_pcm) > 800000):
+            raise ValueError("invalid audio length")
+        async for delta in self._adapter.stream_turn(
+            context=self._context,
+            frame=request.frame,
+            user_text=request.user_text,
+            audio_pcm=audio_pcm,
+            required_prefix_bytes=t.size,
+        ):
+            self._check(t)
+            if request.on_delta:
+                request.on_delta(delta)
+        self._check(t)
+        return self._adapter.last_telemetry
+
+    async def _expire(self, key):
+        await asyncio.sleep(self._tail)
+        if self._last == key and self._turn is None:
+            await self._adapter.disconnect_idle()
+
+    async def cancel(self, epoch: int, reason: str):
+        async with self._lock:
+            self._cancelled = max(epoch, self._cancelled)
+            t = self._turn
+            if not t or t.key[0] > epoch:
+                return
+            self._turn = None
+            t.task.cancel(reason)
+            await self._adapter.retire_socket(abort=True)
+            await asyncio.gather(t.task, return_exceptions=True)
+
+    async def close(self):
+        self._closed = True
+        await self.cancel(self._last[0], "close")
+        if self._idle:
+            self._idle.cancel()
+            await asyncio.gather(self._idle, return_exceptions=True)
+        await self._adapter.close()
