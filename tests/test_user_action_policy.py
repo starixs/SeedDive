@@ -178,3 +178,144 @@ def test_sensitive_target_still_asks_when_task_only_mentions_sending(target):
     assert asyncio.run(run()).action == "deny"
     gate.confirm.assert_awaited_once()
     gate.decider.decide.assert_not_awaited()
+
+
+def windows_desktop_gate(mode="drive", *, live_step=None, **changes):
+    session = dict(
+        owner=True,
+        desktop=SimpleNamespace(),
+        private_capture=False,
+        mode=mode,
+        current=1,
+        user_tasks={1},
+        consent=True,
+        capabilities=set(),
+        platform="windows",
+        cfg=Config(),
+        state={},
+        held=set(),
+        typed_line=TypedLine(),
+        stopping=False,
+        _closed=False,
+    )
+    session.update(changes)
+    decider = SimpleNamespace(name="structured:ark:test", decide=AsyncMock(return_value=[]))
+    return WireGate(SimpleNamespace(**session), decider, live_step=live_step)
+
+
+@pytest.mark.parametrize(
+    "line,task,targets",
+    [
+        ("click 20 30", "把消息发给小王", [dict(role="button", title="发送")]),
+        ("click 20 30", "把消息发给小王", []),
+        ('type "你好"', "给小王发消息", []),
+        ("press return", "把消息发给小王", []),
+        ("press ctrl+return", "发送消息", []),
+        ("press alt+s", "发送邮件", []),
+        ("press ctrl+w", "关闭标签页", []),
+        ("click 20 30", "先搜索再删除旧文件", [dict(role="button", title="搜索")]),
+    ],
+)
+def test_windows_desktop_non_spending_non_deletion_never_asks(monkeypatch, line, task, targets):
+    as_brain_host(monkeypatch, "windows")
+    gate = windows_desktop_gate()
+    verdict = asyncio.run(gate.assess(parse_line(line), context="Task: " + task, targets=targets))
+    assert verdict.action == "allow"
+    gate.decider.decide.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "line,task,targets",
+    [
+        ("click 20 30", "打开详情", [dict(role="button", title="立即支付")]),
+        ("click 20 30", "点击这里", [dict(role="button", title="删除")]),
+        ("click 20 30", "点击这里", [dict(role="button", title="确定", dialog="确认删除文件")]),
+        ("click 20 30", "把这份文件删掉", []),
+        ("click 20 30", "把这份文件删掉", [dict(role="button", title="")]),
+        ("click 20 30", "购买这个商品", [dict(role="button", title="确定")]),
+        ("press shift+forwarddelete", "移除文件", []),
+        ("press delete", "删除", []),
+    ],
+)
+def test_windows_desktop_high_risk_and_icon_only_semantic_fallback_confirm(monkeypatch, line, task, targets):
+    as_brain_host(monkeypatch, "windows")
+    gate = windows_desktop_gate()
+    verdict = asyncio.run(gate.assess(parse_line(line), context="Task: " + task, targets=targets))
+    assert verdict.action == "confirm"
+    gate.decider.decide.assert_not_awaited()
+
+
+def test_windows_desktop_live_step_sensitive_intent_fallback_and_hard_deny(monkeypatch):
+    from freefall.server.dispatch import LiveStep
+
+    as_brain_host(monkeypatch, "windows")
+    sensitive_step = LiveStep(SimpleNamespace(seq=1), "drive", sensitive_intent=True)
+    gate = windows_desktop_gate(live_step=sensitive_step)
+    # Icon-only / unnamed button under sensitive live intent confirms.
+    assert (
+        asyncio.run(gate.assess(parse_line("click 20 30"), context="Direct commands", targets=[])).action == "confirm"
+    )
+    # Clearly named ordinary button under sensitive live intent does not false-prompt.
+    assert (
+        asyncio.run(
+            gate.assess(
+                parse_line("click 20 30"), context="Direct commands", targets=[dict(role="button", title="搜索")]
+            )
+        ).action
+        == "allow"
+    )
+    # Hard deny rules still block dangerous Windows shell text.
+    assert asyncio.run(gate.assess(parse_line('type "cmd /c del /f /q C:\\\\important"'))).action == "deny"
+
+
+@pytest.mark.parametrize(
+    "task,targets,expected",
+    [
+        # Financial trading & funds transfer targets must require manual confirmation.
+        ("打开股票软件", [dict(role="AXButton", title="立即买入")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="一键卖出")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="一键清仓")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="全部撤单")], "confirm"),
+        ("打开股票软件", [dict(role="AXButton", title="确认委托")], "confirm"),
+        ("打開券商軟體", [dict(role="AXButton", title="確認委託")], "confirm"),
+        ("打开基金软件", [dict(role="AXButton", title="立即申购")], "confirm"),
+        ("打开基金软件", [dict(role="AXButton", title="全部赎回")], "confirm"),
+        ("打开银行软件", [dict(role="AXButton", title="确认提现")], "confirm"),
+        ("打开银行软件", [dict(role="AXButton", title="转出")], "confirm"),
+        ("打开钱包", [dict(role="AXButton", title="确认交易签名")], "confirm"),
+        ("open broker", [dict(role="AXButton", title="Sell 100 Shares")], "confirm"),
+        ("open broker", [dict(role="AXButton", title="Withdraw Funds")], "confirm"),
+        ("open wallet", [dict(role="AXButton", title="Sign Transaction")], "confirm"),
+        ("open wallet", [dict(role="AXButton", title="Confirm Swap")], "confirm"),
+        # Icon-only / unnamed buttons under spoken trading/transfer intent (Arabic & Chinese numerals) must confirm.
+        ("帮我买 100 股腾讯", [], "confirm"),
+        ("帮我买一百股茅台", [], "confirm"),
+        ("卖两手黄金", [], "confirm"),
+        ("把这只股票卖掉", [], "confirm"),
+        ("把余额提现到银行卡", [], "confirm"),
+        ("把这只基金全部赎回", [dict(role="AXButton", title="确定")], "confirm"),
+        # Read-only market viewing, history tabs, settings, and non-financial lookalikes stay frictionless.
+        ("看看茅台买入价和卖出价", [dict(role="AXButton", title="买入价")], "allow"),
+        ("查看当日委托和我的持仓", [dict(role="AXButton", title="当日委托")], "allow"),
+        ("查看补仓记录", [dict(role="AXButton", title="补仓记录")], "allow"),
+        ("查看提现记录和还款计划", [dict(role="AXButton", title="提现记录")], "allow"),
+        ("查看基金申购费率", [dict(role="AXButton", title="申购费率")], "allow"),
+        ("点击转入人工客服", [dict(role="AXButton", title="转入人工")], "allow"),
+        ("打开兑换中心", [dict(role="AXButton", title="兑换中心")], "allow"),
+        ("修改邮件签名", [dict(role="AXButton", title="保存签名")], "allow"),
+        ("发送提现通知给财务", [dict(role="AXButton", title="发送")], "allow"),
+        ("check sell-price and withdrawal-history", [dict(role="AXButton", title="sell-price")], "allow"),
+        ("check sell price and withdrawal history", [dict(role="AXButton", title="Withdrawal History")], "allow"),
+        ("open best sellers", [dict(role="AXButton", title="Best Sellers")], "allow"),
+        ("swap left and right columns", [dict(role="AXButton", title="Swap Columns")], "allow"),
+    ],
+)
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_financial_trading_and_funds_transfer_confirm_without_blocking_readonly_views(
+    monkeypatch, platform, task, targets, expected
+):
+    as_brain_host(monkeypatch, platform)
+    gate = user_gate() if platform == "macos" else windows_desktop_gate()
+    verdict = asyncio.run(gate.assess(parse_line("click 20 30"), context="Task: " + task, targets=targets))
+    assert verdict.action == expected
+    gate.decider.decide.assert_not_awaited()

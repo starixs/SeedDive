@@ -28,7 +28,7 @@ At Starixs, we make four commitments to everyone who contributes.
 
 We’ll also share our techniques, algorithms and engineering experience with all developers and offer technical support.
 
-Got stuck during setup? Clarifying that step makes a great first pull request. You could also add an offline test for a command StarDive often mishears or integrate a model you use.
+Got stuck during setup? Clarifying that step makes a great first pull request. You could also add an offline test for a command StarDive often mishears, integrate a model you use, or join our upcoming **Intel Mac (macOS 14+) adaptation plan**.
 
 **We believe good technology should serve society.** Come build StarDive with us!
 
@@ -44,6 +44,11 @@ Got stuck during setup? Clarifying that step makes a great first pull request. Y
 |---|---|---|
 | macOS 14 or later, Apple silicon | [Download for Mac (DMG)](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) | Sign in with a Raixis account. Usage is billed in credits. Allow screen recording, Accessibility and microphone access as needed. |
 | Windows 10 or 11, x64 | [Windows desktop app (EXE)](https://www.starixs.com/downloads/stardive/en) | The [desktop build from main](clients/windows-app/README.md) supports Raixis. Check the version before downloading. The older 0.0.6 installer lacks Raixis sign-in. |
+
+> **macOS compatibility notice & adaptation plan**
+> - **Current support**: StarDive for Mac currently supports **macOS 14 or later on Apple silicon (M-series) only**. Earlier macOS versions and Intel-based Macs are not supported yet.
+> - **Upcoming adaptation plan**: We plan to start working on **Intel Mac (macOS 14+)** support next month (starting January 2027).
+> - **Join the adaptation plan**: If you have an Intel Mac or experience with macOS `x86_64` builds, packaging, or compatibility testing, we warmly invite you to join our adaptation plan via [GitHub Issues](https://github.com/starixs/StarDive/issues) or [Pull Requests](https://github.com/starixs/StarDive/compare).
 
 On Mac, open the DMG, drag **StarDive** to Applications and open it there. You can bring the running app back from the Dock or the menu bar. In StarDive 0.0.22 for Mac, press Esc twice within one second to stop the task and end voice transmission.
 
@@ -82,7 +87,7 @@ The [older 0.0.6 release](windows-ui/README.md) has different settings. The [com
 
 ## Build and try the Mac app
 
-Use an Apple silicon Mac with macOS 14 or later, Xcode or Command Line Tools and Python 3.12 or 3.13. From a new checkout, run
+Currently requires an Apple silicon Mac with macOS 14 or later (Intel Mac support on macOS 14+ is planned starting January 2027), along with Xcode or Command Line Tools and Python 3.12 or 3.13. From a new checkout, run
 
 ```sh
 git clone https://github.com/starixs/StarDive.git
@@ -130,3 +135,13 @@ StarDive was formerly named SeedDive. On macOS, the app identifier and Keychain 
 The [base branch](https://github.com/starixs/StarDive/tree/base) preserves the pre-redesign source based on [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0), six subsequent mainline commits and selected contributions. Consult the [integration ledger](docs/base/upstream.md) for pinned sources and author credits. The [original benchmarks](BENCHMARKS.md) and [earlier album demonstration](docs/seeddive/DEMO.md) describe their own builds.
 
 This is an independent community project. Starixs additions are subject to [PolyForm Noncommercial 1.0.0](LICENSE) where applicable. Existing [MIT grants](LICENSES/Freefall-MIT.txt) remain in force. See [NOTICE](NOTICE.md).
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=starixs%2FStarDive&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left" />
+ </picture>
+</a>

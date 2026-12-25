@@ -101,8 +101,10 @@ import Testing
 
     @Test func fastBrainControlFieldsAndNorm1000InkRoundTrip() throws {
         let cmd = WireCommand(cmdID: "c9", line: "wait 500", frameSeq: 12, mode: "drive",
-                              frameTs: 12.5, epoch: 4, elapsedCreditMs: 135.5, readonlyMode: false)
-        let batch = CommandsEvent(cmds: [cmd], frameSeq: 12, frameTs: 12.5, epoch: 4, readonlyMode: false)
+                              frameTs: 12.5, epoch: 4, elapsedCreditMs: 135.5, readonlyMode: false,
+                              sensitiveIntent: true)
+        let batch = CommandsEvent(cmds: [cmd], frameSeq: 12, frameTs: 12.5, epoch: 4, readonlyMode: false,
+                                  sensitiveIntent: true)
         let env = Envelope(type: EventType.commands, ts: 13.0, data: try JSONValue.from(batch))
         let back = try Envelope.decode(try env.encoded()).payload(CommandsEvent.self)
         #expect(back == batch)
@@ -110,11 +112,29 @@ import Testing
         #expect(back.cmds.first?.epoch == 4)
         #expect(back.cmds.first?.elapsed_credit_ms == 135.5)
         #expect(back.cmds.first?.readonly_mode == false)
+        #expect(back.cmds.first?.sensitive_intent == true)
 
         let ink = InkDraw(shape: "rect", params: ["x": 100, "y": 200, "w": 300, "h": 150],
                           frameSeq: 12, coordSpace: "norm_1000", frameTs: 12.5, epoch: 4, color: "#16a34a", ttlMs: 8000)
         let inkEnv = Envelope(type: EventType.inkDraw, ts: 13.0, data: try JSONValue.from(ink))
         let inkBack = try Envelope.decode(try inkEnv.encoded()).payload(InkDraw.self)
         #expect(inkBack == ink)
+    }
+
+    @Test func questionKindAndOptionsRoundTrip() throws {
+        let say = SayEvent(text: "要操作哪个页面？", kind: "question", options: ["微信", "浏览器"])
+        let sayEnv = Envelope(type: EventType.say, ts: 14.0, data: try JSONValue.from(say))
+        let sayBack = try Envelope.decode(try sayEnv.encoded()).payload(SayEvent.self)
+        #expect(sayBack == say)
+        #expect(sayBack.kind == "question")
+        #expect(sayBack.options == ["微信", "浏览器"])
+
+        let transcript = LiveTranscript(role: "agent", text: "要操作哪个页面？", final: true,
+                                        kind: "question", options: ["微信", "浏览器"])
+        let trEnv = Envelope(type: EventType.liveTranscript, ts: 14.5, data: try JSONValue.from(transcript))
+        let trBack = try Envelope.decode(try trEnv.encoded()).payload(LiveTranscript.self)
+        #expect(trBack == transcript)
+        #expect(trBack.kind == "question")
+        #expect(trBack.options == ["微信", "浏览器"])
     }
 }

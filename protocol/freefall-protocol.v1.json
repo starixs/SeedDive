@@ -482,7 +482,8 @@
         "frame_seq": {"type": "integer", "minimum": 0},
         "frame_ts": {"type": "number", "minimum": 0, "description": "Source frame timestamp on the session or client clock for local stale-context fencing."},
         "epoch": {"type": "integer", "minimum": 0, "description": "Monotonically increasing turn/arbitration epoch for rejecting commands from superseded turns."},
-        "readonly_mode": {"type": "boolean", "description": "True when this batch is read-only and must refuse mutating desktop input."}
+        "readonly_mode": {"type": "boolean", "description": "True when this batch is read-only and must refuse mutating desktop input."},
+        "sensitive_intent": {"type": "boolean", "description": "True when the active user instruction involves spending/payment or deletion, so clients can confirm ambiguous or icon-only targets."}
       },
       "examples": [
         {"cmds": [{"cmd_id": "0001", "line": "click 640 360", "seq": 17, "frame_seq": 17, "mode": "dry-run", "target": {"x": 640, "y": 360, "display": 1}}]},
@@ -496,12 +497,12 @@
                  "then": {"required": ["seq", "frame_seq", "mode"],
                           "properties": {"mode": {"const": "background"}, "line": {"pattern": "^click [0-9]+ [0-9]+$"},
                                          "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false, "single_window": false,
-                                         "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false}}}],
+                                         "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false}}}],
       "if": {"required": ["single_window"]},
       "then": {"required": ["mode", "frame_seq"],
                "properties": {"mode": {"const": "background"}, "line": {"enum": ["press left", "press right", "press up", "press down"]},
                               "target": false, "element": false, "image": false, "open_folder": false, "after_click": false, "ax_only": false,
-                              "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false}},
+                              "frame_ts": false, "epoch": false, "elapsed_credit_ms": false, "readonly_mode": false, "sensitive_intent": false}},
       "properties": {
         "cmd_id": {"type": "string"},
         "line": {"type": "string"},
@@ -513,6 +514,7 @@
         "epoch": {"type": "integer", "minimum": 0, "description": "Monotonically increasing turn/arbitration epoch for dropping commands from superseded turns."},
         "elapsed_credit_ms": {"type": "number", "minimum": 0, "description": "Elapsed milliseconds already credited since frame capture toward a wait command."},
         "readonly_mode": {"type": "boolean", "description": "True when the command originates from a read-only turn; clients must refuse mutating desktop input."},
+        "sensitive_intent": {"type": "boolean", "description": "True when the active user instruction involves spending/payment or deletion; clients may require manual confirmation for icon-only or generic targets."},
         "mode": {"enum": ["dry-run", "background", "drive", "guide"]},
         "target": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
                    "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "display": {"$ref": "#/$defs/DisplayId"}}},
@@ -536,7 +538,8 @@
                    {"cmd_id": "c_8", "line": "type \"test\"", "seq": 25, "frame_seq": 25, "mode": "background", "after_click": "c_4"},
                    {"cmd_id": "c_5", "line": "type \"test\"", "frame_seq": 19, "mode": "background", "after_click": "c_4"},
                    {"cmd_id": "c_9", "line": "wait 500", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "elapsed_credit_ms": 140.5},
-                   {"cmd_id": "c_10", "line": "click 120 80", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "readonly_mode": true}]
+                   {"cmd_id": "c_10", "line": "click 120 80", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "readonly_mode": true},
+                   {"cmd_id": "c_11", "line": "click 120 80", "seq": 27, "frame_seq": 27, "mode": "drive", "frame_ts": 13.0, "epoch": 3, "sensitive_intent": true}]
     },
     "SafetyEvent": {
       "x-events": ["computer.safety.started", "computer.safety.finished"], "x-direction": "brain-to-client", "x-swift": "SafetyEvent",
@@ -592,8 +595,13 @@
     "Say": {
       "x-events": ["say"], "x-direction": "brain-to-client", "x-swift": "SayEvent",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string"}},
-      "examples": [{"text": "This is a dry run."}]
+      "properties": {
+        "text": {"type": "string"},
+        "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
+        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."}
+      },
+      "examples": [{"text": "This is a dry run."},
+                   {"text": "要操作哪个页面？", "kind": "question", "options": ["微信", "浏览器"]}]
     },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",
@@ -655,7 +663,9 @@
       "properties": {
         "role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"},
         "confirm_id": {"type": "string", "minLength": 1},
-        "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+        "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
+        "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."}
       },
       "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
       "then": {
@@ -663,6 +673,7 @@
         "properties": {"role": {"const": "user"}, "final": {"const": true}, "text": {"enum": ["允许本次", "allow once"]}}
       },
       "examples": [{"role": "agent", "text": "Opening the search field", "final": false},
+                   {"role": "agent", "text": "要操作哪个页面？", "final": true, "kind": "question", "options": ["微信", "浏览器"]},
                    {"role": "user", "text": "允许本次", "final": true, "confirm_id": "0004", "audio_seq": 73}]
     },
     "LiveActivity": {

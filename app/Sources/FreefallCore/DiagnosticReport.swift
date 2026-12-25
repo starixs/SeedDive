@@ -64,11 +64,11 @@ public enum DiagnosticReport {
 
     /// What the user is told before copying.
     public static let contents = "Copies the app and macOS versions, mode, model name, which permissions are on, "
-        + "whether a key is saved, the last task's state, and error lines from the brain logs, for a GitHub issue. "
+        + "whether a key is saved, the last task's state, redacted per-step agent call traces, and error lines from the brain logs, for a GitHub issue. "
         + "No keys, no request text and nothing seen on screen."
 
     /// Lines kept from each log, newest last.
-    public static let logLines = 200
+    public static let logLines = 300
     static let lineLimit = 300
 
     /// The report as plain text. `logs` are (file name, contents), current
@@ -157,6 +157,7 @@ public enum DiagnosticReport {
 
     /// The line to keep (maybe shortened), or nil to leave it out.
     static func allowed(_ line: String) -> String? {
+        if let trace = allowedAgentTrace(line) { return trace }
         // "task 3 done: <summary>": the summary is the model's words about
         // the screen. Keep the status only. Other statuses keep their message
         // up to its first ": " ("task 3 stopped: Task stopped"): what follows
@@ -175,6 +176,116 @@ public enum DiagnosticReport {
         if prefixes.contains(where: { line.hasPrefix($0) }) { return line }
         if line.firstMatch(of: #/^[A-Za-z_][\w.]*(Error|Exception|Warning|Exit|Interrupt)\b/#) != nil { return line }
         return nil
+    }
+
+    private static let agentTraceEnumValues: [String: Set<String>] = [
+        "agent": ["skydive", "planner", "seed"],
+        "ev": ["session_start", "step", "tool", "turn_end", "session_end"],
+        "in": ["voice", "text", "wake", "routine", "other"],
+        "mode": ["drive", "background", "guide", "dry-run", "other"],
+        "capture": ["screen", "app", "other"],
+        "tier": ["cruise", "inspect", "recalled", "other"],
+        "inspect_src": ["none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn", "other"],
+        "hires": ["none", "ok", "same_res", "timeout", "no_cap", "blocked", "cancelled", "other"],
+        "ctrl": ["continue", "observe", "inspect", "recall", "done", "asked", "failed", "blocked", "cancelled", "other"],
+        "effect": ["observed", "unknown", "not_checked"],
+        "outcome": ["done", "asked", "failed", "cancelled", "blocked", "max_steps", "max_turns",
+                    "error", "incomplete", "stopped", "stuck", "timeout", "unverified", "ok", "other"],
+        "tool": ["cua_run_code", "act", "draw", "task", "inspect", "find", "say", "check", "submit_task", "other"],
+    ]
+
+    private static let agentTraceIntKeys: Set<String> = [
+        "turn", "step", "idx", "tiles", "zooms", "steps", "turns",
+        "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
+        "cmds", "roi_blk", "barge", "ws_roll", "compactions",
+        "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok",
+    ]
+
+    private static let agentTraceVerbs: Set<String> = [
+        "click", "double", "double_click", "right_click", "move", "drag", "scroll",
+        "type", "key", "press", "open", "wait", "inspect", "ask", "note", "task",
+        "say", "load_history", "draw_box", "draw_circle", "draw_arrow", "draw_line",
+        "draw_label", "draw_ink", "highlight", "copy", "clear", "done", "none", "other",
+    ]
+
+    private static let agentTraceReceipts: Set<String> = [
+        "ok", "dispatched", "verified", "waited", "scheduled_inspect", "recalled",
+        "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
+        "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "skipped_stale_context", "stale_target", "stale_view", "no_ack", "effect_unknown",
+        "rejected", "blocked_readonly", "blocked_mode_guide", "open_not_found",
+        "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
+        "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
+    ]
+
+    private static let agentTraceCaps: Set<String> = [
+        "frame_inspect", "tile_grid", "ax", "direct", "jev", "none",
+    ]
+
+    private static let agentTraceErrors: Set<String> = [
+        "realtime_timeout", "response_cancelled", "response_incomplete", "response_failed",
+        "provider_error", "frame_held", "no_frame", "cancelled", "stale_target", "stale_view",
+        "no_ack", "effect_unknown", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "open_not_found", "open_unavailable", "open_needs_location", "draw_failed",
+        "authority_blocked", "start_failed", "scope_changed", "sharing_disabled",
+        "window_lost", "app_not_in_front", "off_target_app", "off_target_window",
+        "post_permission_denied", "timeout", "stuck", "stopped", "unverified", "other",
+    ]
+
+    private static let agentTraceAllKeys: Set<String> = Set(agentTraceEnumValues.keys)
+        .union(agentTraceIntKeys)
+        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err"])
+
+    /// Strictly validates a content-free `agent.trace key=value ...` line so tampered
+    /// or malformed log lines can never smuggle user text, paths, URLs, or secrets.
+    static func allowedAgentTrace(_ line: String) -> String? {
+        guard line.hasPrefix("agent.trace ") else { return nil }
+        let parts = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count >= 3, parts[0] == "agent.trace" else { return nil }
+        var seen: Set<String> = []
+        for rawToken in parts.dropFirst() {
+            let token = String(rawToken)
+            guard let eq = token.firstIndex(of: "=") else { return nil }
+            let key = String(token[..<eq])
+            let val = String(token[token.index(after: eq)...])
+            guard agentTraceAllKeys.contains(key), !seen.contains(key), !val.isEmpty else { return nil }
+            guard val.firstMatch(of: #/^[A-Za-z0-9_.:/+,-]{1,80}$/#) != nil else { return nil }
+            if val.contains("://") || val.contains("..") || val.contains("@") || val.contains("\\")
+                || val.hasPrefix("/") || val.hasPrefix("~") {
+                return nil
+            }
+            if val.firstMatch(of: #/(?i)(?:^sk-[a-z0-9_-]{8,}|bearer|api[_-]?key|token|secret|password)/#) != nil {
+                return nil
+            }
+            if let allowedEnums = agentTraceEnumValues[key] {
+                guard allowedEnums.contains(val) else { return nil }
+            } else if agentTraceIntKeys.contains(key) {
+                guard val.allSatisfy(\.isASCII) && val.allSatisfy(\.isNumber) else { return nil }
+            } else if key == "src" || key == "sent" {
+                guard val.firstMatch(of: #/^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/#) != nil else { return nil }
+            } else if key == "ts" {
+                guard val.firstMatch(of: #/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/#) != nil else { return nil }
+            } else if key == "sid" {
+                guard val.firstMatch(of: #/^[0-9a-f]{4,16}$/#) != nil else { return nil }
+            } else if key == "task" {
+                guard val.firstMatch(of: #/^[A-Za-z0-9_-]{1,24}$/#) != nil else { return nil }
+            } else if key == "model" {
+                guard val.firstMatch(of: #/^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,63}$/#) != nil else { return nil }
+            } else if key == "verbs" {
+                guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceVerbs.contains(String($0)) }) else { return nil }
+            } else if key == "rcpt" {
+                guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceReceipts.contains(String($0)) }) else { return nil }
+            } else if key == "caps" {
+                guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceCaps.contains(String($0)) }) else { return nil }
+            } else if key == "err" {
+                guard agentTraceErrors.contains(val)
+                    || val.firstMatch(of: #/^[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Warning|Timeout|Cancelled)$/#) != nil
+                else { return nil }
+            }
+            seen.insert(key)
+        }
+        guard seen.contains("agent"), seen.contains("ev") else { return nil }
+        return line
     }
 
     /// Keys out, quoted text blanked (a typed line or a title in quotes),

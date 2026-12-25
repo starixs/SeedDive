@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime};
+use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, SampleResult};
+use freefall_client_core::pacing::FrameGate;
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{
@@ -337,6 +338,9 @@ struct Stream {
     last: Option<CachedFrame>,
     /// True when WGC delivered a newer frame since the last `latest()` read.
     dirty: bool,
+    /// Last validated window origin `[left, top]` from `grab_planned`, so
+    /// single-window `sample_change` samples the exact same region as `composite`.
+    last_origin: Option<[f64; 2]>,
 }
 
 impl Stream {
@@ -351,6 +355,7 @@ impl Stream {
             size,
             last: None,
             dirty: false,
+            last_origin: None,
         })
     }
 
@@ -404,6 +409,51 @@ impl Stream {
         }
         self.last = None;
         false
+    }
+
+    /// Non-blocking drain of any newer WGC frame queued since the last read.
+    /// Returns `Ok(true)` when a new frame was read into `self.last`, or
+    /// `Ok(false)` when the OS delivered no new pixels (0 GPU readback).
+    fn try_poll_fresh(&mut self, d3d: &D3d, upper_bound: Instant) -> Result<bool, String> {
+        let newest = drain_frames(
+            || self.pool.TryGetNextFrame(),
+            |frame| {
+                let _ = frame.Close();
+            },
+        )
+        .inspect_err(|_| {
+            self.last = None;
+            self.dirty = false;
+        })
+        .map_err(err("next frame"))?;
+        let Some(f) = newest else {
+            return Ok(false);
+        };
+        self.last = None;
+        self.dirty = false;
+        let content = f.ContentSize().map_err(err("content size"))?;
+        if !frame::has_pixels(content.Width, content.Height) {
+            let _ = f.Close();
+            return Err("capture: target minimized or resizing".into());
+        }
+        let (captured_at, _) = frame_captured_at(&f, upper_bound);
+        let surface = f.Surface().map_err(err("surface"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+        // SAFETY: the surface wraps a D3D11 texture on our device.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+        let img = d3d.read(&texture, content);
+        let _ = f.Close();
+        if content.Width != self.size.Width || content.Height != self.size.Height {
+            self.pool
+                .Recreate(&d3d.winrt, FORMAT, 2, content)
+                .map_err(err("recreate"))?;
+            self.size = content;
+        }
+        self.last = Some(CachedFrame {
+            image: img?,
+            captured_at,
+        });
+        Ok(true)
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
@@ -558,6 +608,12 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Dense 256x160 3-plane color change gate for zero-encode 30 FPS local sampling.
+    gate: FrameGate,
+    /// Sample grid and change flag from the most recent `grab`, committed into
+    /// `gate` by `commit_sent_frame` ONLY when the frame genuinely changed
+    /// (heartbeats never reset the gradual-change baseline).
+    pending_commit: Option<(Vec<u8>, bool)>,
 }
 
 impl WinCapture {
@@ -594,6 +650,8 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            gate: FrameGate::default(),
+            pending_commit: None,
         })
     }
 
@@ -615,6 +673,8 @@ impl WinCapture {
             self.streams.remove(&key);
         }
         self.monitors = fresh;
+        self.gate.reset();
+        self.pending_commit = None;
     }
 
     fn monitor_stream(&mut self, display: u32, upper_bound: Instant) -> Result<(&Bgra, [i32; 4]), String> {
@@ -673,7 +733,10 @@ impl WinCapture {
         }
     }
 
-    fn encode(&self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(&mut self, img: Bgra, dpi: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+        let grid = FrameGate::sample_bgra(&img.data, img.width, img.height);
+        let changed = self.gate.diff(&grid, img.width, img.height).is_some();
+        self.pending_commit = Some((grid, changed));
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
         let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
         let img = frame::fit(img, max_edge);
@@ -772,6 +835,187 @@ impl Capture for WinCapture {
         }
         changed
     }
+
+    fn supports_local_sampling(&self) -> bool {
+        true
+    }
+
+    fn sample_change(&mut self, display: u32, plan: &CapturePlan) -> Result<SampleResult, String> {
+        let now = Instant::now();
+        let Some(keep) = &plan.keep else {
+            let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize).copied() else {
+                return Err("capture: unknown display".into());
+            };
+            let key = -(display as isize);
+            let Some(stream) = self.streams.get_mut(&key) else {
+                return Ok(SampleResult::Sampled {
+                    changed: true,
+                    changed_rect: None,
+                    captured_at: Some(now),
+                });
+            };
+            let fresh = stream.try_poll_fresh(&self.d3d, now)?;
+            let captured_at = stream.last.as_ref().and_then(|c| c.captured_at);
+            if !fresh && self.gate.has_baseline() {
+                return Ok(SampleResult::Idle { captured_at });
+            }
+            let Some(cached) = stream.last.as_ref() else {
+                return Ok(SampleResult::Idle { captured_at: None });
+            };
+            if !same_extent(m.rect, cached.image.width, cached.image.height) {
+                return Ok(SampleResult::Sampled {
+                    changed: true,
+                    changed_rect: None,
+                    captured_at: cached.captured_at,
+                });
+            }
+            let local_x0 = (plan.region[0] - m.rect[0] as f64).floor().max(0.0) as u32;
+            let local_y0 = (plan.region[1] - m.rect[1] as f64).floor().max(0.0) as u32;
+            let local_x1 =
+                ((plan.region[0] - m.rect[0] as f64 + plan.region[2]).ceil().max(0.0) as u32).min(cached.image.width);
+            let local_y1 =
+                ((plan.region[1] - m.rect[1] as f64 + plan.region[3]).ceil().max(0.0) as u32).min(cached.image.height);
+            let (rw, rh) = (local_x1.saturating_sub(local_x0), local_y1.saturating_sub(local_y0));
+            if rw == 0 || rh == 0 {
+                return Err("capture: region outside the display".into());
+            }
+            let grid = FrameGate::sample_bgra_region(
+                &cached.image.data,
+                cached.image.width,
+                cached.image.height,
+                [local_x0, local_y0, rw, rh],
+            );
+            let rect = self.gate.diff(&grid, rw, rh);
+            return Ok(SampleResult::Sampled {
+                changed: rect.is_some(),
+                changed_rect: rect,
+                captured_at: cached.captured_at,
+            });
+        };
+
+        let target = self.target.ok_or("capture: Private mode without a bound target")?;
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Ok(SampleResult::Sampled {
+                changed: true,
+                changed_rect: None,
+                captured_at: Some(now),
+            });
+        }
+        let stream_hwnds: Vec<isize> = self.streams.keys().copied().filter(|&k| k > 0).collect();
+        if stream_hwnds.is_empty() || !self.gate.has_baseline() {
+            return Ok(SampleResult::Sampled {
+                changed: true,
+                changed_rect: None,
+                captured_at: Some(now),
+            });
+        }
+        let mut any_fresh = false;
+        let mut latest_cap: Option<Instant> = None;
+        for &hwnd in &stream_hwnds {
+            // Fast per-HWND ownership verification (< 0.05 ms, no EnumWindows).
+            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+            if pid != target.pid {
+                return Ok(SampleResult::Sampled {
+                    changed: true,
+                    changed_rect: None,
+                    captured_at: Some(now),
+                });
+            }
+            if let Some(stream) = self.streams.get_mut(&hwnd) {
+                if stream.try_poll_fresh(&self.d3d, now)? {
+                    any_fresh = true;
+                }
+                if let Some(c) = stream.last.as_ref().and_then(|f| f.captured_at) {
+                    latest_cap = Some(latest_cap.map_or(c, |prev| prev.max(c)));
+                }
+            }
+        }
+        if !any_fresh {
+            return Ok(SampleResult::Idle {
+                captured_at: latest_cap,
+            });
+        }
+        // Single-window fast path: when `plan.region` fits completely inside
+        // the captured window surface (exact same pixel space as `composite`),
+        // sample directly with zero compositing and zero full-frame cloning!
+        if let [only_hwnd] = stream_hwnds.as_slice()
+            && let Some(stream) = self.streams.get(only_hwnd)
+            && let (Some(cached), Some([ox, oy])) = (stream.last.as_ref(), stream.last_origin)
+        {
+            let rx = plan.region[0] - ox;
+            let ry = plan.region[1] - oy;
+            let rw = plan.region[2].round().max(1.0) as u32;
+            let rh = plan.region[3].round().max(1.0) as u32;
+            if rx >= 0.0
+                && ry >= 0.0
+                && (rx as u32).saturating_add(rw) <= cached.image.width
+                && (ry as u32).saturating_add(rh) <= cached.image.height
+            {
+                let grid = FrameGate::sample_bgra_region(
+                    &cached.image.data,
+                    cached.image.width,
+                    cached.image.height,
+                    [rx as u32, ry as u32, rw, rh],
+                );
+                let rect = self.gate.diff(&grid, rw, rh);
+                return Ok(SampleResult::Sampled {
+                    changed: rect.is_some(),
+                    changed_rect: rect,
+                    captured_at: latest_cap,
+                });
+            }
+        }
+        // Multi-window target fallback: composite using live rects.
+        let windows = probe::windows();
+        let order = winlist::paint_order(&windows, target);
+        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
+        for (hwnd, rect) in order {
+            let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+                self.streams.remove(&hwnd);
+                continue;
+            }
+            for k in keep {
+                if let Some(part) = intersect(rect, *k)
+                    && let Some(cached) = self.streams.get(&hwnd).and_then(|s| s.last.as_ref())
+                {
+                    images.push((cached.image.clone(), rect, part));
+                }
+            }
+        }
+        if images.is_empty() {
+            return Ok(SampleResult::Idle { captured_at: None });
+        }
+        let layers: Vec<Layer> = images
+            .iter()
+            .map(|(img, rect, part)| Layer {
+                image: img,
+                origin: [rect[0], rect[1]],
+                keep: *part,
+            })
+            .collect();
+        let comp = frame::composite(plan.region, &layers);
+        let grid = FrameGate::sample_bgra(&comp.data, comp.width, comp.height);
+        let rect = self.gate.diff(&grid, comp.width, comp.height);
+        Ok(SampleResult::Sampled {
+            changed: rect.is_some(),
+            changed_rect: rect,
+            captured_at: latest_cap,
+        })
+    }
+
+    fn commit_sent_frame(&mut self) {
+        if let Some((grid, changed)) = self.pending_commit.take()
+            && (changed || !self.gate.has_baseline())
+        {
+            self.gate.commit(grid);
+        }
+    }
+
+    fn reset_sampling(&mut self) {
+        self.gate.reset();
+        self.pending_commit = None;
+    }
 }
 
 impl WinCapture {
@@ -849,6 +1093,9 @@ impl WinCapture {
         for (hwnd, rect, part) in wanted {
             let (cached, frame_pending) = self.window_frame(hwnd, &live, grab_started)?;
             let cached = cached.clone();
+            if let Some(stream) = self.streams.get_mut(&hwnd) {
+                stream.last_origin = Some([rect[0], rect[1]]);
+            }
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.

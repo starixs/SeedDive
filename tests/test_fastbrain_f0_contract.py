@@ -235,7 +235,15 @@ def test_fastbrain_wire_commands_carry_frame_ts_epoch_and_elapsed_credit_ms(monk
 
             newest = s.ring.newest()
             assert newest is not None
-            step = LiveStep(newest, "drive", frame_ts=31.25, epoch=2, elapsed_credit_ms=140.5, readonly_mode=False)
+            step = LiveStep(
+                newest,
+                "drive",
+                frame_ts=31.25,
+                epoch=2,
+                elapsed_credit_ms=140.5,
+                readonly_mode=False,
+                sensitive_intent=True,
+            )
             await s.live_act(["wait 300"], step=step)
         finally:
             await agent.close()
@@ -255,6 +263,7 @@ def test_fastbrain_wire_commands_carry_frame_ts_epoch_and_elapsed_credit_ms(monk
         assert third["epoch"] == 2
         assert third["elapsed_credit_ms"] == pytest.approx(140.5)
         assert third["readonly_mode"] is False
+        assert third["sensitive_intent"] is True
 
     asyncio.run(run())
 
@@ -308,3 +317,118 @@ def test_fastbrain_ink_draw_converges_to_norm1000_with_capability_and_keeps_lega
     assert all("coord_space" not in d for d in legacy)
     assert legacy[0]["params"] == {"x": 100, "y": 100, "w": 300, "h": 75, "label": "保存"}
     assert legacy[5]["params"] == {"x": 420, "y": 140, "text": "⚠ 核对"}
+
+
+@pytest.mark.parametrize(
+    "instruction,expected_sensitive",
+    [
+        ("把消息发给小王", None),
+        ("发送付款提醒", None),
+        ("看看茅台买入价和当日委托", None),
+        ("查看提现记录和还款计划", None),
+        ("修改邮件签名", None),
+        ("把这个文件删掉", True),
+        ("确认付款下单", True),
+        ("帮我买 100 股腾讯", True),
+        ("把这只基金全部赎回", True),
+        ("提现 5000 元到银行卡", True),
+    ],
+)
+def test_fastbrain_propagates_sensitive_intent_only_for_spending_or_deletion(
+    monkeypatch, instruction, expected_sensitive
+):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder, frame_size=(1280, 800))
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.consent = True
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.platform = "macos"
+        s.capabilities.add("seed.direct")
+        adapter = _StubAdapter(["click 500 500\n", "done ok\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_dsl_deltas=False)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 50.0, 1) + _jpeg(1280, 800))
+            await agent._run_utterance(None, user_note=instruction, text_input=True)
+        finally:
+            await agent.close()
+
+        cmds = [m for m in ws.messages if m.get("type") == "computer.commands"]
+        assert len(cmds) == 1
+        VALIDATOR.validate(cmds[0])
+        wire = cmds[0]["data"]["cmds"][0]
+        assert wire.get("sensitive_intent") is expected_sensitive
+
+    asyncio.run(run())
+
+
+def test_fastbrain_ask_options_and_choice_continuation_preserves_sensitive_intent(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordingWS(holder, frame_size=(1280, 800))
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.consent = True
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.platform = "macos"
+        s.capabilities.add("seed.direct")
+        adapter = _StubAdapter(
+            [
+                "ask 要删除哪个应用的草稿？ | 微信 | 浏览器\n",
+                "click 500 500\n",
+                "done ok\n",
+                "ask 要发到哪个页面？ | 飞书 | 钉钉\n",
+            ]
+        )
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_dsl_deltas=False)
+        await agent.start()
+        try:
+            s.media(HEADER.pack(1, 60.0, 1) + _jpeg(1280, 800))
+            # Turn 1: text request triggers structured ask with clickable options.
+            await agent._run_utterance(None, user_note="帮我删掉旧草稿", text_input=True)
+            says = [m for m in ws.messages if m.get("type") == "say"]
+            assert len(says) == 1
+            VALIDATOR.validate(says[0])
+            assert says[0]["data"] == {
+                "text": "要删除哪个应用的草稿？",
+                "kind": "question",
+                "options": ["微信", "浏览器"],
+            }
+            assert agent._pending_ask_options == ["微信", "浏览器"]
+
+            # Turn 2: clicking an option continues the original deletion goal and keeps sensitive_intent=True.
+            await agent._run_utterance(None, user_note="微信", text_input=True)
+            cmds = [m for m in ws.messages if m.get("type") == "computer.commands"]
+            assert len(cmds) == 1
+            VALIDATOR.validate(cmds[0])
+            assert cmds[0]["data"]["cmds"][0].get("sensitive_intent") is True
+            assert agent.context.primary_goal is not None
+            assert agent.context.primary_goal.text == "帮我删掉旧草稿"
+
+            # Turn 3: voice utterance ask emits schema-valid live.transcript with kind=question & options.
+            await agent._run_utterance(bytes(640))
+            transcripts = [
+                m
+                for m in ws.messages
+                if m.get("type") == "live.transcript" and m.get("data", {}).get("role") == "agent"
+            ]
+            assert len(transcripts) == 1
+            VALIDATOR.validate(transcripts[0])
+            assert transcripts[0]["data"]["kind"] == "question"
+            assert transcripts[0]["data"]["options"] == ["飞书", "钉钉"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

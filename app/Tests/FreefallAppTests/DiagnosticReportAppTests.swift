@@ -59,3 +59,25 @@ private func reportState(logDir: URL) -> (AppState, CapturePasteboard) {
     #expect(!text.contains("sk-proj-reportsecret"))
     #expect(!text.contains("Dana"), "neither the request nor the model's summary")
 }
+
+@MainActor @Test func copyAReportIncludesSanitizedPerStepAgentTraces() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-trace-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (s, board) = reportState(logDir: dir)
+    let step1 = "agent.trace ts=2026-12-25T06:40:01Z agent=skydive sid=0123abcd turn=1 step=1 idx=0 ev=step in=voice mode=drive tier=cruise inspect_src=none hires=none src=1280x800 sent=1088x704 tiles=748 verbs=inspect ctrl=inspect rcpt=scheduled_inspect ttft_ms=35 dur_ms=90"
+    let step2 = "agent.trace ts=2026-12-25T06:40:02Z agent=skydive sid=0123abcd turn=1 step=2 idx=1 ev=step in=voice mode=drive tier=inspect inspect_src=model hires=ok src=2048x1280 sent=1792x1120 tiles=1960 verbs=click ctrl=observe rcpt=dispatched ttft_ms=42 dur_ms=130"
+    try """
+        brain listening on ws://127.0.0.1:8765
+        \(step1)
+        \(step2)
+        unallowlisted private utterance about Dana
+        """.write(to: s.brain.logURL, atomically: true, encoding: .utf8)
+
+    s.copyReport()
+    let text = try #require(board.text)
+    #expect(text.contains("--- brain.log: 3 lines kept, 1 left out ---"))
+    #expect(text.contains(step1))
+    #expect(text.contains(step2))
+    #expect(!text.contains("Dana"))
+}
