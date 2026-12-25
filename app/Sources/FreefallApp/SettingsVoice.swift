@@ -420,12 +420,19 @@ private struct SpeakerProfileSection: View {
         return status.enrolled ? tr("已录入 · 未开启", "Enrolled · Off") : tr("未启用", "Off")
     }
 
+    private var tagStyle: (Color, Color) {
+        guard let status = flow.status else { return (P.ink2, P.quiet) }
+        if status.broken || (status.enabled && !status.available) { return (P.hold, P.warning) }
+        if status.enabled { return (P.success, P.positive) }
+        return (P.ink2, P.quiet)
+    }
+
     var body: some View {
         SeedCard(padding: 16) {
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 12) {
-                    PreferenceHint(tr("默认关闭。开启后，快脑仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅存本机钥匙串，录入音频不上传。",
-                                      "Off by default. Fast Brain responds only to you, reducing interference from conversations and TV. The template stays in this Mac’s Keychain. Enrollment audio stays on this Mac."))
+                    PreferenceHint(tr("默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅存本机钥匙串，录入音频不上传。",
+                                      "Off by default. Hands-free voice responds only to you, reducing interference from conversations and TV. The template stays in this Mac’s Keychain. Enrollment audio stays on this Mac."))
                     if busy {
                         PreferenceHint(tr("暂停聆听并结束当前任务后可调整声纹设置。",
                                           "Pause listening and finish the current task to change your voiceprint."))
@@ -436,6 +443,11 @@ private struct SpeakerProfileSection: View {
                     }
                     if flow.phase == .recording || flow.phase == .preparing {
                         progress
+                    } else if flow.phase == .enrolling {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            PreferenceHint(tr("正在提取并保存声纹到本机钥匙串…", "Extracting and saving your voiceprint to Keychain…"))
+                        }
                     } else if let status = flow.status {
                         controls(status).disabled(busy || flow.phase != .idle)
                     } else if flow.phase == .checking {
@@ -443,10 +455,11 @@ private struct SpeakerProfileSection: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
             } label: {
+                let (fg, bg) = tagStyle
                 HStack {
                     Text(tr("个人声纹（可选）", "Personal voiceprint (optional)"))
                     Spacer()
-                    StatusTag(text: label, color: P.ink2, pillFill: P.quiet)
+                    StatusTag(text: label, color: fg, pillFill: bg)
                 }
             }
         }
@@ -485,8 +498,9 @@ private struct SpeakerProfileSection: View {
             Button(tr("删除并重录", "Delete and re-enroll"), role: .destructive) { controller.delete() }
         } else {
             if status.enrolled {
-                Toggle(tr("仅响应我的声音", "Respond only to my voice"),
-                       isOn: Binding(get: { status.enabled }, set: controller.toggle))
+                PreferenceSwitch(tr("仅响应我的声音", "Respond only to my voice"),
+                                 tr("仅在连续语音开启时生效，可随时关闭。", "Applies to hands-free voice only. Turn off anytime."),
+                                 Binding(get: { status.enabled }, set: controller.toggle))
                     .disabled(!status.enabled && !status.available)
             }
             HStack {
