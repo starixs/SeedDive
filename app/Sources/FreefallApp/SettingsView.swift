@@ -84,7 +84,6 @@ struct SettingsView: View {
     @ViewState var showSharingDetails = false
     @ViewState var showDiagnosticDetails = false
     @ViewState var showOptionalKeys = false
-    @ViewState var showLocalSpeech = false
     @ViewState var updateSpeaker = false
     @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?

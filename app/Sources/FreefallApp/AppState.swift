@@ -524,6 +524,10 @@ final class AppState: ObservableObject {
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
     @Published var voiceLocal: Bool {
         didSet {
+            if edition == .official {
+                if voiceLocal { voiceLocal = false }
+                return
+            }
             if voiceLocal != oldValue {
                 endDoubaoLive()
                 shortcutsChanged?()
@@ -1025,6 +1029,10 @@ final class AppState: ObservableObject {
     @Published var speechModel: String {
         didSet {
             guard speechModel != oldValue else { return }
+            if edition == .official {
+                if !speechModel.isEmpty { speechModel = "" }
+                return
+            }
             defaults.set(speechModel, forKey: "speechModel")
             if !speechModel.isEmpty && (live || session?.hasDrainingLive == true) { endLive(notify: true) }
             shortcutsChanged?()
@@ -1033,6 +1041,7 @@ final class AppState: ObservableObject {
     }
 
     func installSpeechModel(_ id: String) {
+        guard edition != .official else { return }
         speechModels.install(id) { [weak self] in
             self?.speechModel = id
         }
@@ -1596,7 +1605,7 @@ final class AppState: ObservableObject {
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
-        speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
+        speechModel = edition == .official ? "" : (LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? "")
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
@@ -1607,7 +1616,7 @@ final class AppState: ObservableObject {
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
         autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
-        voiceLocal = d.bool(forKey: "voiceLocal")
+        voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
@@ -1659,9 +1668,11 @@ final class AppState: ObservableObject {
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live sends audio to its model, so it stays off.
-    var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
+    var voiceKeptLocal: Bool { edition != .official && (voiceLocal || !speechModel.isEmpty) }
     var brainArguments: [String] {
-        let args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+        let local = edition == .official ? false : voiceLocal
+        let model = edition == .official ? "" : speechModel
+        let args = BrainLaunch.Voice(local: local, language: voiceLanguage, model: model).serveArguments
         return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
     }
 
@@ -1689,6 +1700,7 @@ final class AppState: ObservableObject {
 
     /// Turning on local speech ends Live before we restart our brain.
     func setVoiceLocal(_ on: Bool) {
+        guard edition != .official else { return }
         voiceLocal = on
         if on && (live || session?.hasDrainingLive == true) { endLive(notify: true) }
         brainSettingsChanged()

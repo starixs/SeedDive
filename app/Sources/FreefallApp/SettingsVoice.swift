@@ -261,15 +261,7 @@ extension SettingsView {
                 }
             }
         }
-        if isOfficial && state.speechModel.isEmpty {
-            SeedCard(padding: 16) {
-                DisclosureGroup(tr("本机离线转写（可选）", "On-device transcription (optional)"), isExpanded: $showLocalSpeech) {
-                    SpeechRecognitionSection(state: state, embedded: true).padding(.top, 12)
-                }
-                .font(T.headline)
-                .foregroundStyle(P.ink)
-            }
-        } else {
+        if !isOfficial {
             SpeechRecognitionSection(state: state)
         }
         spokenReplies

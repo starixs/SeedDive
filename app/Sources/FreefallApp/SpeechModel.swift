@@ -118,13 +118,11 @@ final class SpeechModels: ObservableObject {
 struct SpeechRecognitionSection: View {
     @ObservedObject var state: AppState
     @ObservedObject var models: SpeechModels
-    var embedded = false
     @Environment(\.onboardingStatic) var preview
 
-    init(state: AppState, embedded: Bool = false) {
+    init(state: AppState) {
         self.state = state
         self.models = state.speechModels
-        self.embedded = embedded
     }
 
     @ViewBuilder private var content: some View {
@@ -153,16 +151,8 @@ struct SpeechRecognitionSection: View {
     }
 
     var body: some View {
-        Group {
-            if embedded {
-                VStack(alignment: .leading, spacing: 14) {
-                    content
-                }
-            } else {
-                PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
-                    content
-                }
-            }
+        PreferenceGroup(tr("转写模型", "Speech recognition"), icon: "character.bubble") {
+            content
         }.onAppear {
             if !preview { models.refresh() }
         }

@@ -554,3 +554,101 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     last.events.disconnected("fixture")
     #expect(state.status == .unreachable("fixture") && section.note == normal)
 }
+
+@MainActor
+private func collectAccessibilityText(_ view: NSView) -> [String] {
+    var out: [String] = []
+    func visit(_ node: AnyObject) {
+        if let s = node.accessibilityLabel?(), !s.isEmpty { out.append(s) }
+        if let s = node.accessibilityTitle?(), !s.isEmpty { out.append(s) }
+        if let ax = node as? NSAccessibilityElement, let s = ax.accessibilityValue() as? String, !s.isEmpty {
+            out.append(s)
+        } else if let obj = node as? NSObject, obj.responds(to: #selector(NSAccessibilityElement.accessibilityValue)),
+                  let s = obj.perform(#selector(NSAccessibilityElement.accessibilityValue))?.takeUnretainedValue() as? String,
+                  !s.isEmpty {
+            out.append(s)
+        }
+        for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
+    }
+    visit(view)
+    return out
+}
+
+@MainActor
+@Test func officialBuildDropsLocalTranscriptionEntryAndIgnoresStoredLocalSpeech() {
+    _ = NSApplication.shared
+    let suite = "com.starixs.StarDive.official-no-local-stt"
+    KeychainStore.service = suite
+    AppState.keyPresence.clear()
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set("sensevoice:small", forKey: "speechModel")
+    store.set(true, forKey: "voiceLocal")
+
+    let official = AppState(store: store, edition: .official)
+    official.keyIsSaved = { _ in false }
+    official.applyBrainSettings = {}
+    official.raixisStatus = .signedIn(.init(
+        email: "demo@example.com",
+        displayName: "Demo",
+        credits: 100,
+        skydiveAvailable: true
+    ))
+
+    #expect(official.speechModel.isEmpty)
+    #expect(!official.voiceLocal)
+    #expect(!official.voiceKeptLocal)
+    #expect(!official.brainArguments.contains("--stt"))
+    #expect(official.hostedSkydive && official.usesSkydive)
+    #expect(official.doubaoLiveRefusal == nil)
+
+    var brainRestarts = 0
+    official.applyBrainSettings = { brainRestarts += 1 }
+    official.speechModel = "sensevoice:small"
+    official.voiceLocal = true
+    official.setVoiceLocal(true)
+    official.installSpeechModel("sensevoice:small")
+    #expect(official.speechModel.isEmpty && !official.voiceLocal && !official.voiceKeptLocal)
+    #expect(brainRestarts == 0)
+    #expect(official.doubaoLiveRefusal == nil)
+    #expect(store.string(forKey: "speechModel") == "sensevoice:small")
+    #expect(store.bool(forKey: "voiceLocal"))
+
+    official.settingsPane = .voice
+    let officialHost = NSHostingView(
+        rootView: VStack { SettingsView(state: official).voice }
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.onboardingStatic, true)
+            .frame(width: 620, height: 1400)
+    )
+    officialHost.frame = CGRect(x: 0, y: 0, width: 620, height: 1400)
+    officialHost.layoutSubtreeIfNeeded()
+    let officialText = collectAccessibilityText(officialHost)
+    #expect(officialText.contains { $0.contains(tr("千问实时语音", "Qwen Live")) })
+    #expect(!officialText.contains { $0.contains(tr("本机离线转写", "On-device transcription")) })
+    #expect(!officialText.contains { $0.contains(tr("转写模型", "Speech recognition")) && $0 != tr("语音识别", "Speech recognition") })
+    #expect(!officialText.contains { $0.contains("SenseVoice") })
+    #expect(!officialText.contains { $0.contains(tr("本机 Whisper", "local Whisper")) })
+
+    // Open-source edition retains persisted local transcription and Settings > Voice entry.
+    let oss = AppState(store: store, edition: .openSource)
+    oss.keyIsSaved = { _ in false }
+    oss.applyBrainSettings = {}
+    #expect(oss.speechModel == "sensevoice:small")
+    #expect(oss.voiceLocal)
+    #expect(oss.voiceKeptLocal)
+    #expect(oss.brainArguments.contains("--stt"))
+    oss.settingsPane = .voice
+    let ossHost = NSHostingView(
+        rootView: VStack { SettingsView(state: oss).voice }
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.onboardingStatic, true)
+            .frame(width: 620, height: 1600)
+    )
+    ossHost.frame = CGRect(x: 0, y: 0, width: 620, height: 1600)
+    ossHost.layoutSubtreeIfNeeded()
+    let ossText = collectAccessibilityText(ossHost)
+    #expect(ossText.contains { $0.contains("SenseVoice") })
+    #expect(ossText.contains { $0.contains(tr("本机 Whisper", "local Whisper")) })
+}
