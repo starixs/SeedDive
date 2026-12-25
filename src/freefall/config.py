@@ -36,6 +36,10 @@ RAIXIS_SKYDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
+def _default_data_dir() -> str:
+    return str(Path.home() / ".stardive")
+
+
 def is_ark_live_spec(spec: str) -> bool:
     """True for Doubao Seed / Coze models and Volcengine Ark / Raixis endpoints (`ep-*`) using Responses voice clips."""
     vendor, model = split_spec(spec)
@@ -349,8 +353,7 @@ class Config:
     seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    seed_trace: bool = False  # Independent of raw session logs.
-    data_dir: str = str(Path.home() / ".stardive")
+    data_dir: str = field(default_factory=lambda: _default_data_dir())
     # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).

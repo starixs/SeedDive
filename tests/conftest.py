@@ -55,6 +55,16 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
     would answer where the test expects an error. Tests that need one set
     FREEFALL_MODELS_DIR themselves."""
     monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path_factory.mktemp("speech-models")))
+    monkeypatch.setenv("SKYDIVE_AUDIO_CACHE", str(tmp_path_factory.mktemp("skydive-audio-cache")))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_data_dir_in_tests(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Prevent default Config().data_dir from writing into the host ~/.stardive folder."""
+    from freefall import config as config_mod
+
+    data_dir = str(tmp_path_factory.mktemp("stardive-data"))
+    monkeypatch.setattr(config_mod, "_default_data_dir", lambda: data_dir)
 
 
 @pytest.fixture(autouse=True)
