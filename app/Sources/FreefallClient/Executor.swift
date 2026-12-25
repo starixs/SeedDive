@@ -73,6 +73,8 @@ public final class Executor {
     }
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
+    /// Last frame mapping used by execute(), for optional no_target_app diagnostics.
+    var lastMapping: Mapping?
     /// Optional client-side AX pre-click guard (`ClickPacing` countdown) for zero-server-gate modes.
     public var localAXGuard: LocalAXGuard?
     public let poster: EventPoster
@@ -285,6 +287,23 @@ public final class Executor {
 
     // MARK: - Target resolution
 
+    /// Optional diagnostic for no_target_app: only writes when
+    /// ~/.stardive/executor-debug exists. Never logs command payloads otherwise.
+    func logNoTarget(_ cmd: Command, cursor: CGPoint?, directPixels: Bool) {
+        guard FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.stardive/executor-debug") else { return }
+        let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/StarDive/executor.log")
+        let m = lastMapping
+        let line = String(
+            format: "%@ no_target_app cmd=%@ cursor=(%@) directPixels=%d mode=%@ targetApp=%@ shot=%dx%d display=(%.0f,%.0f,%.0f,%.0f)\n",
+            ISO8601DateFormatter().string(from: Date()), cmd.verb,
+            cursor.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil",
+            directPixels ? 1 : 0, mode.rawValue, targetApp ?? "nil",
+            m?.shotW ?? 0, m?.shotH ?? 0,
+            m?.display.x ?? 0, m?.display.y ?? 0, m?.display.widthPt ?? 0, m?.display.heightPt ?? 0
+        )
+        Apps.appendDiagnostic(line, to: url)
+    }
+
     public func targetPID(at point: CGPoint?) -> pid_t? {
         targetPID(at: point, waitForLaunch: true)
     }
@@ -370,7 +389,7 @@ public final class Executor {
             commandID == nil && afterClick == nil && targetApp != nil && linkedDisplay == nil && Self.isFolderGesture(cmd)) {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
-        if let afterClick {
+        if let afterClick, !isWebApp(lastPID) {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
                   targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
@@ -395,6 +414,7 @@ public final class Executor {
         } catch {
             return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")
         }
+        lastMapping = mapping
         let cursor: CGPoint? = cmd.point.flatMap { p in
             mapping.map { m in let g = m.toGlobal(Double(p.x), Double(p.y)); return CGPoint(x: g.x, y: g.y) }
         }
@@ -453,6 +473,7 @@ public final class Executor {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
                 guard let stack = windowStack() else {
+                    logNoTarget(cmd, cursor: cursor, directPixels: directPixels)
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                 }
                 if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
@@ -477,6 +498,7 @@ public final class Executor {
                 if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }) {
                     guard let target = keyTarget() else {
                         releaseAll()  // keys an earlier `hold` line left down
+                        logNoTarget(cmd, cursor: cursor, directPixels: directPixels)
                         return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                     }
                     // A click just before may still be bringing it forward: wait
@@ -617,6 +639,10 @@ public final class Executor {
                     folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
                     singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
+        func failNoTarget() -> ExecOutcome {
+            logNoTarget(cmd, cursor: cursor, directPixels: directPixels)
+            return fail("no_target_app")
+        }
 
         switch cmd {
         case .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
@@ -625,7 +651,7 @@ public final class Executor {
             usleep(useconds_t(max(0, ms)) * 1000)
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .inspect:
-            guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
+            guard let p = cursor, let pid = targetPID(at: p) else { return failNoTarget() }
             let node = AXNode.application(pid: pid).element(at: p)
             return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
         default:
@@ -658,13 +684,13 @@ public final class Executor {
                 pid = target.pid
                 capture = target
             } else {
-                guard let owner = Apps.pidAt(cursor, excluding: [ownPID]) else { return fail("no_target_app") }
+                guard let owner = Apps.pidAt(cursor, excluding: [ownPID]) else { return failNoTarget() }
                 pid = owner
                 guard let instance = ProcessIdentity.of(owner) else { return fail("stale_target") }
                 capture = instance
             }
         } else {
-            guard let target = targetPID(at: cursor) else { return fail("no_target_app") }
+            guard let target = targetPID(at: cursor) else { return failNoTarget() }
             if let bound = boundTarget() {
                 guard target == bound.pid, targetAlive(bound) else { return fail("stale_target") }
                 capture = bound
@@ -686,7 +712,7 @@ public final class Executor {
             releaseAll()
             return fail("off_target_window")
         }
-        if let selection, case .type(let text) = cmd {
+        if let selection, case .type(let text) = cmd, !isWebApp(pid) {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         if let folder {
@@ -1113,6 +1139,9 @@ public final class Executor {
 
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent], expected: AXNode? = nil, bound: Bool = false) -> ExecOutcome? {
+        // Browsers arm omnibox navigation and page onChange from real key events,
+        // not from AX writes. Returning nil falls back to key events.
+        guard !isWebApp(app.pid) else { return nil }
         let focus = app.focused
         if let expected, focus.map({ CFEqual($0.element, expected.element) }) != true {
             return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -1284,6 +1313,16 @@ public final class Executor {
         guard let id = Bundle(url: app)?.bundleIdentifier?.lowercased() else { return false }
         return NSWorkspace.shared.urlsForApplications(toOpen: url)
             .contains { Bundle(url: $0)?.bundleIdentifier?.lowercased() == id }
+    }
+    /// Browsers navigate and update their fields from real key events, not from
+    /// AX writes: an AX-written omnibox value never arms the browser's
+    /// autocomplete, so Return does not navigate (and an AX-written web input
+    /// never fires the page's onChange, so submit uses a stale value). Type into
+    /// a browser with key events instead of setting AX values.
+    func isWebApp(_ pid: pid_t?) -> Bool {
+        guard let pid, let bundleURL = NSRunningApplication(processIdentifier: pid)?.bundleURL,
+              let http = URL(string: "https://example.com") else { return false }
+        return isBrowser(bundleURL, http)
     }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
