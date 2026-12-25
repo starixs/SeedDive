@@ -264,6 +264,11 @@ public final class Executor {
     /// inconclusive, so the executor must not insert the same text again.
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
+    /// after selecting a row from an initially empty selection (G8). Never replays input.
+    public var folderMenuSettleTimeout: Double = 0.25
+    var folderMenuSettleStepUs: useconds_t = 15_000
+    var folderMenuSleep: (useconds_t) -> Void = { usleep($0) }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -321,7 +326,7 @@ public final class Executor {
     /// Marks the time this executor acts, so nothing it posts can approve
     /// the confirmation pill.
     var injected = InjectedInput.shared
-    private var activePreDispatchCheck: (() -> String?)?
+    var activePreDispatchCheck: (() -> String?)?
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
