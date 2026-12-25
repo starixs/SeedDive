@@ -20,7 +20,7 @@ class _Sherpa:
         cfg.silero_vad.model = str(path)
         cfg.silero_vad.min_speech_duration = 0.064
         cfg.silero_vad.min_silence_duration = 0.032
-        cfg.silero_vad.max_speech_duration = 35
+        cfg.silero_vad.max_speech_duration = 3600
         cfg.num_threads = 1
         self.vad = sherpa.VoiceActivityDetector(cfg, buffer_size_in_seconds=40)
 

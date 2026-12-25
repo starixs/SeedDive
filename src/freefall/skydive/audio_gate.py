@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import time
-from collections import deque
+from collections import Counter, deque
+from statistics import median
 from dataclasses import dataclass
 from typing import Callable, Literal
 
+from ..audio.mic_calibration import GateProfile, db, percentile, _COUNTERS
 from ..audio.silero import SileroDetector
 from ..live.base import resample_pcm16
 from .audio import pcm_rms, pcm_zcr
@@ -38,6 +40,7 @@ class AudioGate:
         *,
         clock: Callable[[], float] = time.monotonic,
         clock_offset_s: float = 0,
+        profile: GateProfile | None = None,
         max_pending_bytes: int | None = None,
         max_utterance_ms: int | None = None,
     ):
@@ -50,6 +53,12 @@ class AudioGate:
         self.max_samples = None if max_utterance_ms is None else 16 * max_utterance_ms
         self.sample_pos = 0
         self.utterance_id = 0
+        self.profile = profile or GateProfile()
+        self._stats = Counter()
+        self._ambient = deque(maxlen=3000)
+        self._room = deque(maxlen=50)
+        self._voiced = []
+        self._opening_floor = 0.0
         self._levels = deque(maxlen=38)
         self._pre = bytearray()
         self.reset()
@@ -57,7 +66,11 @@ class AudioGate:
     def reset(self):
         self._last_ts = self._last_now = None
         self._pending_bytes = 0
-        self.noise_floor = 0.0
+        self.noise_floor = self.profile.initial_noise_floor
+        self._room.clear()
+        self.shadow_noise_floor = 0.0
+        self.shadow_hits = self._shadow_silent = self._shadow_age = 0
+        self.shadow_open = False
         self._levels.clear()
         self._close()
 
@@ -82,19 +95,115 @@ class AudioGate:
             reason,
         )
 
-    def _voice(self, pcm: bytes) -> bool:
+    def drain_window_metrics(self):
+        result = {k: self._stats[k] for k in _COUNTERS}
+        ambient = percentile(self._ambient, 0.5) if self._ambient else self.noise_floor
+        result.update(
+            duration_s=result["frames_total"] * 0.02,
+            ambient_rms_p50=ambient,
+            ambient_rms_p95=percentile(self._ambient, 0.95) if self._ambient else self.noise_floor,
+            ambient_dbfs_p50=db(ambient),
+            noise_floor_end=self.noise_floor,
+        )
+        self._ambient.clear()
+        self._stats.clear()
+        return result
+
+    def last_utterance_metrics(self):
+        level = median(self._voiced) if self._voiced else 0.0
+        return dict(
+            speech_rms_p50=level, noise_floor_at_open=self._opening_floor, snr_db_live=db(level, self._opening_floor)
+        )
+
+    def _track(self, level):
+        self._room.append(level)
+        target = median(self._room)
+        if not self.noise_floor:
+            if len(self._room) >= 10:
+                self.noise_floor = target
+        else:
+            self.noise_floor += (target - self.noise_floor) * (0.08 if target > self.noise_floor else 0.04)
+
+    def _onset(self, hits, eligible, threshold, age, floor):
+        if not eligible:
+            return 0, False
+        hits += 1
+        if (
+            hits == 1
+            and self.detector.available
+            and self.detector.backend != "firered"
+            and age == 2
+            and self._levels[-2] >= threshold
+        ):
+            hits += 1
+        if hits < 5:
+            return hits, False
+        if not self.detector.available:
+            levels = list(self._levels)[-5:]
+            if max(levels) <= min(levels) * 2 and not (floor and max(levels) > floor * 2):
+                return hits, False
+        return hits, True
+
+    def _voice(self, pcm, silence):
         level = pcm_rms(pcm)
         self._levels.append(level)
         neural = self.detector.available
-        detected = self.detector.feed(pcm) >= 0.5 if neural else False
-        if not detected and len(self._levels) == 38:
+        prob = self.detector.feed(pcm) if neural else float(0.012 <= pcm_zcr(pcm) <= 0.38)
+        p = self.profile
+        detected = prob >= p.vad_threshold
+        mean = 0.0
+        steady = False
+        if len(self._levels) == 38 and (not neural or prob < max(0.5, p.vad_threshold)):
             mean = sum(self._levels) / 38
-            if sum((x - mean) ** 2 for x in self._levels) <= 38 * (0.20 * mean) ** 2:
-                self.noise_floor = mean
-                self._escaped = self.state == "open" and not neural and mean >= 300
-        if neural:
-            return level >= 300 and detected
-        return level >= max(300, self.noise_floor * 1.5) and 0.012 <= pcm_zcr(pcm) <= 0.38
+            steady = sum((x - mean) ** 2 for x in self._levels) <= 38 * (0.20 * mean) ** 2
+            if steady:
+                if not neural or not detected:
+                    if not p.adaptive_floor:
+                        self.noise_floor = mean
+                    self._escaped = self.state == "open" and not neural and mean >= 300
+                if not neural or prob < 0.5:
+                    self.shadow_noise_floor = mean
+        if not neural and level < min(p.hold_min_rms if self.state == "open" else p.min_rms, 300):
+            detected = False
+        self._stats["frames_total"] += 1
+        self._stats["frames_vad_pos"] += int(detected)
+        if self.state == "closed" and not detected:
+            self._ambient.append(level)
+            if p.adaptive_floor:
+                self._track(level)
+
+        # Replay the original onset and hangover on the same model verdict.
+        threshold = max(300, self.shadow_noise_floor * 1.5)
+        shadow_voice = prob >= 0.5 and level >= (300 if neural else threshold)
+        if self.shadow_open:
+            self._shadow_silent = 0 if shadow_voice else self._shadow_silent + 20
+            if self._shadow_silent >= silence or (steady and not neural and mean >= 300):
+                self.shadow_open = False
+                self.shadow_hits = self._shadow_age = self._shadow_silent = 0
+        else:
+            self._shadow_age += 1
+            self.shadow_hits, self.shadow_open = self._onset(
+                self.shadow_hits,
+                shadow_voice and level >= threshold,
+                threshold,
+                self._shadow_age,
+                self.shadow_noise_floor,
+            )
+            if self.shadow_open:
+                self._stats["shadow_default_opens"] += 1
+                self._stats["shadow_only_opens"] += int(self.state == "closed")
+                self._shadow_started = True
+        if self.state == "closed":
+            self._stats["frames_blocked_by_rms"] += int(
+                detected and level < max(p.min_rms, self.noise_floor * p.noise_margin)
+            )
+            return detected
+        voice = detected and level >= p.hold_min_rms
+        if not neural and not p.adaptive_floor:
+            voice = voice and level >= self.noise_floor * p.noise_margin
+        if voice:
+            self._voiced.append(level)
+        return voice
 
     def feed_packet(
         self,
@@ -127,30 +236,30 @@ class AudioGate:
         self._pending_bytes = 0
         self.sample_pos += 320
         try:
-            voice = self._voice(pcm)
+            self._shadow_started = False
+            voice = self._voice(pcm, 650 if target_silence_ms is None else target_silence_ms)
         except RuntimeError:
             events.append(self._event("reset", reason="inference"))
             self.reset()
             return events
         if self.state == "closed":
             self._pre.extend(pcm)
-            del self._pre[:-min(8000, 2 * (self.max_samples or 4000))]
-            threshold = max(300, self.noise_floor * 1.5)
-            self._hits = self._hits + 1 if voice and self._levels[-1] >= threshold else 0
-            # The first 32 ms verdict covers the entire first 20 ms packet too.
-            if (
-                self._hits == 1 and self.detector.available and self.detector.backend != "firered"
-                and len(self._pre) == 1280 and self._levels[-2] >= threshold
-            ):
-                self._hits += 1
-            if self._hits >= 5:
-                levels = list(self._levels)[-5:]
-                if (
-                    not self.detector.available
-                    and max(levels) <= min(levels) * 2
-                    and not (self.noise_floor and max(levels) > self.noise_floor * 2)
-                ):
-                    return events
+            del self._pre[: -min(8000, 2 * (self.max_samples or 4000))]
+            threshold = max(self.profile.min_rms, self.noise_floor * self.profile.noise_margin)
+            previous = self._hits
+            self._hits, opened = self._onset(
+                self._hits, voice and self._levels[-1] >= threshold, threshold, len(self._pre) // 640, self.noise_floor
+            )
+            if previous and not self._hits:
+                self._stats["false_bursts_suppressed"] += 1
+            if opened:
+                self._stats["opens"] += 1
+                if self._shadow_started:
+                    self._stats["shadow_only_opens"] -= 1
+                if not self.shadow_open:
+                    self._stats["calibrated_only_opens"] += 1
+                self._opening_floor = self.noise_floor
+                self._voiced = list(self._levels)[-5:]
                 self.state = "open"
                 self.utterance_id += 1
                 self._speech_ts = ts - 0.08
@@ -169,6 +278,8 @@ class AudioGate:
         events.append(self._event("audio", pcm, end=end))
         hard = end == limit_end
         if hard or self._escaped or self._silent >= (650 if target_silence_ms is None else target_silence_ms):
+            if self._escaped:
+                self._stats["steady_escapes"] += 1
             reason = "limit" if hard else "steady" if self._escaped else "silence"
             events.append(self._event("close", reason=reason, end=end))
             self._close()

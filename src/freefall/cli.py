@@ -1807,6 +1807,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=cmd_serve)
+    mic = sub.add_parser("mic-calibrate", help="Manage per-microphone acoustic calibration")
+    mic.set_defaults(func=cmd_mic_calibrate)
+    commands = mic.add_subparsers(dest="action", required=True)
+    for name in ("status", "select", "set-mode", "calibrate", "delete"):
+        command = commands.add_parser(name)
+        command.add_argument("--mic-uid", required=name in ("select", "calibrate", "delete"))
+        command.add_argument("--mic-name", default="")
+        if name == "set-mode":
+            command.add_argument("mode")
+        if name == "calibrate":
+            command.add_argument("--rate", default="24000")
+            command.add_argument("--ambient-seconds", default="3")
+            command.add_argument("--also-enroll-speaker", action="store_true")
+    report = commands.add_parser("report")
+    report.add_argument("--days", default="7")
+    report.add_argument("--json", action="store_true")
+
     speaker = sub.add_parser("speaker-profile", help="Manage the optional Mac voiceprint")
     speaker.set_defaults(func=cmd_speaker_profile)
     actions = speaker.add_subparsers(dest="action", required=True)
@@ -2265,6 +2282,77 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+
+
+def _mic_enroll(pcm):
+    from importlib.util import find_spec
+
+    from .audio import speaker_embedding as speaker
+    from .audio.speaker_profile import MacSpeakerProfileStore
+
+    try:
+        root = speaker.default_speaker_models_root()
+        if not find_spec("sherpa_onnx") or not speaker.models_ready(root):
+            return False, "请先准备本机声纹组件和模型。"
+        vector = speaker.SpeakerEncoder(root).enroll_16k(pcm)
+        store = MacSpeakerProfileStore()
+        enabled = store.status(expected_model_sha256=speaker.MODEL_SHA256) == "enabled"
+        store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=enabled)
+        return True, "个人声纹已更新，开关保持原状。"
+    except Exception:
+        return False, "声纹未更新，请检查本机模型、钥匙串和录音。"
+
+
+def cmd_mic_calibrate(args):
+    from .audio.mic_calibration import MicProfileStore, analyze_calibration, format_eval_report, summarize_eval_log
+    from .audio.silero import SileroDetector
+    from .audio.sources import resample
+
+    try:
+        store = MicProfileStore()
+        if args.action == "report":
+            days = int(args.days)
+            if days <= 0:
+                raise ValueError
+            rows = summarize_eval_log(store.path.with_name("audio-eval.jsonl"), days=days)
+            print(json.dumps(rows, ensure_ascii=False) if args.json else format_eval_report(rows))
+            return 0
+        uid, name = args.mic_uid, args.mic_name
+        if uid is not None and not uid.strip():
+            raise ValueError
+        updated, note = False, ""
+        if args.action == "select":
+            store.select_mic(uid, name)
+        elif args.action == "delete":
+            store.delete_profile(uid)
+        elif args.action == "set-mode":
+            store.set_mode(uid, args.mode, name)
+        elif args.action == "calibrate":
+            rate, seconds = int(args.rate), float(args.ambient_seconds)
+            if not 8000 <= rate <= 192000 or not 2 <= seconds <= 6:
+                raise ValueError
+            split = int(rate * seconds) * 2
+            pcm = sys.stdin.buffer.read(split + rate * 30 + 1)
+            if len(pcm) % 2 or not rate * 8 <= len(pcm) - split <= rate * 30:
+                raise ValueError
+            speech = resample(pcm[split:], rate, 16000)
+            ambient = resample(pcm[:split], rate, 16000)
+            try:
+                analysis = analyze_calibration(ambient, speech, vad=SileroDetector())
+            except RuntimeError:
+                analysis = analyze_calibration(ambient, speech)
+            store.save_calibration(uid, name, analysis)
+            if args.also_enroll_speaker:
+                updated, note = _mic_enroll(speech)
+        payload = store.status_payload(uid, name)
+        payload.update(speaker_updated=updated, speaker_note=note)
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+        return 0
+    except (ValueError, OverflowError):
+        print("error 请检查参数和录音长度，确保自然朗读至少 1.5 秒。")
+    except Exception:
+        print("error 无法完成麦克风操作，请检查本机配置与目录权限。")
+    return 1
 
 
 def cmd_speaker_profile(args):
