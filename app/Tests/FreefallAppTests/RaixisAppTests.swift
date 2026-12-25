@@ -604,13 +604,16 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     #expect(official.doubaoLiveRefusal == nil)
 
     var brainRestarts = 0
-    official.applyBrainSettings = { brainRestarts += 1 }
+    var shortcutRefreshes = 0
+    official.brainIsRunning = { true }
+    official.stopOwnBrain = { brainRestarts += 1 }
+    official.shortcutsChanged = { shortcutRefreshes += 1 }
     official.speechModel = "sensevoice:small"
     official.voiceLocal = true
     official.setVoiceLocal(true)
     official.installSpeechModel("sensevoice:small")
     #expect(official.speechModel.isEmpty && !official.voiceLocal && !official.voiceKeptLocal)
-    #expect(brainRestarts == 0)
+    #expect(brainRestarts == 0 && shortcutRefreshes == 0)
     #expect(official.doubaoLiveRefusal == nil)
     #expect(store.string(forKey: "speechModel") == "sensevoice:small")
     #expect(store.bool(forKey: "voiceLocal"))
