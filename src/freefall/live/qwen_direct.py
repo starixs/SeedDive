@@ -118,7 +118,6 @@ _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
 )
-_INPUT_VERBS = frozenset({"click", "double_click", "right_click", "move", "drag", "scroll", "type", "key", "open"})
 _READONLY_HINT = "当前为只读请求，请只用标注和文字说明回复，不要发出键鼠或打开应用指令。"
 _READONLY_DISPLAY_HINT = (
     "用户提到的屏幕属于只读参考屏或尚未确认的操作屏，不能对其发送键鼠或打开应用指令，"
@@ -977,7 +976,7 @@ class QwenDirectLiveAgent:
 
     async def close(self) -> None:
         try:
-            await self.stop_stream(emit_draft=False)
+            await self.stop_stream()
         finally:
             if self._write_worker is not None:
                 await asyncio.shield(self._write_worker)
@@ -997,44 +996,12 @@ class QwenDirectLiveAgent:
         self._barge_recording = False
         self._speech_ready.set()
 
-    def _take_idle_draft_pcm(self) -> bytes | None:
-        """Synchronously claim unfinished idle speech PCM before shutdown cancels tools."""
-        if self.is_running_task() or not self.vad.is_speaking:
-            return None
-        utt = self.vad.flush()
-        self._pcm16_buf.clear()
-        self._speech_authority = None
-        self.onset_gate.reset()
-        self._discard_pending_audio()
-        if utt is None or not utt.pcm:
-            return None
-        return utt.pcm
-
-    async def _transcribe_idle_draft(self, pcm: bytes) -> str | None:
-        """Transcribe claimed idle speech locally as an unsubmitted draft (zero cloud tokens)."""
-        try:
-            if not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT):
-                return None
-            recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
-            async with asyncio.timeout(1.5):
-                text = await recognizer.transcribe(pcm, SAMPLE_RATE)
-        except Exception:
-            return None
-        cleaned = (text or "").strip()
-        if not cleaned or is_filler_transcript(cleaned):
-            return None
-        return cleaned
-
     async def stop_stream(
         self,
         pending_writes: set[asyncio.Task[None]] | None = None,
-        *,
-        emit_draft: bool = True,
     ) -> None:
         """Release input and the model socket independently of SQLite contention."""
         self._cancel_idle_timer()
-        draft_pcm = self._take_idle_draft_pcm() if (emit_draft and not self._closed) else None
-        starts = getattr(self.s, "live_starts", None)
         writer = self._write_worker
         if pending_writes is not None and writer is not None and not writer.done():
             pending_writes.add(writer)
@@ -1049,22 +1016,6 @@ class QwenDirectLiveAgent:
         try:
             if stopping:
                 await asyncio.gather(*stopping, return_exceptions=True)
-            if (
-                draft_pcm
-                and not self.s._closed
-                and self.s.live is None
-                and getattr(self.s, "live_starts", None) == starts
-            ):
-                draft = await self._transcribe_idle_draft(draft_pcm)
-                if (
-                    draft
-                    and not self.s._closed
-                    and self.s.live is None
-                    and getattr(self.s, "live_starts", None) == starts
-                ):
-                    with suppress(Exception):
-                        async with asyncio.timeout(0.5):
-                            await self.s.emit("live.transcript", role="user", text=draft, final=False)
         finally:
             # The last turn can still queue a history item in its cancellation
             # handler. Retire the writer after it, even if live.stop was cancelled.
@@ -2500,6 +2451,11 @@ class QwenDirectLiveAgent:
         selection: Any = None,
         skip_fast_lane: bool = False,
     ) -> None:
+        if stop and audio_pcm:
+            if not self._closed and not self.s.stopping:
+                await self.s.label("Listening")
+            self._busy = False
+            return
         if interrupted and not user_note:
             user_note = (
                 "[VOICE BARGE-IN: Check the new audio. Do not act on noise, fillers or a stop. "
@@ -2530,6 +2486,8 @@ class QwenDirectLiveAgent:
             self._opened_windows_fg = None
             if not interrupted:
                 self._unknown_lines.clear()
+        if audio_pcm:
+            await self.s.emit("live.activity", who="user", active=False)
         await self.s.label("Working")
         turn_t0 = time.monotonic()
         turn_in = "voice" if audio_pcm else ("text" if text_input else "wake")
@@ -2580,12 +2538,10 @@ class QwenDirectLiveAgent:
         if text_input:
             display_readonly = self._display_readonly(user_note)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
-            readonly_decided = True
             sensitive_intent = is_sensitive_intent(user_note)
         else:
             display_readonly = self._display_readonly(local_transcript) if local_transcript else False
             readonly_intent = display_readonly or (is_readonly_intent(local_transcript) if local_transcript else False)
-            readonly_decided = bool(local_transcript and local_transcript.strip())
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
 
         fast_lane_text = user_note if text_input else local_transcript
@@ -2672,8 +2628,6 @@ class QwenDirectLiveAgent:
         last_compactions = self.context.compactions
         outcome = "incomplete"
         pause_reason = ""
-        strategy_handoff_text: str | None = None
-        user_transcript_emitted = False
         was_checkpoint_paused = self._checkpoint_paused
         voice_goal = user_note.strip() if text_input else ""
         pending_options = list(self._pending_ask_options)
@@ -2932,81 +2886,18 @@ class QwenDirectLiveAgent:
                 blocked_reason: str | None = None
                 replied_this_step = False
 
-                # Input can stream on complete lines. A final statement or
-                # question must wait for the provider's completion status.
-                deferred: list[StreamActionEvent] = []
+                # Input streams immediately on complete lines. A final statement
+                # or question waits for the provider's completion status.
                 terminal_event: StreamActionEvent | None = None
-                # A transcript can follow the last DSL line. Only the first
-                # response to an interruption needs to wait for response.done.
-                check_speech = interrupted and bool(step_pcm)
                 last_action: ActionCommand | None = None
-                prev_tel = self.adapter.last_telemetry
-                asr_gate = (
-                    bool(step_pcm)
-                    and not check_speech
-                    and not readonly_decided
-                    and isinstance(self.adapter, QwenRealtimeAdapter)
-                    and self.s.mode not in ("guide", "dry-run")
-                )
-                awaiting_asr = False
-
-                def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
-                    nonlocal \
-                        readonly_intent, \
-                        display_readonly, \
-                        readonly_decided, \
-                        awaiting_asr, \
-                        sensitive_intent, \
-                        strategy_handoff_text
-                    tel = self.adapter.last_telemetry
-                    if tel is prev_tel:
-                        awaiting_asr = False
-                        return
-                    if tel.transcript:
-                        # Either transcript can narrow this utterance. A later
-                        # disagreement cannot restore input authority.
-                        display_readonly = display_readonly or self._display_readonly(tel.transcript)
-                        readonly_intent = readonly_intent or display_readonly or is_readonly_intent(tel.transcript)
-                        readonly_decided = True
-                        awaiting_asr = False
-                        if (
-                            index == 0
-                            and audio_pcm
-                            and not executed
-                            and strategy_handoff_text is None
-                            and self._can_try_live_strategy(tel.transcript)
-                        ):
-                            strategy_handoff_text = tel.transcript
-                            deferred.clear()
-                        prev_goal = self.context.active_primary_goal_text
-                        kind = classify_utterance(tel.transcript, has_active_goal=bool(prev_goal))
-                        if (
-                            kind == "steering" or _matches_pending_option(tel.transcript, pending_options)
-                        ) and prev_goal:
-                            sensitive_intent = (
-                                sensitive_intent
-                                or is_sensitive_intent(tel.transcript)
-                                or is_sensitive_intent(prev_goal)
-                            )
-                        else:
-                            sensitive_intent = is_sensitive_intent(tel.transcript)
-                    elif tel.extra.get("transcript_received"):
-                        readonly_decided = True
-                        awaiting_asr = False
-                    else:
-                        awaiting_asr = (
-                            asr_gate and not readonly_decided and tel.audio_mode in ("pcm_stream", "pcm_live_prestream")
-                        )
 
                 async def consume(
                     events,
                     *,
                     final=False,
-                    hold=False,
                     raw_frame=raw_frame,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
-                    deferred=deferred,
                     executed=executed,
                     step_verbs=step_verbs,
                 ):
@@ -3029,19 +2920,11 @@ class QwenDirectLiveAgent:
                             control = "cancelled"
                             return
                         if ev.kind == "ready" and ev.command is not None and ev.command.verb in ("done", "ask"):
-                            # A terminal line seals the response, including
-                            # while earlier inputs are awaiting transcription.
                             if not final:
                                 terminal_event = ev
                                 return
                             if blocked_by:
                                 return
-                        if hold and (
-                            deferred
-                            or (ev.kind == "ready" and ev.command is not None and ev.command.verb in _INPUT_VERBS)
-                        ):
-                            deferred.append(ev)
-                            continue
                         if ev.kind == "cancelled" and ev.verb == "open":
                             if windows_desktop_open(self.s) and self._invalid_open_retries < 1:
                                 self._invalid_open_retries += 1
@@ -3303,35 +3186,16 @@ class QwenDirectLiveAgent:
                                     ttft_ms=round((time.monotonic() - started) * 1000, 1),
                                 )
                             raw_chunks.append(delta)
-                            if check_speech:
-                                continue
-                            sync_readonly()
-                            if strategy_handoff_text is not None:
-                                deferred.clear()
-                                break
-                            if deferred and not awaiting_asr and control == "continue":
-                                pending, deferred[:] = list(deferred), []
-                                await consume(pending)
-                            if blocked_reason is not None:
-                                break
                             if control == "continue" and terminal_event is None:
                                 events = parser.feed(delta)
                                 if self.replay:
                                     for event in events:
                                         self.replay.parsed(event)
-                                await consume(events, hold=awaiting_asr)
+                                await consume(events)
                                 if blocked_reason is not None:
                                     break
                             elif self.replay:
-                                self.replay.detail(
-                                    "drained", delta=delta, control=control if not deferred else "deferred"
-                                )
-                    if strategy_handoff_text is not None:
-                        for cev in parser.cancel("strategy_handoff"):
-                            if self.replay:
-                                self.replay.parsed(cev)
-                            await self._handle_stream_event(cev, raw_frame)
-                        break
+                                self.replay.detail("drained", delta=delta, control=control)
                     if self._cancel_event.is_set():
                         for cev in parser.cancel(self._interrupt_reason):
                             if self.replay:
@@ -3346,29 +3210,13 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                     elif blocked_reason is None and control == "continue":
-                        sync_readonly()
-                        if check_speech:
-                            tel = self.adapter.last_telemetry
-                            heard = tel.transcript or tel.extra.get("transcript_received")
-                            if (
-                                stop
-                                or tel.cancelled
-                                or (heard and (is_filler_transcript(tel.transcript) or is_stop(tel.transcript)))
-                            ):
-                                break
-                            final_events = parser.feed("".join(raw_chunks)) + parser.finish()
-                            if self.replay:
-                                for event in final_events:
-                                    self.replay.parsed(event)
-                            await consume(final_events, final=True)
-                        else:
-                            tail = [] if terminal_event is not None else parser.finish()
-                            if self.replay and tail:
-                                for event in tail:
-                                    self.replay.parsed(event)
-                            if terminal_event is not None:
-                                tail.append(terminal_event)
-                            await consume(deferred + tail, final=True)
+                        tail = [] if terminal_event is not None else parser.finish()
+                        if self.replay and tail:
+                            for event in tail:
+                                self.replay.parsed(event)
+                        if terminal_event is not None:
+                            tail.append(terminal_event)
+                        await consume(tail, final=True)
                     if blocked_reason is not None:
                         if blocked_reason != "cancelled":
                             # A single clear below covers the preview and committed ink.
@@ -3448,10 +3296,6 @@ class QwenDirectLiveAgent:
                         dur_ms=round((time.monotonic() - step_t0) * 1000),
                         err=type(exc).__name__,
                     )
-                    tel_after = self.adapter.last_telemetry
-                    if tel_after.transcript and audio_pcm and not voice_goal and self.context.generation == turn_gen:
-                        voice_goal = tel_after.transcript
-                        self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
                     if self.replay:
                         self.replay.detail("interruption", reason=type(exc).__name__)
                     message = "操作中断，请检查当前画面。"
@@ -3526,36 +3370,6 @@ class QwenDirectLiveAgent:
                 turn_tokens += max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
                 if tel.ttft_ms > 0:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
-                if tel.transcript and audio_pcm and not voice_goal:
-                    if is_filler_transcript(tel.transcript) and not executed:
-                        break
-                    prev_goal_text = self.context.active_primary_goal_text
-                    if prev_goal_text and _matches_pending_option(tel.transcript, pending_options):
-                        voice_goal = prev_goal_text
-                        sync_readonly()
-                        self.context.record_user_intent(
-                            tel.transcript, source="voice", force_steering=True, persist=False
-                        )
-                    else:
-                        voice_goal = tel.transcript
-                        sync_readonly()
-                        self.context.queue_goal(voice_goal, "active", source="voice", generation=turn_gen)
-                    transcript_extra: dict[str, Any] = {}
-                    if replied_this_step:
-                        transcript_extra["after_reply"] = True
-                    elif executed:
-                        transcript_extra["acting"] = True
-                    await self.s.emit(
-                        "live.transcript",
-                        role="user",
-                        text=tel.transcript,
-                        final=True,
-                        **transcript_extra,
-                    )
-                    user_transcript_emitted = True
-                    if not executed and strategy_handoff_text is None and self._can_try_live_strategy(tel.transcript):
-                        strategy_handoff_text = tel.transcript
-                        break
 
                 if tel.error:
                     self.stats["last_error"] = tel.error
@@ -3701,20 +3515,7 @@ class QwenDirectLiveAgent:
                     )
                 index += 1
 
-            if strategy_handoff_text is not None and not self._cancel_event.is_set() and not self._closed:
-                if isinstance(self.adapter, QwenRealtimeAdapter):
-                    await self.adapter.retire_socket(abort=True, preserve_goal=True)
-                if not user_transcript_emitted:
-                    await self.s.emit("live.transcript", role="user", text=strategy_handoff_text, final=True)
-                handled = await self._try_live_strategy(
-                    strategy_handoff_text,
-                    text_input=False,
-                    authority=turn_authority,
-                    selection=selection,
-                )
-                if handled:
-                    outcome = "done"
-            elif pause_reason and not self._cancel_event.is_set() and not self._closed:
+            if pause_reason and not self._cancel_event.is_set() and not self._closed:
                 self._checkpoint_paused = True
                 if not pause_reason.startswith("stall:"):
                     self.stats["checkpoint_pauses"] += 1

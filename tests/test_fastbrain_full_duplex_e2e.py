@@ -119,14 +119,16 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             # The second (visual-only) step seeds exactly 40 ms of silence.
             assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 2
             assert uploaded(peer) == bytes(4800) + resample_pcm16(VOICE, 24000, 16000) * 30 + bytes(640 * 15 + 1280)
-            assert a.context.active_primary_goal_text == "打开文件"
+            session_upd = next(e["session"] for e in peer.sent if e["type"] == "session.update")
+            assert "input_audio_transcription" not in session_upd
+            assert client.answers == ["继续吗"]
             loop = asyncio.get_running_loop()
             clock = loop.time
             await asyncio.sleep(0)
             with monkeypatch.context() as patch:
                 patch.setattr(loop, "time", lambda: clock() + 31)
                 await until(lambda: peer.closed)
-            assert a.adapter._ws is None and a.context.active_primary_goal_text == "打开文件"
+            assert a.adapter._ws is None
 
     asyncio.run(run())
 
@@ -322,7 +324,7 @@ def test_second_barge_during_listening_releases_transport(monkeypatch):
             a.flush_audio()
             await until(lambda: client.answers and a.turn.done())
             assert not a.stats["last_error"]
-            assert client.answers == ["已恢复", "再点一次"]
+            assert client.answers == ["已恢复"]
             assert uploaded(next_peer) and not client.commands
 
     asyncio.run(run())
@@ -332,7 +334,7 @@ def test_second_barge_during_listening_releases_transport(monkeypatch):
 def test_busy_stop_without_local_transcript(monkeypatch, failure):
     async def run():
         main_peer = _Peer([_Turn("click 100 100"), _Turn("click 200 200"), _Turn("done 好")])
-        stop_peer = _Peer([_Turn("click 300 300", "停")])
+        stop_peer = _Peer([_Turn("done 已停止")])
         async with live(monkeypatch, [main_peer, stop_peer], client=BusyClient()) as (a, client, mic, dial):
             trace = Mock(wraps=a._trace)
             monkeypatch.setattr(a, "_trace", trace)

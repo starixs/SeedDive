@@ -207,7 +207,7 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     if app or "grounder" not in cfg.named:
         cfg.grounder = spec
     if app or "live_provider" not in cfg.named:
-        cfg.live_provider = spec if seed else "qwen:qwen3.8-omni-flash-realtime"
+        cfg.live_provider = spec if seed else "qwen-direct:qwen3.8-omni-flash-realtime"
     # A local-voice selection always wins. Doubao Seed models and Ark / Raixis endpoints (`ep-*`) support voice clips.
     hosted_stt = _key_vendor(cfg.stt) is not None or _is_raixis_spec(cfg.stt)
     if "stt" not in cfg.named or (app and not overrides.get("stt") and hosted_stt):

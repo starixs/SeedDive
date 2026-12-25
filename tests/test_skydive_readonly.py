@@ -185,6 +185,7 @@ async def _run_turns(
     utterances: int = 1,
     max_steps: int = 3,
     flywheel_dir: Path | None = None,
+    local_transcripts: list[str] | None = None,
 ) -> tuple[_RecordingClient, QwenDirectLiveAgent, Path | None]:
     peer = _WirePeer(turns)
     monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
@@ -196,8 +197,14 @@ async def _run_turns(
     await agent.start()
     try:
         client.frame(1)
-        for _ in range(utterances):
-            await agent._run_utterance(bytes(640))
+        texts = (
+            local_transcripts
+            if local_transcripts is not None
+            else [t.transcript or "" for t in turns if t.transcript is not None]
+        )
+        for i in range(utterances):
+            lt = texts[i] if i < len(texts) else ""
+            await agent._run_utterance(bytes(640), local_transcript=lt, skip_fast_lane=True)
         return client, agent, (agent.flywheel.dir if agent.flywheel else None)
     finally:
         await agent.close()
@@ -422,7 +429,7 @@ def test_readonly_blocks_all_input_verbs_and_keeps_overlays(monkeypatch, tmp_pat
     reply = client.agent_texts[0]
     assert "未执行" in reply and "已为你点击" not in reply
     assert "blocked_readonly" not in reply and "blocked_mode" not in reply
-    assert client.user_texts == [transcript]
+    assert client.user_texts == []
     assert fw_dir is not None and replay(fw_dir) == 0
 
 
@@ -449,43 +456,11 @@ def test_readonly_pure_overlay_and_explanation_delivers_normally(monkeypatch):
     assert client.agent_texts == ["保存按钮在右上角。"]
 
 
-@pytest.mark.parametrize(
-    ("case", "turn"),
-    [
-        (
-            "after_delta",
-            _WireTurn(transcript="翻译这段内容", deltas=["click 500 500\ndone 已点击\n"], asr_after_delta=0),
-        ),
-        (
-            "untagged",
-            _WireTurn(
-                transcript="帮我解释这段代码", deltas=["click 500 500\ndraw_label 300 300 解释\n"], transcript_id=""
-            ),
-        ),
-        (
-            "created_only",
-            _WireTurn(
-                transcript="帮我解释这段代码", deltas=["click 500 500\ndraw_label 300 300 解释\n"], omit_committed=True
-            ),
-        ),
-    ],
-)
-def test_deferred_asr_gates_first_input_without_leaking(monkeypatch, case, turn):
-    client, agent, _ = asyncio.run(_run_turns(monkeypatch, [turn]))
-    assert client.commands == [] and agent.stats["commands_dispatched"] == 0
-    assert len(client.agent_texts) == 1 and "未执行" in client.agent_texts[0]
-    assert "已点击" not in client.agent_texts[0]
-    if case != "after_delta":
-        assert agent.stats["draws_emitted"] == 1
-
-
-def test_midstream_asr_releases_non_readonly_before_response_done(monkeypatch):
+def test_native_voice_streams_actions_immediately_without_waiting_for_asr(monkeypatch):
     gate_done = asyncio.Event()
     peer = _WirePeer(
         [
-            _WireTurn(
-                transcript="帮我点确定", deltas=["click 500 500\n", "wait 0\n"], asr_after_delta=0, gate_done=gate_done
-            ),
+            _WireTurn(transcript=None, deltas=["click 500 500\n", "wait 0\n"], gate_done=gate_done),
             _WireTurn(deltas=["done 完成\n"]),
         ]
     )
@@ -504,7 +479,9 @@ def test_midstream_asr_releases_non_readonly_before_response_done(monkeypatch):
                 assert client.commands == ["click 320 200"]
                 gate_done.set()
                 await turn
-            assert agent.stats["commands_dispatched"] == 1 and client.agent_texts == ["完成"]
+            assert agent.stats["commands_dispatched"] == 1
+            assert client.agent_texts == ["完成"]
+            assert client.user_texts == []
         finally:
             gate_done.set()
             await agent.close()
@@ -512,63 +489,7 @@ def test_midstream_asr_releases_non_readonly_before_response_done(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("trigger", ["takeover", "barge_in"])
-def test_deferred_first_input_stops_cleanly_on_takeover_or_barge_in_without_new_delta(monkeypatch, trigger):
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
-    gate_done = asyncio.Event()
-    from test_qwen_live_control import speech_gate
-
-    peer = _WirePeer([_WireTurn(transcript=None, deltas=["click 500 500\n"], asr_after_delta=0, gate_done=gate_done)])
-    correction = _WirePeer([_WireTurn(transcript="停止", deltas=["click 250 500\n"])])
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer, correction]))
-
-    async def run():
-        client = _RecordingClient("success", mode="drive")
-        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
-        agent = client.session.live = QwenDirectLiveAgent(
-            client.session, adapter=adapter, max_steps=2, audio_gate=speech_gate()
-        )
-        await agent.start()
-        try:
-            async with asyncio.timeout(2):
-                client.frame(1)
-                agent._queue.put_nowait(("utterance", (bytes(640), False)))
-                await peer.waiting.wait()
-                assert client.commands == []
-                if trigger == "takeover":
-                    await agent.takeover("escape")
-                else:
-                    old = agent.turn
-                    agent.feed_audio(_pcm24k_tone(120))
-                    agent.flush_audio()
-                    await asyncio.gather(old, return_exceptions=True)
-                    while agent.turn is old or agent._busy:
-                        await asyncio.sleep(0.01)
-                    await agent.turn
-                    assert correction._turn == 1
-            assert client.commands == [] and agent.stats["commands_dispatched"] == 0
-        finally:
-            gate_done.set()
-            await agent.close()
-
-    asyncio.run(run())
-
-
-def test_mismatched_old_asr_and_followup_steps_and_late_asr(monkeypatch):
-    # 1. Mismatched old ASR does not block current click.
-    client, agent, _ = asyncio.run(
-        _run_turns(
-            monkeypatch,
-            [
-                _WireTurn(transcript=None, deltas=["click 500 500\n"], extra=[_asr("aud_old", "帮我翻译一下")]),
-                _WireTurn(deltas=["done 已点\n"]),
-            ],
-            max_steps=2,
-        )
-    )
-    assert client.commands == ["click 320 200"] and agent.stats["commands_dispatched"] == 1
-
-    # 2. Same utterance step 2 after inspect stays read-only.
+def test_readonly_persists_across_inspect_followup_steps(monkeypatch):
     client2, agent2, _ = asyncio.run(
         _run_turns(
             monkeypatch,
@@ -580,36 +501,13 @@ def test_mismatched_old_asr_and_followup_steps_and_late_asr(monkeypatch):
     )
     assert client2.commands == [] and agent2.stats["draws_emitted"] == 1
     assert len(client2.agent_texts) == 1 and "已点击" not in client2.agent_texts[0]
-
-    # 3. Late matched ASR arriving on step 2 gates step 3 in background mode.
-    client3, agent3, _ = asyncio.run(
-        _run_turns(
-            monkeypatch,
-            [
-                _WireTurn(transcript="怎么设置代理", delay_turns=1, deltas=["inspect\n"]),
-                _WireTurn(deltas=["wait 0\n"]),
-                _WireTurn(deltas=["click 500 500\ndraw_box 100 100 200 80 代理\n"]),
-            ],
-            mode="background",
-            max_steps=4,
-        )
-    )
-    assert client3.commands == [] and agent3.stats["draws_emitted"] == 1 and client3.user_texts == ["怎么设置代理"]
+    assert client2.user_texts == []
 
 
 @pytest.mark.parametrize("reason", ["scope_changed", "frame_held"])
-def test_authority_change_while_releasing_pending_input_aborts_without_response_done(monkeypatch, reason):
+def test_authority_change_while_streaming_aborts_before_dispatch(monkeypatch, reason):
     async def run():
-        peer = _WirePeer(
-            [
-                _WireTurn(
-                    transcript="点确定",
-                    deltas=["click 500 500\n", "wait 0\n"],
-                    asr_after_delta=0,
-                    gate_done=asyncio.Event(),
-                )
-            ]
-        )
+        peer = _WirePeer([_WireTurn(deltas=["click 500 500\n", "wait 0\n"], gate_done=asyncio.Event())])
         monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
         client = _RecordingClient()
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
@@ -619,11 +517,10 @@ def test_authority_change_while_releasing_pending_input_aborts_without_response_
 
         async def change_scope():
             await before_release()
-            if adapter.last_telemetry.extra.get("transcript_received"):
-                if reason == "frame_held":
-                    client.session.frames_held = "paused"
-                else:
-                    client.session.mode = "guide"
+            if reason == "frame_held":
+                client.session.frames_held = "paused"
+            else:
+                client.session.mode = "guide"
 
         monkeypatch.setattr(agent, "wait_for_speech", change_scope)
         try:
@@ -638,32 +535,17 @@ def test_authority_change_while_releasing_pending_input_aborts_without_response_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "background"])
-def test_delayed_matched_transcript_gates_current_delta_after_inspect(monkeypatch, mode):
-    client, agent, _ = asyncio.run(
-        _run_turns(
-            monkeypatch,
-            [
-                _WireTurn(transcript="帮我翻译这段英文", delay_turns=1, deltas=["inspect\n"]),
-                _WireTurn(deltas=["click 500 500\n", "done 已点击\n"]),
-            ],
-            mode=mode,
-        )
-    )
-    assert not client.commands and agent.stats["steps"] == 2
-    assert client.user_texts == ["帮我翻译这段英文"]
-
-
 @pytest.mark.parametrize("verb", ["done", "ask"])
 @pytest.mark.parametrize("split", [True, False])
-def test_terminal_after_pending_input_ignores_all_later_lines(monkeypatch, verb, split):
+def test_terminal_after_blocked_readonly_input_ignores_all_later_lines(monkeypatch, verb, split):
     lines = ["click 500 500\n", f"{verb} 已完成\n", "wait 0\n"]
     deltas = lines if split else ["".join(lines)]
     client, agent, _ = asyncio.run(
-        _run_turns(monkeypatch, [_WireTurn(transcript="翻译这段英文", deltas=deltas, asr_after_delta=len(deltas) - 1)])
+        _run_turns(monkeypatch, [_WireTurn(transcript="翻译这段英文", deltas=deltas)])
     )
     assert not client.commands and agent.stats["steps"] == 1
     assert len(client.agent_texts) == 1 and "未执行" in client.agent_texts[0]
+    assert client.user_texts == []
 
 
 def test_inspect_after_blocked_click_still_allows_a_new_explanation(monkeypatch):
@@ -679,10 +561,9 @@ def test_inspect_after_blocked_click_still_allows_a_new_explanation(monkeypatch)
     assert not client.commands and client.agent_texts == ["这里是保存草稿的意思。"]
 
 
-@pytest.mark.parametrize(("local", "remote"), [("只翻译，不要操作", "帮我点确定"), ("帮我点确定", "只翻译，不要操作")])
-def test_barge_in_does_not_relax_readonly_on_disagreement(monkeypatch, local, remote):
+def test_barge_in_local_readonly_blocks_action(monkeypatch):
     async def run():
-        peer = _WirePeer([_WireTurn(transcript=remote)])
+        peer = _WirePeer([_WireTurn(deltas=["click 500 500\n"])])
         monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
         client = _RecordingClient()
         agent = client.session.live = QwenDirectLiveAgent(
@@ -691,8 +572,9 @@ def test_barge_in_does_not_relax_readonly_on_disagreement(monkeypatch, local, re
         await agent.start()
         try:
             client.frame(1)
-            await agent._run_utterance(bytes(640), interrupted=True, local_transcript=local)
+            await agent._run_utterance(bytes(640), interrupted=True, local_transcript="只翻译，不要操作")
             assert not client.commands
+            assert client.user_texts == []
         finally:
             await agent.close()
 
@@ -821,7 +703,7 @@ def test_non_transcribing_adapter_not_held_and_previous_readonly_does_not_bleed(
         await agent.start()
         try:
             client.frame(1)
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(bytes(640), local_transcript="翻译一下这段")
             assert client.commands == []
             turn = asyncio.create_task(agent._run_utterance(bytes(640)))
             async with asyncio.timeout(0.5):

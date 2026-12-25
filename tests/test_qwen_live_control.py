@@ -1743,9 +1743,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 
 
 @pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.parametrize("transcript", ["嗯", "", "改点这里", None])
-@pytest.mark.parametrize("late", [False, True])
-def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending, transcript, late):
+def test_barge_in_streams_directly_without_waiting_for_upstream_asr(without_local_asr, pending):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -1754,24 +1752,13 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
         ready, finished = asyncio.Event(), asyncio.Event()
         click = dict(type="response.text.delta", delta="click 500 500\n")
         correction = dict(type="response.text.delta", delta="click 250 500\n")
-        event = "conversation.item.input_audio_transcription.completed"
-        text = [] if transcript is None else [dict(type=event, item_id="new", transcript=transcript)]
-        # To exercise takeover *during* an input, make the old utterance
-        # eligible for dispatch. The new utterance may still have no ASR.
-        old_input = [
-            dict(type="input_audio_buffer.committed", item_id="old"),
-            dict(type=event, item_id="old", transcript="点一下这里"),
-            click,
-        ]
+        old_input = [dict(type="input_audio_buffer.committed", item_id="old"), click]
         batches = iter(
             [
                 old_input if pending else [],
                 [
                     dict(type="conversation.item.created", item=dict(id="new", role="user")),
-                    *([] if late else text),
                     correction,
-                    *(text if late else []),
-                    dict(type=event, item_id="old", transcript="嗯" if transcript else "改点这里"),
                     dict(type="response.done"),
                 ],
             ]
@@ -1818,9 +1805,7 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
                 agent.flush_audio()
                 await finished.wait()
                 await agent.turn
-                expected = ["click 320 200"] if pending else []
-                if transcript in (None, "改点这里"):
-                    expected.append("click 160 200")
+                expected = ["click 320 200", "click 160 200"] if pending else ["click 160 200"]
                 assert client.commands == expected
                 assert agent.stats["commands_dispatched"] == len(expected)
                 assert not s.pending
@@ -1897,12 +1882,19 @@ def test_local_barge_in_holds_unsent_input_and_preserves_receipt(monkeypatch, te
                     assert client.commands == ["click 320 200"]
                     assert agent.stats["last_error"] == "no_ack"
                     assert len(turns) == 1
+                elif text == "停止":
+                    await asyncio.gather(old, return_exceptions=True)
+                    while agent.turn is old or agent._busy:
+                        await asyncio.sleep(0)
+                    await agent.turn
+                    assert old.cancelled() and len(turns) == 1
+                    assert client.commands == received
                 else:
                     await corrected.wait()
                     await agent.turn
                     assert old.cancelled() and len(turns) == 2
                     assert "VOICE BARGE-IN" in turns[1][0] and turns[1][1] == expected
-                    if not pending and text != "停止":
+                    if not pending:
                         received.append("click 160 200")
                     assert client.commands == received
                 assert not s.pending and not s.acting
@@ -1974,15 +1966,17 @@ def test_pending_local_speech_cannot_resume_superseded_input(monkeypatch, interr
                     if interrupt == "second_filler":
                         assert s.pending and not agent.turn.cancelling()
                         release.set()
-                    await received.wait()
+                        await received.wait()
+                    else:
+                        while agent._busy or not agent._queue.empty():
+                            await asyncio.sleep(0)
                     await agent.turn
                 await retired.wait()
                 assert not s.pending and not s.acting
                 assert agent._worker.done() if interrupt == "close" else agent._queue.empty()
                 expected = [bytes(640)]
-                if interrupt.startswith("second"):
-                    accepted = first if interrupt == "second_filler" else last
-                    expected.append(resample_pcm16(accepted, 24000, 16000))
+                if interrupt == "second_filler":
+                    expected.append(resample_pcm16(first, 24000, 16000))
                 assert turns == expected
                 assert client.commands == ["click 320 200"] + (
                     ["click 160 200"] if interrupt == "second_filler" else []

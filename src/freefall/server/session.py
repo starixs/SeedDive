@@ -3797,12 +3797,7 @@ class Session:
             stop_stream = getattr(agent, "stop_stream", None)
             if not self._closed and stop_stream is not None:
                 self._track_retiring_live(agent)
-                from ..live.qwen_direct import QwenDirectLiveAgent
-
-                if isinstance(agent, QwenDirectLiveAgent):
-                    await stop_stream(self._live_writes, emit_draft=explicit and not disconnected)
-                else:
-                    await stop_stream(self._live_writes)
+                await stop_stream(self._live_writes)
             elif keep_task and stop_stream is None:
                 await agent.close(keep_task=True)
             else:

@@ -607,7 +607,7 @@ def test_fastbrain_typed_text_hands_off_2048_to_local_strategy_with_zero_vision_
     asyncio.run(run())
 
 
-def test_fastbrain_live_voice_hands_off_2048_after_asr_without_sending_vision_key(tmp_path, monkeypatch):
+def test_fastbrain_live_voice_hands_off_2048_without_upstream_asr_or_vision_key(tmp_path, monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
     app = App(tmp_path)
     s = app.session
@@ -619,21 +619,9 @@ def test_fastbrain_live_voice_hands_off_2048_after_asr_without_sending_vision_ke
     monkeypatch.setattr(strategy, "READBACK_SECONDS", 0.35)
     monkeypatch.setattr("freefall.strategies.merge.merge_search.choose", lambda cells: "left")
 
-    # Simulate QwenRealtime WS emitting an ASR transcript "帮我玩到2048" + a vision model keystroke
-    frames = [
-        json.dumps({"type": "input_audio_buffer.committed", "item_id": "audio-0"}),
-        json.dumps({"type": "response.text.delta", "delta": "key right\n"}),
-        json.dumps(
-            {
-                "type": "conversation.item.input_audio_transcription.completed",
-                "item_id": "audio-0",
-                "transcript": GOAL_2048,
-            }
-        ),
-        '{"type":"response.done","response":{"status":"completed"}}',
-    ]
-    ws_rt = Socket(CREATED, UPDATED, *frames)
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=ws_rt))
+    ws_rt = Socket(CREATED, UPDATED)
+    dial = AsyncMock(return_value=ws_rt)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
 
     async def run():
         await s.create(
@@ -653,12 +641,13 @@ def test_fastbrain_live_voice_hands_off_2048_after_asr_without_sending_vision_ke
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, db_path=":memory:")
         await agent.start()
         try:
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(bytes(640), local_transcript=GOAL_2048)
             assert agent.stats["strategy_handoffs"] == 1
             route.assert_awaited_once_with(GOAL_2048, [MERGE.name])
-            # Vision model's `key right` was discarded; ONLY verified local strategy's `press left` ran!
+            dial.assert_not_called()
             assert app.lines == ["press left"]
             assert app.commands[0]["single_window"] is True
+            assert not [d for d in app.data("live.transcript") if d.get("role") == "user"]
             agent_replies = [
                 d["text"] for d in app.data("live.transcript") if d.get("role") == "agent" and d.get("final") is True
             ]

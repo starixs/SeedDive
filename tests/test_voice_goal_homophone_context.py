@@ -96,7 +96,9 @@ def test_voice_reconnect_recovery_packet_carries_asr_homophone_hint(monkeypatch)
         adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
         ctx = ContextManager("sys", policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
         try:
-            t1, _ = await _step(adapter, ctx, 1, audio=True)
+            ctx.record_user_intent("帮我在飞书找一下红波", step_id=1, source="voice")
+            adapter._active_voice_goal = ctx.active_primary_goal_text
+            t1, _ = await _step(adapter, ctx, 1, audio=False)
             ctx.finish_turn(t1, "click 200 100", "dispatched_check_new_frame")
             try:
                 await _step(adapter, ctx, 2, audio=False)

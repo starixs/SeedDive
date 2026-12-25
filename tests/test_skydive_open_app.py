@@ -397,7 +397,10 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
             transcripts = [
                 m["data"] for m in app.messages if m.get("type") == "live.transcript" and m["data"]["role"] == "user"
             ]
-            assert transcripts and transcripts[0].get("acting") is True
+            assert transcripts == []
+            assert any(
+                m.get("type") == "live.activity" and m["data"] == {"who": "user", "active": False} for m in app.messages
+            )
             assert ("status", {"label": "Listening"}) in sent_ui
         finally:
             await agent.close()

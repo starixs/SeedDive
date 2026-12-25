@@ -265,23 +265,16 @@ def test_direct_delivers_text_only_answers_once_without_replaying_input():
     asyncio.run(run())
 
 
-def test_direct_voice_goal_follows_task_outcome():
-    class Speech(_StubAdapter):
-        async def stream_turn(self, **kwargs):
-            async for delta in super().stream_turn(**kwargs):
-                yield delta
-            if kwargs["audio_pcm"]:
-                self.last_telemetry.transcript = "read the field"
-
+def test_direct_text_goal_follows_task_outcome():
     async def run():
         for reply, outcome in [("done invoice", "done"), ("ask which?", "asked"), ("inspect", "max_steps")]:
             holder = [None]
             session = holder[0] = Session(Config(stt="none"), _FakeWS(holder))
-            agent = session.live = QwenDirectLiveAgent(session, adapter=Speech([reply]), max_steps=1)
+            agent = session.live = QwenDirectLiveAgent(session, adapter=_StubAdapter([reply]), max_steps=1)
             await agent.start()
             try:
                 session.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400))
-                await agent._run_utterance(bytes(640))
+                await agent._run_utterance(None, "read the field", text_input=True)
                 async with asyncio.timeout(1):
                     while not agent._write_queue.empty():
                         await asyncio.sleep(0)
@@ -351,16 +344,10 @@ def test_direct_persistent_writer_yields_during_sqlite_contention(tmp_path, monk
     monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: key)
     path = tmp_path / "memory.db"
 
-    class Speech(_StubAdapter):
-        async def stream_turn(self, **kwargs):
-            async for delta in super().stream_turn(**kwargs):
-                yield delta
-            self.last_telemetry.transcript = "read the field"
-
     async def run():
         holder = [None]
         session = holder[0] = Session(Config(stt="none"), _FakeWS(holder))
-        adapter = Speech(["note first\ndone ok\n", "done next\n", "load_history 1\n", "done ok\n"])
+        adapter = _StubAdapter(["note first\ndone ok\n", "done next\n", "load_history 1\n", "done ok\n"])
         agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, db_path=path, max_steps=2)
         ctx = agent.context
         ctx.policy.max_hot_images = 1
@@ -379,7 +366,7 @@ def test_direct_persistent_writer_yields_during_sqlite_contention(tmp_path, monk
         try:
             blocker.execute("BEGIN IMMEDIATE")
             session.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400))
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "read the field", text_input=True)
             # Only this event loop can release the competing transaction. A
             # synchronous writer must hit SQLITE_BUSY before we can resume.
             await asyncio.wait_for(attempted.wait(), 2)
@@ -388,14 +375,14 @@ def test_direct_persistent_writer_yields_during_sqlite_contention(tmp_path, monk
             session.media(HEADER.pack(2, 0.2, 1) + bytes(960))
             assert agent.vad.preroll[-1] == bytes(640)
             session.media(HEADER.pack(1, 0.3, 2) + _jpeg(640, 400, (10, 20, 30)))
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "read the field", text_input=True)
             assert ctx._window_turns[-1].frame.seq == 2
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "read the field", text_input=True)
             assert ctx.compactions and ctx._window_turns[0].step_id > 1
             assert "load_history->recalled(1)" in adapter.turn_texts[-1]
             assert ctx.recall_frame(1).jpeg == first.jpeg
             assert "[step 1] first" in ctx._window_header
-            assert "voice_goal:done:read the field" in adapter.turn_texts[2]
+            assert "voice_goal:active:read the field" in adapter.turn_texts[2]
             assert "voice_goal:active:read the field" in adapter.turn_texts[3]
             await agent.takeover()
             assert agent._cancel_event.is_set()
@@ -627,14 +614,16 @@ def test_scale_frame_zero_copy_and_qwen_ws_pruning():
         fake_ws = _FakeRTWS()
         ad._ws = fake_ws
         ctx = ContextManager(system_prompt="test")
+        ctx.record_user_intent("帮我玩到2048", step_id=1, source="text")
+        ad._active_voice_goal = ctx.active_primary_goal_text
         for i in range(4):
             ctx.start_turn(user_text=f"step {i}", frame=sf)
             chunks = []
             async for d in ad.stream_turn(
                 context=ctx,
                 frame=sf,
-                user_text="" if i == 0 else f"step {i}",
-                audio_pcm=(b"\x01\x00" * 640) if i == 0 else None,
+                user_text=f"step {i}",
+                audio_pcm=None,
             ):
                 chunks.append(d)
             assert "".join(chunks) == "key right"
@@ -645,7 +634,7 @@ def test_scale_frame_zero_copy_and_qwen_ws_pruning():
             for m in fake_ws.sent
             if m.get("type") == "conversation.item.create"
             and any(
-                "[Active voice goal]: 帮我玩到2048" in str(c.get("text", ""))
+                "[Active text goal]: 帮我玩到2048" in str(c.get("text", ""))
                 for c in (m.get("item") or {}).get("content", [])
             )
         ]
@@ -657,20 +646,22 @@ def test_scale_frame_zero_copy_and_qwen_ws_pruning():
         ad = QwenRealtimeAdapter("offline", max_hot_ws_turns=1)
         socket = ad._ws = _FakeRTWS()
         ctx = ContextManager(system_prompt="test")
+        ctx.record_user_intent("帮我玩到2048", step_id=1, source="text")
+        ad._active_voice_goal = ctx.active_primary_goal_text
         try:
             for i in range(previous_steps + 4):
                 ctx.start_turn(user_text="", frame=sf)
-                audio = bytes(1280) if i in (0, previous_steps) else None
+                audio = bytes(1280) if i == previous_steps else None
                 async for _ in ad.stream_turn(context=ctx, frame=sf, user_text="", audio_pcm=audio):
                     pass
                 if i == previous_steps - 1:
                     boundary = len(socket.sent)
             before, after = socket.sent[:boundary], socket.sent[boundary:]
-            assert sum("Active voice goal" in str(e) for e in before) == int(previous_steps > 2)
+            assert sum("Active text goal" in str(e) for e in before) == int(previous_steps > 1)
             assert not any("帮我玩到2048" in str(e) for e in after)
             if previous_steps > 2:
                 # The first pin is the third user/response pair's text item.
-                pin = next(i for i, e in enumerate(before) if "Active voice goal" in str(e))
+                pin = next(i for i, e in enumerate(before) if "Active text goal" in str(e))
                 n = 1 + sum(e["type"] in ("conversation.item.create", "response.create") for e in before[:pin])
                 assert {"type": "conversation.item.delete", "item_id": f"item_{n}"} in after
         finally:
