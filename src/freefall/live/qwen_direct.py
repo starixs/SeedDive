@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import raixis_auth
+from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
 from ..capture.ring import shows_after
@@ -647,6 +648,10 @@ class QwenDirectLiveAgent:
         self._pending_ask_options: list[str] = []
         self._last_barge_was_stop = False
         self._inspect_next_turn = False
+        self._inspect_next_reason = "none"
+        self._last_hires_status = "none"
+        self._trace_sid = uuid.uuid4().hex[:8]
+        self._session_trace_emitted = False
         self._memory_revoked = False
         self._speech_ready = asyncio.Event()
         self._speech_ready.set()
@@ -673,6 +678,13 @@ class QwenDirectLiveAgent:
         self.stats: dict[str, Any] = {
             "turns": 0,
             "steps": 0,
+            "cruise_steps": 0,
+            "inspect_steps": 0,
+            "model_inspect_cmds": 0,
+            "auto_inspect_steps": 0,
+            "hires_requests": 0,
+            "hires_ok": 0,
+            "hires_miss": 0,
             "commands_dispatched": 0,
             "draws_emitted": 0,
             "stream_deltas_emitted": 0,
@@ -823,6 +835,13 @@ class QwenDirectLiveAgent:
             raise
         if self.flywheel is not None:
             self.flywheel.start()
+        self._emit_diag_trace(
+            ev="session_start",
+            mode=self.s.mode,
+            capture=self.s.capture_mode,
+            caps=self._diag_caps(),
+            model=self.spec or self.model,
+        )
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         if self.stream_audio_live and self._audio_tx_worker is None:
@@ -867,8 +886,41 @@ class QwenDirectLiveAgent:
             try:
                 await self.adapter.close()
             finally:
+                if not self._session_trace_emitted and (self.stats["turns"] > 0 or self.stats["steps"] > 0):
+                    self._session_trace_emitted = True
+                    self._emit_diag_trace(
+                        ev="session_end",
+                        mode=self.s.mode,
+                        turns=self.stats["turns"],
+                        steps=self.stats["steps"],
+                        cruise=self.stats["cruise_steps"],
+                        inspect=self.stats["inspect_steps"],
+                        model_inspect=self.stats["model_inspect_cmds"],
+                        auto_inspect=self.stats["auto_inspect_steps"],
+                        hires_ok=self.stats["hires_ok"],
+                        hires_miss=self.stats["hires_miss"],
+                        cmds=self.stats["commands_dispatched"],
+                        roi_blk=self.stats["roi_blocks"],
+                        barge=self.stats["barge_ins"],
+                        ws_roll=self.stats["ws_rollovers"],
+                    )
                 if self.flywheel is not None:
                     await self.flywheel.close()
+
+    def _diag_caps(self) -> list[str]:
+        raw_caps = getattr(self.s, "capabilities", ()) or ()
+        out: list[str] = []
+        if "frame.inspect" in raw_caps:
+            out.append("frame_inspect")
+        if "vision.tile_grid" in raw_caps:
+            out.append("tile_grid")
+        if any(c.startswith("ax.") for c in raw_caps):
+            out.append("ax")
+        return out or ["none"]
+
+    def _emit_diag_trace(self, **fields: Any) -> None:
+        with suppress(Exception):
+            emit_agent_trace(agent="skydive", sid=self._trace_sid, **fields)
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
@@ -1867,8 +1919,25 @@ class QwenDirectLiveAgent:
             if not interrupted:
                 self._unknown_lines.clear()
         await self.s.label("Working")
-        next_tier = "inspect" if self._inspect_next_turn else "cruise"
+        turn_t0 = time.monotonic()
+        turn_in = "voice" if audio_pcm else ("text" if text_input else "wake")
+        turn_steps = 0
+        turn_cruise = 0
+        turn_inspect = 0
+        turn_model_inspect = 0
+        turn_auto_inspect = 0
+        turn_hires_ok = 0
+        turn_hires_miss = 0
+        turn_verbs: list[str] = []
+        turn_err = ""
+        if self._inspect_next_turn:
+            next_tier = "inspect"
+            next_inspect_src = self._inspect_next_reason if self._inspect_next_reason != "none" else "prev_turn"
+        else:
+            next_tier = "cruise"
+            next_inspect_src = "none"
         self._inspect_next_turn = False
+        self._inspect_next_reason = "none"
         recalled_frame: ScaledFrame | None = None
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
@@ -1984,24 +2053,54 @@ class QwenDirectLiveAgent:
                     if reason == "cancelled" or self._cancel_event.is_set() or self._closed:
                         break
                     outcome = "error"
+                    turn_err = reason
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=self.context.step_count + 1,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=next_tier,
+                        inspect_src=next_inspect_src,
+                        hires="none",
+                        verbs=["none"],
+                        ctrl="failed",
+                        rcpt=[reason],
+                        err=reason,
+                    )
                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
                 review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
                 # Spend the larger image budget once per run of observations or anti-loop trigger.
-                if (review and (progress.waits == 3 or progress.scrolls == 3)) or progress.consume_inspect_flag():
+                if progress.consume_inspect_flag():
                     next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "click_loop"
+                elif review and progress.waits == 3:
+                    next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "wait_loop"
+                elif review and progress.scrolls == 3:
+                    next_tier = "inspect"
+                    if next_inspect_src == "none":
+                        next_inspect_src = "scroll_loop"
                 if index and index == self.max_steps - 1:
                     review = (
                         review + "\n最后一步。对照原目标说明已核实与未完成的部分，不能确认时请说明原因。"
                     ).lstrip()
+                step_hires = "none"
                 if next_tier == "inspect":
                     hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
+                    step_hires = self._last_hires_status
                     if self._cancel_event.is_set() or self._closed:
                         break
                     if hi_res is not None:
                         raw_frame = hi_res
-                frame_ts = time.monotonic()
+                step_t0 = time.monotonic()
+                frame_ts = step_t0
+                step_inspect_src = next_inspect_src if next_tier == "inspect" else "none"
                 budget = INSPECT_TOKEN_BUDGET if next_tier == "inspect" else self.cruise_budget
                 marker = None
                 if speech_cursor is not None and self.s.capture_mode == "screen":
@@ -2018,7 +2117,27 @@ class QwenDirectLiveAgent:
                     tier=next_tier,
                     budget_tokens=budget,
                 )
+                step_tier = scaled.tier
+                step_src = format_dim(raw_frame.width, raw_frame.height)
+                step_sent = format_dim(scaled.width, scaled.height)
+                step_tiles = scaled.tiles
+                step_verbs: list[str] = []
+                turn_steps += 1
+                if step_tier == "inspect":
+                    turn_inspect += 1
+                    self.stats["inspect_steps"] += 1
+                    if step_inspect_src in ("wait_loop", "scroll_loop", "click_loop", "prev_turn"):
+                        turn_auto_inspect += 1
+                        self.stats["auto_inspect_steps"] += 1
+                    if step_hires == "ok":
+                        turn_hires_ok += 1
+                    elif step_hires != "none":
+                        turn_hires_miss += 1
+                else:
+                    turn_cruise += 1
+                    self.stats["cruise_steps"] += 1
                 next_tier = "cruise"
+                next_inspect_src = "none"
                 cursor_norm = marker if marker is not None else self._normalized_pointer(raw_frame)
                 hint = ""
                 if marker is not None:
@@ -2149,8 +2268,9 @@ class QwenDirectLiveAgent:
                     deferred=deferred,
                     executed=executed,
                 ):
-                    nonlocal control, blocked_reason, next_tier, recalled_frame, blocked_by, last_action
+                    nonlocal control, blocked_reason, next_tier, next_inspect_src, recalled_frame, blocked_by, last_action
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
+                    nonlocal turn_model_inspect
                     for ev in events:
                         await self.wait_for_speech()
                         if control != "continue" or self._cancel_event.is_set():
@@ -2201,6 +2321,11 @@ class QwenDirectLiveAgent:
                             verb=ev.command.verb,
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
+                        step_verbs.append(ev.command.verb)
+                        turn_verbs.append(ev.command.verb)
+                        if ev.command.verb == "inspect":
+                            turn_model_inspect += 1
+                            self.stats["model_inspect_cmds"] += 1
                         rcpt, control = await self._dispatch_dsl(
                             ev.command,
                             raw_frame,
@@ -2295,6 +2420,7 @@ class QwenDirectLiveAgent:
                                     )
                                 if progress.consume_inspect_flag():
                                     next_tier = "inspect"
+                                    next_inspect_src = "click_loop"
                         elif control == "failed" or rcpt.startswith(
                             (
                                 "effect_unknown",
@@ -2345,13 +2471,16 @@ class QwenDirectLiveAgent:
                             )
                             if progress.consume_inspect_flag():
                                 self._inspect_next_turn = True
+                                self._inspect_next_reason = "click_loop"
                                 next_tier = "inspect"
+                                next_inspect_src = "click_loop"
                         if control == "blocked":
                             # Keep the visual guidance and any explicit observation step.
                             blocked_by = "guide" if rcpt == "blocked_mode:guide" else "readonly"
                             control = "continue"
                         elif control == "inspect":
                             next_tier = "inspect"
+                            next_inspect_src = "model"
                         elif control == "failed":
                             if not self._unconfirmed.startswith(f"{ev.command.verb}->{rcpt}("):
                                 self._unconfirmed = f"{ev.command.verb}->{rcpt}"
@@ -2469,7 +2598,27 @@ class QwenDirectLiveAgent:
                             await self._handle_stream_event(cev, raw_frame)
                         if blocked_reason != "cancelled" and not self._cancel_event.is_set() and not self._closed:
                             outcome = "error"
+                            turn_err = blocked_reason
                             await self._reject_blocked(blocked_reason, clear_ink=True, text_input=text_input)
+                        self._emit_diag_trace(
+                            turn=self.stats["turns"],
+                            step=turn_rec.step_id,
+                            idx=index,
+                            ev="step",
+                            **{"in": turn_in},
+                            mode=self.s.mode,
+                            tier=step_tier,
+                            inspect_src=step_inspect_src,
+                            hires=step_hires,
+                            src=step_src,
+                            sent=step_sent,
+                            tiles=step_tiles,
+                            verbs=step_verbs or ["none"],
+                            ctrl="cancelled",
+                            rcpt=executed or [blocked_reason],
+                            dur_ms=round((time.monotonic() - step_t0) * 1000),
+                            err=blocked_reason,
+                        )
                         break
                 except asyncio.CancelledError:
                     if self.replay:
@@ -2479,7 +2628,27 @@ class QwenDirectLiveAgent:
                 except Exception as exc:
                     # A fault during dispatch does not imply that no input was posted.
                     outcome = "error"
+                    turn_err = type(exc).__name__
                     self.stats["last_error"] = type(exc).__name__
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=turn_rec.step_id,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=step_tier,
+                        inspect_src=step_inspect_src,
+                        hires=step_hires,
+                        src=step_src,
+                        sent=step_sent,
+                        tiles=step_tiles,
+                        verbs=step_verbs or ["none"],
+                        ctrl="failed",
+                        rcpt=executed or ["error"],
+                        dur_ms=round((time.monotonic() - step_t0) * 1000),
+                        err=type(exc).__name__,
+                    )
                     tel_after = self.adapter.last_telemetry
                     if tel_after.transcript and audio_pcm and not voice_goal and self.context.generation == turn_gen:
                         voice_goal = tel_after.transcript
@@ -2618,6 +2787,39 @@ class QwenDirectLiveAgent:
                             "input_tokens": tel.input_tokens,
                         },
                     )
+                if tel.error:
+                    turn_err = tel.error
+                step_trace_fields: dict[str, Any] = {
+                    "turn": self.stats["turns"],
+                    "step": turn_rec.step_id,
+                    "idx": index,
+                    "ev": "step",
+                    "in": turn_in,
+                    "mode": self.s.mode,
+                    "tier": step_tier,
+                    "inspect_src": step_inspect_src,
+                    "hires": step_hires,
+                    "src": step_src,
+                    "sent": step_sent,
+                    "tiles": step_tiles,
+                    "verbs": step_verbs or ["none"],
+                    "ctrl": control,
+                    "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
+                    "dur_ms": round((time.monotonic() - step_t0) * 1000),
+                }
+                if tel.ttft_ms > 0:
+                    step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
+                if tel.input_tokens > 0:
+                    step_trace_fields["in_tok"] = tel.input_tokens
+                if tel.output_tokens > 0:
+                    step_trace_fields["out_tok"] = tel.output_tokens
+                if tel.image_tokens > 0:
+                    step_trace_fields["img_tok"] = tel.image_tokens
+                if tel.cached_tokens > 0:
+                    step_trace_fields["cache_tok"] = tel.cached_tokens
+                if tel.error:
+                    step_trace_fields["err"] = tel.error
+                self._emit_diag_trace(**step_trace_fields)
 
                 if tel.error or terminal or not executed:
                     if tel.error:
@@ -2674,6 +2876,25 @@ class QwenDirectLiveAgent:
                     with suppress(Exception):
                         await record_cb(completed_title, outcome=status)
             self._trace("turn_end", status=status)
+            turn_end_fields: dict[str, Any] = {
+                "turn": self.stats["turns"],
+                "ev": "turn_end",
+                "in": turn_in,
+                "mode": self.s.mode,
+                "steps": turn_steps,
+                "outcome": status,
+                "cruise": turn_cruise,
+                "inspect": turn_inspect,
+                "model_inspect": turn_model_inspect,
+                "auto_inspect": turn_auto_inspect,
+                "hires_ok": turn_hires_ok,
+                "hires_miss": turn_hires_miss,
+                "verbs": turn_verbs or ["none"],
+                "dur_ms": round((time.monotonic() - turn_t0) * 1000),
+            }
+            if turn_err:
+                turn_end_fields["err"] = turn_err
+            self._emit_diag_trace(**turn_end_fields)
             try:
                 # Listening invalidates pending client input. A slow model
                 # disconnect must not let a cancelled click reach the desktop.
@@ -2776,11 +2997,15 @@ class QwenDirectLiveAgent:
     ) -> Frame | None:
         """Ask a `frame.inspect`-capable client for one high-resolution frame."""
         if "frame.inspect" not in self.s.capabilities:
+            self._last_hires_status = "no_cap"
             return None
         if self._cancel_event.is_set() or self._closed:
+            self._last_hires_status = "cancelled"
             return None
         if authority is not None and self._turn_block_reason(authority):
+            self._last_hires_status = "blocked"
             return None
+        self.stats["hires_requests"] += 1
         await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE)
         prev_edge = max(prev_frame.width, prev_frame.height)
         wait_task = asyncio.create_task(
@@ -2806,13 +3031,20 @@ class QwenDirectLiveAgent:
                 except asyncio.CancelledError:
                     pass
             if cancel_task in done or self._cancel_event.is_set() or self._closed:
+                self._last_hires_status = "cancelled"
                 return None
             frame = wait_task.result()
             if frame is not None:
+                self._last_hires_status = "ok"
+                self.stats["hires_ok"] += 1
                 return frame
             latest = self.s.ring.newest()
             if latest is not None and latest.seq > prev_frame.seq and latest.meta.get("meta_received"):
+                self._last_hires_status = "same_res"
+                self.stats["hires_miss"] += 1
                 return latest
+            self._last_hires_status = "timeout"
+            self.stats["hires_miss"] += 1
             return None
         finally:
             if not wait_task.done():
@@ -2910,6 +3142,7 @@ class QwenDirectLiveAgent:
                 is not None
             ):
                 self._inspect_next_turn = True
+                self._inspect_next_reason = "click_loop"
                 return "loop_blocked_same_zone", "failed"
 
         # Pre-click `<1 ms` ROI mutation guard: abort click if sudden popup shifted target pixels during API RTT.
@@ -3132,6 +3365,7 @@ class QwenDirectLiveAgent:
             ):
                 if changed is None and parsed.verb in ("click", "double"):
                     self._inspect_next_turn = True
+                    self._inspect_next_reason = "click_loop"
                     self._unconfirmed = f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
                 return "effect_unknown", "failed"
             self._stale_observe_count = 0

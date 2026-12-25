@@ -47,6 +47,32 @@ import Testing
     #expect(actual.contains("App: 0.7.0"))
     #expect(actual.contains("ERROR line-200"))
 
+    // When both current brain.log and older brain.1.log exist, compact report keeps newest brain.log traces first.
+    let currentTraces = (1...25)
+        .map { "agent.trace ts=2026-12-25T06:40:00Z agent=skydive sid=a1b2c3d4 turn=1 step=\($0) ev=step tier=inspect hires=ok src=2048x1280" }
+        .joined(separator: "\n")
+    let olderLogs = (1...60)
+        .map { "ERROR old-session-line-\($0)" }
+        .joined(separator: "\n")
+    let multiReport = """
+    StarDive report (no keys, no request text, no screen content)
+
+    App: 0.7.0
+    macOS: Version 15.4
+    Mode: drive, capture: screen
+    Model: Raixis / qwen3.8-omni-flash-realtime, key: not-needed
+
+    --- brain.log: 25 lines kept, 0 left out ---
+    \(currentTraces)
+
+    --- brain.1.log: 60 lines kept, 0 left out ---
+    \(olderLogs)
+    """
+    let compacted = UserFeedback.compactDiagnosticReport(multiReport)
+    #expect(compacted.count <= UserFeedback.maxCompactReportLength)
+    #expect(compacted.contains("step=25"))
+    #expect(!compacted.contains("old-session-line-60"))
+
     // Feature request maps to "other" and auto-prefixes [建议]
     let featureDraft = UserFeedback.Draft(
         kind: .feature,

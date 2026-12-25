@@ -2262,9 +2262,39 @@ def download_windows_installer(req):
     )
 
 
+def _saved_secrets_for_redaction():
+    secrets = []
+    for provider in (*DIRECT, "seed"):
+        try:
+            key = saved_key(provider)
+            if key:
+                secrets.append(key)
+        except Exception:
+            pass
+    return secrets
+
+
+def _service_logs_for_report(max_bytes=128 * 1024):
+    log_dir = Path.home() / ".stardive" / "logs"
+    out = []
+    for name in ("desktop-service.log", "desktop-service.1.log"):
+        path = log_dir / name
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = path.read_bytes()
+            if len(data) > max_bytes:
+                data = data[-max_bytes:]
+            out.append((name, data.decode("utf-8", "replace")))
+        except OSError:
+            continue
+    return out
+
+
 def build_diagnostic_report(req):
     import platform as _plat
     from freefall import __version__, hotfix
+    from freefall.agent_trace import filter_diagnostic_log_lines
 
     st = hotfix.runtime_status(brain_dir=ROOT / "brain")
     lines = [
@@ -2283,6 +2313,13 @@ def build_diagnostic_report(req):
         f"confirm_risky: {bool(req.get('confirmRisky', True))}",
         "excluded: API keys, prompt text, screenshots, personal notes",
     ]
+    secrets = _saved_secrets_for_redaction()
+    home_str = str(Path.home())
+    for name, text in _service_logs_for_report():
+        kept, left = filter_diagnostic_log_lines(text, secrets=secrets, home=home_str)
+        lines.append("")
+        lines.append(f"--- {name}: {len(kept)} lines kept, {left} left out ---")
+        lines.extend(kept)
     return dict(report="\n".join(lines))
 
 

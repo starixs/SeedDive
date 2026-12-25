@@ -2642,6 +2642,8 @@ class Session:
                 if trace:
                     trace("planning")
                 self.planning = b
+                b.agent_trace_sink = log
+                b._trace_task_id = str(t.id)
                 try:
                     if options:
                         result = await strategy.execute(b, t.title, options, deadline)
@@ -2657,6 +2659,8 @@ class Session:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
                             b = self.planning = self.brain(planning=True)
+                            b.agent_trace_sink = log
+                            b._trace_task_id = str(t.id)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
