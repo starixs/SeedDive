@@ -348,11 +348,13 @@ struct DecoupleVoicePauseFromTaskTests {
 
     @Test func lazyLeftShiftSwallowsFullChordSoChineseIMEDoesNotToggleWhilePreservingSoloShiftAndTyping() {
         let tap = GlobalShortcutTap()
+        var clockNow: TimeInterval = 100.0
+        tap.now = { clockNow }
         var voiceHits = 0
         var taskHits = 0
-        var lazyStates: [Bool] = []
+        var lazyDownCount = 0
         var swallowedReleases = 0
-        tap.onLazyModifierStateChanged = { lazyStates.append($0) }
+        tap.onLazyModifierDown = { lazyDownCount += 1 }
         tap.onSwallowedModifierRelease = { swallowedReleases += 1 }
         tap.setBindings([
             .init(shortcut: .defaultVoiceToggle) { voiceHits += 1 },
@@ -362,6 +364,7 @@ struct DecoupleVoicePauseFromTaskTests {
         let shiftBit = UInt64(0x0002_0000)
         let capsBit = UInt64(0x0001_0000)
         let cmdBit = UInt64(0x0010_0000)
+        let fnBit = UInt64(0x0080_0000)
         let leftShift = shiftBit | Shortcut.deviceLeftShiftMask
         let rightShift = shiftBit | Shortcut.deviceRightShiftMask
 
@@ -370,9 +373,7 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(tap.processEvent(.keyDown(keyCode: 7, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .swallow)
         #expect(tap.processEvent(.keyUp(keyCode: 7), userData: 0) == .swallow)
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .swallow)
-        #expect(taskHits == 1)
-        #expect(lazyStates == [true, false])
-        #expect(swallowedReleases == 1)
+        #expect(taskHits == 1 && lazyDownCount == 1 && swallowedReleases == 1)
 
         // 2. Left Shift + Z (release Left Shift BEFORE releasing Z, with Caps Lock ON): still swallows all 4!
         let leftShiftCaps = leftShift | capsBit
@@ -380,13 +381,19 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(tap.processEvent(.keyDown(keyCode: 6, rawFlags: leftShiftCaps, isAutorepeat: false), userData: 0) == .swallow)
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: capsBit), userData: 0) == .swallow)
         #expect(tap.processEvent(.keyUp(keyCode: 6), userData: 0) == .swallow)
-        #expect(voiceHits == 1)
-        #expect(swallowedReleases == 2)
+        #expect(voiceHits == 1 && swallowedReleases == 2)
 
-        // 3. Solo Left Shift tap (no Z/X pressed): replays Left Shift DOWN right before UP so user can still switch 中/英!
+        // 3. Quick solo Left Shift tap (<= 0.6s): replays Left Shift DOWN right before UP so user can still switch 中/英!
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        clockNow += 0.12
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .flushDeferredThenPassThrough)
         #expect(swallowedReleases == 2)
+
+        // 3b. Slow solo Left Shift hold (> 0.6s): swallows UP instead of replaying a 0ms tap to wall-clock IMEs!
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        clockNow += 1.2
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .swallow)
+        #expect(swallowedReleases == 3)
 
         // 4. Left Shift + A (unbound uppercase letter): flushes Left Shift DOWN before A, then passes A UP & Shift UP.
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
@@ -394,61 +401,163 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(tap.processEvent(.keyUp(keyCode: 0), userData: 0) == .passThrough)
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .passThrough)
 
-        // 5. Left Shift + Click / Scroll: flushes Left Shift DOWN before mouse/scroll event.
+        // 4b. Left Shift + X then A while still holding Left Shift: flushes Left Shift DOWN before A cleanly.
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
-        #expect(tap.processEvent(.flushModifier(rawFlags: leftShift), userData: 0) == .flushDeferredThenPassThrough)
+        #expect(tap.processEvent(.keyDown(keyCode: 7, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyUp(keyCode: 7), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyDown(keyCode: 0, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .flushDeferredThenPassThrough)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .passThrough)
+        #expect(taskHits == 2)
+
+        // 5. Left Shift + Click / Scroll (including third-party drivers setting maskShift without 0x0002): flushes Left Shift DOWN!
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flushModifier(rawFlags: shiftBit), userData: 0) == .flushDeferredThenPassThrough)
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .passThrough)
 
-        // 6. Fast typing rollover (unrelated keyUp) & StarDive's own synthetic click must NOT flush deferred Left Shift!
+        // 6. Fast typing rollover (unrelated keyUp), Karabiner coalesced flagsChanged(keyCode: 0),
+        //    and StarDive's own synthetic click must NOT flush deferred Left Shift!
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
         #expect(tap.processEvent(.keyUp(keyCode: 0), userData: 0) == .passThrough)
         #expect(tap.processEvent(.flushModifier(rawFlags: 0), userData: StarDive.eventTag) == .passThrough)
         #expect(tap.processEvent(.keyDown(keyCode: 7, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 0, rawFlags: leftShift), userData: 0) == .swallow)
         #expect(tap.processEvent(.keyUp(keyCode: 7), userData: 0) == .swallow)
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: 0), userData: 0) == .swallow)
-        #expect(taskHits == 2 && swallowedReleases == 3)
+        #expect(taskHits == 3 && swallowedReleases == 4)
 
         // 7. Left Shift + Command (multi-modifier chord): flushes Left Shift DOWN before passing combined flagsChanged.
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
         #expect(tap.processEvent(.flagsChanged(keyCode: 55, rawFlags: leftShift | cmdBit), userData: 0) == .flushDeferredThenPassThrough)
 
-        // 8. Lost Left Shift UP (e.g. Secure Input): subsequent keyDown/mouse without Shift bit discards stale deferred Shift.
+        // 8. Lost Left Shift UP (Secure Input):
+        //    8a. Next non-Shift keyDown without Shift bit discards stale deferred Shift.
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
         #expect(tap.processEvent(.keyDown(keyCode: 0, rawFlags: 0, isAutorepeat: false), userData: 0) == .passThrough)
+        //    8b. Next other modifier (Cmd / Right Shift / CapsLock / Fn) with Left Shift released must NOT replay phantom Left Shift DOWN!
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 55, rawFlags: cmdBit), userData: 0) == .passThrough)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 60, rawFlags: rightShift), userData: 0) == .passThrough)
+        //    8c. After a chord + lost Left Shift UP, CapsLock / Fn must NEVER be swallowed!
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyDown(keyCode: 6, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyUp(keyCode: 6), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 57, rawFlags: capsBit), userData: 0) == .passThrough)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyDown(keyCode: 6, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .swallow)
+        #expect(tap.processEvent(.keyUp(keyCode: 6), userData: 0) == .swallow)
+        #expect(tap.processEvent(.flagsChanged(keyCode: 63, rawFlags: fnBit), userData: 0) == .passThrough)
 
         // 9. Right Shift is never deferred.
         #expect(tap.processEvent(.flagsChanged(keyCode: 60, rawFlags: rightShift), userData: 0) == .passThrough)
 
-        // 10. When no Left-Shift-only binding is active (e.g. user rebound to ⌥Z), Left Shift is never deferred.
+        // 10. ShortcutRecorder suspension keeps rollover keyUp safe without dropping deferred Left Shift.
+        #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .swallow)
+        let recToken = GlobalShortcutTap.beginRecordingSuspension()
+        #expect(tap.processEvent(.keyUp(keyCode: 0), userData: 0) == .passThrough)
+        #expect(tap.processEvent(.keyDown(keyCode: 6, rawFlags: leftShift, isAutorepeat: false), userData: 0) == .flushDeferredThenPassThrough)
+        GlobalShortcutTap.endRecordingSuspension(recToken)
+
+        // 11. When no Left-Shift-only binding is active (e.g. user rebound to ⌥Z), Left Shift is never deferred.
         tap.setBindings([.init(shortcut: Shortcut(keyCode: 6, modifiers: [.option])) {}])
         #expect(tap.processEvent(.flagsChanged(keyCode: 56, rawFlags: leftShift), userData: 0) == .passThrough)
     }
 
-    @Test func clientSessionLazyModifierHoldBlocksPumpAndSwallowedReleaseResumesImmediately() {
-        let suite = "DecoupleVoicePauseFromTaskTests.lazyModPump.\(UUID().uuidString)"
-        let (_, _, client, _, store) = makeOfficialIsland(suite: suite, mode: .drive)
-        defer { store.removePersistentDomain(forName: suite); client.close() }
+    @Test func clientSessionExemptPrefixArmsGraceNeverDeadlocksPumpOnLostShiftUpAndIgnoresBackground() async throws {
+        // A) Drive mode: queued command stays held during exempt prefix/chord, resumes on cap expiry
+        //    even if Left Shift UP is lost to Secure Input (P0 #1), and resumes immediately on release.
+        let driveSuite = "DecoupleVoicePauseFromTaskTests.pumpCap.\(UUID().uuidString)"
+        let (island, _, client, _, store) = makeOfficialIsland(suite: driveSuite, mode: .drive)
+        defer { store.removePersistentDomain(forName: driveSuite); client.close() }
+        var sent: [Envelope] = []
+        var completed: [String] = []
+        client.connection.sentTap = { sent.append($0) }
+        client.events.commandDone = { cmd, _ in completed.append(cmd.cmd_id) }
+        client.exemptShortcuts = [.defaultVoiceToggle, .defaultTaskToggle]
+        client.muteModifierGrace = 0.05
+        client.exemptReleaseCap = 0.08
 
-        #expect(!client.isExemptModifierHoldActive)
-        client.noteLazyShortcutModifierHeld(true)
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
+        sent.removeAll()
+
+        // Tap-order inversion: GlobalShortcutTap notifies prefix DOWN while UserInputTap never sees it.
+        client.noteExemptModifierPrefixDown()
         #expect(client.isExemptModifierHoldActive)
+
+        // Enqueue a real read-only command while Left Shift is lazily held -> pump() must hold it!
+        client.handle(Envelope(type: EventType.commands, ts: 3, data: [
+            "cmds": [["cmd_id": "hold-cap", "line": "answer \"HoldCap\"", "mode": "drive"]]]))
+        #expect(completed.isEmpty)
+
+        // Exempt chord fires (Left Shift + Z) -> arms bounded exemptReleaseCap (0.08s).
         client.noteExemptShortcutTriggered(modifiersStillHeld: true)
         #expect(client.isExemptModifierHoldActive)
-        // Swallowed Left Shift UP clears both lazy hold and awaiting-release hold immediately.
-        client.noteExemptModifierReleased()
+        #expect(completed.isEmpty)
+
+        // Simulate Left Shift UP lost to Secure Input: after 0.08s cap expires, pump() MUST dispatch "hold-cap"!
+        for _ in 0..<80 where !completed.contains("hold-cap") {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(!client.isExemptModifierHoldActive)
+        #expect(completed.contains("hold-cap"))
+
+        // Swallowed Left Shift UP resumes pump() immediately without waiting for cap.
+        client.exemptReleaseCap = 5.0
+        client.noteExemptModifierPrefixDown()
+        client.noteExemptShortcutTriggered(modifiersStillHeld: true)
+        client.handle(Envelope(type: EventType.commands, ts: 4, data: [
+            "cmds": [["cmd_id": "hold-release", "line": "answer \"HoldRelease\"", "mode": "drive"]]]))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(!completed.contains("hold-release"))
+        client.noteExemptModifierReleased()
+        for _ in 0..<80 where !completed.contains("hold-release") {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!client.isExemptModifierHoldActive)
+        #expect(completed.contains("hold-release"))
+
+        // Tap-order inversion (P1 #3a): holding Left Shift alone past muteModifierGrace (0.05s)
+        // via GlobalShortcutTap MUST still send input.nack even when UserInputTap never saw Left Shift DOWN!
+        sent.removeAll()
+        client.noteExemptModifierPrefixDown()
+        for _ in 0..<80 where !sent.contains(where: { $0.type == EventType.inputNack }) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(sent.contains { $0.type == EventType.inputNack })
+
+        // B) Background mode: noteExemptModifierPrefixDown() must be a no-op and never block pump()!
+        let bgSuite = "DecoupleVoicePauseFromTaskTests.bgNoBlock.\(UUID().uuidString)"
+        let (_, _, bgClient, _, bgStore) = makeOfficialIsland(suite: bgSuite, mode: .background)
+        defer { bgStore.removePersistentDomain(forName: bgSuite); bgClient.close() }
+        var bgCompleted: [String] = []
+        bgClient.events.commandDone = { cmd, _ in bgCompleted.append(cmd.cmd_id) }
+        bgClient.exemptShortcuts = [.defaultVoiceToggle, .defaultTaskToggle]
+        bgClient.noteExemptModifierPrefixDown()
+        #expect(!bgClient.isExemptModifierHoldActive)
+        bgClient.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "cmds": [["cmd_id": "bg-1", "line": "answer \"BgOK\"", "mode": "background"]]]))
+        for _ in 0..<80 where bgCompleted.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(bgCompleted == ["bg-1"])
     }
 
-    @Test func handleCGEventReplaysSavedLeftShiftCopyBeforeSoloUpAndDiscardsOnSwallowedChord() throws {
+    @Test func handleCGEventReplaysFreshLeftShiftCopyAfterLostUpAndDiscardsOnSwallowedChord() throws {
         let tap = GlobalShortcutTap()
+        var clockNow: TimeInterval = 50.0
+        tap.now = { clockNow }
         var taskHits = 0
         tap.setBindings([.init(shortcut: .defaultTaskToggle) { taskHits += 1 }])
 
         let leftShift = UInt64(0x0002_0000) | Shortcut.deviceLeftShiftMask
-        let makeFlags = { (flags: UInt64) throws -> CGEvent in
+        let makeFlags = { (flags: UInt64, ts: CGEventTimestamp) throws -> CGEvent in
             let ev = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: true))
             ev.type = .flagsChanged
             ev.flags = CGEventFlags(rawValue: flags)
+            ev.timestamp = ts
             return ev
         }
         let makeKey = { (code: CGKeyCode, down: Bool, flags: UInt64) throws -> CGEvent in
@@ -459,19 +568,27 @@ struct DecoupleVoicePauseFromTaskTests {
 
         // A) Left Shift + X: 0 deferred events replayed, all 4 CGEvent objects swallowed.
         var replayed: [CGEvent] = []
-        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
+        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(leftShift, 1000), dispatchAsync: false) { replayed.append($0) } == nil)
         #expect(tap.handleCGEvent(type: .keyDown, event: try makeKey(7, true, leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
         #expect(tap.handleCGEvent(type: .keyUp, event: try makeKey(7, false, leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
-        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(0), dispatchAsync: false) { replayed.append($0) } == nil)
+        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(0, 1100), dispatchAsync: false) { replayed.append($0) } == nil)
         #expect(taskHits == 1)
         #expect(replayed.isEmpty)
 
-        // B) Solo Left Shift tap: saved Left Shift DOWN copy is actually replayed before UP passes through!
-        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
-        let forwardedUp = tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(0), dispatchAsync: false) { replayed.append($0) }
+        // B) P1 #4: Left Shift + X whose Shift UP is lost to Secure Input, followed later by a fresh solo Left Shift tap
+        //    at ts=9000 -> must NOT be poisoned by prior chord or stale ts=2000; replays fresh ts=9000 copy!
+        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(leftShift, 2000), dispatchAsync: false) { replayed.append($0) } == nil)
+        #expect(tap.handleCGEvent(type: .keyDown, event: try makeKey(7, true, leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
+        #expect(tap.handleCGEvent(type: .keyUp, event: try makeKey(7, false, leftShift), dispatchAsync: false) { replayed.append($0) } == nil)
+        // (Left Shift UP lost inside Secure Input)
+        clockNow += 30.0
+        #expect(tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(leftShift, 9000), dispatchAsync: false) { replayed.append($0) } == nil)
+        clockNow += 0.08
+        let forwardedUp = tap.handleCGEvent(type: .flagsChanged, event: try makeFlags(0, 9080), dispatchAsync: false) { replayed.append($0) }
         #expect(forwardedUp != nil)
         #expect(replayed.count == 1)
         #expect(replayed[0].type == .flagsChanged)
         #expect(replayed[0].flags.rawValue == leftShift)
+        #expect(replayed[0].timestamp == 9000)
     }
 }

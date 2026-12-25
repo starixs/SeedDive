@@ -377,8 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if !tapBindings.isEmpty {
-            shortcutTap.onLazyModifierStateChanged = { [weak self] held in
-                self?.state.session?.noteLazyShortcutModifierHeld(held)
+            shortcutTap.onLazyModifierDown = { [weak self] in
+                self?.state.session?.noteExemptModifierPrefixDown()
             }
             shortcutTap.onSwallowedModifierRelease = { [weak self] in
                 self?.state.session?.noteExemptModifierReleased()

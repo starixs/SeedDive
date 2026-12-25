@@ -33,6 +33,7 @@ final class GlobalShortcutTap {
     }
 
     static let leftShiftKeyCode: UInt16 = 56
+    private static let nxSysDefinedRawValue: UInt32 = 14
 
     private static let recordingTokens = OSAllocatedUnfairLock(initialState: Set<UUID>())
 
@@ -53,18 +54,27 @@ final class GlobalShortcutTap {
         recordingTokens.withLock { !$0.isEmpty }
     }
 
-    /// Synchronously notifies Drive-mode session while Left Shift is lazily held
-    /// so queued clicks wait until the chord finishes or flushes.
-    var onLazyModifierStateChanged: ((Bool) -> Void)?
+    /// Monotonic clock for bounding solo Left Shift tap replay duration so
+    /// wall-clock-timed IMEs do not toggle after a long (> 0.6s) hold.
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var soloShiftMaxDuration: TimeInterval = 0.6
+
+    /// Synchronously notifies Drive-mode session when Left Shift enters lazy
+    /// deferral so `muteModifierGrace` arms even if `GlobalShortcutTap` sits
+    /// ahead of `UserInputTap`.
+    var onLazyModifierDown: (() -> Void)?
     /// Synchronously notifies Drive-mode session when a swallowed chord's Left
-    /// Shift key-up is also swallowed so `pump()` resumes immediately.
+    /// Shift key-up is also swallowed (or when the tap resets/stops) so `pump()`
+    /// resumes immediately without waiting for the 0.8s safety cap.
     var onSwallowedModifierRelease: (() -> Void)?
 
     private var bindings: [Binding] = []
     private var swallowedKeyCodes: Set<UInt16> = []
     private var deferredLeftShiftDown: CGEvent?
     private var hasDeferredLeftShift = false
+    private var deferredLeftShiftAt: TimeInterval = 0
     private var swallowedChordDuringDeferredShift = false
+    private var shouldRefreshDeferredCopy = false
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
 
@@ -77,17 +87,19 @@ final class GlobalShortcutTap {
     }
 
     private func clearDeferredLeftShiftState() {
-        let wasDeferred = hasDeferredLeftShift
         hasDeferredLeftShift = false
+        deferredLeftShiftAt = 0
         swallowedChordDuringDeferredShift = false
-        if wasDeferred {
-            onLazyModifierStateChanged?(false)
-        }
+        shouldRefreshDeferredCopy = false
     }
 
-    private func resetDeferredLeftShift() {
+    private func resetDeferredLeftShift(notifyRelease: Bool = true) {
+        let wasDeferred = hasDeferredLeftShift
         deferredLeftShiftDown = nil
         clearDeferredLeftShiftState()
+        if notifyRelease && wasDeferred {
+            onSwallowedModifierRelease?()
+        }
     }
 
     func setBindings(_ next: [Binding]) {
@@ -122,20 +134,28 @@ final class GlobalShortcutTap {
         userData: Int64,
         dispatchAsync: Bool = false
     ) -> Action {
+        shouldRefreshDeferredCopy = false
         guard userData != StarDive.eventTag else { return .passThrough }
         if Self.isSuspendedForRecording {
             if hasDeferredLeftShift {
                 let wasChord = swallowedChordDuringDeferredShift
-                clearDeferredLeftShiftState()
-                if !wasChord {
-                    switch kind {
-                    case .keyDown(_, let rawFlags, _), .flagsChanged(_, let rawFlags), .flushModifier(let rawFlags):
-                        if Self.isLeftShiftBitSet(rawFlags) {
-                            return .flushDeferredThenPassThrough
+                switch kind {
+                case .keyUp(let keyCode):
+                    // Keep deferred Left Shift intact across unrelated rollover keyUp.
+                    return swallowedKeyCodes.remove(keyCode) != nil ? .swallow : .passThrough
+                case .flagsChanged(let keyCode, let rawFlags):
+                    clearDeferredLeftShiftState()
+                    if keyCode == Self.leftShiftKeyCode && !Self.isShiftFlagSet(rawFlags) {
+                        if wasChord {
+                            onSwallowedModifierRelease?()
+                            return .swallow
                         }
-                    case .keyUp:
-                        break
+                        return .passThrough
                     }
+                    return (!wasChord && Self.isShiftFlagSet(rawFlags)) ? .flushDeferredThenPassThrough : .passThrough
+                case .keyDown(_, let rawFlags, _), .flushModifier(let rawFlags):
+                    clearDeferredLeftShiftState()
+                    return (!wasChord && Self.isShiftFlagSet(rawFlags)) ? .flushDeferredThenPassThrough : .passThrough
                 }
             }
             return .passThrough
@@ -151,32 +171,59 @@ final class GlobalShortcutTap {
             if !hasDeferredLeftShift {
                 if hasLeftShiftOnlyBinding && keyCode == Self.leftShiftKeyCode && isPureLeftShiftDown {
                     hasDeferredLeftShift = true
+                    deferredLeftShiftAt = now()
                     swallowedChordDuringDeferredShift = false
-                    onLazyModifierStateChanged?(true)
+                    shouldRefreshDeferredCopy = true
+                    onLazyModifierDown?()
                     return .swallow
                 }
                 return .passThrough
             }
 
-            if isPureLeftShiftDown && keyCode == Self.leftShiftKeyCode {
-                // Duplicate/coalesced Left Shift down while already deferred.
-                return .swallow
+            if isPureLeftShiftDown {
+                if keyCode == 0 {
+                    // Remapper (e.g. Karabiner-Elements) coalesced modifier refresh while
+                    // Left Shift stays held: swallow without leaking or clearing chord state.
+                    return .swallow
+                }
+                if keyCode == Self.leftShiftKeyCode {
+                    // Physical keyboards do not autorepeat flagsChanged; a second keyCode 56
+                    // Left Shift down means the previous Shift UP was lost (e.g. Secure Input).
+                    // Start a fresh deferred press with a fresh timestamp and copy.
+                    deferredLeftShiftAt = now()
+                    swallowedChordDuringDeferredShift = false
+                    shouldRefreshDeferredCopy = true
+                    onLazyModifierDown?()
+                    return .swallow
+                }
             }
 
             let leftShiftReleased = !leftShiftBit || (sig & CGEventFlags.maskShift.rawValue) == 0
             let wasChord = swallowedChordDuringDeferredShift
+            let heldDuration = now() - deferredLeftShiftAt
             clearDeferredLeftShiftState()
             if leftShiftReleased {
+                guard keyCode == Self.leftShiftKeyCode else {
+                    // Different modifier (Cmd / Right Shift / CapsLock / Fn) arrived with Left
+                    // Shift already released -> prior Left Shift UP was lost to Secure Input.
+                    // Discard stale deferred Shift without replaying or swallowing this key.
+                    return .passThrough
+                }
                 if wasChord {
                     onSwallowedModifierRelease?()
                     return (sig == 0 && !rightShiftBit) ? .swallow : .passThrough
                 }
-                // Solo Left Shift tap: replay Shift down immediately before Shift up
-                // so the user's Chinese/English IME switch keeps working normally.
-                return .flushDeferredThenPassThrough
+                // Solo Left Shift tap: replay Shift down immediately before Shift up so
+                // quick taps still toggle Chinese/English IME, while long holds (> 0.6s)
+                // do not falsely trigger wall-clock-timed IMEs as a 0ms tap.
+                if heldDuration <= soloShiftMaxDuration {
+                    return .flushDeferredThenPassThrough
+                }
+                onSwallowedModifierRelease?()
+                return (sig == 0 && !rightShiftBit) ? .swallow : .passThrough
             }
-            // Another modifier was added while Left Shift is still held (e.g. Shift+Cmd):
-            // replay Left Shift down before forwarding the combined modifier change.
+            // Another modifier was added while Left Shift is still held (e.g. Shift+Cmd
+            // or Left Shift + Right Shift): replay Left Shift down before forwarding.
             return .flushDeferredThenPassThrough
 
         case .keyDown(let keyCode, let rawFlags, let isAutorepeat):
@@ -200,7 +247,7 @@ final class GlobalShortcutTap {
             swallowedKeyCodes.remove(keyCode)
             if hasDeferredLeftShift {
                 clearDeferredLeftShiftState()
-                return Self.isLeftShiftBitSet(rawFlags) ? .flushDeferredThenPassThrough : .passThrough
+                return Self.isShiftFlagSet(rawFlags) ? .flushDeferredThenPassThrough : .passThrough
             }
             return .passThrough
 
@@ -211,14 +258,14 @@ final class GlobalShortcutTap {
         case .flushModifier(let rawFlags):
             if hasDeferredLeftShift {
                 clearDeferredLeftShiftState()
-                return Self.isLeftShiftBitSet(rawFlags) ? .flushDeferredThenPassThrough : .passThrough
+                return Self.isShiftFlagSet(rawFlags) ? .flushDeferredThenPassThrough : .passThrough
             }
             return .passThrough
         }
     }
 
-    private static func isLeftShiftBitSet(_ rawFlags: UInt64) -> Bool {
-        (rawFlags & CGEventFlags.maskShift.rawValue) != 0 && (rawFlags & Shortcut.deviceLeftShiftMask) != 0
+    private static func isShiftFlagSet(_ rawFlags: UInt64) -> Bool {
+        (rawFlags & CGEventFlags.maskShift.rawValue) != 0
     }
 
     /// Processes a live `CGEvent`, managing the saved deferred Left Shift copy
@@ -245,18 +292,25 @@ final class GlobalShortcutTap {
             let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             kind = .flagsChanged(keyCode: code, rawFlags: rawFlags)
         case .leftMouseDown, .rightMouseDown, .otherMouseDown,
+             .leftMouseUp, .rightMouseUp, .otherMouseUp,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
              .scrollWheel:
             kind = .flushModifier(rawFlags: rawFlags)
         default:
-            return event
+            if type.rawValue == Self.nxSysDefinedRawValue {
+                kind = .flushModifier(rawFlags: rawFlags)
+            } else {
+                return event
+            }
         }
         let result = processEvent(kind, userData: userData, dispatchAsync: dispatchAsync)
         switch result {
         case .swallow:
-            if hasDeferredLeftShift && deferredLeftShiftDown == nil && type == .flagsChanged {
-                deferredLeftShiftDown = event.copy()
-            } else if !hasDeferredLeftShift {
+            if hasDeferredLeftShift {
+                if (shouldRefreshDeferredCopy || deferredLeftShiftDown == nil) && type == .flagsChanged {
+                    deferredLeftShiftDown = event.copy()
+                }
+            } else {
                 deferredLeftShiftDown = nil
             }
             return nil
@@ -286,10 +340,12 @@ final class GlobalShortcutTap {
         let types: [CGEventType] = [
             .keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .rightMouseDown, .otherMouseDown,
+            .leftMouseUp, .rightMouseUp, .otherMouseUp,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .scrollWheel,
         ]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        var mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        mask |= (CGEventMask(1) << Self.nxSysDefinedRawValue)
         let ref = Unmanaged.passUnretained(self).toOpaque()
         let cb: CGEventTapCallBack = { proxy, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
