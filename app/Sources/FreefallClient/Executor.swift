@@ -112,7 +112,11 @@ public final class Executor {
     /// OS events actually posted (not planned), for proofs and tests.
     public private(set) var postedCount = 0
     /// Only the next command can use a verified background Cmd+A.
-    private(set) var selectedAll: SelectedAll?
+    private var _selectedAll: SelectedAll?
+    private(set) var selectedAll: SelectedAll? {
+        get { stateLock.withLock { _selectedAll } }
+        set { stateLock.withLock { _selectedAll = newValue } }
+    }
     /// Drive mode with a target app refuses clicks that would land on another
     /// app's window. Sessions set this from the capture mode: on in Private
     /// mode, off when the whole screen is shared (the agent may act on any window).
@@ -326,7 +330,11 @@ public final class Executor {
     /// Marks the time this executor acts, so nothing it posts can approve
     /// the confirmation pill.
     var injected = InjectedInput.shared
-    var activePreDispatchCheck: (() -> String?)?
+    private var _activePreDispatchCheck: (() -> String?)?
+    var activePreDispatchCheck: (() -> String?)? {
+        get { stateLock.withLock { _activePreDispatchCheck } }
+        set { stateLock.withLock { _activePreDispatchCheck = newValue } }
+    }
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
@@ -526,6 +534,14 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
             } catch let veto as FinalReviewVetoed {
+                let partial = postedCount > sentBefore
+                if partial {
+                    let via = keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep })
+                        ? "pid-events" : "hid-events"
+                    return ExecOutcome(ok: false, error: veto.error, via: via, postedAt: t,
+                                       observed: ["posted": String(postedCount - sentBefore)],
+                                       planned: planned, cursor: cursor)
+                }
                 return ExecOutcome(ok: false, error: veto.error, via: "none", planned: planned, cursor: cursor)
             } catch let refused as RefusedKeys {
                 return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
@@ -786,6 +802,13 @@ public final class Executor {
             }
             return fail(beforeKey == nil ? "off_target_window" : "selection_unverified")
         } catch let veto as FinalReviewVetoed {
+            let partial = postedCount > sentBefore
+            if partial {
+                var partialObs = observed
+                partialObs["posted"] = String(postedCount - sentBefore)
+                return ExecOutcome(ok: false, error: veto.error, via: "pid-events", postedAt: t,
+                                   observed: partialObs, planned: planned, cursor: cursor)
+            }
             return fail(veto.error)
         } catch let refused as RefusedKeys {
             return fail(refused.message)
@@ -921,6 +944,9 @@ public final class Executor {
         }
         guard hit.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
         guard let press = hit.press else { return nil }
+        if let veto = activePreDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: point)
+        }
         let t = clock.now()
         let result = press()
         if result == .actionUnsupported { return nil }
@@ -980,6 +1006,9 @@ public final class Executor {
             if AXNode.pressRoles.contains(n.role), n.canPress() {
                 guard n.frame()?.contains(cursor) == true else { return nil }
                 guard n.enabled() else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
+                if let veto = activePreDispatchCheck?() {
+                    return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
+                }
                 let t = clock.now()
                 let result = n.press()
                 if result == .actionUnsupported { return nil }
@@ -1179,6 +1208,9 @@ public final class Executor {
             return nil  // No AX write attempted. Process key events are still safe.
         }
         guard !bound || expected != nil else { return nil }
+        if let veto = activePreDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none")
+        }
         guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         let t = clock.now()
         let append = attribute == kAXValueAttribute
@@ -1220,6 +1252,9 @@ public final class Executor {
         guard let f = app.focused else { return nil }
         if f.pid == ownPID { return refuseOwnInput(planned) }
         guard f.actions.contains(action) else { return nil }
+        if let veto = activePreDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none", planned: planned)
+        }
         let t = clock.now()
         guard f.pid == app.pid, !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard f.perform(action) else {
@@ -1362,6 +1397,7 @@ public final class Executor {
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
+        if let veto = activePreDispatchCheck?() { return fail(veto) }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
         switch target {
@@ -1677,8 +1713,8 @@ public final class Executor {
     /// held state atomically under `stateLock` before posting events outside the lock.
     @discardableResult
     public func releaseAll() -> [String] {
-        selectedAll = nil
         let (names, evs, keysPID, bgPID): ([String], [OSEvent], pid_t?, pid_t?) = stateLock.withLock {
+            _selectedAll = nil
             clickedField = nil
             fileRowSelection = nil
             openedLive = nil

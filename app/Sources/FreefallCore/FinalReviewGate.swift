@@ -173,6 +173,20 @@ public final class FinalReviewGate: @unchecked Sendable {
         }
     }
 
+    /// Advance the minimum accepted epoch floor after confirming an `input.nack`
+    /// is actually transmitted to a live server that will increment `_interrupt_seq`,
+    /// without double-counting `interruptsRecorded`.
+    @discardableResult
+    public func advanceEpochFloor() -> Int {
+        lock.withLock {
+            let nextEpoch = (state.highestObservedEpoch ?? 0) + 1
+            if nextEpoch > state.minAcceptedEpoch {
+                state.minAcceptedEpoch = nextEpoch
+            }
+            return state.minAcceptedEpoch
+        }
+    }
+
     /// Reset epoch tracking when a fresh Live provider session starts (its server-side
     /// `_interrupt_seq` restarts at 0), while preserving monotonic `lastInterruptTs`.
     public func resetEpochForNewLiveRun() {
@@ -289,19 +303,25 @@ public final class FinalReviewGate: @unchecked Sendable {
 
     private func evaluateGate1Locked(frameTs: Double?, capturedTs: Double?, epoch: Int?,
                                      recordEpoch: Bool) -> FinalReviewVerdict {
+        var effectiveTs: Double?
         if let ts = frameTs {
             guard ts.isFinite, ts >= 0 else {
                 return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "invalid_frame_ts")
             }
-            let effectiveTs: Double
-            if let cap = capturedTs, cap.isFinite, cap >= 0 {
-                effectiveTs = min(cap, ts)
-            } else {
-                effectiveTs = ts
+            effectiveTs = ts
+        }
+        if let cap = capturedTs {
+            guard cap.isFinite else {
+                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "invalid_captured_ts")
             }
-            if effectiveTs < state.lastInterruptTs {
-                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt")
+            if let existing = effectiveTs {
+                effectiveTs = cap >= 0 ? min(existing, cap) : existing
+            } else if state.lastInterruptTs > 0 {
+                effectiveTs = cap
             }
+        }
+        if let effectiveTs, effectiveTs < state.lastInterruptTs {
+            return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt")
         }
         if let e = epoch {
             guard e >= 0 else {
@@ -312,6 +332,9 @@ public final class FinalReviewGate: @unchecked Sendable {
             }
             if recordEpoch {
                 state.highestObservedEpoch = max(state.highestObservedEpoch ?? e, e)
+                if e > state.minAcceptedEpoch {
+                    state.minAcceptedEpoch = e
+                }
             }
         }
         return .allow(remainingWaitMs: nil)

@@ -201,8 +201,17 @@ struct FinalReviewGateTests {
         #expect(overlay.model.ink.isEmpty)
     }
 
-    @Test("Executor.postAll mid-batch veto stops remaining events and releases held keys cleanly")
+    @Test("Executor.postAll veto distinguishes zero-delivery (via=none) vs partial-delivery (actual via & postedAt) and releases held keys")
     func executorMidBatchVetoReleasesHeldKeys() {
+        // 1) Zero-delivery veto before event #1 -> via == "none", postedAt == nil, 0 events posted
+        let zeroPoster = RecordingPoster()
+        let zeroExec = Executor(mode: .drive, poster: zeroPoster)
+        let zeroOut = zeroExec.execute(.press(keys: ["cmd", "s"]), mapping: nil, preDispatchCheck: { "stale_context" })
+        #expect(!zeroOut.ok && zeroOut.error == "stale_context")
+        #expect(zeroOut.via == "none" && zeroOut.postedAt == nil)
+        #expect(zeroPoster.log.isEmpty)
+
+        // 2) Mid-batch veto after posting "cmd" keyDown -> reports real via + postedAt + posted count, releases "cmd", never posts "s"
         let poster = RecordingPoster()
         let executor = Executor(mode: .drive, poster: poster)
         var calls = 0
@@ -213,10 +222,27 @@ struct FinalReviewGateTests {
         })
         #expect(!outcome.ok)
         #expect(outcome.error == "stale_context")
+        #expect(outcome.via == "hid-events", "Partial delivery must NOT report via == none")
+        #expect(outcome.postedAt != nil)
+        #expect(outcome.observed["posted"] == "1")
         #expect(executor.held.isEmpty, "Held keys must be released on mid-batch veto")
         // Only cmd keyDown followed by automatic cmd keyUp should have been posted; "s" was never posted!
         #expect(poster.log.map { $0.0.key } == ["cmd", "cmd"])
         #expect(poster.log.map { $0.0.kind } == [.keyDown, .keyUp])
+
+        // 3) Background AX channel (axType & open) honors activePreDispatchCheck with 0 side effects
+        let bgExec = Executor(mode: .background, poster: RecordingPoster())
+        var wrote = false
+        let field = Executor.AXTextField(
+            readValue: { "old" },
+            isSettable: { _ in true },
+            set: { _, _ in wrote = true; return true }
+        )
+        bgExec.activePreDispatchCheck = { "stale_context" }
+        let axOut = bgExec.axType("new", field: field, planned: [])
+        #expect(axOut?.ok == false && axOut?.error == "stale_context" && axOut?.via == "none")
+        #expect(!wrote, "Vetoed axType must not mutate the text field")
+        bgExec.activePreDispatchCheck = nil
     }
 
     @MainActor @Test("ClientSession enforces Gate 2 readonly_mode and Gate 5 wait elapsed_credit_ms")
@@ -302,13 +328,18 @@ struct FinalReviewGateTests {
         var outcome: ExecOutcome?
         session.events.commandDone = { _, out in outcome = out }
 
-        // Hardware interrupt at t=0.005 while session is idle (no commands, no held keys, not planning).
-        // Because no input.nack is sent to the server, minAcceptedEpoch must stay 0 so epoch-0 commands survive.
+        // Hardware interrupt at t=0.005 via real handleTapDecision path while session is idle.
+        // Because no input.nack is sent to the server, minAcceptedEpoch must stay 0,
+        // interruptsRecorded must be exactly 1 (never double-counted), and hwTs is preserved.
         let hwTs = 0.005
-        session.finalReviewGate.recordInterrupt(at: hwTs, advanceEpoch: false)
-        session.userInput(.interrupt, at: hwTs)
+        let beforeInterrupts = session.finalReviewGate.stats.interruptsRecorded
+        session.handleTapDecision(.interrupt, ObservedInput(kind: .mouseDown, userData: 0, time: hwTs))
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 10_000_000)
 
         #expect(session.finalReviewGate.minAcceptedEpoch == 0)
+        #expect(session.finalReviewGate.stats.interruptsRecorded == beforeInterrupts + 1,
+                "A single physical takeover must increment interruptsRecorded exactly once")
         #expect(abs(session.finalReviewGate.lastInterruptTs - hwTs) < 1e-9,
                 "Main-thread userInput/halt must not overwrite hardware interrupt timestamp with later clock.now()")
 

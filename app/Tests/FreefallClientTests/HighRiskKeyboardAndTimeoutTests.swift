@@ -98,11 +98,17 @@ struct HighRiskKeyboardAndTimeoutTests {
         #expect(unavailDecision == .cancelled("manual_required"))
         #expect(requests.last?.matchedKeyword.hasPrefix("ax_unavailable") == true)
 
-        // AXError classification distinguishes timeout vs benign empty vs unavailable
-        #expect(LocalAXGuard.classifyAXError(.cannotComplete) == .timedOut)
-        #expect(LocalAXGuard.classifyAXError(.noValue) == .empty)
-        #expect(LocalAXGuard.classifyAXError(.attributeUnsupported) == .empty)
-        #expect(LocalAXGuard.classifyAXError(.apiDisabled) == .unavailable(AXError.apiDisabled.rawValue))
+        // AXError classification uses elapsed IPC duration:
+        // instantaneous (< 35ms) .cannotComplete / .failure -> .empty (not a timeout!),
+        // slow (>= 35ms) .cannotComplete -> .timedOut, .apiDisabled -> .unavailable.
+        #expect(LocalAXGuard.classifyAXError(.cannotComplete, elapsedNanos: 1_000_000) == .empty)
+        #expect(LocalAXGuard.classifyAXError(.cannotComplete, elapsedNanos: 34_999_999) == .empty)
+        #expect(LocalAXGuard.classifyAXError(.cannotComplete, elapsedNanos: 35_000_000) == .timedOut)
+        #expect(LocalAXGuard.classifyAXError(.cannotComplete, elapsedNanos: 50_000_000) == .timedOut)
+        #expect(LocalAXGuard.classifyAXError(.failure, elapsedNanos: 500_000) == .empty)
+        #expect(LocalAXGuard.classifyAXError(.noValue, elapsedNanos: 50_000_000) == .empty)
+        #expect(LocalAXGuard.classifyAXError(.attributeUnsupported, elapsedNanos: 50_000_000) == .empty)
+        #expect(LocalAXGuard.classifyAXError(.apiDisabled, elapsedNanos: 500_000) == .unavailable(AXError.apiDisabled.rawValue))
     }
 
     @MainActor @Test("ClientSession lets ordinary AX timeouts proceed while failing closed on sensitive intent or high-risk dialogs")
@@ -112,6 +118,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             "ordinary_return_timeout",
             "sensitive_click_deny",
             "sensitive_click_approve",
+            "sensitive_click_unavailable_copy",
             "sensitive_return_voice_bypass_blocked",
             "dialog_click_timeout_deny",
             "headless_sensitive_timeout",
@@ -136,17 +143,26 @@ struct HighRiskKeyboardAndTimeoutTests {
             session.frames[1] = map
             session.history.record(seq: 1, ts: 0.1, changedRect: nil, captured: 0.1)
 
-            session.readClickOutcome = { _ in .timedOut }
+            var clickReadCount = 0
+            session.readClickOutcome = { _ in
+                clickReadCount += 1
+                if kind == "sensitive_click_unavailable_copy" {
+                    return .unavailable(AXError.apiDisabled.rawValue)
+                }
+                return .timedOut
+            }
             session.readFocusedOutcome = { .timedOut }
             if kind == "dialog_click_timeout_deny" {
                 session.lastFocus = (role: "AXButton", title: "确定", context: "确认删除这个项目？")
             }
 
             var shown = 0
+            var shownSummary = ""
             var outcome: ExecOutcome?
             session.events.commandDone = { _, out in outcome = out }
-            session.events.confirmationShown = { _ in
+            session.events.confirmationShown = { req in
                 shown += 1
+                shownSummary = req.summary
                 DispatchQueue.main.async {
                     now = 1.0
                     guard let model = overlay?.model else { return }
@@ -193,8 +209,16 @@ struct HighRiskKeyboardAndTimeoutTests {
                 #expect(poster.log.isEmpty)
             } else if kind == "sensitive_click_approve" {
                 #expect(shown == 1)
+                #expect(shownSummary.contains("50") || shownSummary.contains("timed out") || shownSummary.contains("超时"))
+                #expect(clickReadCount == 1, "Approving a timeout prompt must not trigger a redundant second 50ms AX read")
                 #expect(outcome?.ok == true)
                 #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
+            } else if kind == "sensitive_click_unavailable_copy" {
+                #expect(shown == 1)
+                #expect(!shownSummary.contains("50ms") && !shownSummary.contains("50 ms") && !shownSummary.contains("超时") && !shownSummary.contains("timed out"),
+                        "AX unavailable prompt must not reuse timeout copy: \(shownSummary)")
+                #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_cancelled")
+                #expect(poster.log.isEmpty)
             } else {
                 #expect(shown == 1)
                 #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_timeout")

@@ -171,7 +171,9 @@ extension Executor {
             case .unavailable(let reason):
                 if reason == "menu_disabled", polls < maxPolls, clock.now() < deadline {
                     folderMenuSleep(stepUs)
-                    continue pollLoop
+                    if clock.now() <= deadline {
+                        continue pollLoop
+                    }
                 }
                 if polls > 1 { diagnostics["menu_polls"] = String(polls) }
                 let state = switch reason {

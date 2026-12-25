@@ -439,14 +439,7 @@ public final class ClientSession {
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, input in
-                guard let self else { return }
-                if self.isReviewInteraction(d, input) { return }
-                // Synchronous pure-memory temporal fence using hardware CGEvent.timestamp.
-                // Epoch advances only on main when an actual input.nack is sent to the server.
-                if d == .interrupt || d == .killAll {
-                    self.finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
-                }
-                DispatchQueue.main.async { self.userInput(d, at: input.time) }
+                self?.handleTapDecision(d, input)
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -2504,9 +2497,9 @@ public final class ClientSession {
         // A native live action retains the original VIEW deadline. Only
         // ordinary planning can use an uninterrupted identical heartbeat.
         if !seedActions && linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
-            return entries.last?.ts
+            return entries.last?.effectiveTs
         }
-        return entries[index].ts
+        return entries[index].effectiveTs
     }
 
     private func liveTargetsUnchanged(_ command: Command, since seq: UInt32, reviewMapping: Mapping? = nil) -> Bool {
@@ -2604,10 +2597,12 @@ public final class ClientSession {
         busy = true
         events.commandBegan(cmd)
         if cmd.private_click_seq != nil {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
         if refuseTarget {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
             var out = ExecOutcome(ok: false, error: "read_only_display", via: "none")
             out.localNote = tr("请指定操作屏。参考屏只能读取。", "Choose the input display. Reference screens are read-only.")
             finish(cmd, out)
@@ -2673,7 +2668,7 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            let deadline = frame.ts + history.staleMs / 1000
+            let deadline = frame.effectiveTs + history.staleMs / 1000
             windowCheck = { [weak self] target in
                 guard let self, target == proof.target,
                       SingleWindow.waitForPlainKey(allowed: {
@@ -2738,11 +2733,11 @@ public final class ClientSession {
                   prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
-                  clock.ms(since: base.ts) <= history.staleMs else {
+                  clock.ms(since: base.effectiveTs) <= history.staleMs else {
                 finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
                 return
             }
-            frameDeadline = base.ts + history.staleMs / 1000
+            frameDeadline = base.effectiveTs + history.staleMs / 1000
         } else if directPixels, let point = command.point {
             guard let seq = cmd.frame_seq, let original, original == latest,
                   framesHeld == nil, invalidThrough.map({ seq > $0 }) ?? true,
@@ -2856,10 +2851,24 @@ public final class ClientSession {
         // has entered Executor yet, and neither queue waits for the user.
         @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
             guard self.generation == ticket else { return }
+            let approvedSnapshot: AXTargetSnapshot?
+            let wasApproved: Bool
+            switch reviewState {
+            case .unchecked:
+                wasApproved = false
+                approvedSnapshot = nil
+            case .approved(let snap):
+                wasApproved = true
+                approvedSnapshot = snap
+            }
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
             let axOutcome: AXReadOutcome
-            if let point, scopedClick {
+            // Skip re-reading AX after manual approval of a timeout or key chord (no snapshot to re-compare),
+            // avoiding a redundant 50 ms stall on an already-approved unresponsive dialog.
+            if wasApproved && approvedSnapshot == nil {
+                axOutcome = .empty
+            } else if let point, scopedClick {
                 if let owner, process == nil || owner == process {
                     axOutcome = self.readAppClickOutcome(owner.pid, point)
                 } else {
@@ -2880,16 +2889,6 @@ public final class ClientSession {
             }
             let target = axOutcome.snapshot
             guard self.generation == ticket else { return }
-            let approvedSnapshot: AXTargetSnapshot?
-            let wasApproved: Bool
-            switch reviewState {
-            case .unchecked:
-                wasApproved = false
-                approvedSnapshot = nil
-            case .approved(let snap):
-                wasApproved = true
-                approvedSnapshot = snap
-            }
             let out: ExecOutcome
             if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
                 (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
@@ -2906,7 +2905,7 @@ public final class ClientSession {
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
+            } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
                 self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
@@ -2918,12 +2917,22 @@ public final class ClientSession {
             } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
                 // Fail-closed on 50 ms AX IPC timeout or unavailable AX only when
                 // the intent is sensitive or a high-risk confirmation dialog is active.
-                let summary = reviewClick
-                    ? tr("敏感操作下辅助功能检测超时（50ms），无法确认点击目标，仍要点击吗？",
-                         "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Click anyway?")
-                    : tr("敏感操作下辅助功能检测超时（50ms），无法确认当前焦点，仍要执行按键吗？",
-                         "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Continue?")
-                let failureCode = axOutcome == .timedOut ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
+                let isTimeout = axOutcome == .timedOut
+                let summary: String
+                if isTimeout {
+                    summary = reviewClick
+                        ? tr("敏感操作下辅助功能检测超时（50ms），无法确认点击目标，仍要点击吗？",
+                             "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Click anyway?")
+                        : tr("敏感操作下辅助功能检测超时（50ms），无法确认当前焦点，仍要执行按键吗？",
+                             "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Continue?")
+                } else {
+                    summary = reviewClick
+                        ? tr("敏感操作下辅助功能暂不可用，无法确认点击目标，仍要点击吗？",
+                             "Accessibility is unavailable during a sensitive or high-risk action and could not verify the click target. Click anyway?")
+                        : tr("敏感操作下辅助功能暂不可用，无法确认当前焦点，仍要执行按键吗？",
+                             "Accessibility is unavailable during a sensitive or high-risk action and could not verify the focused control. Continue?")
+                }
+                let failureCode = isTimeout ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
                                               refusalError: failureCode) {
@@ -3193,13 +3202,34 @@ public final class ClientSession {
         return number > 0 && NSApp?.window(withWindowNumber: number) != nil
     }
 
-    func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil) {
+    /// Direct handler wired to `UserInputTap.onDecision` in `start()`.
+    /// Records the hardware timestamp and cancels active execution synchronously on the tap thread
+    /// once, releases held keys immediately on Double-Esc (`.killAll`) without waiting for main-thread
+    /// scheduling, then hops to main for session state teardown.
+    func handleTapDecision(_ d: InputArbiter.Decision, _ input: ObservedInput) {
+        if isReviewInteraction(d, input) { return }
+        var preReleased: [String] = []
+        if d == .interrupt || d == .killAll {
+            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
+            executor.cancel()
+            if d == .killAll {
+                preReleased = executor.releaseAll()
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.userInput(d, at: input.time, alreadyRecorded: d == .interrupt || d == .killAll,
+                            preReleased: preReleased)
+        }
+    }
+
+    func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil,
+                   alreadyRecorded: Bool = false, preReleased: [String] = []) {
         switch d {
         case .ignore: return
         case .interrupt:
-            halt(nack: .userInput, at: eventTime)
+            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
         case .killAll:
-            halt(nack: .escape, at: eventTime)
+            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
             stopped = true
             showStoppedHint()
         }
@@ -3221,12 +3251,15 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil) {
+    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
+              alreadyRecorded: Bool = false, preReleased: [String] = []) {
         let fenceTs = interruptTs ?? clock.now()
         if scope != nil {
-            // Preserve exact hardware event timestamp without speculatively advancing epoch
+            // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.
-            finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+            if !alreadyRecorded {
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+            }
             initialRequest = nil
         }
         decisionAudio.removeAll()
@@ -3272,16 +3305,17 @@ public final class ClientSession {
             releaseBox.set(exec.releaseAll())
             sem.signal()
         }
-        let released: [String]
+        let laterReleased: [String]
         if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
-            released = releaseBox.get()
+            laterReleased = releaseBox.get()
         } else {
             // `work` is blocked on a slow external IPC: release held state immediately
             // without freezing the main UI thread. `Executor.releaseAll()` clears held
             // atomically so the queued release later becomes a safe no-op.
             sim.releaseAll()
-            released = exec.releaseAll()
+            laterReleased = exec.releaseAll()
         }
+        let released = preReleased + laterReleased
         guard let scope else { return }
         if skydiveSamplingActive, !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
@@ -3289,8 +3323,8 @@ public final class ClientSession {
             capturer?.noteSkydiveBoundary(after: fenceTs, allowUnchanged: true)
         }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
-            if skydive || finalReviewGate.hasObservedEpoch {
-                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: true)
+            if mayTalk && connection.isOpen && (skydive || finalReviewGate.hasObservedEpoch) {
+                finalReviewGate.advanceEpochFloor()
             }
             if scope == .userInput {
                 if seedLive {

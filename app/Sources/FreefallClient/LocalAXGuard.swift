@@ -362,6 +362,9 @@ public final class LocalAXGuard {
     }
 
     private static let totalBudgetNanos: UInt64 = 50_000_000
+    /// Minimum elapsed wall-clock time before `.cannotComplete` (-25204) is treated
+    /// as a genuine 50 ms IPC timeout rather than an instantaneous non-AX / unfocused error.
+    static let timeoutThresholdNanos: UInt64 = 35_000_000
 
     private static func remainingTimeout(until deadline: UInt64) -> Float? {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -376,15 +379,17 @@ public final class LocalAXGuard {
 
     /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
     public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        let started = DispatchTime.now().uptimeNanoseconds
+        let deadline = started &+ totalBudgetNanos
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let el = raw {
             return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
         }
-        return classifyAXError(err)
+        return classifyAXError(err, elapsedNanos: elapsed)
     }
 
     static func appAXRead(pid: pid_t, at point: CGPoint) -> AXTargetSnapshot? {
@@ -392,17 +397,19 @@ public final class LocalAXGuard {
     }
 
     static func appAXReadOutcome(pid: pid_t, at point: CGPoint) -> AXReadOutcome {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        let started = DispatchTime.now().uptimeNanoseconds
+        let deadline = started &+ totalBudgetNanos
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let el = raw {
             let node = AXNode(el)
             guard node.pid == pid else { return .empty }
             return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
         }
-        return classifyAXError(err)
+        return classifyAXError(err, elapsedNanos: elapsed)
     }
 
     /// Read the currently focused system-wide AX element with a 50 ms total budget.
@@ -412,15 +419,17 @@ public final class LocalAXGuard {
 
     /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
     public static func systemFocusedOutcome() -> AXReadOutcome {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        let started = DispatchTime.now().uptimeNanoseconds
+        let deadline = started &+ totalBudgetNanos
         let sys = AXNode.systemWide
         AXUIElementSetMessagingTimeout(sys.element, 0.05)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(sys.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
             return snapshotOutcome(AXNode(value as! AXUIElement), includeDefaultButton: true, deadline: deadline)
         }
-        return classifyAXError(err)
+        return classifyAXError(err, elapsedNanos: elapsed)
     }
 
     /// Read the currently focused AX element of a specific application with a 50 ms total budget.
@@ -429,27 +438,36 @@ public final class LocalAXGuard {
     }
 
     static func appFocusedOutcome(pid: pid_t) -> AXReadOutcome {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
+        let started = DispatchTime.now().uptimeNanoseconds
+        let deadline = started &+ totalBudgetNanos
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(app.element, kAXFocusedUIElementAttribute as CFString, &raw)
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
             let node = AXNode(value as! AXUIElement)
             guard node.pid == pid else { return .empty }
             return snapshotOutcome(node, includeDefaultButton: true, deadline: deadline)
         }
-        return classifyAXError(err)
+        return classifyAXError(err, elapsedNanos: elapsed)
     }
 
-    static func classifyAXError(_ err: AXError) -> AXReadOutcome {
+    /// Classify an `AXError` using elapsed IPC time so instantaneous `< 35 ms`
+    /// `.cannotComplete` / `.failure` responses (unfocused background windows,
+    /// non-AX canvases, newly launched processes) are treated as `.empty`, while
+    /// genuine near-50 ms stalls return `.timedOut` and `.apiDisabled` returns `.unavailable`.
+    static func classifyAXError(_ err: AXError, elapsedNanos: UInt64 = timeoutThresholdNanos) -> AXReadOutcome {
         switch err {
         case .cannotComplete:
-            return .timedOut
-        case .noValue, .attributeUnsupported, .invalidUIElement, .notImplemented, .parameterizedAttributeUnsupported:
+            return elapsedNanos >= timeoutThresholdNanos ? .timedOut : .empty
+        case .apiDisabled:
+            return .unavailable(err.rawValue)
+        case .noValue, .attributeUnsupported, .invalidUIElement, .notImplemented,
+             .parameterizedAttributeUnsupported, .failure:
             return .empty
         default:
-            return .unavailable(err.rawValue)
+            return elapsedNanos >= timeoutThresholdNanos ? .timedOut : .empty
         }
     }
 
@@ -522,17 +540,31 @@ public final class LocalAXGuard {
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
         ])
         let role = attrs.string(kAXRoleAttribute) ?? ""
+        let title = attrs.string(kAXTitleAttribute) ?? ""
+        let label = attrs.string(kAXDescriptionAttribute) ?? ""
+        // Fail closed when the 50 ms budget expires mid-read and yields an empty snapshot.
+        if DispatchTime.now().uptimeNanoseconds >= deadline, role.isEmpty, title.isEmpty, label.isEmpty {
+            return .timedOut
+        }
         let subrole = attrs.string(kAXSubroleAttribute) ?? ""
         let isSecure = AXSearch.isSecure(role: role, subrole: subrole)
         let enclosing = enclosingDialogContext(for: node, includeDefaultButton: includeDefaultButton, deadline: deadline)
         var snapshot = AXTargetSnapshot(
             role: role,
-            title: attrs.string(kAXTitleAttribute) ?? "",
-            label: attrs.string(kAXDescriptionAttribute) ?? "",
+            title: title,
+            label: label,
             value: isSecure ? "" : (attrs.string(kAXValueAttribute) ?? ""),
             dialog: enclosing.dialog,
             defaultButton: enclosing.defaultButton
         )
+        // If the 50 ms budget expired before enclosing dialog context could be read,
+        // fail closed on empty or generic ("OK" / "确定") controls so a hung destructive
+        // dialog cannot silently slip through.
+        if DispatchTime.now().uptimeNanoseconds >= deadline,
+           enclosing.dialog.isEmpty, enclosing.defaultButton.isEmpty,
+           Self.isGenericOrEmpty(snapshot) {
+            return .timedOut
+        }
         snapshot.identity = .init(pid: pid, element: el)
         return .resolved(snapshot)
     }

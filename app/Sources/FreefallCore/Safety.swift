@@ -74,14 +74,13 @@ public final class SessionClock: @unchecked Sendable {
     }
 
     /// Resolve a `CGEvent.timestamp` (monotonic uptime nanoseconds) onto this session clock.
-    /// Synthetic events (`eventTimestampNanos == 0`) or timestamps predating the session
-    /// fall back to `now()`. Hardware timestamps are clamped to `<= now()` so jitter never
-    /// places an interrupt in the future.
+    /// Synthetic events (`eventTimestampNanos == 0`) fall back to `now()`. Hardware events
+    /// that predate session start clamp to `0.0`, and valid events clamp to `<= now()` so
+    /// delivery jitter never places an interrupt in the future.
     public func resolveEventTime(eventTimestampNanos: UInt64) -> Double {
         let current = now()
-        guard eventTimestampNanos > 0, let resolved = at(uptimeNanos: eventTimestampNanos) else {
-            return current
-        }
+        guard eventTimestampNanos > 0 else { return current }
+        guard let resolved = at(uptimeNanos: eventTimestampNanos) else { return 0.0 }
         return min(resolved, current)
     }
 }
@@ -393,7 +392,7 @@ public struct FrameHistory: Sendable {
     /// touch a small box around it count.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
         guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
-        guard (now - base.ts) * 1000 > staleMs else { return false }
+        guard (now - base.effectiveTs) * 1000 > staleMs else { return false }
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
