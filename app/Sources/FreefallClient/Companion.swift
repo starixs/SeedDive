@@ -35,6 +35,11 @@ public enum AnswerActions {
 /// Lists audio input devices. Listing never opens a microphone.
 public protocol AudioInputListing {
     func inputDevices() -> [AudioInputDevice]
+    func defaultInputDeviceID() -> UInt32?
+}
+
+public extension AudioInputListing {
+    func defaultInputDeviceID() -> UInt32? { nil }
 }
 
 public final class CoreAudioInputs: AudioInputListing {
@@ -75,6 +80,8 @@ public final class CoreAudioInputs: AudioInputListing {
     }
 
     /// System default input device when it exists and exposes input channels.
+    public func defaultInputDeviceID() -> UInt32? { Self.defaultInputDeviceID() }
+
     public static func defaultInputDeviceID() -> AudioDeviceID? {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,

@@ -606,7 +606,10 @@ final class AppState: ObservableObject {
     /// Shortcuts, microphone and memory (one JSON value in UserDefaults).
     @Published var companion: CompanionSettings {
         didSet {
-            if companion.microphoneUID != oldValue.microphoneUID { endDoubaoLive() }
+            if companion.microphoneUID != oldValue.microphoneUID {
+                endDoubaoLive()
+                DispatchQueue.main.async { [weak self] in self?.selectMicrophoneProfile() }
+            }
             companion.save(to: defaults)
             if companion.talk != oldValue.talk || companion.stop != oldValue.stop
                 || companion.open != oldValue.open || companion.voiceToggle != oldValue.voiceToggle
@@ -1024,6 +1027,7 @@ final class AppState: ObservableObject {
         return tr("上一步未获确认", "Step not confirmed")
     }
     let speechModels = SpeechModels()
+    let micCalibration = MicCalibrationController()
     let speakerProfile = SpeakerProfileController()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -1783,6 +1787,7 @@ final class AppState: ObservableObject {
     /// Extra non-secret environment variables passed to the brain this app starts.
     var brainEnvironment: [String: String] {
         var env: [String: String] = [:]
+        if let uid = resolvedMicrophone?.uid, !uid.isEmpty { env["FREEFALL_MIC_UID"] = uid }
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         if edition == .openSource {
@@ -2203,6 +2208,13 @@ final class AppState: ObservableObject {
     /// Starts the brain we own (or finds one running), then calls `done` on
     /// the main queue; replaced in tests so no real brain starts.
     lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
+        // Refresh the persisted selection if the system input changed while the app was closed.
+        if !self.brain.running {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.micCalibration.flow.phase == .idle else { return }
+                self.selectMicrophoneProfile()
+            }
+        }
         let accounts = self.brainAccounts
         let read = self.brainKeys
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
@@ -3756,6 +3768,20 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Companion: microphone, answer, memory
+
+    var resolvedMicrophone: AudioInputDevice? {
+        let inputs = microphones.inputDevices()
+        if let uid = companion.microphoneUID, let device = MicrophoneChoice.resolve(uid: uid, in: inputs) {
+            return device
+        }
+        guard let id = microphones.defaultInputDeviceID() else { return nil }
+        return inputs.first { $0.id == id }
+    }
+
+    @MainActor func selectMicrophoneProfile() {
+        let device = resolvedMicrophone
+        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+    }
 
     /// The saved microphone when it is connected; nil = system default.
     var chosenMicrophone: UInt32? {
