@@ -122,33 +122,86 @@ ORDINALS = {
     "第十": 10,
     "最后": -1,
 }
-_ZH_ORDINAL_RE = re.compile(r"(第[一二三四五六七八九十]|第(?:10|[1-9])|首个|头一个|最后一个|最后)(?:个|条|项|行)?")
-_ZH_ORDINAL_MAP = {
-    "第一": 1,
-    "第1": 1,
-    "首个": 1,
-    "头一个": 1,
-    "第二": 2,
-    "第2": 2,
-    "第三": 3,
-    "第3": 3,
-    "第四": 4,
-    "第4": 4,
-    "第五": 5,
-    "第5": 5,
-    "第六": 6,
-    "第6": 6,
-    "第七": 7,
-    "第7": 7,
-    "第八": 8,
-    "第8": 8,
-    "第九": 9,
-    "第9": 9,
-    "第十": 10,
-    "第10": 10,
-    "最后一个": -1,
-    "最后": -1,
+# Spoken ordinals are not limited to one to ten: "第十二个" is twelve and
+# "第20个" is twenty, not the tenth and second controls. Read the whole
+# numeral after 第 so a longer number can never be mistaken for a shorter one.
+_ZH_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千"
+_ZH_ORDINAL_RE = re.compile(rf"(第(?:[0-9]+|[{_ZH_NUMERAL_CHARS}]+)|首个|头一个|最后一个|最后)(?:个|条|项|行)?")
+_ZH_DIGITS = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
 }
+_ZH_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _zh_number(text: str) -> int | None:
+    """Read a Chinese numeral below ten thousand; None when malformed."""
+    if not text:
+        return None
+    total = 0
+    digit = 0
+    last_unit: int | None = None
+    zero = False
+    for ch in text:
+        if ch in _ZH_DIGITS:
+            value = _ZH_DIGITS[ch]
+            if value == 0:
+                if digit or zero:
+                    return None
+                zero = True
+                continue
+            if digit:
+                return None
+            digit = value
+        elif ch in _ZH_UNITS:
+            unit = _ZH_UNITS[ch]
+            if last_unit is not None and unit >= last_unit:
+                return None
+            if not digit:
+                # Only 十 may drop its leading 一 ("十二"); 百 and 千 may not.
+                if unit != 10 or zero:
+                    return None
+                digit = 1
+            total += digit * unit
+            digit = 0
+            last_unit = unit
+            zero = False
+        else:
+            return None
+    if digit:
+        # "一百五" is 150 in speech and 105 written out; refuse to pick one.
+        if last_unit is not None and last_unit >= 100 and not zero:
+            return None
+        total += digit
+    elif zero:
+        return None
+    return total or None
+
+
+def _zh_ordinal_value(phrase: str) -> int | None:
+    if phrase in ("最后", "最后一个"):
+        return -1
+    if phrase in ("首个", "头一个"):
+        return 1
+    if not phrase.startswith("第"):
+        return None
+    tail = phrase[1:]
+    if tail.isascii() and tail.isdigit():
+        number = int(tail)
+        return number or None
+    return _zh_number(tail)
+
+
 _ZH_STOP_PREFIX = re.compile(r"^(?:请|帮我|麻烦)?(?:点击|点一下|按一下|按下|点|按|打开|选择|选中)?(?:这个|那个)?")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 NAME_MARKERS = ("named", "called", "labeled")
@@ -220,8 +273,9 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
             rest = _ZH_STOP_PREFIX.sub("", t)
             if ordinal is None:
                 m_ord = _ZH_ORDINAL_RE.search(rest)
-                if m_ord:
-                    ordinal = _ZH_ORDINAL_MAP.get(m_ord.group(1))
+                value = _zh_ordinal_value(m_ord.group(1)) if m_ord else None
+                if m_ord and value is not None:
+                    ordinal = value
                     rest = (rest[: m_ord.start()] + rest[m_ord.end() :]).strip()
             for suffix, role_set in _ZH_ROLE_SUFFIXES:
                 if rest == suffix:
@@ -241,10 +295,10 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
     # Also detect mixed ASCII+Chinese ordinals like "第2个按钮" where tokens split into "第", "2", "个按钮".
     if ordinal is None:
         m_ord = _ZH_ORDINAL_RE.search(target)
-        if m_ord:
-            ordinal = _ZH_ORDINAL_MAP.get(m_ord.group(1))
-            if ordinal is not None:
-                content = [c for c in content if c not in {"第", str(ordinal)}]
+        value = _zh_ordinal_value(m_ord.group(1)) if m_ord else None
+        if m_ord and value is not None:
+            ordinal = value
+            content = [c for c in content if c not in {"第", str(ordinal)}]
     return toks, ordinal, roles, content
 
 
@@ -460,7 +514,7 @@ def _direct_ax(
         return result
     raw_name = named[1] or named[2] or named[3]
     requested = " ".join(p.strip("\"'“”‘’「」『』") for p in raw_name.split()).rstrip(" .…")
-    if _ZH_ORDINAL_RE.search(requested):
+    if any(_zh_ordinal_value(m.group(1)) is not None for m in _ZH_ORDINAL_RE.finditer(requested)):
         return result
     terms = set(words(requested))
     if terms.intersection(ORDINALS) or not terms.difference({"a", "an", "the", "click", "press", "tap", "please"}):

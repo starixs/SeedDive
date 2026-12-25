@@ -207,3 +207,35 @@ def test_a_hidden_id_cannot_supply_an_extra_named_link_in_chinese(query):
     other = row(0, name="取消", id=name, value=name)
     assert match_ax(query, [other, *links])[0] is links[6]
     assert match_ax(query, [other, *links[:6]]) is None
+
+
+@pytest.mark.parametrize(
+    "target, position",
+    [
+        ("第十一个按钮", 11),
+        ("第十二个按钮", 12),
+        ("第二十个按钮", 20),
+        ("第二十一个按钮", 21),
+        ("第11个按钮", 11),
+        ("第12个按钮", 12),
+        ("第20个按钮", 20),
+        ("第21个按钮", 21),
+        ("第一百个按钮", 100),
+    ],
+)
+def test_chinese_positions_beyond_ten_count_the_requested_control(target, position):
+    rows = [row(i, "AXButton", "下载") for i in range(position)]
+    assert match_ax(target, rows[::-1])[0] is rows[position - 1]
+    assert match_ax(target, rows[:-1]) is None
+
+
+def test_a_numbered_label_does_not_turn_a_longer_chinese_position_into_the_first_control():
+    decoy = dict(role="AXButton", title="12", x=10, y=10, w=80, h=24)
+    rows = [dict(role="AXButton", title="下载", x=10, y=10 + (i + 1) * 30, w=80, h=24) for i in range(15)]
+    assert match_ax("第12个下载按钮", [decoy, *rows])[0] is rows[11]
+
+
+@pytest.mark.parametrize("target", ["第一百五个按钮", "第0个按钮", "第0个下载按钮"])
+def test_ambiguous_or_zero_chinese_numbers_do_not_pick_an_ordinal(target):
+    rows = [row(i, "AXButton", "下载") for i in range(150)]
+    assert match_ax(target, rows) is None
