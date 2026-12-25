@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import sqlite3
 import time
@@ -562,6 +563,11 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
 
         try:
             agent.context.queue_goal("连续 25 帧加密写入稳定性压测", "active")
+            # Complete initial store setup before measuring the 25 frames.
+            # Leave garbage collection enabled throughout the measured work.
+            await agent.context.writes.join()
+            gc.collect()
+            writes_before = agent.stats["async_writes_completed"]
             loop.call_soon(probe, time.perf_counter())
             for idx, sf in enumerate(frames, 1):
                 t0 = time.perf_counter()
@@ -581,7 +587,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
 
         assert callbacks >= len(frames)
         assert agent.stats["write_failures"] == 0
-        assert agent.stats["async_writes_completed"] >= 25
+        assert agent.stats["async_writes_completed"] - writes_before >= len(frames)
         counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
