@@ -441,12 +441,12 @@ public final class ClientSession {
             t.onDecision = { [weak self] d, input in
                 guard let self else { return }
                 if self.isReviewInteraction(d, input) { return }
-                // Synchronous pure-memory fence before hopping to main so in-flight
-                // worker actions observe the takeover within the same millisecond.
+                // Synchronous pure-memory temporal fence using hardware CGEvent.timestamp.
+                // Epoch advances only on main when an actual input.nack is sent to the server.
                 if d == .interrupt || d == .killAll {
-                    self.finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: true)
+                    self.finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
                 }
-                DispatchQueue.main.async { self.userInput(d) }
+                DispatchQueue.main.async { self.userInput(d, at: input.time) }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -1590,8 +1590,13 @@ public final class ClientSession {
     func recordFrame(_ f: CapturedFrame) {
         captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
-        if latest != f.mapping { invalidateSharedSurface() }
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid, captured: f.captured)
+        // Only invalidate when the shared display or crop geometry actually changes;
+        // a high-res inspect snapshot and a cruise frame share the same display surface.
+        if let current = latest, current.display != f.mapping.display {
+            invalidateSharedSurface()
+        }
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid,
+                       captured: f.captured, display: f.display)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
@@ -2064,8 +2069,10 @@ public final class ClientSession {
                     awaitingManualInput = false
                     return
                 }
-                if a.interrupted == true || a.cancel_actions == true {
-                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
+                // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
+                // must only clear audio playback without fencing pending desktop actions.
+                if a.cancel_actions == true || (a.interrupted == true && a.cancel_actions != false) {
+                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: skydive)
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -2188,13 +2195,16 @@ public final class ClientSession {
             o.model.clearInk()
             return
         }
-        guard !stopped, framesHeld == nil, let m = latest else { return }
+        guard !stopped, framesHeld == nil, let latest else { return }
         let capturedTs = i.frame_seq.flatMap { history.effectiveTs(for: $0) }
         guard finalReviewGate.evaluateAnnotation(frameTs: i.frame_ts, capturedTs: capturedTs, epoch: i.epoch).isAllowed else {
             return
         }
+        var m = latest
         if let seq = i.frame_seq {
-            guard frames[seq] == m, invalidThrough.map({ seq > $0 }) ?? true else { return }
+            guard let sourceMap = frames[seq], sourceMap.display == m.display,
+                  invalidThrough.map({ seq > $0 }) ?? true else { return }
+            m = sourceMap
         }
         let normalized = i.coord_space == "norm_1000"
         func mapPoint(_ x: Double, _ y: Double) -> (x: Double, y: Double) {
@@ -2510,8 +2520,18 @@ public final class ClientSession {
             guard let r = entry.changedRect else { return false }
             if r.isEmpty { continue }
             guard r.count == 4 else { return false }
+            let sameSurface = reviewMapping != nil && entry.display != nil && entry.display == reviewMapping?.display
+            let entryTargets: [CGPoint]
+            if let mapping = reviewMapping, sameSurface, let grid = entry.grid,
+               (grid.width != mapping.shotW || grid.height != mapping.shotH) {
+                let sx = Double(grid.width) / Double(mapping.shotW)
+                let sy = Double(grid.height) / Double(mapping.shotH)
+                entryTargets = targets.map { CGPoint(x: $0.x * sx, y: $0.y * sy) }
+            } else {
+                entryTargets = targets
+            }
             let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).insetBy(dx: -8, dy: -8)
-            guard targets.contains(where: { changed.contains($0) }) else { continue }
+            guard entryTargets.contains(where: { changed.contains($0) }) else { continue }
             // Two distant changes can span a stable button. Only a reviewed
             // Skydive click can use this evidence. Check every intervening
             // change against both the model frame and its immediate predecessor.
@@ -2520,8 +2540,30 @@ public final class ClientSession {
                   base.width == mapping.shotW, base.height == mapping.shotH,
                   (0..<base.width).contains(point.x), (0..<base.height).contains(point.y) else { return false }
             for reference in [base, prior] {
-                if reference.targetChanged(comparedTo: current, around: point,
-                                           lumaThreshold: FrameGate().threshold, allowCaretBlink: false) { return false }
+                let sameDims = reference.width == current.width && reference.height == current.height
+                let allowScaled = sameSurface && reference.cols == current.cols && reference.rows == current.rows
+                guard sameDims || allowScaled else { return false }
+                let refPoint: (x: Int, y: Int)
+                let refRadius: Int
+                if reference.width == mapping.shotW && reference.height == mapping.shotH {
+                    refPoint = point
+                    refRadius = FinalReviewGate.defaultROIPatchRadius
+                } else {
+                    refPoint = (
+                        max(0, min(reference.width - 1, point.x * reference.width / mapping.shotW)),
+                        max(0, min(reference.height - 1, point.y * reference.height / mapping.shotH))
+                    )
+                    refRadius = max(1, FinalReviewGate.defaultROIPatchRadius * reference.width / mapping.shotW)
+                }
+                if FinalReviewGate.isROIMutated(
+                    source: reference,
+                    latest: current,
+                    around: refPoint,
+                    patchRadius: refRadius,
+                    lumaThreshold: FrameGate().threshold,
+                    allowCaretBlink: false,
+                    allowScaledSameSurface: allowScaled && !sameDims
+                ) { return false }
             }
         }
         return true
@@ -2693,7 +2735,7 @@ public final class ClientSession {
         } else { folder = nil; scoped = nil }
         if let prior = cmd.after_click {
             guard case .type = command, seedActions || skydive, backend.mode == .background,
-                  prior == reports.command, framesHeld == nil, let original, original == latest,
+                  prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
                   clock.ms(since: base.ts) <= history.staleMs else {
@@ -2782,15 +2824,24 @@ public final class ClientSession {
                 return CGPoint(x: g.x, y: g.y)
             }
         } : nil
+        let knownHighRiskDialog: Bool = {
+            guard let f = lastFocus else { return false }
+            let snap = AXTargetSnapshot(role: f.role, title: f.title, dialog: f.context)
+            return LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isReturnSubmit) != nil
+        }()
+        let failClosedOnAXFailure = LocalAXGuard.shouldFailClosedOnAXFailure(
+            sensitiveIntent: cmd.sensitive_intent == true,
+            hasHighRiskDialog: knownHighRiskDialog
+        )
         if reviewClick {
-            guard let seq = cmd.frame_seq, original != nil, original == latest, framesHeld == nil,
+            guard let seq = cmd.frame_seq, let original, original.display == latest?.display, framesHeld == nil,
                   invalidThrough.map({ seq > $0 }) ?? true, point != nil else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
         } else if reviewFocusKey || keyChordRisk != nil {
             if let seq = cmd.frame_seq {
-                guard original != nil, original == latest, framesHeld == nil,
+                guard let original, original.display == latest?.display, framesHeld == nil,
                       invalidThrough.map({ seq > $0 }) ?? true else {
                     finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                     return
@@ -2841,28 +2892,37 @@ public final class ClientSession {
             }
             let out: ExecOutcome
             if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
-                (wasApproved && approvedSnapshot != nil && target != approvedSnapshot) ||
-                cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true) {
+                (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if reviewClick && cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true {
+                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if (reviewFocusKey || keyChordRisk != nil) && (self.surfaceEpoch != surface ||
                 (wasApproved && reviewFocusKey && approvedSnapshot != nil && target != approvedSnapshot)) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
-                self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
-                (directPixels && !self.liveTargetsUnchanged(command, since: seq)) {
+                self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure {
-                // Fail-closed on 50 ms AX IPC timeout or unavailable AX: never fire an
-                // unreviewed click or submit key without manual countdown confirmation.
+            } else if frameDeadline != nil, let seq = cmd.frame_seq, directPixels,
+                      !self.liveTargetsUnchanged(command, since: seq, reviewMapping: mapping) {
+                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
+                // Fail-closed on 50 ms AX IPC timeout or unavailable AX only when
+                // the intent is sensitive or a high-risk confirmation dialog is active.
                 let summary = reviewClick
-                    ? tr("辅助功能检测超时（50ms），无法确认点击目标是否高危，仍要点击吗？",
-                         "Accessibility check timed out (50 ms) and could not verify the click target. Click anyway?")
-                    : tr("辅助功能检测超时（50ms），无法确认当前焦点是否高危，仍要执行按键吗？",
-                         "Accessibility check timed out (50 ms) and could not verify the focused control. Continue?")
+                    ? tr("敏感操作下辅助功能检测超时（50ms），无法确认点击目标，仍要点击吗？",
+                         "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Click anyway?")
+                    : tr("敏感操作下辅助功能检测超时（50ms），无法确认当前焦点，仍要执行按键吗？",
+                         "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Continue?")
                 let failureCode = axOutcome == .timedOut ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
                 self.onMainIfCurrent(ticket) { session in
                     session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
@@ -2964,6 +3024,7 @@ public final class ClientSession {
                                    proceed: @escaping () -> Void) {
         let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
         guard let model = overlay?.model, model.confirm == nil, skydive else {
+            finalReviewGate.recordVeto(.gate4HighRiskSemantic)
             finish(cmd, refusal)
             return
         }
@@ -2973,13 +3034,14 @@ public final class ClientSession {
             guard let self, self.generation == ticket else { return }
             let frameMatches: Bool
             if let seq = cmd.frame_seq {
-                frameMatches = self.frames[seq] == self.latest
+                frameMatches = self.frames[seq].map { $0.display == self.latest?.display } ?? false
             } else {
                 frameMatches = self.surfaceEpoch == surface
             }
             if ok, self.skydive, frameMatches {
                 proceed()
             } else {
+                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
                 self.finish(cmd, refusal)
             }
         })
@@ -3131,15 +3193,13 @@ public final class ClientSession {
         return number > 0 && NSApp?.window(withWindowNumber: number) != nil
     }
 
-    func userInput(_ d: InputArbiter.Decision) {
+    func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil) {
         switch d {
         case .ignore: return
         case .interrupt:
-            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
-            halt(nack: .userInput)
+            halt(nack: .userInput, at: eventTime)
         case .killAll:
-            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
-            halt(nack: .escape)
+            halt(nack: .escape, at: eventTime)
             stopped = true
             showStoppedHint()
         }
@@ -3161,9 +3221,12 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?, forceNack: Bool = false) {
+    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil) {
+        let fenceTs = interruptTs ?? clock.now()
         if scope != nil {
-            finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: true)
+            // Preserve exact hardware event timestamp without speculatively advancing epoch
+            // until we confirm an input.nack is actually emitted to the server.
+            finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
             initialRequest = nil
         }
         decisionAudio.removeAll()
@@ -3220,8 +3283,15 @@ public final class ClientSession {
             released = exec.releaseAll()
         }
         guard let scope else { return }
-        if skydiveSamplingActive, !stopped { capturer?.noteSkydiveBoundary() }
+        if skydiveSamplingActive, !stopped {
+            // Force a fresh post-interrupt frame even on a static screen so subsequent
+            // actions after takeover carry a capture timestamp after `fenceTs`.
+            capturer?.noteSkydiveBoundary(after: fenceTs, allowUnchanged: true)
+        }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
+            if skydive || finalReviewGate.hasObservedEpoch {
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: true)
+            }
             if scope == .userInput {
                 if seedLive {
                     awaitingManualInput = false

@@ -336,6 +336,9 @@ public final class Executor {
         cancelled = false
         activePreDispatchCheck = preDispatchCheck
         defer { activePreDispatchCheck = nil }
+        if let veto = preDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none")
+        }
         let directory = takeFileRowSelection()
         let binding = stateLock.withLock {
             defer { clickedField = nil }
@@ -345,9 +348,6 @@ public final class Executor {
         defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
-        if let veto = preDispatchCheck?() {
-            return ExecOutcome(ok: false, error: veto, via: "none")
-        }
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")

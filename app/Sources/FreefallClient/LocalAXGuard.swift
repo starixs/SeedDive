@@ -158,15 +158,29 @@ public final class LocalAXGuard {
         return reviewOutcome(.resolved(snap), point: point, verb: verb)
     }
 
+    /// Fail closed on AX IPC timeout/unavailable only when the active intent is
+    /// sensitive or a high-risk confirmation dialog is already identified.
+    /// Ordinary non-sensitive actions proceed so non-AX or momentarily busy apps
+    /// never deadlock on manual prompts.
+    public static func shouldFailClosedOnAXFailure(sensitiveIntent: Bool, hasHighRiskDialog: Bool = false) -> Bool {
+        sensitiveIntent || hasHighRiskDialog
+    }
+
     /// Evaluate a structured `AXReadOutcome`. Fails closed into manual `ClickPacing`
-    /// confirmation whenever AX IPC times out (50 ms) or is unavailable, and checks
-    /// enclosing dialog default buttons for Return/Enter submission.
+    /// confirmation on AX timeout/unavailable only when `sensitiveIntent` or
+    /// `hasHighRiskDialog` is active; resolved high-risk targets always prompt.
     public func reviewOutcome(_ outcome: AXReadOutcome, point: CGPoint, verb: String,
-                              forReturnSubmit: Bool = false) -> ClickPacingDecision {
+                              forReturnSubmit: Bool = false,
+                              sensitiveIntent: Bool = false,
+                              hasHighRiskDialog: Bool = false) -> ClickPacingDecision {
         switch outcome {
         case .empty:
             return .proceed
         case .timedOut:
+            guard Self.shouldFailClosedOnAXFailure(sensitiveIntent: sensitiveIntent,
+                                                   hasHighRiskDialog: hasHighRiskDialog) else {
+                return .proceed
+            }
             let req = ClickPacingRequest(
                 point: point,
                 verb: verb,
@@ -176,6 +190,10 @@ public final class LocalAXGuard {
             )
             return prompt(req)
         case .unavailable(let code):
+            guard Self.shouldFailClosedOnAXFailure(sensitiveIntent: sensitiveIntent,
+                                                   hasHighRiskDialog: hasHighRiskDialog) else {
+                return .proceed
+            }
             let req = ClickPacingRequest(
                 point: point,
                 verb: verb,
@@ -219,7 +237,10 @@ public final class LocalAXGuard {
                                  forReturnSubmit: Bool = false) -> String? {
         // On Return/Enter inside a macOS dialog/sheet, the default button fires even when
         // keyboard focus sits on a non-button control or Cancel button.
-        if forReturnSubmit, !snap.defaultButton.isEmpty,
+        // In a multiline AXTextArea outside a dialog, Return inserts a newline rather than submitting.
+        let canTriggerDefaultButton = forReturnSubmit && !snap.defaultButton.isEmpty
+            && (snap.role != "AXTextArea" || !snap.dialog.isEmpty)
+        if canTriggerDefaultButton,
            let defaultMatch = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
                                            label: "", riskKeywords: riskKeywords) {
             return defaultMatch
@@ -340,19 +361,28 @@ public final class LocalAXGuard {
         }
     }
 
-    /// Default macOS system-wide AX hit-test with a strict 50 ms IPC timeout so it never stalls clicks.
+    private static let totalBudgetNanos: UInt64 = 50_000_000
+
+    private static func remainingTimeout(until deadline: UInt64) -> Float? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < deadline else { return nil }
+        return max(0.002, Float(deadline - now) / 1e9)
+    }
+
+    /// Default macOS system-wide AX hit-test with a strict 50 ms total wall-clock budget.
     public static func systemAXRead(at point: CGPoint) -> AXTargetSnapshot? {
         systemAXReadOutcome(at: point).snapshot
     }
 
     /// Structured system-wide AX hit-test distinguishing empty canvas from 50 ms timeout / IPC errors.
     public static func systemAXReadOutcome(at point: CGPoint) -> AXReadOutcome {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
         if err == .success, let el = raw {
-            return snapshot(AXNode(el)).map(AXReadOutcome.resolved) ?? .empty
+            return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
         }
         return classifyAXError(err)
     }
@@ -362,39 +392,44 @@ public final class LocalAXGuard {
     }
 
     static func appAXReadOutcome(pid: pid_t, at point: CGPoint) -> AXReadOutcome {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
-        if err == .cannotComplete { return .timedOut }
-        if err == .apiDisabled { return .unavailable(err.rawValue) }
-        guard let node = app.elementOrDeepest(at: point), node.pid == pid else { return .empty }
-        return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
+        if err == .success, let el = raw {
+            let node = AXNode(el)
+            guard node.pid == pid else { return .empty }
+            return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
+        }
+        return classifyAXError(err)
     }
 
-    /// Read the currently focused system-wide AX element with a 50 ms IPC timeout.
+    /// Read the currently focused system-wide AX element with a 50 ms total budget.
     public static func systemFocusedTarget() -> AXTargetSnapshot? {
         systemFocusedOutcome().snapshot
     }
 
     /// Structured system-wide focused-element read distinguishing empty focus from 50 ms timeout.
     public static func systemFocusedOutcome() -> AXReadOutcome {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
         let sys = AXNode.systemWide
         AXUIElementSetMessagingTimeout(sys.element, 0.05)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(sys.element, kAXFocusedUIElementAttribute as CFString, &raw)
         if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
-            return snapshot(AXNode(value as! AXUIElement)).map(AXReadOutcome.resolved) ?? .empty
+            return snapshotOutcome(AXNode(value as! AXUIElement), includeDefaultButton: true, deadline: deadline)
         }
         return classifyAXError(err)
     }
 
-    /// Read the currently focused AX element of a specific application with a 50 ms IPC timeout.
+    /// Read the currently focused AX element of a specific application with a 50 ms total budget.
     static func appFocusedTarget(pid: pid_t) -> AXTargetSnapshot? {
         appFocusedOutcome(pid: pid).snapshot
     }
 
     static func appFocusedOutcome(pid: pid_t) -> AXReadOutcome {
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ totalBudgetNanos
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
         var raw: CFTypeRef?
@@ -402,7 +437,7 @@ public final class LocalAXGuard {
         if err == .success, let value = raw, CFGetTypeID(value) == AXUIElementGetTypeID() {
             let node = AXNode(value as! AXUIElement)
             guard node.pid == pid else { return .empty }
-            return snapshot(node).map(AXReadOutcome.resolved) ?? .empty
+            return snapshotOutcome(node, includeDefaultButton: true, deadline: deadline)
         }
         return classifyAXError(err)
     }
@@ -418,36 +453,48 @@ public final class LocalAXGuard {
         }
     }
 
-    private static func defaultButtonTitle(on container: AXNode) -> String {
-        AXUIElementSetMessagingTimeout(container.element, 0.05)
+    private static func defaultButtonTitle(on container: AXNode, deadline: UInt64) -> String {
+        guard let timeout = remainingTimeout(until: deadline) else { return "" }
+        AXUIElementSetMessagingTimeout(container.element, timeout)
         guard let btn = container.node(kAXDefaultButtonAttribute) else { return "" }
-        AXUIElementSetMessagingTimeout(btn.element, 0.05)
-        let text = [btn.title, btn.label].filter { !$0.isEmpty }.joined(separator: " ")
+        guard let btnTimeout = remainingTimeout(until: deadline) else { return "" }
+        AXUIElementSetMessagingTimeout(btn.element, btnTimeout)
+        let attrs = btn.attributes([kAXTitleAttribute, kAXDescriptionAttribute])
+        let parts = [attrs.string(kAXTitleAttribute) ?? "", attrs.string(kAXDescriptionAttribute) ?? ""]
+        let text = parts.filter { !$0.isEmpty }.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return String(text.prefix(80))
     }
 
-    private static func enclosingDialogContext(for node: AXNode) -> (dialog: String, defaultButton: String) {
+    private static func enclosingDialogContext(for node: AXNode, includeDefaultButton: Bool,
+                                               deadline: UInt64) -> (dialog: String, defaultButton: String) {
         var cursor = node.parent
         var dialogText = ""
         var defaultBtn = ""
         for _ in 0..<8 {
-            guard let parent = cursor else { break }
-            AXUIElementSetMessagingTimeout(parent.element, 0.05)
-            let role = parent.role
-            let subrole = parent.subrole
+            guard let parent = cursor, let timeout = remainingTimeout(until: deadline) else { break }
+            AXUIElementSetMessagingTimeout(parent.element, timeout)
+            let attrs = parent.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+            let role = attrs.string(kAXRoleAttribute) ?? ""
+            let subrole = attrs.string(kAXSubroleAttribute) ?? ""
             let isDialog = role == "AXDialog" || role == "AXSheet" || role == "AXPopover"
                 || subrole == "AXDialog" || subrole == "AXSystemDialog"
             if isDialog {
-                if defaultBtn.isEmpty { defaultBtn = defaultButtonTitle(on: parent) }
+                if includeDefaultButton, defaultBtn.isEmpty {
+                    defaultBtn = defaultButtonTitle(on: parent, deadline: deadline)
+                }
                 if dialogText.isEmpty {
                     var parts: [String] = []
-                    if !parent.title.isEmpty { parts.append(parent.title) }
-                    if !parent.label.isEmpty { parts.append(parent.label) }
-                    if parts.isEmpty {
-                        for child in parent.children.prefix(8) where child.role == "AXStaticText" {
-                            AXUIElementSetMessagingTimeout(child.element, 0.05)
-                            let text = (child.value ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let title = attrs.string(kAXTitleAttribute), !title.isEmpty { parts.append(title) }
+                    if let label = attrs.string(kAXDescriptionAttribute), !label.isEmpty { parts.append(label) }
+                    if parts.isEmpty, remainingTimeout(until: deadline) != nil {
+                        for child in parent.children.prefix(8) {
+                            guard let childTimeout = remainingTimeout(until: deadline) else { break }
+                            AXUIElementSetMessagingTimeout(child.element, childTimeout)
+                            let childAttrs = child.attributes([kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute])
+                            guard childAttrs.string(kAXRoleAttribute) == "AXStaticText" else { continue }
+                            let raw = childAttrs.string(kAXValueAttribute) ?? childAttrs.string(kAXTitleAttribute) ?? ""
+                            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !text.isEmpty {
                                 parts.append(text)
                                 if parts.count >= 3 { break }
@@ -457,8 +504,7 @@ public final class LocalAXGuard {
                     let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !joined.isEmpty { dialogText = String(joined.prefix(120)) }
                 }
-            } else if role == "AXWindow", defaultBtn.isEmpty {
-                defaultBtn = defaultButtonTitle(on: parent)
+                break
             }
             if role == "AXApplication" || role == "AXWindow" { break }
             cursor = parent.parent
@@ -466,21 +512,28 @@ public final class LocalAXGuard {
         return (dialogText, defaultBtn)
     }
 
-    private static func snapshot(_ node: AXNode) -> AXTargetSnapshot? {
+    private static func snapshotOutcome(_ node: AXNode, includeDefaultButton: Bool, deadline: UInt64) -> AXReadOutcome {
+        guard let timeout = remainingTimeout(until: deadline) else { return .timedOut }
         let el = node.element
-        AXUIElementSetMessagingTimeout(el, 0.05)
+        AXUIElementSetMessagingTimeout(el, timeout)
         let pid = node.pid
-        guard pid > 0 else { return nil }
-        let enclosing = enclosingDialogContext(for: node)
+        guard pid > 0 else { return .empty }
+        let attrs = node.attributes([
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+        ])
+        let role = attrs.string(kAXRoleAttribute) ?? ""
+        let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+        let isSecure = AXSearch.isSecure(role: role, subrole: subrole)
+        let enclosing = enclosingDialogContext(for: node, includeDefaultButton: includeDefaultButton, deadline: deadline)
         var snapshot = AXTargetSnapshot(
-            role: node.role,
-            title: node.title,
-            label: node.label,
-            value: node.isSecure ? "" : node.value ?? "",
+            role: role,
+            title: attrs.string(kAXTitleAttribute) ?? "",
+            label: attrs.string(kAXDescriptionAttribute) ?? "",
+            value: isSecure ? "" : (attrs.string(kAXValueAttribute) ?? ""),
             dialog: enclosing.dialog,
             defaultButton: enclosing.defaultButton
         )
         snapshot.identity = .init(pid: pid, element: el)
-        return snapshot
+        return .resolved(snapshot)
     }
 }

@@ -51,11 +51,16 @@ public final class SessionClock: @unchecked Sendable {
         return quotient
     }
 
+    private static let cachedTimebase: (numer: UInt32, denom: UInt32)? = {
+        var tb = mach_timebase_info_data_t()
+        guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
+        return (tb.numer, tb.denom)
+    }()
+
     /// A host-time instant (mach_absolute_time ticks, as ScreenCaptureKit's
     /// displayTime) on this clock; nil before the clock started.
     public func at(hostTicks: UInt64) -> Double? {
-        var tb = mach_timebase_info_data_t()
-        guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
+        guard let tb = Self.cachedTimebase else { return nil }
         guard let nanos = Self.hostTicksToUptimeNanos(hostTicks, numer: tb.numer, denom: tb.denom) else {
             return nil
         }
@@ -281,12 +286,17 @@ public struct FrameLumaGrid: Equatable, Sendable {
     /// meaningfully compared to `other`, ignoring a 1-column vertical caret
     /// blink and minor compression/anti-aliasing jitter. Supports both 1-plane
     /// luma grids and 3-plane color grids (as emitted by `FrameGate.grid`).
+    /// When `allowScaledSameSurface` is true, two grids covering the identical
+    /// `DisplayGeometry` at different resolutions (e.g. cruise vs inspect) are
+    /// compared in normalized `cols x rows` grid coordinates.
     package func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
                                patchRadius: Int = 16, lumaThreshold: Int = 16,
-                               allowCaretBlink: Bool = true) -> Bool {
+                               allowCaretBlink: Bool = true,
+                               allowScaledSameSurface: Bool = false) -> Bool {
         let cells = cols * rows
-        guard cols > 0, rows > 0, width > 0, height > 0,
-              cols == other.cols, rows == other.rows, width == other.width, height == other.height,
+        let dimsMatch = (width == other.width && height == other.height) || allowScaledSameSurface
+        guard cols > 0, rows > 0, width > 0, height > 0, other.width > 0, other.height > 0,
+              cols == other.cols, rows == other.rows, dimsMatch,
               samples.count == other.samples.count,
               samples.count == cells || samples.count == 3 * cells else { return true }
         let planes = samples.count / cells
@@ -335,17 +345,21 @@ public struct FrameHistory: Sendable {
         public var grid: FrameLumaGrid?
         /// ScreenCaptureKit capture instant on `SessionClock` (at most `ts`), when known.
         public var captured: Double?
+        /// Shared display/crop geometry for this frame, when known.
+        public var display: DisplayGeometry?
 
         public var effectiveTs: Double {
             captured.map { min($0, ts) } ?? ts
         }
 
-        public init(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil, captured: Double? = nil) {
+        public init(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil,
+                    captured: Double? = nil, display: DisplayGeometry? = nil) {
             self.seq = seq
             self.ts = ts
             self.changedRect = changedRect
             self.grid = grid
             self.captured = captured.map { min($0, ts) }
+            self.display = display
         }
     }
 
@@ -359,9 +373,11 @@ public struct FrameHistory: Sendable {
     }
 
     public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?,
-                                grid: FrameLumaGrid? = nil, captured: Double? = nil) {
+                                grid: FrameLumaGrid? = nil, captured: Double? = nil,
+                                display: DisplayGeometry? = nil) {
         let resolvedGrid = grid ?? (changedRect == [] ? entries.last?.grid : nil)
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid, captured: captured))
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid,
+                             captured: captured, display: display))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 

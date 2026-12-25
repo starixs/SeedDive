@@ -128,9 +128,26 @@ public final class FinalReviewGate: @unchecked Sendable {
         lock.withLock { state.minAcceptedEpoch }
     }
 
+    /// True once at least one wire command or annotation carrying an `epoch` has been observed.
+    public var hasObservedEpoch: Bool {
+        lock.withLock { state.highestObservedEpoch != nil }
+    }
+
     /// Snapshot of pure-memory gate statistics (zero PII).
     public var stats: FinalReviewStats {
         lock.withLock { state.stats }
+    }
+
+    /// Record a veto produced by downstream Gate 2/3/4 checks (e.g. worker-thread ROI or AX guard).
+    public func recordVeto(_ gate: FinalReviewVetoGate) {
+        lock.withLock {
+            switch gate {
+            case .gate1TemporalEpoch: state.stats.vetoedGate1TemporalEpoch += 1
+            case .gate2ReadOnlyOrTarget: state.stats.vetoedGate2ReadOnlyOrTarget += 1
+            case .gate3SurfaceMutation: state.stats.vetoedGate3SurfaceMutation += 1
+            case .gate4HighRiskSemantic: state.stats.vetoedGate4HighRisk += 1
+            }
+        }
     }
 
     /// Record a physical takeover, Esc kill-switch, or server-side interruption
@@ -257,14 +274,16 @@ public final class FinalReviewGate: @unchecked Sendable {
         around point: (x: Int, y: Int),
         patchRadius: Int = defaultROIPatchRadius,
         lumaThreshold: Int = 16,
-        allowCaretBlink: Bool = true
+        allowCaretBlink: Bool = true,
+        allowScaledSameSurface: Bool = false
     ) -> Bool {
         source.targetChanged(
             comparedTo: latest,
             around: point,
             patchRadius: patchRadius,
             lumaThreshold: lumaThreshold,
-            allowCaretBlink: allowCaretBlink
+            allowCaretBlink: allowCaretBlink,
+            allowScaledSameSurface: allowScaledSameSurface
         )
     }
 

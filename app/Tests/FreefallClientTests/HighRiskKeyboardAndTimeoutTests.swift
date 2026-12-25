@@ -51,19 +51,20 @@ struct HighRiskKeyboardAndTimeoutTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: cancelFocusedInDeleteAlert, forReturnSubmit: true) == "删除")
         #expect(LocalAXGuard.matchRiskKeyword(in: cancelFocusedInDeleteAlert, forReturnSubmit: false) == nil)
 
-        // Normal editor outside any destructive dialog -> 0 false positives on Return
+        // Normal editor outside any destructive dialog -> 0 false positives on Return,
+        // even if an enclosing non-dialog window happens to expose a defaultButton.
         let normalEditor = AXTargetSnapshot(
             role: "AXTextArea",
             title: "备忘录",
             value: "明天记得付款和删除草稿",
             dialog: "",
-            defaultButton: ""
+            defaultButton: "删除"
         )
         #expect(LocalAXGuard.matchRiskKeyword(in: normalEditor, forReturnSubmit: true) == nil)
         #expect(LocalAXGuard.matchRiskKeyword(in: normalEditor, forReturnSubmit: false) == nil)
     }
 
-    @Test("LocalAXGuard.reviewOutcome fails closed on AX timeout and unavailable errors")
+    @Test("LocalAXGuard.reviewOutcome proceeds on ordinary AX timeout and fails closed only on sensitive intent or high-risk dialog")
     func reviewOutcomeFailClosedOnAXTimeout() {
         var requests: [ClickPacingRequest] = []
         let guardCheck = LocalAXGuard(
@@ -77,15 +78,23 @@ struct HighRiskKeyboardAndTimeoutTests {
         #expect(guardCheck.reviewOutcome(.empty, point: CGPoint(x: 10, y: 10), verb: "click") == .proceed)
         #expect(requests.isEmpty)
 
-        // 50 ms AX timeout -> fails closed into ClickPacing prompt
-        let timeoutDecision = guardCheck.reviewOutcome(.timedOut, point: CGPoint(x: 50, y: 60), verb: "click")
+        // Ordinary non-sensitive click/key with AX timeout or unavailable -> proceed without blocking
+        #expect(guardCheck.reviewOutcome(.timedOut, point: CGPoint(x: 50, y: 60), verb: "click") == .proceed)
+        #expect(guardCheck.reviewOutcome(.unavailable(AXError.apiDisabled.rawValue),
+                                         point: CGPoint(x: 50, y: 60), verb: "press",
+                                         forReturnSubmit: true) == .proceed)
+        #expect(requests.isEmpty)
+
+        // Sensitive intent + 50 ms AX timeout -> fails closed into ClickPacing prompt
+        let timeoutDecision = guardCheck.reviewOutcome(.timedOut, point: CGPoint(x: 50, y: 60), verb: "click",
+                                                       sensitiveIntent: true)
         #expect(timeoutDecision == .cancelled("manual_required"))
         #expect(requests.last?.matchedKeyword == "ax_timeout")
 
-        // AX API disabled / unavailable -> fails closed into ClickPacing prompt
+        // Identified high-risk dialog + AX unavailable -> fails closed into ClickPacing prompt
         let unavailDecision = guardCheck.reviewOutcome(.unavailable(AXError.apiDisabled.rawValue),
                                                        point: CGPoint(x: 50, y: 60), verb: "press",
-                                                       forReturnSubmit: true)
+                                                       forReturnSubmit: true, hasHighRiskDialog: true)
         #expect(unavailDecision == .cancelled("manual_required"))
         #expect(requests.last?.matchedKeyword.hasPrefix("ax_unavailable") == true)
 
@@ -96,17 +105,24 @@ struct HighRiskKeyboardAndTimeoutTests {
         #expect(LocalAXGuard.classifyAXError(.apiDisabled) == .unavailable(AXError.apiDisabled.rawValue))
     }
 
-    @MainActor @Test("ClientSession fails closed on 50ms AX timeout for clicks and Return keys, blocking voice bypass")
+    @MainActor @Test("ClientSession lets ordinary AX timeouts proceed while failing closed on sensitive intent or high-risk dialogs")
     func sessionAXTimeoutFailClosedAndVoiceBypassBlocked() async {
-        // 1) Interactive session: AX timeout triggers manual-only countdown; voice cannot bypass; click denial posts 0 events.
-        for kind in ["click_deny", "click_approve", "return_deny", "return_voice_bypass_blocked", "headless_timeout"] {
+        for kind in [
+            "ordinary_click_timeout",
+            "ordinary_return_timeout",
+            "sensitive_click_deny",
+            "sensitive_click_approve",
+            "sensitive_return_voice_bypass_blocked",
+            "dialog_click_timeout_deny",
+            "headless_sensitive_timeout",
+        ] {
             var config = SessionConfig()
             config.mode = .drive
             config.driveConsent = true
             config.captureEnabled = false
             config.inputTap = false
             let poster = RecordingPoster()
-            let overlay = kind == "headless_timeout" ? nil : OverlayController()
+            let overlay = kind == "headless_sensitive_timeout" ? nil : OverlayController()
             var now = 0.0
             overlay?.model.clock = { now }
             overlay?.model.injectedReason = { nil }
@@ -122,6 +138,9 @@ struct HighRiskKeyboardAndTimeoutTests {
 
             session.readClickOutcome = { _ in .timedOut }
             session.readFocusedOutcome = { .timedOut }
+            if kind == "dialog_click_timeout_deny" {
+                session.lastFocus = (role: "AXButton", title: "确定", context: "确认删除这个项目？")
+            }
 
             var shown = 0
             var outcome: ExecOutcome?
@@ -131,12 +150,12 @@ struct HighRiskKeyboardAndTimeoutTests {
                 DispatchQueue.main.async {
                     now = 1.0
                     guard let model = overlay?.model else { return }
-                    if kind == "return_voice_bypass_blocked" {
+                    if kind == "sensitive_return_voice_bypass_blocked" {
                         // Voice approval MUST be rejected (manualOnly == true)
                         model.answerConfirm(true, source: .voice)
                         #expect(model.confirm != nil, "Voice approval must never bypass Gate 4 AX timeout prompt")
                         model.answerConfirm(false, source: .click)
-                    } else if kind == "click_approve" {
+                    } else if kind == "sensitive_click_approve" {
                         model.answerConfirm(true, source: .click)
                     } else {
                         model.answerConfirm(false, source: .click)
@@ -144,26 +163,35 @@ struct HighRiskKeyboardAndTimeoutTests {
                 }
             }
 
-            let line = kind.hasPrefix("click") || kind == "headless_timeout" ? "click 300 300" : "press return"
+            let isClick = kind.contains("click") || kind == "headless_sensitive_timeout"
+            let line = isClick ? "click 300 300" : "press return"
+            var wireCmd: [String: JSONValue] = [
+                "cmd_id": .string("ax_to_\(kind)"),
+                "line": .string(line),
+                "mode": "drive",
+                "frame_seq": 1,
+                "frame_ts": 0.1,
+                "epoch": 0,
+            ]
+            if kind.contains("sensitive") {
+                wireCmd["sensitive_intent"] = true
+            }
             session.handle(Envelope(type: EventType.commands, ts: 0.2, data: [
-                "cmds": [[
-                    "cmd_id": .string("ax_to_\(kind)"),
-                    "line": .string(line),
-                    "mode": "drive",
-                    "frame_seq": 1,
-                    "frame_ts": 0.1,
-                    "epoch": 0,
-                ]]
+                "cmds": [.object(wireCmd)]
             ]))
             let deadline = ContinuousClock.now + .seconds(3)
             while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
             #expect(!session.inputUnfinished)
 
-            if kind == "headless_timeout" {
+            if kind.hasPrefix("ordinary_") {
+                #expect(shown == 0, "Ordinary non-sensitive \(kind) must not block on AX timeout")
+                #expect(outcome?.ok == true)
+                #expect(!poster.log.isEmpty)
+            } else if kind == "headless_sensitive_timeout" {
                 #expect(shown == 0)
                 #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_timeout")
                 #expect(poster.log.isEmpty)
-            } else if kind == "click_approve" {
+            } else if kind == "sensitive_click_approve" {
                 #expect(shown == 1)
                 #expect(outcome?.ok == true)
                 #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
