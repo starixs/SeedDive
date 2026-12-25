@@ -212,14 +212,23 @@ public final class CGEventPoster: EventPoster {
             deliver(ev, target)
             downStrokes[key] = e.kind == .keyDown ? stroke : nil
         case .unicode:
-            let units = Array((e.text ?? "").utf16)
-            for down in [true, false] {
-                guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
-                    throw PostError.createFailed("unicode")
+            let text = e.text ?? ""
+            // Posting a multi-character Unicode event to one PID is not reliable:
+            // some apps (e.g. Calculator) consume only the first character. In
+            // background mode deliver one scalar per event with a short gap.
+            let perScalar = { if case .process = target { return true }; return false }()
+            let chunks: [String] = perScalar ? text.unicodeScalars.map(String.init) : [text]
+            for (i, chunk) in chunks.enumerated() {
+                let units = Array(chunk.utf16)
+                for down in [true, false] {
+                    guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
+                        throw PostError.createFailed("unicode")
+                    }
+                    units.withUnsafeBufferPointer { ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
+                    tag(ev, flags: e.flags)
+                    deliver(ev, target)
                 }
-                units.withUnsafeBufferPointer { ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
-                tag(ev, flags: e.flags)
-                deliver(ev, target)
+                if perScalar && i + 1 < chunks.count { usleep(8_000) }
             }
         case .scroll:
             guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(e.dy), wheel2: Int32(e.dx), wheel3: 0) else {

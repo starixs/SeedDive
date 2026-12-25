@@ -1748,6 +1748,8 @@ class WireSink(Executor):
         if cmd.verb in MUTATING and _windows_readback(s):
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        if isinstance(observed, dict) and observed.get("window_effect") in ("closed", "changed", "unchanged"):
+            result.window_effect = observed["window_effect"]
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):

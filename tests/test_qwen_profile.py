@@ -14,7 +14,11 @@ from freefall.server.session import Session
 
 
 def test_app_keeps_all_qwen_roles_on_selected_platform(tmp_path, monkeypatch):
+    import freefall.config as config
+
     monkeypatch.chdir(tmp_path)
+    # Isolate from this machine's ~/.config/stardive/config.toml.
+    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / ".config" / "stardive" / "config.toml", config.CWD_CONFIG])
     monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
     monkeypatch.setenv("FREEFALL_BAILIAN_PLATFORM", "qianwen")
     cfg = _config_from_args(build_parser().parse_args(["serve", "--provider", "bailian:qwen3-vl-plus"]))

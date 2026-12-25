@@ -2704,6 +2704,13 @@ public final class ClientSession {
                 return CGPoint(x: g.x, y: g.y)
             }
         } : nil
+        // Global point for any click, so close-zone evidence works outside review mode.
+        let windowPoint: CGPoint? = command.point.flatMap { p in
+            mapping.map { m in
+                let g = m.toGlobal(Double(p.x), Double(p.y))
+                return CGPoint(x: g.x, y: g.y)
+            }
+        }
         if reviewClick {
             guard let seq = cmd.frame_seq, original != nil, original == latest, framesHeld == nil,
                   invalidThrough.map({ seq > $0 }) ?? true, point != nil else {
@@ -2727,6 +2734,11 @@ public final class ClientSession {
         // has entered Executor yet, and neither queue waits for the user.
         @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
             guard self.generation == ticket else { return }
+            // Objective window-list baseline for close-type actions only.
+            let closeWatch: (before: WindowWatch.Snapshot, wait: TimeInterval)? =
+                WindowWatch.intent(command, cursor: windowPoint, own: backend.ownPID).map { wait in
+                    (WindowWatch.snapshot(excluding: backend.ownPID), wait)
+                }
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
             let target: AXTargetSnapshot?
@@ -2834,10 +2846,15 @@ public final class ClientSession {
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck)
                 }
             }
+            var proved = out
+            if let watch = closeWatch, proved.ok {
+                proved.observed["window_effect"] =
+                    WindowWatch.verdict(before: watch.before, excluding: backend.ownPID, wait: watch.wait)
+            }
             let show = scoped != nil && command.isShow
             self.onMainIfCurrent(ticket) { session in
-                if out.ok, show { session.show(command, mapping: mapping, outcome: out) }
-                session.finish(cmd, out)
+                if proved.ok, show { session.show(command, mapping: mapping, outcome: proved) }
+                session.finish(cmd, proved)
             }
         }
         work.async { dispatch(.unchecked) }

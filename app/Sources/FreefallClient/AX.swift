@@ -289,6 +289,43 @@ public enum Apps {
             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             if r.contains(p) { return pid }
         }
+        Apps.logMiss(p, excluding: excluding, info: info)
         return nil
+    }
+
+    /// Optional diagnostic for no_target_app: one line per miss, only when
+    /// ~/.stardive/executor-debug exists. Never logs window titles otherwise.
+    private static func logMiss(_ p: CGPoint, excluding: Set<pid_t>, info: [[String: Any]]) {
+        guard FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.stardive/executor-debug") else { return }
+        let dir = NSHomeDirectory() + "/Library/Logs/StarDive"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let url = URL(fileURLWithPath: dir + "/executor.log")
+        var parts: [String] = []
+        for w in info {
+            guard let layer = w[kCGWindowLayer as String] as? Int,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int32,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard r.contains(p) || layer == 0 else { continue }
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? "?"
+            let title = (w[kCGWindowName as String] as? String) ?? ""
+            parts.append(String(format: "%.0f,%.0f,%.0f,%.0f hit=%d p%d l%d %@|%@",
+                                r.origin.x, r.origin.y, r.width, r.height,
+                                r.contains(p) ? 1 : 0, pid, layer, owner, title))
+        }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "\(ts) pidAt_miss point=(\(Int(p.x)),\(Int(p.y))) excluding=\(Array(excluding)) [\(parts.joined(separator: "; "))]\n"
+        Apps.appendDiagnostic(line, to: url)
+    }
+
+    static func appendDiagnostic(_ line: String, to url: URL) {
+        guard let data = line.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) {
+            defer { try? h.close() }
+            h.seekToEndOfFile()
+            h.write(data)
+        } else {
+            try? data.write(to: url)
+        }
     }
 }
