@@ -324,8 +324,9 @@ public final class FinalReviewGate: @unchecked Sendable {
             return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "frame_ts_before_interrupt")
         }
         if let e = epoch {
-            guard e >= 0 else {
-                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "negative_epoch")
+            // A later interrupt needs a representable successor.
+            guard e >= 0 && e < Int.max else {
+                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "invalid_epoch")
             }
             if e < state.minAcceptedEpoch {
                 return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "epoch_superseded")

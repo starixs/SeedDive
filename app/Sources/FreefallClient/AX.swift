@@ -19,22 +19,27 @@ public struct AXNode: CustomStringConvertible {
 
     /// A fresh, bounded set of read-only attributes, never a node cache.
     func attributes(_ names: [String]) -> AXAttributes {
+        attributes(names, beforeRead: { true })
+    }
+
+    func attributes(_ names: [String], beforeRead: () -> Bool) -> AXAttributes {
         Self.readAttributes(names, copyMultiple: { names in
             var values: CFArray?
             let err = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values)
             return err == .success ? values as? [CFTypeRef] : nil
-        }, copySingle: attr)
+        }, copySingle: attr, beforeRead: beforeRead)
     }
 
     static func readAttributes(_ names: [String], copyMultiple: ([String]) -> [CFTypeRef]?,
-                               copySingle: (String) -> CFTypeRef?) -> AXAttributes {
+                               copySingle: (String) -> CFTypeRef?,
+                               beforeRead: () -> Bool = { true }) -> AXAttributes {
         let values: [CFTypeRef?]
-        if names.count <= 1 {
-            values = names.map(copySingle)
-        } else if let batch = copyMultiple(names), batch.count == names.count {
+        if names.count > 1, beforeRead(), let batch = copyMultiple(names), batch.count == names.count {
             values = batch.map { $0 }
         } else {
-            values = names.map(copySingle)
+            // Older providers may not support the batch call. Each fallback
+            // IPC must fit the caller's remaining budget independently.
+            values = names.map { beforeRead() ? copySingle($0) : nil }
         }
         var out: [String: CFTypeRef] = [:]
         for (name, slot) in zip(names, values) {

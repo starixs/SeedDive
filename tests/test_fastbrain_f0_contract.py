@@ -542,3 +542,48 @@ def test_fastbrain_frame_wire_ts_omits_when_client_ts_missing():
 
     raw_with_client_ts = Frame(jpeg=_jpeg(640, 400), width=640, height=400, t=99999.0, seq=2, meta={"client_ts": 12.75})
     assert QwenDirectLiveAgent._frame_wire_ts(raw_with_client_ts, 99999.0) == pytest.approx(12.75)
+
+
+def test_live_stop_preserves_epoch_for_sensitive_typed_turn(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        holder = [None]
+        ws = _RecordingWS(holder, frame_size=(1280, 800))
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = s.consent = True
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.media(HEADER.pack(1, 10.0, 1) + _jpeg(1280, 800))
+        s.platform = "macos"
+        s.capabilities.add("seed.direct")
+        spec = "qwen-direct:qwen3.8-omni-flash-realtime"
+        live = s.live = QwenDirectLiveAgent(s, spec, adapter=_StubAdapter([]))
+        for _ in range(3):
+            live.cancel_tools()
+        assert live._interrupt_seq == 3
+        await s.live_stop()
+        original = QwenDirectLiveAgent.__init__
+
+        def init(self, session, spec, **kwargs):
+            original(self, session, spec, adapter=_StubAdapter(["click 250 500\n", "done ok\n"]), **kwargs)
+
+        monkeypatch.setattr(QwenDirectLiveAgent, "__init__", init)
+        try:
+            await s.receive(
+                json.dumps({"type": "input.text.append", "data": {"text": "把这个文件删掉", "live_provider": spec}})
+            )
+            await s.job
+            assert s.live is None
+            (item,) = [m["data"]["cmds"][0] for m in ws.messages if m["type"] == "computer.commands"]
+            assert item["sensitive_intent"] is True
+            assert item["epoch"] > 3
+            assert s._qwen_text_agent._interrupt_seq == item["epoch"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())

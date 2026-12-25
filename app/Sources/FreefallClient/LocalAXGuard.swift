@@ -307,10 +307,16 @@ public final class LocalAXGuard {
         // In a multiline AXTextArea outside a dialog, Return inserts a newline rather than submitting.
         let canTriggerDefaultButton = forReturnSubmit && !snap.defaultButton.isEmpty
             && (snap.role != "AXTextArea" || !snap.dialog.isEmpty)
-        if canTriggerDefaultButton,
-           let defaultMatch = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
-                                           label: "", riskKeywords: riskKeywords) {
-            return defaultMatch
+        if canTriggerDefaultButton {
+            let button = AXTargetSnapshot(role: "AXButton", title: snap.defaultButton)
+            if !isBacksOut(button, safePhrases: safePhrases) {
+                if let match = matchKeyword(in: snap.defaultButton, title: snap.defaultButton,
+                                            label: "", riskKeywords: riskKeywords) { return match }
+                // Return invokes the default, even with keyboard focus on Cancel.
+                if isGenericOrEmpty(button) {
+                    return matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords)
+                }
+            }
         }
         if isBacksOut(snap, safePhrases: safePhrases) { return nil }
         // Never treat user-typed text inside a text field as a high-risk button caption.
@@ -442,7 +448,48 @@ public final class LocalAXGuard {
     private static func remainingTimeout(until deadline: UInt64) -> Float? {
         let now = DispatchTime.now().uptimeNanoseconds
         guard now < deadline else { return nil }
-        return max(0.002, Float(deadline - now) / 1e9)
+        return Float(deadline - now) / 1e9
+    }
+
+    private static func prepare(_ node: AXNode, until deadline: UInt64) -> Bool {
+        guard let timeout = remainingTimeout(until: deadline) else { return false }
+        return AXUIElementSetMessagingTimeout(node.element, timeout) == .success
+    }
+
+    private static let hitContainers: Set<String> = [
+        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+        "AXSheet", "AXDialog", "AXPopover", "AXWebArea", "AXToolbar"
+    ]
+
+    /// Refine only a coarse hit. Each metadata read counts, including
+    /// siblings outside the point and cycles in an application's AX tree.
+    static func refineHit<Node>(_ raw: Node, at point: CGPoint, timeLeft: () -> Bool,
+                                inspect: (Node) -> (role: String, frame: CGRect?)?,
+                                children: (Node, String, Int) -> [Node]) -> Node? {
+        let limit = 48
+        var stack = [(raw, 0)]
+        var inspected = 0
+        var best: (node: Node, area: CGFloat)?
+        while let (node, depth) = stack.popLast() {
+            guard inspected < limit, timeLeft() else { return nil }
+            inspected += 1
+            guard let info = inspect(node), !info.role.isEmpty else { continue }
+            if depth == 0 && !hitContainers.contains(info.role) {
+                return info.frame?.contains(point) == false ? nil : node
+            }
+            if info.role != "AXApplication" {
+                guard let bounds = info.frame, bounds.contains(point) else { continue }
+                let area = bounds.width * bounds.height
+                if best == nil || area <= best!.area { best = (node, area) }
+            }
+            guard hitContainers.contains(info.role) else { continue }
+            guard depth < 6, inspected < limit, timeLeft() else { return nil }
+            let remaining = limit - inspected
+            let next = children(node, info.role, remaining + 1)
+            guard next.count <= remaining else { return nil }
+            stack.append(contentsOf: next.reversed().map { ($0, depth + 1) })
+        }
+        return best?.node
     }
 
     /// Default macOS system-wide AX hit-test with a strict 50 ms total wall-clock budget.
@@ -478,8 +525,23 @@ public final class LocalAXGuard {
         let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         if err == .success, let el = raw {
-            let node = AXNode(el)
-            guard node.pid == pid else { return .empty }
+            let node = refineHit(AXNode(el), at: point, timeLeft: { remainingTimeout(until: deadline) != nil },
+                inspect: { node in
+                    guard node.pid == pid else { return nil }
+                    let attrs = node.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                                                beforeRead: { prepare(node, until: deadline) })
+                    return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
+                }, children: { node, role, count in
+                    guard prepare(node, until: deadline) else { return [] }
+                    var children: CFArray?
+                    let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
+                    guard AXUIElementCopyAttributeValues(node.element, key as CFString, 0, count, &children) == .success,
+                          let elements = children as? [AXUIElement] else { return [] }
+                    return elements.map(AXNode.init)
+                })
+            guard let node else {
+                return remainingTimeout(until: deadline) == nil ? .timedOut : .unavailable(AXError.noValue.rawValue)
+            }
             return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
         }
         return classifyAXError(err, elapsedNanos: elapsed)
@@ -545,13 +607,12 @@ public final class LocalAXGuard {
     }
 
     private static func defaultButtonTitle(on container: AXNode, deadline: UInt64) -> String {
-        guard let timeout = remainingTimeout(until: deadline) else { return "" }
-        AXUIElementSetMessagingTimeout(container.element, timeout)
-        guard let btn = container.node(kAXDefaultButtonAttribute) else { return "" }
-        guard let btnTimeout = remainingTimeout(until: deadline) else { return "" }
-        AXUIElementSetMessagingTimeout(btn.element, btnTimeout)
-        let attrs = btn.attributes([kAXTitleAttribute, kAXDescriptionAttribute])
-        let parts = [attrs.string(kAXTitleAttribute) ?? "", attrs.string(kAXDescriptionAttribute) ?? ""]
+        guard prepare(container, until: deadline), let btn = container.node(kAXDefaultButtonAttribute) else { return "" }
+        let attrs = btn.attributes([kAXTitleAttribute, kAXDescriptionAttribute],
+                                   beforeRead: { prepare(btn, until: deadline) })
+        let title = attrs.string(kAXTitleAttribute) ?? ""
+        let label = attrs.string(kAXDescriptionAttribute) ?? ""
+        let parts = title == label ? [title] : [title, label]
         let text = parts.filter { !$0.isEmpty }.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return String(text.prefix(80))
@@ -559,13 +620,13 @@ public final class LocalAXGuard {
 
     private static func enclosingDialogContext(for node: AXNode, includeDefaultButton: Bool,
                                                deadline: UInt64) -> (dialog: String, defaultButton: String) {
-        var cursor = node.parent
+        var cursor = prepare(node, until: deadline) ? node.parent : nil
         var dialogText = ""
         var defaultBtn = ""
         for _ in 0..<8 {
-            guard let parent = cursor, let timeout = remainingTimeout(until: deadline) else { break }
-            AXUIElementSetMessagingTimeout(parent.element, timeout)
-            let attrs = parent.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+            guard let parent = cursor, remainingTimeout(until: deadline) != nil else { break }
+            let attrs = parent.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute],
+                                          beforeRead: { prepare(parent, until: deadline) })
             let role = attrs.string(kAXRoleAttribute) ?? ""
             let subrole = attrs.string(kAXSubroleAttribute) ?? ""
             let isDialog = role == "AXDialog" || role == "AXSheet" || role == "AXPopover"
@@ -578,12 +639,12 @@ public final class LocalAXGuard {
                     var parts: [String] = []
                     if let title = attrs.string(kAXTitleAttribute), !title.isEmpty { parts.append(title) }
                     if let label = attrs.string(kAXDescriptionAttribute), !label.isEmpty { parts.append(label) }
-                    if parts.isEmpty, remainingTimeout(until: deadline) != nil {
+                    if parts.isEmpty, prepare(parent, until: deadline) {
                         for child in parent.children.prefix(8) {
-                            guard let childTimeout = remainingTimeout(until: deadline) else { break }
-                            AXUIElementSetMessagingTimeout(child.element, childTimeout)
-                            let childAttrs = child.attributes([kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute])
-                            guard childAttrs.string(kAXRoleAttribute) == "AXStaticText" else { continue }
+                            guard prepare(child, until: deadline) else { break }
+                            guard child.role == kAXStaticTextRole else { continue }
+                            let childAttrs = child.attributes([kAXValueAttribute, kAXTitleAttribute],
+                                                              beforeRead: { prepare(child, until: deadline) })
                             let raw = childAttrs.string(kAXValueAttribute) ?? childAttrs.string(kAXTitleAttribute) ?? ""
                             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !text.isEmpty {
@@ -598,20 +659,25 @@ public final class LocalAXGuard {
                 break
             }
             if role == "AXApplication" || role == "AXWindow" { break }
-            cursor = parent.parent
+            cursor = prepare(parent, until: deadline) ? parent.parent : nil
         }
         return (dialogText, defaultBtn)
     }
 
+    static func reviewValue(role: String, subrole: String, read: () -> String?) -> String {
+        guard !role.isEmpty, !AXNode.textRoles.contains(role),
+              !AXSearch.isSecure(role: role, subrole: subrole) else { return "" }
+        return read() ?? ""
+    }
+
     private static func snapshotOutcome(_ node: AXNode, includeDefaultButton: Bool, deadline: UInt64) -> AXReadOutcome {
-        guard let timeout = remainingTimeout(until: deadline) else { return .timedOut }
+        guard remainingTimeout(until: deadline) != nil else { return .timedOut }
         let el = node.element
-        AXUIElementSetMessagingTimeout(el, timeout)
         let pid = node.pid
         guard pid > 0 else { return .empty }
         let attrs = node.attributes([
-            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
-        ])
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        ], beforeRead: { prepare(node, until: deadline) })
         let role = attrs.string(kAXRoleAttribute) ?? ""
         let title = attrs.string(kAXTitleAttribute) ?? ""
         let label = attrs.string(kAXDescriptionAttribute) ?? ""
@@ -620,13 +686,17 @@ public final class LocalAXGuard {
             return .timedOut
         }
         let subrole = attrs.string(kAXSubroleAttribute) ?? ""
-        let isSecure = AXSearch.isSecure(role: role, subrole: subrole)
+        // Do not request user-entered text, even transiently, before
+        // determining the role or for secure fields and editable controls.
+        let value = reviewValue(role: role, subrole: subrole) {
+            prepare(node, until: deadline) ? node.value : nil
+        }
         let enclosing = enclosingDialogContext(for: node, includeDefaultButton: includeDefaultButton, deadline: deadline)
         var snapshot = AXTargetSnapshot(
             role: role,
             title: title,
             label: label,
-            value: isSecure ? "" : (attrs.string(kAXValueAttribute) ?? ""),
+            value: value,
             dialog: enclosing.dialog,
             defaultButton: enclosing.defaultButton
         )

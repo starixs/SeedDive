@@ -39,6 +39,8 @@ struct FinalReviewGateCoreTests {
             #expect(v.errorCode == "stale_context")
         }
         #expect(gate.evaluateAction(ActionReviewContext(frameTs: 2.0, epoch: -1)).errorCode == "stale_context")
+        #expect(gate.evaluateAnnotation(frameTs: 2, epoch: Int.max).errorCode == "stale_context")
+        #expect(gate.minAcceptedEpoch == 1)
 
         // Fresh turn with frame_ts >= 1.055 and epoch == 1 passes
         #expect(gate.evaluateAction(ActionReviewContext(frameTs: 1.060, capturedTs: 1.055, epoch: 1)) == .allow(remainingWaitMs: nil))

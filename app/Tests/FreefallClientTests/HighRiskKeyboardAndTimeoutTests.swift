@@ -308,3 +308,78 @@ struct HighRiskKeyboardAndTimeoutTests {
         }
     }
 }
+
+extension HighRiskKeyboardAndTimeoutTests {
+    @Test(arguments: ["AXApplication", "AXWindow", "AXScrollArea", "AXGroup", "AXSplitGroup", "AXWebArea"])
+    func backgroundCoarseHitFindsOnlyTheButtonAtTheClick(_ role: String) {
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let target = CGRect(x: 40, y: 20, width: 80, height: 40)
+        let labels = ["", "", "保存草稿", "立即支付"]
+        var reads = 0
+        let hit = LocalAXGuard.refineHit(0, at: CGPoint(x: 75, y: 30), timeLeft: { true },
+            inspect: { index in
+                reads += 1
+                switch index {
+                case 0: return (role, role == "AXApplication" ? nil : frame)
+                case 1: return ("AXGroup", frame)
+                case 2: return ("AXButton", CGRect(x: 0, y: 0, width: 20, height: 20))
+                default: return ("AXButton", target)
+                }
+            }, children: { index, _, _ in index == 0 ? [1] : [2, 3] })
+        #expect(hit == 3)
+        #expect(reads == 4)
+        let snap = AXTargetSnapshot(role: "AXButton", title: labels[hit ?? 0])
+        #expect(LocalAXGuard.matchRiskKeyword(in: snap) != nil)
+    }
+
+    @Test func backgroundHitNeverWalksALeafOrExceedsItsBudget() {
+        let point = CGPoint(x: 5, y: 5)
+        let frame = CGRect(x: 0, y: 0, width: 80, height: 80)
+        var calls = 0
+        let leaf = LocalAXGuard.refineHit(7, at: point, timeLeft: { true },
+            inspect: { _ in ("AXButton", frame) }, children: { _, _, _ in calls += 1; return [] })
+        #expect(leaf == 7 && calls == 0)
+        let expired = LocalAXGuard.refineHit(1, at: point, timeLeft: { calls == 0 },
+            inspect: { _ in calls += 1; return ("AXWindow", frame) },
+            children: { _, _, _ in Issue.record("Read after deadline"); return [] })
+        #expect(expired == nil && calls == 1)
+        var nodes = 0
+        let cycled = LocalAXGuard.refineHit(0, at: point, timeLeft: { true },
+            inspect: { _ in nodes += 1; return ("AXGroup", frame) }, children: { _, _, _ in [0] })
+        #expect(cycled == nil && nodes <= 7)
+        var limit = 0
+        let wide = LocalAXGuard.refineHit(0, at: point, timeLeft: { true },
+            inspect: { _ in ("AXGroup", frame) },
+            children: { _, _, maximum in limit = maximum; return Array(1...maximum) })
+        #expect(wide == nil && limit <= 48)
+    }
+
+    @Test func fallbackReadsReuseBudgetAndNeverReadEditableValues() {
+        var remaining = 2, reads = 0
+        _ = AXNode.readAttributes(["role", "title", "description"], copyMultiple: { _ in
+            reads += 1
+            return nil
+        }, copySingle: { _ in reads += 1; return nil }, beforeRead: {
+            defer { remaining -= 1 }
+            return remaining > 0
+        })
+        #expect(reads == 2)
+        for role in ["", "AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"] {
+            let value = LocalAXGuard.reviewValue(role: role, subrole: "AXSecureTextField") {
+                Issue.record("Read an editable value")
+                return "hidden"
+            }
+            #expect(value.isEmpty)
+        }
+        #expect(LocalAXGuard.reviewValue(role: "AXStaticText", subrole: "") { "删除" } == "删除")
+    }
+
+    @Test func returnChecksTheDefaultButtonExemptionIndependentlyOfFocus() {
+        let safe = AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "Cancel payment")
+        #expect(LocalAXGuard.matchRiskKeyword(in: safe, safePhrases: ["取消", "cancel payment"],
+                                             forReturnSubmit: true) == nil)
+        let generic = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "永久删除项目？", defaultButton: "确定")
+        #expect(LocalAXGuard.matchRiskKeyword(in: generic, forReturnSubmit: true) != nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: generic) == nil)
+    }
+}

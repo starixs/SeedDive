@@ -48,12 +48,12 @@ import Testing
     }
 
     private func send(_ line: String, to s: ClientSession, sensitive: Bool = false,
-                      epoch: Int? = 0, batchReadonly: Bool = false) async throws -> ExecOutcome {
+                      epoch: Int? = 0, batchReadonly: Bool = false, seq: Int = 1) async throws -> ExecOutcome {
         var result: ExecOutcome?
         s.events.commandDone = { _, out in result = out }
         var item: [String: JSONValue] = [
             "line": .string(line), "mode": .string(s.config.mode.rawValue), "cmd_id": "review",
-            "frame_seq": 1, "sensitive_intent": .bool(sensitive)
+            "frame_seq": .number(Double(seq)), "sensitive_intent": .bool(sensitive)
         ]
         if let epoch { item["epoch"] = .number(Double(epoch)) }
         if batchReadonly { item["readonly_mode"] = false }
@@ -105,6 +105,43 @@ import Testing
         let result = try await send(line, to: s, batchReadonly: true)
         #expect(result.error == "readonly_mode")
         #expect(poster.log.isEmpty)
+    }
+
+    @Test func serverActivityFencesOldFramesWithoutGuessingANewEpoch() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        let gate = s.finalReviewGate
+        #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).isAllowed)
+        s.handle(Envelope(type: EventType.liveActivity, ts: 0, data: [
+            "who": "agent", "active": false, "interrupted": true, "cancel_actions": true
+        ]))
+        #expect(gate.minAcceptedEpoch == 3)
+        #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).errorCode == "stale_context")
+        s.history.record(seq: 2, ts: s.clock.now(), changedRect: [])
+        #expect(gate.evaluateAnnotation(frameTs: s.clock.now(), epoch: 3).isAllowed)
+        #expect(gate.checkTemporalAndEpoch(frameTs: s.clock.now(), epoch: 4).isAllowed)
+        #expect(gate.evaluateAnnotation(frameTs: s.clock.now(), epoch: 3).errorCode == "stale_context")
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test(arguments: ["fresh", "expired", "differentDisplay", "priorCommand"])
+    func onlyFreshFocusFromThisSurfaceCanEscalateTimeout(_ kind: String) async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        s.lastFocus = (role: "AXButton", title: "确定", context: "确认删除项目？")
+        if kind == "expired" { s.lastFocusReadAt = s.clock.now() - 2 }
+        if kind == "priorCommand" { s.lastFocusAfter = "old" }
+        if kind == "differentDisplay" {
+            let next = DisplayGeometry(id: 9, x: 0, y: 0, widthPt: 800, heightPt: 600, scale: 1)
+            s.recordFrame(CapturedFrame(jpeg: Data(), seq: 2, ts: s.clock.now(), width: 800,
+                                        height: 600, display: next, changedRect: nil))
+            #expect(s.lastFocus == nil)
+        }
+        s.readFocusedOutcome = { .timedOut }
+        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
+        let out = try await send("press return", to: s, seq: kind == "differentDisplay" ? 2 : 1)
+        #expect(out.ok == (kind != "fresh"))
+        #expect(poster.log.isEmpty == (kind == "fresh"))
     }
 
     @Test(arguments: ["timeout", "empty", "shortcut"])

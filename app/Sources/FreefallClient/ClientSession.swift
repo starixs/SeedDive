@@ -264,7 +264,13 @@ public final class ClientSession {
     public var acceptsLiveCaption: (() -> Bool)?
     lazy var voice: any LiveVoiceOutput = VoicePlayer()
     private var reports = ClientStateReports()
-    var lastFocus: (role: String, title: String, context: String)?
+    // Reports are sampled every 500 ms. An earlier focus is a hint only
+    // for one sampling interval plus scheduling slack.
+    static let focusHintLifetime = 0.75
+    var lastFocusReadAt: Double?
+    var lastFocus: (role: String, title: String, context: String)? {
+        didSet { lastFocusReadAt = lastFocus == nil ? nil : clock.now() }
+    }
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
@@ -691,6 +697,10 @@ public final class ClientSession {
 
     private func invalidateSharedSurface(_ epoch: UUID = UUID()) {
         windowProofs.removeAll()
+        lastFocus = nil
+        lastFocusAfter = nil
+        linkedFocusPID = nil
+        reports.discardRead()
         invalidThrough = history.latest?.seq
         generationLock.withLock { _surfaceEpoch = epoch }
         if skydive { overlay?.model.clearInk() }
@@ -1814,6 +1824,7 @@ public final class ClientSession {
             let preview = previewFrame.flatMap { seq in identity.map { InitialTextFocus(frame: seq, app: $0) } }
             currentPreview = preview
             let ticket = generation
+            let surface = surfaceEpoch
             let session = sessionID
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let scoped = self?.executor.acceptsLinkedKey(app?.processIdentifier) == true
@@ -1821,8 +1832,10 @@ public final class ClientSession {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.readingFocus = false
-                    guard self.generation == ticket, self.sessionID == session else { return }
+                    guard self.generation == ticket, self.sessionID == session,
+                          self.surfaceEpoch == surface else { return }
                     self.lastFocus = f
+                    self.lastFocusReadAt = f == nil ? nil : began
                     self.linkedFocusPID = scoped ? app?.processIdentifier : nil
                     self.lastFocusAfter = after
                     self.reports.read(started: began, app: identity)
@@ -2071,7 +2084,9 @@ public final class ClientSession {
                 // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
                 // must only clear audio playback without fencing pending desktop actions.
                 if a.cancel_actions == true || (a.interrupted == true && a.cancel_actions != false) {
-                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: skydive)
+                    // Activity does not carry an epoch. Invalidate old
+                    // captures now and learn the new floor from the wire.
+                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: false)
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -2816,15 +2831,15 @@ public final class ClientSession {
                 return CGPoint(x: g.x, y: g.y)
             }
         } : nil
+        let focusPID = linkedFocusPID
+        let focusReadAt = lastFocusReadAt
         let knownHighRiskDialog: Bool = {
-            guard let f = lastFocus else { return false }
+            guard (reviewClick || reviewFocusKey), let f = lastFocus,
+                  lastFocusAfter == reports.command, let focusReadAt,
+                  clock.now() - focusReadAt <= Self.focusHintLifetime else { return false }
             let snap = AXTargetSnapshot(role: f.role, title: f.title, dialog: f.context)
             return LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isReturnSubmit) != nil
         }()
-        let failClosedOnAXFailure = LocalAXGuard.shouldFailClosedOnAXFailure(
-            sensitiveIntent: cmd.sensitive_intent == true,
-            hasHighRiskDialog: knownHighRiskDialog
-        )
         if checkPatch {
             guard let seq = cmd.frame_seq, let original, original.display == latest?.display, framesHeld == nil,
                   invalidThrough.map({ seq > $0 }) ?? true, command.point != nil else {
@@ -2896,6 +2911,11 @@ public final class ClientSession {
             }
             let target = axOutcome.snapshot
             guard self.generation == ticket else { return }
+            let failClosedOnAXFailure = LocalAXGuard.shouldFailClosedOnAXFailure(
+                sensitiveIntent: cmd.sensitive_intent == true,
+                hasHighRiskDialog: knownHighRiskDialog && (focusPID == nil || recipient?.pid == focusPID)
+                    && focusReadAt.map { self.clock.now() - $0 <= Self.focusHintLifetime } == true
+            )
             let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
             var checkedSeq: UInt32?
             func patchIsCurrent() -> Bool {
