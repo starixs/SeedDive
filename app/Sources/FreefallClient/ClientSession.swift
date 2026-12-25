@@ -298,6 +298,8 @@ public final class ClientSession {
     private var localReview: (id: String, resolve: (Bool) -> Void)?
     var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead
     var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead
+    var readFocusedTarget: () -> AXTargetSnapshot? = LocalAXGuard.systemFocusedTarget
+    var readAppFocusedTarget: (pid_t) -> AXTargetSnapshot? = LocalAXGuard.appFocusedTarget
 
     public convenience init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.init(config: config, overlay: overlay, poster: nil)
@@ -1906,6 +1908,7 @@ public final class ClientSession {
                         if w.frame_ts == nil { w.frame_ts = c.frame_ts }
                         if w.epoch == nil { w.epoch = c.epoch }
                         if w.readonly_mode == nil { w.readonly_mode = c.readonly_mode }
+                        if w.sensitive_intent == nil { w.sensitive_intent = c.sensitive_intent }
                     }
                     return w
                 }
@@ -2542,6 +2545,7 @@ public final class ClientSession {
                   cmd.target == nil, cmd.element == nil, cmd.ax_only == nil, cmd.open_folder == nil,
                   cmd.after_click == nil, cmd.image == nil,
                   cmd.frame_ts == nil, cmd.epoch == nil, cmd.elapsed_credit_ms == nil, cmd.readonly_mode == nil,
+                  cmd.sensitive_intent == nil,
                   ["press left", "press right", "press up", "press down"].contains(cmd.line),
                   let seq = cmd.frame_seq, let original, original == latest, framesHeld == nil,
                   let frame = history.entries.first(where: { $0.seq == seq }), invalidThrough.map({ seq > $0 }) ?? true,
@@ -2675,8 +2679,19 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
-        let reviewClick = skydive && (backend.mode == .drive || backend.mode == .background)
-            && (command.verb == "click" || command.verb == "double")
+        let reviewAct = skydive && config.confirmations && (backend.mode == .drive || backend.mode == .background)
+        let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
+        let keyChordRisk: String? = {
+            guard reviewAct else { return nil }
+            let held = Set(backend.held.keys)
+            switch command {
+            case .press(let keys): return LocalAXGuard.matchRiskKeyChord(keys: keys, held: held)
+            case .hold(let key): return LocalAXGuard.matchRiskKeyChord(keys: [key], held: held)
+            default: return nil
+            }
+        }()
+        let reviewFocusKey = reviewAct && keyChordRisk == nil
+            && LocalAXGuard.needsFocusReview(command, held: Set(backend.held.keys))
         let point = reviewClick ? command.point.flatMap { p in
             mapping.map { m in
                 let g = m.toGlobal(Double(p.x), Double(p.y))
@@ -2689,10 +2704,22 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
+        } else if reviewFocusKey || keyChordRisk != nil {
+            if let seq = cmd.frame_seq {
+                guard original != nil, original == latest, framesHeld == nil,
+                      invalidThrough.map({ seq > $0 }) ?? true else {
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+            } else if framesHeld != nil {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
+        enum LocalReviewState { case unchecked, approved(AXTargetSnapshot?) }
         // Keep the original ticket and frame across the prompt. No command
         // has entered Executor yet, and neither queue waits for the user.
-        @Sendable func dispatch(_ approved: AXTargetSnapshot?, process: ProcessIdentity? = nil) {
+        @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
             guard self.generation == ticket else { return }
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
@@ -2703,14 +2730,37 @@ public final class ClientSession {
                 } else {
                     target = nil
                 }
+            } else if let point {
+                target = self.readClickTarget(point)
+            } else if reviewFocusKey {
+                if self.config.isPrivate, let bound = backend.boundTarget() {
+                    target = self.readAppFocusedTarget(bound.pid)
+                } else if backend.mode == .background, let pid = backend.targetPID(at: nil, waitForLaunch: false) {
+                    target = self.readAppFocusedTarget(pid)
+                } else {
+                    target = self.readFocusedTarget()
+                }
             } else {
-                target = point.flatMap(self.readClickTarget)
+                target = nil
             }
             guard self.generation == ticket else { return }
+            let approvedSnapshot: AXTargetSnapshot?
+            let wasApproved: Bool
+            switch reviewState {
+            case .unchecked:
+                wasApproved = false
+                approvedSnapshot = nil
+            case .approved(let snap):
+                wasApproved = true
+                approvedSnapshot = snap
+            }
             let out: ExecOutcome
             if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
-                (approved != nil && target != approved) ||
+                (wasApproved && approvedSnapshot != nil && target != approvedSnapshot) ||
                 cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true) {
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if (reviewFocusKey || keyChordRisk != nil) && (self.surfaceEpoch != surface ||
+                (wasApproved && reviewFocusKey && approvedSnapshot != nil && target != approvedSnapshot)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
@@ -2720,10 +2770,47 @@ public final class ClientSession {
                 self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
                 (directPixels && !self.liveTargetsUnchanged(command, since: seq)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if approved == nil, let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
+            } else if !wasApproved, let chord = keyChordRisk {
+                let summary = tr("要执行删除快捷键（\(chord)）吗？", "Run delete shortcut (\(chord))?")
                 self.onMainIfCurrent(ticket) { session in
-                    session.askForClick(cmd, keyword: keyword, ticket: ticket) {
-                        session.work.async { dispatch(target, process: owner) }
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(nil), process: owner) }
+                    }
+                }
+                return
+            } else if !wasApproved, (reviewClick || reviewFocusKey),
+                      let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
+                let summary = reviewClick
+                    ? tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
+                    : tr("当前焦点含「\(keyword)」，确认执行按键操作吗？",
+                         "The focused control involves “\(keyword)”. Continue with this key press?")
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(target), process: owner) }
+                    }
+                }
+                return
+            } else if !wasApproved, (reviewClick || reviewFocusKey),
+                      cmd.sensitive_intent == true, LocalAXGuard.isGenericOrEmpty(target) {
+                let label = (target?.nameText ?? target?.combinedText ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary: String
+                if !label.isEmpty {
+                    summary = reviewClick
+                        ? tr("当前指令涉及敏感操作，确认点击「\(label)」吗？",
+                             "This request is sensitive. Confirm clicking “\(label)”?")
+                        : tr("当前指令涉及敏感操作，确认对「\(label)」执行按键操作吗？",
+                             "This request is sensitive. Confirm key press on “\(label)”?")
+                } else {
+                    summary = reviewClick
+                        ? tr("当前指令涉及敏感操作且目标缺少明确文字，确认点击吗？",
+                             "This request is sensitive and the target has no clear label. Click anyway?")
+                        : tr("当前指令涉及敏感操作且无法识别当前焦点，确认执行按键操作吗？",
+                             "This request is sensitive and the focused control has no clear label. Continue?")
+                }
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(target), process: owner) }
                     }
                 }
                 return
@@ -2747,7 +2834,7 @@ public final class ClientSession {
                 session.finish(cmd, out)
             }
         }
-        work.async { dispatch(nil) }
+        work.async { dispatch(.unchecked) }
     }
 
     // A stop can retire the command between the worker's check and the UI callback.
@@ -2758,7 +2845,7 @@ public final class ClientSession {
         }
     }
 
-    private func askForClick(_ cmd: WireCommand, keyword: String, ticket: UUID, proceed: @escaping () -> Void) {
+    private func askForLocalReview(_ cmd: WireCommand, summary: String, surface: UUID, ticket: UUID, proceed: @escaping () -> Void) {
         let refusal = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none")
         guard let model = overlay?.model, model.confirm == nil, skydive else {
             finish(cmd, refusal)
@@ -2766,10 +2853,15 @@ public final class ClientSession {
         }
         let id = UUID().uuidString
         let seconds = max(1, Self.confirmWait(requested: LocalAXGuard.defaultCountdown, limit: confirmCountdown))
-        let summary = tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
         localReview = (id, { [weak self] ok in
             guard let self, self.generation == ticket else { return }
-            if ok, self.skydive, let frame = cmd.frame_seq.flatMap({ self.frames[$0] }), frame == self.latest {
+            let frameMatches: Bool
+            if let seq = cmd.frame_seq {
+                frameMatches = self.frames[seq] == self.latest
+            } else {
+                frameMatches = self.surfaceEpoch == surface
+            }
+            if ok, self.skydive, frameMatches {
                 proceed()
             } else {
                 self.finish(cmd, refusal)

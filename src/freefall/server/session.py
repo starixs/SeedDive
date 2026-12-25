@@ -1645,6 +1645,7 @@ class Session:
             self,
             decision,
             direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
+            live_step=live_step,
         )
         sink.gate = gate
         b = SessionBrain(

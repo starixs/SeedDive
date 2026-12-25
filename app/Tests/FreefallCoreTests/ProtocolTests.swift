@@ -101,8 +101,10 @@ import Testing
 
     @Test func fastBrainControlFieldsAndNorm1000InkRoundTrip() throws {
         let cmd = WireCommand(cmdID: "c9", line: "wait 500", frameSeq: 12, mode: "drive",
-                              frameTs: 12.5, epoch: 4, elapsedCreditMs: 135.5, readonlyMode: false)
-        let batch = CommandsEvent(cmds: [cmd], frameSeq: 12, frameTs: 12.5, epoch: 4, readonlyMode: false)
+                              frameTs: 12.5, epoch: 4, elapsedCreditMs: 135.5, readonlyMode: false,
+                              sensitiveIntent: true)
+        let batch = CommandsEvent(cmds: [cmd], frameSeq: 12, frameTs: 12.5, epoch: 4, readonlyMode: false,
+                                  sensitiveIntent: true)
         let env = Envelope(type: EventType.commands, ts: 13.0, data: try JSONValue.from(batch))
         let back = try Envelope.decode(try env.encoded()).payload(CommandsEvent.self)
         #expect(back == batch)
@@ -110,6 +112,7 @@ import Testing
         #expect(back.cmds.first?.epoch == 4)
         #expect(back.cmds.first?.elapsed_credit_ms == 135.5)
         #expect(back.cmds.first?.readonly_mode == false)
+        #expect(back.cmds.first?.sensitive_intent == true)
 
         let ink = InkDraw(shape: "rect", params: ["x": 100, "y": 200, "w": 300, "h": 150],
                           frameSeq: 12, coordSpace: "norm_1000", frameTs: 12.5, epoch: 4, color: "#16a34a", ttlMs: 8000)

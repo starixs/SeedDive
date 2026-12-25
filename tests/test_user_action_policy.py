@@ -178,3 +178,91 @@ def test_sensitive_target_still_asks_when_task_only_mentions_sending(target):
     assert asyncio.run(run()).action == "deny"
     gate.confirm.assert_awaited_once()
     gate.decider.decide.assert_not_awaited()
+
+
+def windows_desktop_gate(mode="drive", *, live_step=None, **changes):
+    session = dict(
+        owner=True,
+        desktop=SimpleNamespace(),
+        private_capture=False,
+        mode=mode,
+        current=1,
+        user_tasks={1},
+        consent=True,
+        capabilities=set(),
+        platform="windows",
+        cfg=Config(),
+        state={},
+        held=set(),
+        typed_line=TypedLine(),
+        stopping=False,
+        _closed=False,
+    )
+    session.update(changes)
+    decider = SimpleNamespace(name="structured:ark:test", decide=AsyncMock(return_value=[]))
+    return WireGate(SimpleNamespace(**session), decider, live_step=live_step)
+
+
+@pytest.mark.parametrize(
+    "line,task,targets",
+    [
+        ("click 20 30", "把消息发给小王", [dict(role="button", title="发送")]),
+        ("click 20 30", "把消息发给小王", []),
+        ('type "你好"', "给小王发消息", []),
+        ("press return", "把消息发给小王", []),
+        ("press ctrl+return", "发送消息", []),
+        ("press alt+s", "发送邮件", []),
+        ("press ctrl+w", "关闭标签页", []),
+        ("click 20 30", "先搜索再删除旧文件", [dict(role="button", title="搜索")]),
+    ],
+)
+def test_windows_desktop_non_spending_non_deletion_never_asks(monkeypatch, line, task, targets):
+    as_brain_host(monkeypatch, "windows")
+    gate = windows_desktop_gate()
+    verdict = asyncio.run(gate.assess(parse_line(line), context="Task: " + task, targets=targets))
+    assert verdict.action == "allow"
+    gate.decider.decide.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "line,task,targets",
+    [
+        ("click 20 30", "打开详情", [dict(role="button", title="立即支付")]),
+        ("click 20 30", "点击这里", [dict(role="button", title="删除")]),
+        ("click 20 30", "点击这里", [dict(role="button", title="确定", dialog="确认删除文件")]),
+        ("click 20 30", "把这份文件删掉", []),
+        ("click 20 30", "把这份文件删掉", [dict(role="button", title="")]),
+        ("click 20 30", "购买这个商品", [dict(role="button", title="确定")]),
+        ("press shift+forwarddelete", "移除文件", []),
+        ("press delete", "删除", []),
+    ],
+)
+def test_windows_desktop_high_risk_and_icon_only_semantic_fallback_confirm(monkeypatch, line, task, targets):
+    as_brain_host(monkeypatch, "windows")
+    gate = windows_desktop_gate()
+    verdict = asyncio.run(gate.assess(parse_line(line), context="Task: " + task, targets=targets))
+    assert verdict.action == "confirm"
+    gate.decider.decide.assert_not_awaited()
+
+
+def test_windows_desktop_live_step_sensitive_intent_fallback_and_hard_deny(monkeypatch):
+    from freefall.server.dispatch import LiveStep
+
+    as_brain_host(monkeypatch, "windows")
+    sensitive_step = LiveStep(SimpleNamespace(seq=1), "drive", sensitive_intent=True)
+    gate = windows_desktop_gate(live_step=sensitive_step)
+    # Icon-only / unnamed button under sensitive live intent confirms.
+    assert (
+        asyncio.run(gate.assess(parse_line("click 20 30"), context="Direct commands", targets=[])).action == "confirm"
+    )
+    # Clearly named ordinary button under sensitive live intent does not false-prompt.
+    assert (
+        asyncio.run(
+            gate.assess(
+                parse_line("click 20 30"), context="Direct commands", targets=[dict(role="button", title="搜索")]
+            )
+        ).action
+        == "allow"
+    )
+    # Hard deny rules still block dangerous Windows shell text.
+    assert asyncio.run(gate.assess(parse_line('type "cmd /c del /f /q C:\\\\important"'))).action == "deny"

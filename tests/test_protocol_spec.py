@@ -149,6 +149,7 @@ def test_guarded_private_click_is_only_a_plain_background_click():
         {"epoch": 1},
         {"elapsed_credit_ms": 50.0},
         {"readonly_mode": True},
+        {"sensitive_intent": True},
     ]:
         assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
 
@@ -164,6 +165,7 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         epoch=3,
         elapsed_credit_ms=120.5,
         readonly_mode=False,
+        sensitive_intent=True,
     )
     assert not errors(envelope("computer.commands", {"cmds": [cmd], "frame_seq": 12, "frame_ts": 12.5, "epoch": 3}))
     for bad in (
@@ -172,10 +174,17 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         {"epoch": 1.5},
         {"elapsed_credit_ms": -1},
         {"readonly_mode": "yes"},
+        {"sensitive_intent": "yes"},
     ):
         assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
     guarded = dict(cmd_id="c_sw", line="press left", frame_seq=12, mode="background", single_window=True)
-    for forbidden in ({"frame_ts": 1.0}, {"epoch": 1}, {"elapsed_credit_ms": 10}, {"readonly_mode": True}):
+    for forbidden in (
+        {"frame_ts": 1.0},
+        {"epoch": 1},
+        {"elapsed_credit_ms": 10},
+        {"readonly_mode": True},
+        {"sensitive_intent": True},
+    ):
         assert errors(envelope("computer.commands", {"cmds": [guarded | forbidden]})), forbidden
     ink = dict(
         shape="rect",

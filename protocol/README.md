@@ -242,7 +242,10 @@ filesystem identity. Tokens never grant permission or carry paths.
 fast-brain temporal fencing and arbitration: `frame_ts` (source frame timestamp
 on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
 `elapsed_credit_ms` (already elapsed time credited toward a `wait` command),
-and `readonly_mode` (when true, the client refuses mutating desktop input).
+`readonly_mode` (when true, the client refuses mutating desktop input), and
+`sensitive_intent` (when true, the active user request involves payment or
+deletion, letting clients require manual confirmation for icon-only or generic
+targets).
 Older clients ignore these optional fields. Strict guarded commands
 (`private_click_seq`, `single_window`, and Windows `after_click`) must omit
 them so their minimal wire proofs stay intact.

@@ -468,6 +468,8 @@ pub struct WireCommand {
     pub elapsed_credit_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readonly_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_intent: Option<bool>,
     #[serde(default)]
     pub mode: Option<Mode>,
     #[serde(default)]
@@ -487,6 +489,8 @@ pub struct Commands {
     pub epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readonly_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_intent: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -615,6 +619,9 @@ impl BrainEvent {
                         }
                         if let Some(ro) = batch.readonly_mode {
                             cmd.readonly_mode.get_or_insert(ro);
+                        }
+                        if let Some(si) = batch.sensitive_intent {
+                            cmd.sensitive_intent.get_or_insert(si);
                         }
                     }
                 }

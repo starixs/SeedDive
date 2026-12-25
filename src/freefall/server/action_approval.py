@@ -17,17 +17,28 @@ _SPEND = re.compile(
     r"購入|支払|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen)\b"
 )
 _DELETE = re.compile(
-    r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|永久清除|卸载|注销账号|"
+    r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|永久清除|格式化|卸载|注销账号|"
     r"(?:移到|移至|放入|移入)(?:废纸篓|回收站)|🗑|"
-    r"\b(?:delet(?:e|es|ing|ion)|remove|erase|trash|uninstall|wipe|empty trash|discard changes)\b|"
+    r"\b(?:delet(?:e|es|ing|ion)|remove|erase|trash|uninstall|wipe|empty trash|discard changes|"
+    r"format\s+(?:disk|drive|volume))\b|"
     r"削除|삭제|\b(?:eliminar|borrar|supprimer|löschen)\b"
 )
 _GENERIC = re.compile(r"确定|確定|确认|確認|继续|繼續|是|好|提交|ok|yes|confirm|continue|submit|proceed", re.I)
+_NOTIFICATION_SUBJECT = re.compile(r"(?:发送|转发|发出)(?:付款|支付|扣款|删除)(?:通知|提醒|消息)")
 
 
 def sensitive(text):
     label = normalize(text).replace("_", " ")
     return bool(_SPEND.search(label) or _DELETE.search(label))
+
+
+def sensitive_intent(text):
+    if not text:
+        return False
+    # A notification about a charge/deletion isn't the charge/deletion.
+    # Only remove the subject of the message, not later instructions.
+    cleaned = _NOTIFICATION_SUBJECT.sub("", text)
+    return sensitive(cleaned)
 
 
 def sensitive_control(el):
@@ -36,7 +47,7 @@ def sensitive_control(el):
     return not BACKS_OUT.fullmatch(element_name(el)) and sensitive(element_dialog(el))
 
 
-def needs_approval(cmd, context, under, elements, keys):
+def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None):
     if keys & {"delete", "forwarddelete"}:
         return True
     if cmd.verb in ("type", "el_type"):
@@ -57,8 +68,7 @@ def needs_approval(cmd, context, under, elements, keys):
     names = [element_name(el) for el in elements]
     if names and all(n and not _GENERIC.fullmatch(n) for n in names):
         return False
+    if intent_sensitive is not None:
+        return bool(intent_sensitive)
     task = context.partition("\nRecent:")[0].removeprefix("Task: ").strip()
-    # A notification about a charge/deletion isn't the charge/deletion.
-    # Only remove the subject of the message, not later instructions.
-    task = re.sub(r"(?:发送|转发|发出)(?:付款|支付|扣款|删除)(?:通知|提醒|消息)", "", task)
-    return sensitive(task)
+    return sensitive_intent(task)

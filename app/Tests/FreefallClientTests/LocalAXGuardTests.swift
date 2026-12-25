@@ -7,15 +7,21 @@ import Testing
 @Suite("LocalAXGuard ClickPacing & QwenDirect LiveProvider")
 struct LocalAXGuardTests {
     @Test func combinedButtonLabelsKeepTheirAction() {
-        for name in ["发送并关闭", "删除并关闭", "Send & Close", "Delete closed tabs", "Disclose & Pay"] {
+        for name in ["删除并关闭", "Delete closed tabs", "Disclose & Pay", "立即支付", "发红包"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil)
         }
-        let mixed = AXTargetSnapshot(role: "AXButton", title: "Send", label: "Close")
-        #expect(LocalAXGuard.matchRiskKeyword(in: mixed) == "send")
-        for name in ["取消", "关闭", "Close", "Cancel", "Save draft", "Pay schedule"] {
-            #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(title: name)) == nil)
+        // Sending messages and generic labels no longer prompt on their own.
+        for name in ["发送", "立即发送", "发送并关闭", "Send", "Send & Close", "确认", "Confirm",
+                     "取消", "关闭", "Close", "Cancel", "Save draft", "Pay schedule",
+                     "支付设置", "支付宝", "清空搜索", "Payment details"] {
+            #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil)
         }
+        // A dialog mentioning payment or deletion still guards generic buttons, while Cancel backs out.
+        let deleteConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "确认删除这个文件？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: deleteConfirm) == "删除")
+        let deleteCancel = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "确认删除这个文件？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: deleteCancel) == nil)
     }
 
     @Test("safe controls pass immediately without ClickPacing prompt")
@@ -64,19 +70,46 @@ struct LocalAXGuardTests {
         #expect(g.review(point: CGPoint(x: 20, y: 20), verb: "click") == .proceed)
     }
 
-    @Test("Review standalone confirm and pay buttons without matching status text")
+    @Test("Review standalone pay buttons without matching non-destructive text")
     func standaloneButtons() {
-        for name in ["确认", "Confirm", " PAY "] {
+        for name in [" PAY ", "付款", "删除"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name, label: "Dialog action")
             let named = AXTargetSnapshot(role: "AXButton", label: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil)
             #expect(LocalAXGuard.matchRiskKeyword(in: named) != nil)
             #expect(LocalAXGuard.matchRiskKeyword(in: button, riskKeywords: []) == nil)
         }
-        for name in ["确认时间", "Confirm email settings", "Payment details", "Pay schedule", "保存草稿"] {
+        for name in ["确认", "Confirm", "确认时间", "Confirm email settings", "Payment details", "Pay schedule", "保存草稿"] {
             #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil)
         }
-        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXTextField", value: "确认")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXTextField", value: "删除")) == nil)
+    }
+
+    @Test("Generic or icon-only targets trigger semantic fallback only when intent is sensitive")
+    func genericOrEmptyTargetDetection() {
+        #expect(LocalAXGuard.isGenericOrEmpty(nil))
+        #expect(LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "")))
+        #expect(LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "确定")))
+        #expect(LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "OK")))
+        #expect(!LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "取消")))
+        #expect(!LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "搜索")))
+        #expect(!LocalAXGuard.isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: "发送")))
+    }
+
+    @Test("Destructive key chords and focus-activating keys are detected accurately")
+    func keyRiskDetection() {
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "delete"]) != nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "shift", "delete"]) != nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"], held: ["cmd"]) != nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["shift", "forwarddelete"]) != nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "return"]) == nil)
+        #expect(LocalAXGuard.needsFocusReview(.press(keys: ["return"])))
+        #expect(LocalAXGuard.needsFocusReview(.press(keys: ["space"])))
+        #expect(LocalAXGuard.needsFocusReview(.type(text: "ok\n")))
+        #expect(!LocalAXGuard.needsFocusReview(.press(keys: ["cmd", "space"])))
+        #expect(!LocalAXGuard.needsFocusReview(.press(keys: ["cmd", "return"])))
+        #expect(!LocalAXGuard.needsFocusReview(.type(text: "hello")))
     }
 
     @Test("LiveProviders accepts qwen-direct while rejecting legacy qwen stub")
@@ -294,5 +327,96 @@ extension LocalAXGuardTests {
         } else {
             #expect(poster.log.isEmpty)
         }
+    }
+
+    @MainActor @Test(arguments: [
+        "icon_sensitive_approve", "icon_sensitive_deny", "named_safe_sensitive",
+        "key_chord_deny", "key_chord_approve",
+        "focus_delete_deny", "focus_delete_approve", "focus_safe_enter", "focus_icon_sensitive_deny",
+    ])
+    func skydiveKeyboardAndSemanticFallback(_ scenario: String) async {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.driveConsent = true
+        config.captureEnabled = false
+        let poster = RecordingPoster()
+        let overlay = OverlayController()
+        var now = 0.0
+        overlay.model.clock = { now }
+        overlay.model.injectedReason = { nil }
+        let session = ClientSession(config: config, overlay: overlay, poster: poster)
+        session.bindOverlay()
+        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.handle(Envelope(type: EventType.liveState, ts: 0,
+                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
+        session.latest = map
+        session.frames[1] = map
+        session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
+        session.readClickTarget = { _ in
+            switch scenario {
+            case "icon_sensitive_approve", "icon_sensitive_deny":
+                return AXTargetSnapshot(role: "AXButton", title: "")
+            case "named_safe_sensitive":
+                return AXTargetSnapshot(role: "AXButton", title: "搜索")
+            default:
+                return nil
+            }
+        }
+        session.readFocusedTarget = {
+            switch scenario {
+            case "focus_delete_deny", "focus_delete_approve":
+                return AXTargetSnapshot(role: "AXButton", title: "立即支付")
+            case "focus_safe_enter":
+                return AXTargetSnapshot(role: "AXTextField", title: "搜索")
+            case "focus_icon_sensitive_deny":
+                return nil
+            default:
+                return nil
+            }
+        }
+        var shown = 0
+        session.events.confirmationShown = { _ in
+            shown += 1
+            DispatchQueue.main.async {
+                now = 1
+                let allow = scenario.hasSuffix("_approve")
+                overlay.model.answerConfirm(allow, source: .click)
+            }
+        }
+        let line: String
+        let sensitive: Bool
+        switch scenario {
+        case "icon_sensitive_approve", "icon_sensitive_deny", "named_safe_sensitive":
+            line = "click 10 10"
+            sensitive = true
+        case "key_chord_deny", "key_chord_approve":
+            line = "press cmd+delete"
+            sensitive = false
+        case "focus_icon_sensitive_deny":
+            line = "press return"
+            sensitive = true
+        default:
+            line = "press return"
+            sensitive = false
+        }
+        var cmdObj: [String: JSONValue] = [
+            "cmd_id": "k1",
+            "line": .string(line),
+            "mode": "drive",
+            "frame_seq": 1,
+        ]
+        if sensitive { cmdObj["sensitive_intent"] = true }
+        session.handle(Envelope(type: EventType.commands, ts: 1, data: ["cmds": [.object(cmdObj)]]))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(!session.inputUnfinished)
+        #expect(overlay.model.confirm == nil)
+
+        let expectsPrompt = !["named_safe_sensitive", "focus_safe_enter"].contains(scenario)
+        #expect(shown == (expectsPrompt ? 1 : 0))
+        let expectsInput = ["icon_sensitive_approve", "named_safe_sensitive", "key_chord_approve",
+                            "focus_delete_approve", "focus_safe_enter"].contains(scenario)
+        #expect(poster.log.isEmpty == !expectsInput)
     }
 }

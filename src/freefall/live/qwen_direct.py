@@ -39,6 +39,7 @@ from ..skydive.audio import (
     VADUtterance,
     is_filler_transcript,
 )
+from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..skydive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
@@ -47,6 +48,7 @@ from ..skydive.context import (
     ContextManager,
     TurnRecord,
     _contains_sensitive_intent,
+    classify_utterance,
     contains_sensitive_secret,
     redact_memory_text,
     sanitize_memory_text,
@@ -228,7 +230,9 @@ class _LiveContext(ContextManager):
         if turn.frame is not None:
             self._pending[turn.step_id] = turn.frame
         record = replace(turn, recalled_frame=None)
-        self._enqueue_write(turn.step_id, partial(self.store._archive_turn, record, self._prefix), generation=generation)
+        self._enqueue_write(
+            turn.step_id, partial(self.store._archive_turn, record, self._prefix), generation=generation
+        )
         self._queue_checkpoint(generation=generation)
 
     def queue_note(self, text: str, *, generation: int | None = None) -> None:
@@ -255,8 +259,13 @@ class _LiveContext(ContextManager):
         self._live_tasks.pop("voice_goal", None)
         if status == "active":
             already_applied = (
-                (self._primary_goal is not None and self._primary_goal.step_id == self.step_count and self._primary_goal.text == safe_title)
-                or (bool(self._steering_notes) and self._steering_notes[-1].step_id == self.step_count and self._steering_notes[-1].text == safe_title[:240])
+                self._primary_goal is not None
+                and self._primary_goal.step_id == self.step_count
+                and self._primary_goal.text == safe_title
+            ) or (
+                bool(self._steering_notes)
+                and self._steering_notes[-1].step_id == self.step_count
+                and self._steering_notes[-1].text == safe_title[:240]
             )
             if not already_applied:
                 self.record_user_intent(safe_title, step_id=self.step_count, source=source, persist=False)
@@ -351,9 +360,7 @@ class _LiveContext(ContextManager):
         if summary:
             safe_summary = sanitize_memory_text(summary)
             self._compacted_summary = f"{self._compacted_summary}\n{safe_summary}".strip()[-1200:]
-            self._enqueue_write(
-                None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary)
-            )
+            self._enqueue_write(None, partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary))
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -495,7 +502,9 @@ class QwenDirectLiveAgent:
 
         # A hosted session never inherits developer capture or storage settings.
         self._hosted = hosted
-        self._explicit_db = db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_SKYDIVE_DB"))
+        self._explicit_db = (
+            db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_SKYDIVE_DB"))
+        )
         self._explicit_scope_key = scope_key
         self._encrypt_memory_flag = encrypt_memory
         data_dir = getattr(session.cfg, "data_dir", "") or ""
@@ -884,7 +893,11 @@ class QwenDirectLiveAgent:
                         if self.spec == RAIXIS_SKYDIVE and isinstance(sent, Exception):
                             # Never re-upload the utterance after a gateway rejection.
                             self._hosted_audio_error = hosted_error(sent)
-                        if not isinstance(sent, asyncio.CancelledError) and not self._closed and not self._memory_revoked:
+                        if (
+                            not isinstance(sent, asyncio.CancelledError)
+                            and not self._closed
+                            and not self._memory_revoked
+                        ):
                             await self.adapter.retire_socket(preserve_goal=True)
                         else:
                             await self.adapter.close()
@@ -1816,9 +1829,11 @@ class QwenDirectLiveAgent:
         if text_input:
             readonly_intent = is_readonly_intent(user_note)
             readonly_decided = True
+            sensitive_intent = is_sensitive_intent(user_note)
         else:
             readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
             readonly_decided = bool(local_transcript and local_transcript.strip())
+            sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
         if self.s.mode == "guide":
             pending_text = (
                 "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
@@ -1860,6 +1875,8 @@ class QwenDirectLiveAgent:
                 self._stalled_click_zones.clear()
             if isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
+        if not sensitive_intent and self.context.active_primary_goal_text:
+            sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if self._stalled_click_zones:
@@ -2010,7 +2027,7 @@ class QwenDirectLiveAgent:
                 awaiting_asr = False
 
                 def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
-                    nonlocal readonly_intent, readonly_decided, awaiting_asr
+                    nonlocal readonly_intent, readonly_decided, awaiting_asr, sensitive_intent
                     tel = self.adapter.last_telemetry
                     if tel is prev_tel:
                         awaiting_asr = False
@@ -2021,6 +2038,16 @@ class QwenDirectLiveAgent:
                         readonly_intent = readonly_intent or is_readonly_intent(tel.transcript)
                         readonly_decided = True
                         awaiting_asr = False
+                        prev_goal = self.context.active_primary_goal_text
+                        kind = classify_utterance(tel.transcript, has_active_goal=bool(prev_goal))
+                        if kind == "steering" and prev_goal:
+                            sensitive_intent = (
+                                sensitive_intent
+                                or is_sensitive_intent(tel.transcript)
+                                or is_sensitive_intent(prev_goal)
+                            )
+                        else:
+                            sensitive_intent = is_sensitive_intent(tel.transcript)
                     elif tel.extra.get("transcript_received"):
                         readonly_decided = True
                         awaiting_asr = False
@@ -2084,6 +2111,7 @@ class QwenDirectLiveAgent:
                             frame_ts,
                             authority=turn_authority,
                             readonly=readonly_intent,
+                            sensitive_intent=sensitive_intent,
                             text_input=text_input,
                             progress=progress,
                             generation=turn_gen,
@@ -2475,7 +2503,10 @@ class QwenDirectLiveAgent:
                 self.adapter._active_voice_goal = ""
             completed_goal = self.context.primary_goal
             completed_title = completed_goal.text if completed_goal is not None else voice_goal
-            goal_key = (completed_goal.step_id if completed_goal is not None else self.context.step_count, completed_title)
+            goal_key = (
+                completed_goal.step_id if completed_goal is not None else self.context.step_count,
+                completed_title,
+            )
             if (
                 status == "done"
                 and bool(voice_goal)
@@ -2648,6 +2679,7 @@ class QwenDirectLiveAgent:
         *,
         authority: _TurnAuthority | None = None,
         readonly: bool = False,
+        sensitive_intent: bool = False,
         text_input: bool = False,
         progress: TaskProgress | None = None,
         generation: int | None = None,
@@ -2779,6 +2811,7 @@ class QwenDirectLiveAgent:
                 frame_ts=wire_ts,
                 epoch=self._interrupt_seq,
                 readonly_mode=True if readonly else None,
+                sensitive_intent=True if sensitive_intent and not readonly else None,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open" or bool(self._opened)
@@ -2937,9 +2970,7 @@ class QwenDirectLiveAgent:
             ):
                 if changed is None and parsed.verb in ("click", "double"):
                     self._inspect_next_turn = True
-                    self._unconfirmed = (
-                        f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
-                    )
+                    self._unconfirmed = f"{cmd.verb}->effect_unknown(no_visual_change@{cmd.args['x']},{cmd.args['y']})"
                 return "effect_unknown", "failed"
             self._clicked_field = step.text_target
             # Unrelated pixels can change after launch or typing. Neither
