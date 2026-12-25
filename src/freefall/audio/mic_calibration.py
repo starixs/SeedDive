@@ -279,7 +279,8 @@ class AudioEvalLog:
         m = self.meta
         name = m.get("device_name") or "默认麦克风"
         if any(
-            c.casefold() in name.casefold() for c in ("/", "\\", "@", "\n", "\r", "sk-", "bearer ", os.getenv("USER") or "\0")
+            c.casefold() in name.casefold()
+            for c in ("/", "\\", "@", "\n", "\r", "sk-", "bearer ", os.getenv("USER") or "\0")
         ):
             name = "麦克风"
         row = dict(

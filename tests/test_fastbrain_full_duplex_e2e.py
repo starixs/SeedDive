@@ -75,8 +75,14 @@ async def live(monkeypatch, peers, lock=None, client=None, *, record_replay=Fals
     gate = AudioGate(SileroDetector(probability=lambda samples: 1), clock=lambda: mic.now)
     adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
     a = client.session.live = QwenDirectLiveAgent(
-        client.session, adapter=adapter, db_path=":memory:", audio_gate=gate, speaker_lock=lock,
-        stream_audio_live=True, heartbeat_s=0.1, record_replay=record_replay
+        client.session,
+        adapter=adapter,
+        db_path=":memory:",
+        audio_gate=gate,
+        speaker_lock=lock,
+        stream_audio_live=True,
+        heartbeat_s=0.1,
+        record_replay=record_replay,
     )
     mic = a.duplex.recognizer = Mic(a)
     await a.start()
@@ -260,7 +266,9 @@ def test_busy_arbitration(monkeypatch, branch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason,busy", [("frame_held", False), ("sharing_disabled", False), ("sharing_disabled", True)])
+@pytest.mark.parametrize(
+    "reason,busy", [("frame_held", False), ("sharing_disabled", False), ("sharing_disabled", True)]
+)
 def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, busy):
     async def run():
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -482,7 +490,9 @@ def test_text_once_without_microphone(monkeypatch):
         peer = _Peer([_Turn("done 已确认")])
         dial = AsyncMock(return_value=peer)
         monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
-        a = QwenDirectLiveAgent(client.session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), db_path=":memory:")
+        a = QwenDirectLiveAgent(
+            client.session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), db_path=":memory:"
+        )
         client.frame(1)
         try:
             assert not dial.called

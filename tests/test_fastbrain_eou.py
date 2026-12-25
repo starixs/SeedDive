@@ -6,14 +6,23 @@ from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_clos
 
 
 def frame(c, pcm=b"", ms=20, epoch=1):
-    return c.on_frame(
-        voiced=bool(pcm), chunk_ms=ms, pcm_chunk=pcm or b"_", now_ts=2.0, epoch=epoch, frame_ts=1.5
-    )
+    return c.on_frame(voiced=bool(pcm), chunk_ms=ms, pcm_chunk=pcm or b"_", now_ts=2.0, epoch=epoch, frame_ts=1.5)
 
 
-@pytest.mark.parametrize("text", [
-    "点确定", "关闭这个窗口", "往下滑", "发给张三", "请帮我发送给张三", "屏幕上写了什么", "行！", "click OK", "What is this?",
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "点确定",
+        "关闭这个窗口",
+        "往下滑",
+        "发给张三",
+        "请帮我发送给张三",
+        "屏幕上写了什么",
+        "行！",
+        "click OK",
+        "What is this?",
+    ],
+)
 def test_complete(text):
     c = EOUController()
     frame(c, b"a")
@@ -26,11 +35,33 @@ def test_complete(text):
     assert c.state == EOUState.COMMITTED
 
 
-@pytest.mark.parametrize("text", [
-    "帮我打开飞书，然后…", "我想发给张三但是…", "打开然后", "帮我", "打开", "点一下那个", "发送，",
-    "打开（文档", "输入“文字", "open notes and", "click but", "then", "so", "because", "帮我把",
-    "发送给", "帮我发送给", "请帮我发送给", "转发给", "请帮我分享给", "复制到", "please send to",
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "帮我打开飞书，然后…",
+        "我想发给张三但是…",
+        "打开然后",
+        "帮我",
+        "打开",
+        "点一下那个",
+        "发送，",
+        "打开（文档",
+        "输入“文字",
+        "open notes and",
+        "click but",
+        "then",
+        "so",
+        "because",
+        "帮我把",
+        "发送给",
+        "帮我发送给",
+        "请帮我发送给",
+        "转发给",
+        "请帮我分享给",
+        "复制到",
+        "please send to",
+    ],
+)
 def test_extend(text):
     c = EOUController()
     frame(c, b"a")

@@ -2405,11 +2405,20 @@ def cmd_speaker_profile(args):
         except SpeakerProfileError:
             state = "broken"
             error = "无法读取声纹。请检查钥匙串，若模板损坏或模型不匹配，请删除并重录。"
-        print(json.dumps({
-            "runtime": runtime, "models_ready": speaker.models_ready(root),
-            "enrolled": state in ("enabled", "disabled"), "enabled": state == "enabled",
-            "broken": state == "broken", "error": error,
-        }, ensure_ascii=False), flush=True)
+        print(
+            json.dumps(
+                {
+                    "runtime": runtime,
+                    "models_ready": speaker.models_ready(root),
+                    "enrolled": state in ("enabled", "disabled"),
+                    "enabled": state == "enabled",
+                    "broken": state == "broken",
+                    "error": error,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
         return 0
     except SpeakerProfileError:
         message = "请检查本机钥匙串和声纹录入状态，必要时删除并重录。"

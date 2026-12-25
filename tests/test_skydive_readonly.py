@@ -525,7 +525,9 @@ def test_deferred_first_input_stops_cleanly_on_takeover_or_barge_in_without_new_
     async def run():
         client = _RecordingClient("success", mode="drive")
         adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, max_steps=2, audio_gate=speech_gate())
+        agent = client.session.live = QwenDirectLiveAgent(
+            client.session, adapter=adapter, max_steps=2, audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             async with asyncio.timeout(2):

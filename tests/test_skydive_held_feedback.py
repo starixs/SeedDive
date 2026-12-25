@@ -471,7 +471,9 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
             await _create_scope(s)
 
         adapter = _MockWSAdapter([_ws_reply("click 500 500\n"), _ws_reply("done fresh_scope\n")])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate())
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             client.frame(1)
@@ -656,7 +658,9 @@ def test_first_frame_startup_and_fast_audio_path_still_work():
         s = client.session
         await _create_scope(s)
         adapter = _MockWSAdapter([_ws_reply("done first_frame\n"), _ws_reply("done fast_path\n")])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate())
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, stream_audio_live=True, heartbeat_s=1.5, audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             seq = await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)

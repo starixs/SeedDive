@@ -38,7 +38,8 @@ def test_manifest_and_install(tmp_path, monkeypatch):
     for name, (_, upstream) in emb.MODELS.items():
         assert emb.model_urls(name) == [
             f"https://local.invalid/{name}",
-            upstream.replace("huggingface.co", "hf-mirror.com") if name in (emb.FIRERED, emb.CMVN)
+            upstream.replace("huggingface.co", "hf-mirror.com")
+            if name in (emb.FIRERED, emb.CMVN)
             else f"https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/models/windows-speaker/{name}",
             upstream,
         ]

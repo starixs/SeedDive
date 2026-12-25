@@ -897,7 +897,9 @@ def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(wit
                 yield "click 500 500\n"
 
         client = Desktop("takeover")
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=Model("offline"), audio_gate=speech_gate())
+        agent = client.session.live = QwenDirectLiveAgent(
+            client.session, adapter=Model("offline"), audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             client.frame(1)
@@ -1798,7 +1800,9 @@ def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending
                 self._ws = Wire()
 
         s = client.session
-        agent = s.live = QwenDirectLiveAgent(s, adapter=Offline("offline"), stream_audio_live=True, audio_gate=speech_gate())
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=Offline("offline"), stream_audio_live=True, audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             async with asyncio.timeout(3):

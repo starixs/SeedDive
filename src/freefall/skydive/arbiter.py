@@ -73,10 +73,7 @@ def _restricts_action(words: str) -> bool:
     return bool(
         _NO_TOUCH.search(words)
         or any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(words))
-        or any(
-            not match[0].startswith(("怎么", "如何", "how "))
-            for match in _NEGATED_OR_HOWTO.finditer(words)
-        )
+        or any(not match[0].startswith(("怎么", "如何", "how ")) for match in _NEGATED_OR_HOWTO.finditer(words))
     )
 
 
@@ -85,8 +82,15 @@ class BargeInArbiter:
         self._utterance_id = 0
 
     def decide(
-        self, text: str, *, is_busy: bool, has_active_goal: bool, pending_ask_options: Sequence[str] = (),
-        epoch: int, speech_ts: float, frame_ts: float,
+        self,
+        text: str,
+        *,
+        is_busy: bool,
+        has_active_goal: bool,
+        pending_ask_options: Sequence[str] = (),
+        epoch: int,
+        speech_ts: float,
+        frame_ts: float,
     ) -> ArbitrationDecision:
         self._utterance_id += 1
         anchor = TemporalAnchor(frame_ts, speech_ts, epoch, self._utterance_id)
@@ -120,7 +124,10 @@ class BargeInArbiter:
             if len(slots) == 1:
                 slot = slots[0]
         return ArbitrationDecision(
-            branch, anchor, slot, reason,
+            branch,
+            anchor,
+            slot,
+            reason,
             cancel_inflight_step=is_busy and branch in ("abort", "steer"),
             clear_mailbox=branch == "abort",
             keep_live_connection=branch != "abort",

@@ -212,7 +212,9 @@ def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
         assert all(s.shape == (1, 128, 10) and np.all(s == len(features) - 1) for s in states)
         return [np.ones((1, 2, 1)), *(s + 1 for s in states)]
 
-    runtime = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=lambda *a, **kw: SimpleNamespace(run=run))
+    runtime = SimpleNamespace(
+        SessionOptions=SimpleNamespace, InferenceSession=lambda *a, **kw: SimpleNamespace(run=run)
+    )
     monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
     detector = SileroDetector()
     assert detector.backend == "firered"

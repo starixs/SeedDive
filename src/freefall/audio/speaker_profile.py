@@ -150,9 +150,7 @@ class MacSpeakerProfileStore:
         return record
 
     def save_enrollment(self, vector, *, model_sha256, enabled=False) -> SpeakerProfileRecord:
-        return self._save(
-            SpeakerProfileRecord(1, model_sha256, enabled, np.array(vector, dtype="<f4", copy=True))
-        )
+        return self._save(SpeakerProfileRecord(1, model_sha256, enabled, np.array(vector, dtype="<f4", copy=True)))
 
     def load(self, *, expected_model_sha256) -> SpeakerProfileRecord | None:
         try:

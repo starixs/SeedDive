@@ -91,7 +91,14 @@ class ObserverLane:
 
 
 class QwenDuplex:
-    def __init__(self, agent: QwenDirectLiveAgent, speaker: SpeakerExecutionLock, gate: AudioGate | None, recognizer, audio_eval=None):
+    def __init__(
+        self,
+        agent: QwenDirectLiveAgent,
+        speaker: SpeakerExecutionLock,
+        gate: AudioGate | None,
+        recognizer,
+        audio_eval=None,
+    ):
         self.audio_eval = audio_eval
         self._packets = 0
         self.agent = agent

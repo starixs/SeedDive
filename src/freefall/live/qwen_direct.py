@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
 import sqlite3
 import sys
@@ -671,7 +670,9 @@ class QwenDirectLiveAgent:
             store=store,
             scope_key=resolved_scope,
         )
-        self.speaker_lock = speaker_lock or SpeakerExecutionLock(str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None)
+        self.speaker_lock = speaker_lock or SpeakerExecutionLock(
+            str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
+        )
         self.duplex = (
             QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber, audio_eval)
             if isinstance(self.adapter, QwenRealtimeAdapter)
@@ -1133,7 +1134,9 @@ class QwenDirectLiveAgent:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
                     err_fn = getattr(item[2], "func", None) if item is not None else None
-                    is_purge = err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
+                    is_purge = (
+                        err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
+                    )
                     if is_purge:
                         self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
@@ -1162,7 +1165,6 @@ class QwenDirectLiveAgent:
                     self.s._pending_fastbrain_purge = True
         finally:
             self.context.store.close()
-
 
     def spoken(self, text: str) -> None:
         return None
@@ -1387,8 +1389,10 @@ class QwenDirectLiveAgent:
             complete = len(self._pcm16_buf) // 960 * 960
             if self.flywheel and complete:
                 self.flywheel.record_audio(
-                    time.monotonic(), resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
-                    seq=seq, client_ts=client_ts,
+                    time.monotonic(),
+                    resample_pcm16(bytes(self._pcm16_buf[:complete]), self.rate, SAMPLE_RATE),
+                    seq=seq,
+                    client_ts=client_ts,
                 )
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
@@ -2588,8 +2592,10 @@ class QwenDirectLiveAgent:
         if fast_lane_text and not skip_fast_lane:
             handled_strategy = False
             try:
-                if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter) and self._can_try_live_strategy(
-                    fast_lane_text
+                if (
+                    prestreamed_audio
+                    and isinstance(self.adapter, QwenRealtimeAdapter)
+                    and self._can_try_live_strategy(fast_lane_text)
                 ):
                     with suppress(Exception):
                         await self.adapter.clear_live_audio()
@@ -2945,7 +2951,13 @@ class QwenDirectLiveAgent:
                 awaiting_asr = False
 
                 def sync_readonly(*, prev_tel=prev_tel, asr_gate=asr_gate) -> None:
-                    nonlocal readonly_intent, display_readonly, readonly_decided, awaiting_asr, sensitive_intent, strategy_handoff_text
+                    nonlocal \
+                        readonly_intent, \
+                        display_readonly, \
+                        readonly_decided, \
+                        awaiting_asr, \
+                        sensitive_intent, \
+                        strategy_handoff_text
                     tel = self.adapter.last_telemetry
                     if tel is prev_tel:
                         awaiting_asr = False
@@ -3311,7 +3323,9 @@ class QwenDirectLiveAgent:
                                 if blocked_reason is not None:
                                     break
                             elif self.replay:
-                                self.replay.detail("drained", delta=delta, control=control if not deferred else "deferred")
+                                self.replay.detail(
+                                    "drained", delta=delta, control=control if not deferred else "deferred"
+                                )
                     if strategy_handoff_text is not None:
                         for cev in parser.cancel("strategy_handoff"):
                             if self.replay:

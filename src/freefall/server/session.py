@@ -3499,12 +3499,19 @@ class Session:
                         settings, mic = MicProfileStore(root).resolve_gate_profile()
                         gate = AudioGate(profile=settings)
                         meta = dict(
-                            mic_uid=mic.mic_uid, device_name=mic.device_name, calibrated=mic.calibrated,
-                            sensitivity_mode=mic.sensitivity_mode, vad_backend=gate.detector.backend,
-                            profile_snr_db=mic.snr_db, effective_min_rms=settings.min_rms,
-                            effective_vad_threshold=settings.vad_threshold, speaker_lock_enabled=bool(loaded),
+                            mic_uid=mic.mic_uid,
+                            device_name=mic.device_name,
+                            calibrated=mic.calibrated,
+                            sensitivity_mode=mic.sensitivity_mode,
+                            vad_backend=gate.detector.backend,
+                            profile_snr_db=mic.snr_db,
+                            effective_min_rms=settings.min_rms,
+                            effective_vad_threshold=settings.vad_threshold,
+                            speaker_lock_enabled=bool(loaded),
                         )
-                        audio_options = dict(audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta))
+                        audio_options = dict(
+                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                        )
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,

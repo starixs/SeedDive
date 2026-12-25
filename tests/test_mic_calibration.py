@@ -306,9 +306,10 @@ def test_fallback_fan_gust(tmp_path):
         assert g.noise_floor == pytest.approx(444, abs=2)
     metrics = g.drain_window_metrics()
     assert metrics["ambient_rms_p50"] > 350
-    log = AudioEvalLog(tmp_path / "eval", meta=dict(
-        mic_uid="test", device_name="mic", calibrated=False, sensitivity_mode="auto", vad_backend="fallback"
-    ))
+    log = AudioEvalLog(
+        tmp_path / "eval",
+        meta=dict(mic_uid="test", device_name="mic", calibrated=False, sensitivity_mode="auto", vad_backend="fallback"),
+    )
     log.write("window", metrics)
     assert summarize_eval_log(log.path)[0]["noise_bucket"] == "日常"
 
@@ -347,7 +348,9 @@ def test_utterance_preserves_room(monkeypatch, action):
 def test_eval_partial_tail_and_device_privacy(tmp_path):
     log = AudioEvalLog(
         tmp_path / "audio-eval.jsonl",
-        meta=dict(mic_uid="uid", device_name="line1\rline2", calibrated=False, sensitivity_mode="auto", vad_backend="test"),
+        meta=dict(
+            mic_uid="uid", device_name="line1\rline2", calibrated=False, sensitivity_mode="auto", vad_backend="test"
+        ),
     )
     log.write("utterance", dict(outcome="finished", close_reason="silence", snr_db_live=12))
     log.write("window", dict(ambient_dbfs_p50=-40, ambient_rms_p50=330, ambient_rms_p95=350, opens=2))
@@ -371,8 +374,13 @@ def test_close_during_speech(monkeypatch, tmp_path, queued):
         async with live(monkeypatch, [_Peer([])]) as (a, _, mic, _):
             a.duplex.audio_eval = AudioEvalLog(
                 path,
-                meta=dict(mic_uid="private-uid", device_name="mic", calibrated=False,
-                          sensitivity_mode="quiet", vad_backend="injected"),
+                meta=dict(
+                    mic_uid="private-uid",
+                    device_name="mic",
+                    calibrated=False,
+                    sensitivity_mode="quiet",
+                    vad_backend="injected",
+                ),
             )
             a.duplex.gate.profile = gate_profile_for(None, mode_override="quiet")
             if queued:

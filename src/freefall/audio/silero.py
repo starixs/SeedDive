@@ -87,7 +87,7 @@ class SileroDetector:
 
             directory = model_dir(default_speaker_models_root())
             override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
-            for candidate in ([Path(override), directory] if override else [directory]):
+            for candidate in [Path(override), directory] if override else [directory]:
                 try:
                     self._infer = FireRedVAD(candidate)
                     self.backend = "firered"

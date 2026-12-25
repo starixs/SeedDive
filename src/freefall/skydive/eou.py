@@ -100,8 +100,14 @@ class EOUAction:
 
 class EOUController:
     def __init__(
-        self, *, probe_ms: int = 200, speculate_ms: int = 300, max_utterance_ms: int | None = None,
-        long_speech_threshold_ms: int = 3500, long_default_ms: int = 1100, long_extend_ms: int = 1600,
+        self,
+        *,
+        probe_ms: int = 200,
+        speculate_ms: int = 300,
+        max_utterance_ms: int | None = None,
+        long_speech_threshold_ms: int = 3500,
+        long_default_ms: int = 1100,
+        long_extend_ms: int = 1600,
     ):
         self.long_speech_threshold_ms = long_speech_threshold_ms
         self.long_default_ms = long_default_ms
@@ -133,7 +139,14 @@ class EOUController:
         return EOUAction(kind, self.utterance_id, self.epoch, spec_id, bytes(self.pcm_buf), released)
 
     def on_frame(
-        self, *, voiced: bool, chunk_ms: int, pcm_chunk: bytes, now_ts: float, epoch: int, frame_ts: float,
+        self,
+        *,
+        voiced: bool,
+        chunk_ms: int,
+        pcm_chunk: bytes,
+        now_ts: float,
+        epoch: int,
+        frame_ts: float,
         preroll_ms: int = 0,
     ) -> list[EOUAction]:
         events = []
@@ -189,7 +202,13 @@ class EOUController:
         ):
             self.spec_id += 1
             self.run = SpeculativeRun(
-                epoch, self.spec_id, self.utterance_id, self.speech_start_ts, self.frame_ts, len(self.pcm_buf), self._held
+                epoch,
+                self.spec_id,
+                self.utterance_id,
+                self.speech_start_ts,
+                self.frame_ts,
+                len(self.pcm_buf),
+                self._held,
             )
             self.state = EOUState.SPECULATIVE_RUNNING
             events.append(self._event("start_speculation"))

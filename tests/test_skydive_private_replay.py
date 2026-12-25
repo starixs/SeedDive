@@ -234,12 +234,16 @@ def test_replay_keeps_packet_times_separate_from_client_clock_and_does_not_save_
             # One native batch may finish a sentence well before its final packet.
             from freefall.skydive.audio_gate import GateEvent
 
-            boundaries = iter([
-                [],
-                [GateEvent("open", 1, bytes(1280), 0, 640, 889.0, 0),
-                 GateEvent("close", 1, b"", 640, 640, 889.0, 0)],
-                [],
-            ])
+            boundaries = iter(
+                [
+                    [],
+                    [
+                        GateEvent("open", 1, bytes(1280), 0, 640, 889.0, 0),
+                        GateEvent("close", 1, b"", 640, 640, 889.0, 0),
+                    ],
+                    [],
+                ]
+            )
             gate = s.live.duplex.gate
             feed = gate.feed_packet
 

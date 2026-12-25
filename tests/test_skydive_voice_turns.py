@@ -51,7 +51,9 @@ def test_correction_during_receipt_does_not_wait_for_old_websocket_close(monkeyp
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
         if observe:
             adapter.wire_observer = lambda *_: None
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter, db_path=":memory:", audio_gate=speech_gate())
+        agent = client.session.live = QwenDirectLiveAgent(
+            client.session, adapter=adapter, db_path=":memory:", audio_gate=speech_gate()
+        )
         await agent.start()
         client.frame(1)
         waits = [asyncio.create_task(event.wait()) for event in (blocked, answered)]

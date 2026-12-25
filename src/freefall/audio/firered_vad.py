@@ -25,7 +25,7 @@ def _fbank(samples):
     frames[:, 1:] -= 0.97 * frames[:, :-1]
     frames[:, 0] *= 0.03
     spectrum = np.fft.rfft(frames * _WINDOW, n=512)
-    power = (spectrum.real ** 2 + spectrum.imag ** 2).astype(np.float32)
+    power = (spectrum.real**2 + spectrum.imag**2).astype(np.float32)
     return np.log(np.maximum(power @ _FILTERS, np.finfo(np.float32).eps))
 
 
