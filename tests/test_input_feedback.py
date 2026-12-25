@@ -105,7 +105,6 @@ async def folder_session(mode):
     s = await session()
     s.mode = mode
     s.modes = {mode}
-    s.consent = True
     s.cfg.provider = "raixis:offline"
     return s
 
@@ -346,7 +345,7 @@ def test_requested_folder_shortcut_requires_a_unique_source_row(monkeypatch, cas
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["background", "drive", "guide", "dry-run"])
+@pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize("issue", ["table_truncated", "target_ambiguous"])
 @pytest.mark.parametrize(
     "plan", ['done "already open"', 'double 170 118\ndone "opened"', "click 170 118 x2\ndouble 170 118"]
@@ -507,90 +506,6 @@ def test_visible_folder_requires_transition_even_when_model_approves_selection(m
             s.request = request
             result = await brain.run("打开Archive文件夹")
             assert result.status == "unverified"
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["guide", "dry-run"])
-@pytest.mark.parametrize("task", ["打开Archive", "选中Archive文件夹，然后按 Command+O"])
-def test_folder_demo_rechecks_row_after_planning(monkeypatch, mode, task):
-    from brain_host import as_brain_host
-    from freefall.types import Frame
-    from test_completion_feedback import listing
-
-    as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        s = await folder_session(mode)
-        try:
-            f = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
-            s.elements.put(listing(f.seq, "Home", ["Archive"]))
-            original = s.label
-
-            async def change(label, *args, **kwargs):
-                if label == "Working":
-                    other = listing(f.seq, "Home", ["Other", "Archive"])
-                    other.table = "moved"
-                    s.elements.put(other)
-                await original(label, *args, **kwargs)
-
-            s.label = change
-            s.request = AsyncMock(return_value=dict(ok=True))
-            brain = s.brain(model=FakeProvider(script=[]), planning=True)
-            result = await brain.run(task)
-            assert result.status != "done"
-            assert not any(
-                c.kwargs["cmds"][0]["line"].startswith(("point ", "double ", "press "))
-                for c in s.request.await_args_list
-            )
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["guide", "dry-run"])
-@pytest.mark.parametrize("task", ["打开蚯蚓 APP", "选中蚯蚓APP文件夹，然后按 Command+O"])
-@pytest.mark.parametrize("receipt", ["ok", "refused", "missing"])
-def test_folder_demo_only_confirms_acknowledged_steps(monkeypatch, mode, task, receipt):
-    from brain_host import as_brain_host
-    from freefall.types import Frame
-    from test_completion_feedback import listing
-
-    as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        s = await folder_session(mode)
-        try:
-            frame = s.ring.push(Frame(b"list", 1280, 831, s.clock.now()))
-            s.elements.put(listing(frame.seq, "Home", ["蚯蚓APP.txt", "蚯蚓APP"]))
-            sent = []
-
-            async def request(*args, cmds):
-                cmd = cmds[0]
-                assert cmd["mode"] == mode and "open_folder" not in cmd
-                sent.append(cmd["line"])
-                if receipt == "missing":
-                    return None
-                if receipt == "refused":
-                    return dict(ok=False, error="stale_target")
-                return dict(ok=True, observed={"via": "overlay" if mode == "guide" else "dry-run"})
-
-            s.request = request
-            brain = s.brain(model=FakeProvider(script=[]), planning=True)
-            result = await brain.run(task)
-            assert (result.status == "done") == (receipt == "ok")
-            if mode == "guide":
-                assert sent[0].startswith("point #6 ")
-                assert all(line.startswith(("point ", "say ")) for line in sent)
-            elif task.startswith("选中"):
-                assert sent[0] == "press #6"
-                assert ("press cmd+o" in sent) == (receipt == "ok")
-            else:
-                assert sent[0] == "double 185 150"
-            assert s.ring.newest() is frame
         finally:
             await s.close()
 

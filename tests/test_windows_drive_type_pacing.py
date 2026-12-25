@@ -51,8 +51,7 @@ def test_1000_characters_pass_and_1001_are_refused():
 
 def test_only_windows_drive_type_lines_are_capped():
     long = _type(MAX_TYPE_CHARS)
-    for mode in ("dry-run", "guide", "background"):
-        assert type_too_long(long, mode, "windows") is None
+    assert type_too_long(long, "background", "windows") is None
     for platform in ("macos", "linux"):
         assert type_too_long(long, "drive", platform) is None
     el_type = Command("el_type", {"el": 1, "text": "a" * MAX_TYPE_CHARS}, "", 0)
@@ -74,7 +73,7 @@ def _session(monkeypatch, platform="windows", mode="drive"):
     s = Session(Config(provider="fake", decider="fake"))
     s.local = False
     s.platform = platform
-    s.mode, s.consent, s.modes = mode, True, {"dry-run", "background", "drive"}
+    s.mode, s.modes = mode, {"background", "drive"}
     s.ring.push(Frame(b"test", 80, 60, 0))
     return s
 

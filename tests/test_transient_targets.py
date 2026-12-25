@@ -64,7 +64,7 @@ def test_a_better_match_behind_still_wins_over_a_weaker_one_on_top():
 
 def test_the_prompts_say_what_is_on_top_comes_first():
     assert "(in open menu)" in system_prompt("pixels", elements=True)
-    assert "(in open popover)" in system_prompt("pixels", elements=True, guide=True)
+    assert "(in open popover)" in system_prompt("pixels", elements=True)
 
 
 # A popover in a "Delete account?" dialog window: the client seeds its walk

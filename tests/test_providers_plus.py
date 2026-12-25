@@ -213,8 +213,9 @@ def test_tool_call_lines_follow_the_declared_argument_order():
 
 
 @pytest.mark.parametrize("provider", ["vercel:openai/gpt-6-luna", "ollama:fixture"])
-def test_source_dry_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider):
+def test_source_run_uses_only_the_selected_provider(offline, server, monkeypatch, tmp_path, capsys, provider):
     """Synthetic frames and two turns through the configured loopback server."""
+    from freefall.act.quartz import RecordingBackend
     from test_voice_local import _fake_capture
 
     local = provider.startswith("ollama:")
@@ -231,7 +232,8 @@ def test_source_dry_run_uses_only_the_selected_provider(offline, server, monkeyp
     monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", server.url + "/v1")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "unrelated")
-    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: pytest.fail("unexpected live input"))
+    rec = RecordingBackend()
+    monkeypatch.setattr("freefall.act.backend.live_backend", lambda: rec)
     monkeypatch.delenv("FREEFALL_DATA_DIR", raising=False)
     monkeypatch.delenv("FREEFALL_RUNS_DIR", raising=False)
     conf = tmp_path / "c.toml"
@@ -244,6 +246,7 @@ def test_source_dry_run_uses_only_the_selected_provider(offline, server, monkeyp
             str(conf),
             "--provider",
             provider,
+            "--yes-live",
             "--no-tap",
             "--text",
             "click Apply",
@@ -251,7 +254,8 @@ def test_source_dry_run_uses_only_the_selected_provider(offline, server, monkeyp
     )
     out = capsys.readouterr().out
     assert code == 0, out
-    assert "dry-run" in out and "cmd 1.1  click 40 50" in out and "would post: mouse_move(40.5,50.5)" in out
+    assert "cmd 1.1  click 40 50" in out
+    assert any(e.kind == "mouse_move" and (e.x, e.y) == (40.5, 50.5) for e in rec.posted)
     assert "result: done after 2 turn(s)" in out and "clicked Apply" in out
     assert len(server.requests) == 2 and KEY not in out
     for request in server.requests:

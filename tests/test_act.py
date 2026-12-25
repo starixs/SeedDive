@@ -7,7 +7,7 @@ from freefall.act.executor import Executor
 from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
 from freefall.act.keys import KEY_CODES, MODIFIER_FLAGS, parse_combo
 from freefall.act.mapping import Mapping
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.clock import SessionClock
 from freefall.commands import parse_line
 from freefall.safety.killswitch import KillSwitch
@@ -26,7 +26,7 @@ RETINA = Mapping(shot_w=1280, shot_h=831, origin_x=0, origin_y=0, width_pt=1512,
 
 
 def test_failed_chord_releases_only_posted_keys():
-    class Failing(DryRunBackend):
+    class Failing(RecordingBackend):
         def post(self, event):
             if event.key == "a":
                 raise RuntimeError("unavailable")
@@ -220,7 +220,7 @@ def test_parse_combo_aliases():
 def test_live_typing_honours_a_stop_even_during_the_last_chunk(size, stop_at):
     ks = KillSwitch()
 
-    class StopDuringTyping(DryRunBackend):
+    class StopDuringTyping(RecordingBackend):
         chunks = 0
 
         def post(self, event):
@@ -249,7 +249,7 @@ def test_live_typing_ignores_earlier_input_and_its_own_tagged_events():
     monitor = UserInputMonitor(KillSwitch())
     monitor.handle("mouse_down", None, tagged=False)
 
-    class Tagged(DryRunBackend):
+    class Tagged(RecordingBackend):
         def post(self, event):
             super().post(event)
             monitor.handle("key_down", 0, tagged=True)
@@ -269,7 +269,7 @@ def test_live_typing_stops_on_esc_twice_during_the_last_chunk():
     ks = KillSwitch()
     monitor = UserInputMonitor(ks)
 
-    class EscTwice(DryRunBackend):
+    class EscTwice(RecordingBackend):
         def post(self, event):
             super().post(event)
             if event.kind == "unicode":
@@ -294,7 +294,7 @@ def test_live_typing_stops_on_esc_twice_during_the_last_chunk():
 def test_executor_dry_run_records_and_honours_killswitch():
     async def go():
         ks = KillSwitch()
-        backend = DryRunBackend()
+        backend = RecordingBackend()
         ex = Executor(backend, SessionClock(), ks, live=False)
         frame = Frame(b"", 1280, 831, 0.0, display=DisplayGeometry(1, 0, 0, 1512, 982))
         r = await ex.execute(parse_line("click 10 10"), frame)

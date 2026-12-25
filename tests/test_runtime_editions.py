@@ -33,7 +33,7 @@ def test_source_run_stays_local_without_an_account(monkeypatch, empty_config, pr
     start = AsyncMock(return_value=0)
     monkeypatch.setattr(cli, "_run_async", start)
     args = ["--provider", provider] if provider else []
-    assert cli.main(["run", "--config", str(empty_config), "--text", "test", *args]) == 0
+    assert cli.main(["run", "--yes-live", "--config", str(empty_config), "--text", "test", *args]) == 0
     start.assert_awaited_once()
     cfg = start.await_args.args[1]
     assert cfg.provider == (provider or f"ollama:{LOCAL_DEFAULT}")
@@ -197,7 +197,7 @@ def test_instant_desktop_task_after_signout(monkeypatch, empty_config, official)
     async def run():
         s = Session(Config(data_dir=str(empty_config.parent)), ws=SimpleNamespace())
         s.platform = "macos"
-        s.mode = "dry-run"
+        s.mode = "drive"
         s.modes.add(s.mode)
         s.owner = True
         s.start_instant = Mock(return_value={"task_id": 1})

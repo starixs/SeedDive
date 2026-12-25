@@ -656,7 +656,7 @@ private struct SkydiveReplayTools: View {
         } else {
             PreferenceHint(tr("开始录制会同时开启监听，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
                               "Recording starts live voice. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
-            PreferenceRow("\(state.effectiveMode.title) · \(state.sharingScope)") {
+            PreferenceRow("\(state.mode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil
                     state.recordSkydive()

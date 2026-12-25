@@ -36,7 +36,7 @@ def test_status_names_the_mode_and_models_without_a_screenshot():
     async def run():
         async with client() as (ws, s), create_connected_server_and_client_session(build(s)) as c:
             status = body(await c.call_tool("freefall_status", {}))
-            assert status["mode"] == "dry-run" and status["label"] == "Listening"
+            assert status["mode"] == "drive" and status["label"] == "Listening"
             assert status["busy"] is False and status["screen_held"] is False
             assert status["provider"] == "fake" and status["decider"] == "fake"
             assert "fake" in status["providers"] and "fake" in status["deciders"]
@@ -154,7 +154,7 @@ async def app_answers(path):
 
     async def handle(reader, writer):
         await reader.readline()
-        writer.write(json.dumps({"value": {"mode": "dry-run"}}).encode() + b"\n")
+        writer.write(json.dumps({"value": {"mode": "drive"}}).encode() + b"\n")
         await writer.drain()
         writer.close()
 
@@ -191,7 +191,7 @@ def test_wait_never_returns_another_tasks_result_after_the_local_session_is_repl
                 assert asyncio.get_running_loop().time() < deadline, "no first lookup within 5 s"
                 await asyncio.sleep(0.01)
             server = await app_answers(path)
-            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run", "raixis_logged_in": False}
+            assert body(await c.call_tool("freefall_status", {})) == {"mode": "drive", "raixis_logged_in": False}
             server.close()
             await server.wait_closed()
             path.unlink(missing_ok=True)

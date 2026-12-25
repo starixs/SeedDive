@@ -11,9 +11,11 @@ extension VoicePlayer: LiveVoiceOutput {}
 
 public struct SessionConfig {
     public var brainURL = URL(string: StarDive.defaultBrainURL)!
-    /// Background (acting, pointer untouched) by default; Dry-run on request.
-    public var mode: InputMode = .background
-    public var driveConsent = false
+    /// Foreground (`drive`, default) or Background (`background`).
+    public var mode: InputMode = .defaultMode
+    /// Internal-only non-OS poster for `--self-test` / offline demo sessions
+    /// where `captureEnabled == false`. Never sent on the wire.
+    public var recordInputOnly = false
     /// The owner token of the brain the app started (BrainProcess), proved
     /// (never sent) in session.create so that brain honors the user's Drive
     /// consent, confirmations and Live provider, and required back from it
@@ -44,13 +46,11 @@ public struct SessionConfig {
     /// Show a static target during safety review.
     public var previewTargets = true
     /// Stop a running command when the user touches the mouse or keyboard.
-    /// nil = by mode: on for drive and dry-run, off for background (the user
+    /// nil = by mode: on for drive (foreground), off for background (the user
     /// keeps working while StarDive acts inside another app; Esc twice still
     /// stops everything).
     public var interruptOnUserInput: Bool? = nil
-    /// Guide never acts, so the user's own clicks (following the pointer)
-    /// never stop it.
-    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background && mode != .guide) }
+    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode == .drive) }
     /// How much pointer motion counts as a takeover (Settings > Safety).
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
@@ -86,8 +86,8 @@ public struct SessionConfig {
     public init() {}
 }
 
-/// Where Guide showed something, in global points (for logs and tests).
-public struct GuideMark: Equatable, Sendable {
+/// Where an overlay mark (annotation, pointer, answer card) was shown, in global points.
+public struct OverlayMark: Equatable, Sendable {
     public var kind: String  // point | clear | a draw shape (box, circle, arrow, step, answer...)
     public var point: CGPoint?
     public var rect: CGRect?
@@ -135,7 +135,7 @@ public struct SessionEvents {
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
-    public var guide: (GuideMark) -> Void = { _ in }
+    public var overlayMark: (OverlayMark) -> Void = { _ in }
     public init() {}
 }
 
@@ -213,8 +213,6 @@ public final class ClientSession {
     }
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
-    /// Runs dry-run commands. Internal so tests can read what it recorded.
-    let simulation = Executor(mode: .dryRun)
     /// Changes on every stop. A command checks it on the executor queue right
     /// before it runs, and `halt` changes it before it waits on that queue,
     /// so a command still queued when the user stops never posts input.
@@ -232,10 +230,7 @@ public final class ClientSession {
     private let generationLock = NSLock()
 
     func backend(for command: WireCommand) -> Executor? {
-        guard !stopped else { return nil }
-        if command.mode == InputMode.dryRun.rawValue { return simulation }
-        guard command.mode == config.mode.rawValue,
-              config.mode != .drive || config.driveConsent else { return nil }
+        guard !stopped, command.mode == config.mode.rawValue else { return nil }
         return executor
     }
 
@@ -382,10 +377,10 @@ public final class ClientSession {
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
-        executor = Executor(mode: config.mode, targetApp: config.targetApp, poster: poster, clock: clock)
+        executor = Executor(mode: config.mode, targetApp: config.targetApp,
+                            poster: poster ?? (config.recordInputOnly ? RecordingPoster() : nil), clock: clock)
         executor.linkedDisplay = config.linkedDisplays?.geometries.first
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
-        simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         _history = FrameHistory(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
@@ -407,7 +402,6 @@ public final class ClientSession {
             guard let self, self.config.isPrivate else { return nil }
             return self.capturer?.bound
         }
-        simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
 
@@ -561,7 +555,6 @@ public final class ClientSession {
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
         closed = true
-        guidePointsEnabled = false
         canDiscardAudio = false
         captureEpoch = UUID()
         tableEpoch = UUID()
@@ -614,7 +607,6 @@ public final class ClientSession {
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
-            o["drive_consent"] = .bool(config.driveConsent)
             if let token = config.ownerToken {
                 // Prove the token without sending it, and ask the brain to prove it too.
                 let nonce = BrainLaunch.newOwnerToken()
@@ -661,7 +653,6 @@ public final class ClientSession {
             }
         }
         brainVerified = true
-        guidePointsEnabled = c.guide_points == true && config.mode == .guide
         canDiscardAudio = c.discard_audio == true
         requiresAudioEndID = c.speech_fallback_id == true
         if let selected = linkedSelection {
@@ -737,7 +728,6 @@ public final class ClientSession {
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     private var captureEpoch = UUID()
-    private var guidePointsEnabled = false
     private var canDiscardAudio = false
     private var requiresAudioEndID = false
     private var pendingEscapeID: String?
@@ -756,60 +746,6 @@ public final class ClientSession {
         if skydive { overlay?.model.clearInk() }
     }
 
-    /// Cheap enough to check during view layout. Only query real window
-    /// bounds on interaction, and validate again before releasing anything.
-    public var guideFrameReady: Bool {
-        guidePointsEnabled && brainVerified && framesHeld == nil && latest != nil
-            && history.latest?.seq == lastFrameSeq && InputReadiness.framesSeen(lastFrame: lastScreenFrameAt)
-            && (config.captureMode != .app || capturer?.bound?.pid != nil)
-    }
-
-    /// Get a fresh set of bounds on press and again on release. In private mode
-    /// the empty space between two windows is outside the shared surface.
-    public var guideSurface: GuideSurface? {
-        guard guideFrameReady, let latest, let frame = history.latest,
-              let windows = inkClip(latest), !windows.isEmpty else { return nil }
-        return GuideSurface(epoch: surfaceEpoch, mapping: latest, windows: windows, seq: frame.seq, recent: history.entries)
-    }
-
-    public struct GuideSurface: Equatable {
-        let epoch: UUID
-        let mapping: Mapping
-        let windows: [CGRect]
-        let seq: UInt32
-        var recent: [FrameHistory.Entry] = []
-
-        public func contains(_ point: CGPoint) -> Bool {
-            Self.inside(point, mapping: mapping) && windows.contains { $0.contains(point) }
-        }
-
-        private static func inside(_ p: CGPoint, mapping: Mapping) -> Bool {
-            p.x.isFinite && p.y.isFinite && mapping.display.contains(p.x, p.y)
-        }
-
-        // Check only positions already anchored on the earlier view. The
-        // moving endpoint is chosen now. An unchanged heartbeat is fine.
-        public func references(_ points: [CGPoint], startingOn prior: Self, anchored: Int = 2) -> GuidePoints? {
-            guard epoch == prior.epoch, mapping == prior.mapping, (1...2).contains(points.count),
-                  seq == prior.seq || (seq > prior.seq && recent.contains { $0.seq == prior.seq }) else { return nil }
-            var pixels: [GuidePoints.Pixel] = []
-            for (index, point) in points.enumerated() {
-                guard contains(point), prior.contains(point),
-                      let p = mapping.toShot(point.x, point.y), p.x < mapping.shotW, p.y < mapping.shotH else { return nil }
-                if index < anchored {
-                    for entry in recent where entry.seq > prior.seq {
-                        guard let rect = entry.changedRect else { return nil }
-                        if rect.isEmpty { continue }
-                        guard rect.count == 4 else { return nil }
-                        let area = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
-                        guard !area.insetBy(dx: -8, dy: -8).contains(CGPoint(x: p.x, y: p.y)) else { return nil }
-                    }
-                }
-                pixels.append(.init(x: p.x, y: p.y))
-            }
-            return GuidePoints(seq: seq, points: pixels)
-        }
-    }
     private var tableEpoch = UUID()
     private var linkedFocusPID: pid_t?
 
@@ -863,7 +799,6 @@ public final class ClientSession {
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.initialRequest?.preview = false
                 self?.events.log(e)
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
@@ -1169,48 +1104,29 @@ public final class ClientSession {
         tap?.resetKillSwitch()
     }
 
-    // The headless client's --text is one request. For a preview, a state
-    // report can start it before the fallback if the screen context is ready.
-    var reportedTableFrame: UInt32?
-    struct InitialTextFocus: Equatable {
-        let frame: UInt32
-        let app: ProcessIdentity
-
-        func matches(_ previous: Self?, pid: pid_t?, invalidThrough: UInt32?) -> Bool {
-            previous == self && app.pid == pid && (invalidThrough.map { frame > $0 } ?? true)
-        }
-    }
-    private var initialRequest: (preview: Bool, focus: InitialTextFocus?, submit: () -> Void)?
+    // The headless client's --text is one request sent after a short warm-up window.
+    private var initialRequest: (() -> Void)?
 
     package func afterInitialContext(live: Bool, submit: @escaping () -> Void) {
+        _ = live
         guard !stopped, !takeoverPending else { return }
-        let preview = !live && config.captureEnabled && (config.mode == .guide || config.mode == .dryRun)
-        initialRequest = (preview, nil, submit)
+        initialRequest = submit
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.submitInitialRequest() }
     }
 
-    func submitInitialRequest(after state: ClientState? = nil) {
-        guard let request = initialRequest else { return }
-        if let state {
-            guard request.preview, let frame = history.latest, framesHeld == nil,
-                  connection.droppedFrames == 0, lastCaptureFailure == nil, state.ax_focus != nil else { return }
-            if config.targetApp != nil {
-                guard reportedTableFrame == frame.seq else { return }
-            } else if state.frontmost_app == nil { return }
-        }
+    func submitInitialRequest() {
+        guard let submit = initialRequest else { return }
         initialRequest = nil
         guard !stopped, !takeoverPending else { return }
-        request.submit()
+        submit()
     }
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     @discardableResult
-    public func sendText(_ text: String, replay: Bool = false, references: GuidePoints? = nil,
+    public func sendText(_ text: String, replay: Bool = false,
                          liveProvider: String? = nil) -> Bool {
-        if let references, replay || !guidePointsEnabled || references.seq != lastFrameSeq || framesHeld != nil { return false }
-        var request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
-        request.guide_points = references
+        let request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
         resumeManualInput()
         send(EventType.inputTextAppend, request)
         if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
@@ -1353,27 +1269,15 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     @discardableResult
-    public func endAudio(references: GuidePoints? = nil) -> Bool {
+    public func endAudio() -> Bool {
         let id = Envelope.newID()
         talk.end(id: id)
         struct End: Encodable {
             let pointer: ClientState.Point?
-            let guide_points: GuidePoints?
         }
-        if let references, !guidePointsEnabled || references.seq != lastFrameSeq || framesHeld != nil {
-            userStop()
-            return false
-        }
-        // A Guide question has no instant click. In particular, never attach
-        // a global cursor outside a privately shared window as a fallback.
-        let pointer: ClientState.Point?
-        if config.mode == .guide {
-            pointer = nil
-        } else {
-            let p = Displays.pointer
-            pointer = .init(x: p.x.rounded(), y: p.y.rounded())
-        }
-        send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
+        let p = Displays.pointer
+        let pointer = ClientState.Point(x: p.x.rounded(), y: p.y.rounded())
+        send(EventType.inputAudioEnd, End(pointer: pointer), id: id)
         if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
@@ -1722,9 +1626,7 @@ public final class ClientSession {
             work.async { [executor] in executor.taskOpens = opens }
         }
     }
-    private var skipsElementTables: Bool {
-        seedLive && !hostedVoice && activeTaskID == nil && (config.mode == .dryRun || config.mode == .guide)
-    }
+    private var skipsElementTables: Bool { false }
 
     var tables = ElementTableStore<AXNode>()
     var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], truncated: Bool)?
@@ -1789,7 +1691,6 @@ public final class ClientSession {
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
         guard connection.isOpen else { return }
-        reportedTableFrame = seq
         let size = [mapping.shotW, mapping.shotH]
         // Adding or removing a row beyond the limit can change only the truncation flag.
         if let last = lastTable, last.size == size, last.truncated == truncated,
@@ -1906,19 +1807,13 @@ public final class ClientSession {
         // command may have made stale, however late the read arrives.
         let trusted = AXPermission.trusted
         let mayRefresh = trusted && !stopped && framesHeld == nil
-        var currentPreview: InitialTextFocus?
         if trusted, !readingFocus, linkedSelection == nil || mayRefresh {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = reports.command
             let began = clock.now()
-            // A focus read finishes asynchronously. The next state may belong
-            // to another process or to another screen.
-            let previewFrame = initialRequest?.preview == true && mayRefresh && !force ? history.latest?.seq : nil
-            let identity = (previewFrame != nil || reports.needsIdentity(at: began)) && mayRefresh
+            let identity = reports.needsIdentity(at: began) && mayRefresh
                 ? app.flatMap { ProcessIdentity.of($0.processIdentifier) } : nil
-            let preview = previewFrame.flatMap { seq in identity.map { InitialTextFocus(frame: seq, app: $0) } }
-            currentPreview = preview
             let ticket = generation
             let surface = surfaceEpoch
             let session = sessionID
@@ -1935,7 +1830,6 @@ public final class ClientSession {
                     self.linkedFocusPID = scoped ? app?.processIdentifier : nil
                     self.lastFocusAfter = after
                     self.reports.read(started: began, app: identity)
-                    self.initialRequest?.focus = preview
                 }
             }
         }
@@ -1954,12 +1848,10 @@ public final class ClientSession {
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
         let focusPID = config.targetApp == nil ? front?.processIdentifier : targetPID
-        sendState(s, pointer: p, at: clock.now(), focusApp: mayRefresh ? focusPID.flatMap(ProcessIdentity.of) : nil,
-                  focusPID: focusPID, currentPreview: currentPreview)
+        sendState(s, pointer: p, at: clock.now(), focusApp: mayRefresh ? focusPID.flatMap(ProcessIdentity.of) : nil)
     }
 
-    func sendState(_ state: ClientState, pointer p: CGPoint, at now: Double, focusApp: @autoclosure () -> ProcessIdentity?,
-                   focusPID: pid_t? = nil, currentPreview: InitialTextFocus? = nil) {
+    func sendState(_ state: ClientState, pointer p: CGPoint, at now: Double, focusApp: @autoclosure () -> ProcessIdentity?) {
         // A 50 pt bucket can straddle two displays. While a spoken reference
         // can use the pointer, keep its exact position fresh even at rest.
         var s = state
@@ -1973,16 +1865,8 @@ public final class ClientSession {
         }
         guard reports.shouldSend(comparison, focusApp: focusApp()) else { return }
         reports.lastSentAt = now
-        var data = (try? JSONValue.from(s)) ?? [:]
-        if case .object(var o) = data {
-            o["drive_consent"] = .bool(config.driveConsent)
-            data = .object(o)
-        }
+        let data = (try? JSONValue.from(s)) ?? [:]
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
-        if let currentPreview, lastFocusAfter == reports.command, capturer?.stopped == false,
-           currentPreview.matches(initialRequest?.focus, pid: focusPID, invalidThrough: invalidThrough) {
-            submitInitialRequest(after: s)
-        }
     }
 
     // MARK: - Incoming
@@ -2500,23 +2384,23 @@ public final class ClientSession {
     /// Point and draw lines: what they show, in global points (pure, testable).
     /// `area`: the element's frame for `#N` lines; `bounds`: its display.
     static func mark(for c: Command, mapping m: Mapping?, area: CGRect? = nil, at center: CGPoint? = nil,
-                     bounds: CGRect? = nil) -> GuideMark? {
+                     bounds: CGRect? = nil) -> OverlayMark? {
         func g(_ x: Int, _ y: Int) -> CGPoint? { m.map { let p = $0.toGlobal(Double(x), Double(y)); return CGPoint(x: p.x, y: p.y) } }
         switch c {
         case .pointAt(let x, let y, let label):
             guard let p = g(x, y) else { return nil }
-            return GuideMark(kind: "point", point: p, rect: CGRect(origin: p, size: .zero), label: label)
+            return OverlayMark(kind: "point", point: p, rect: CGRect(origin: p, size: .zero), label: label)
         case .pointElement(_, let label):
             guard let p = center else { return nil }
-            return GuideMark(kind: "point", point: p, rect: area ?? CGRect(origin: p, size: .zero), label: label)
+            return OverlayMark(kind: "point", point: p, rect: area ?? CGRect(origin: p, size: .zero), label: label)
         case .draw(let d):
             guard let place = DrawGeometry.place(d, mapping: m, element: d.element != nil ? area : nil, bounds: bounds) else {
-                return d.shape == .answer || d.shape == .erase ? GuideMark(kind: d.shape.rawValue, label: d.text ?? d.id) : nil
+                return d.shape == .answer || d.shape == .erase ? OverlayMark(kind: d.shape.rawValue, label: d.text ?? d.id) : nil
             }
             let point = d.shape == .arrow || d.shape == .line ? place.points.last : place.anchor
-            return GuideMark(kind: d.shape.rawValue, point: point, rect: place.rect, label: d.text)
+            return OverlayMark(kind: d.shape.rawValue, point: point, rect: place.rect, label: d.text)
         case .clearInk:
-            return GuideMark(kind: "clear")
+            return OverlayMark(kind: "clear")
         default:
             return nil
         }
@@ -2526,7 +2410,7 @@ public final class ClientSession {
     /// Draw lines go through `runDraw`, which can refuse them.
     func show(_ c: Command, mapping: Mapping?, outcome out: ExecOutcome) {
         guard let mark = Self.mark(for: c, mapping: mapping, area: out.area, at: out.cursor) else { return }
-        events.guide(mark)
+        events.overlayMark(mark)
         guard let o = overlay else { return }
         let store = o.drawing.store
         let now = BuddyModel.now
@@ -2600,7 +2484,7 @@ public final class ClientSession {
             } else if let place = DrawGeometry.place(spec, mapping: mapping) {
                 store.erase(touching: place.rect)
             }
-            events.guide(GuideMark(kind: "erase", label: spec.id))
+            events.overlayMark(OverlayMark(kind: "erase", label: spec.id))
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
         }
@@ -2673,16 +2557,16 @@ public final class ClientSession {
                     return
                 }
                 if let w = win { o.drawing.anchor(window: w.id, origin: w.origin) }
-                self.events.guide(GuideMark(kind: spec.shape.rawValue,
-                                            point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
-                                            rect: place.rect, label: spec.text))
+                self.events.overlayMark(OverlayMark(kind: spec.shape.rawValue,
+                                                    point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
+                                                    rect: place.rect, label: spec.text))
                 done(ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), cursor: place.anchor))
             }
             if onMain { display() } else { DispatchQueue.main.async { display() } }
         }
-        // An unanchored Guide answer needs nothing from a pending table read.
+        // An unanchored answer needs nothing from a pending table read.
         // Keep it in flight and defer display so a stop still invalidates its ticket.
-        if free, cmd.mode == InputMode.guide.rawValue, readingElements, framesHeld == nil {
+        if free, readingElements, framesHeld == nil {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == ticket else { return }
                 if self.framesHeld == nil {
@@ -2903,7 +2787,7 @@ public final class ClientSession {
         let directReview = needsDirectReview(cmd)
         let liveID = seedActions || (directReview && (liveBackground || command.verb == "click" || command.verb == "open"))
             ? cmd.cmd_id : nil
-        let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
+        let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isShow && command.verb != "inspect"
         // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.
         let folder: ElementEntry<AXNode>?
@@ -3145,7 +3029,7 @@ public final class ClientSession {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
-               (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
+               !self.displayStillShared(mapping.display) ||
                 self.surfaceEpoch != surface || self.clock.now() > frameDeadline {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
@@ -3385,12 +3269,7 @@ public final class ClientSession {
     }
 
     func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
-        var obs = out.observedJSON
-        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
-            o["planned"] = .array(out.planned.prefix(12).map { .string($0.describe) })
-            obs = .object(o)
-        }
-        return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
+        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: out.observedJSON)
     }
 
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
@@ -3719,14 +3598,11 @@ public final class ClientSession {
         reports.discardRead()
         screenDirectory = nil
         directoryHint = nil
-        simulation.cancel()
         executor.cancel()
         let sem = DispatchSemaphore(value: 0)
         let releaseBox = ReleaseResultBox()
-        let sim = simulation
         let exec = executor
         work.async {
-            sim.releaseAll()
             releaseBox.set(exec.releaseAll())
             sem.signal()
         }
@@ -3737,7 +3613,6 @@ public final class ClientSession {
             // `work` is blocked on a slow external IPC: release held state immediately
             // without freezing the main UI thread. `Executor.releaseAll()` clears held
             // atomically so the queued release later becomes a safe no-op.
-            sim.releaseAll()
             laterReleased = exec.releaseAll()
         }
         let released = preReleased + laterReleased

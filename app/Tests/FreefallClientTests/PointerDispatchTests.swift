@@ -5,7 +5,7 @@ import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
-/// Offline: dry-run records the click and posts nothing, and the overlay is never shown.
+/// Offline: RecordingPoster records the click without posting to the OS, and the overlay is never shown.
 @Suite(.serialized) struct PointerDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
@@ -16,7 +16,8 @@ import Testing
 
     func session() -> (ClientSession, OverlayController) {
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.captureEnabled = false
         let overlay = OverlayController(model: BuddyModel(initialPointer: .zero))
         let s = ClientSession(config: cfg, overlay: overlay)
@@ -107,25 +108,25 @@ import Testing
         #expect(overlay.model.showsPointer)
         var done = 0
         s.events.commandDone = { _, _ in done += 1 }
-        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "drive")]
         s.pump()
         #expect(!overlay.model.previewing)
         await waitUntil { done == 1 }
         #expect(done == 1 && !overlay.model.showsPointer)
-        #expect(s.executor.postedCount == 0)  // dry-run
+        #expect(s.executor.poster is RecordingPoster)
     }
 
     @MainActor @Test func elementActionDoesNotMoveThePointer() async throws {
         let (s, overlay) = session()
         var info = AXElementInfo(role: "AXButton", title: "Send", x: 880, y: 490, w: 40, h: 20)
         info.n = 1
-        // launchd's pid: with no target app, dry-run refuses it before any AX read.
+        // launchd's pid: with no target app, executor refuses it before any AX read.
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [880, 490, 40, 20], enabled: true, pid: 1)
         let table = s.tables.add([ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 1))])
         overlay.islandMode = true
         var done: [ExecOutcome] = []
         s.events.commandDone = { _, out in done.append(out) }
-        s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: 1, mode: "dry-run",
+        s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: 1, mode: "drive",
                                element: .init(table: table, n: 1))]
         s.pump()
         await waitUntil { !done.isEmpty }
@@ -139,7 +140,7 @@ import Testing
         let (s, overlay) = session()
         var done = 0
         s.events.commandDone = { _, _ in done += 1 }
-        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "drive")]
         s.pump()
         s.userStop()  // same main-queue turn: the result can no longer be reported
         overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)
@@ -147,9 +148,9 @@ import Testing
         #expect(done == 0 && s.inFlight == nil && s.queue.isEmpty)
     }
 
-    /// Events the dry-run executor recorded: what a real run would have posted.
+    /// Events the recording executor recorded: what a real run would have posted.
     func recorded(_ s: ClientSession) -> [OSEvent] {
-        (s.simulation.poster as? RecordingPoster)?.log.map(\.0) ?? []
+        (s.executor.poster as? RecordingPoster)?.log.map(\.0) ?? []
     }
 
     /// The user stops while the approved click still waits on the executor
@@ -162,7 +163,7 @@ import Testing
         // Hold the executor queue so the stop arrives before the click runs.
         let gate = DispatchSemaphore(value: 0)
         s.work.async { gate.wait() }
-        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+        s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "drive")]
         s.pump()
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
         s.userStop()  // waits on the executor queue, so the queued click runs after the stop
@@ -191,7 +192,7 @@ import Testing
             s.events.commandDone = { _, _ in done += 1 }
             let gate = DispatchSemaphore(value: 0)
             s.work.async { gate.wait() }
-            s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+            s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "drive")]
             s.pump()
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
             stop(s)
@@ -217,18 +218,18 @@ import Testing
         }
         model.state = .working
         var result: ExecOutcome?
-        let clock = session.simulation.clock
+        let clock = session.executor.clock
         var completedAt: Double?
         session.events.commandDone = { _, out in
             completedAt = clock.now()
             result = out
         }
         let start = clock.now()
-        session.queue = [WireCommand(cmdID: "point", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
+        session.queue = [WireCommand(cmdID: "point", line: "click 900 500", frameSeq: 1, mode: "drive")]
         session.pump()
         // The action must finish even if the overlay never advances.
         await PointerDispatchTests().waitUntil { result != nil }
-        #expect(result?.ok == true && result?.via == "dry-run")
+        #expect(result?.ok == true && result?.via == "hid-events")
         // A busy main queue can deliver commandDone well after the executor records the click.
         let elapsed = try #require(result?.postedAt) - start
         let completed = try #require(completedAt) - start
@@ -240,7 +241,7 @@ import Testing
         }
         let clicks = PointerDispatchTests().recorded(session).filter { $0.kind == .mouseDown || $0.kind == .mouseUp }
         #expect(clicks == [OSEvent(.mouseDown, x: 900.5, y: 500.5), OSEvent(.mouseUp, x: 900.5, y: 500.5)])
-        #expect(session.executor.postedCount == 0)
+        #expect(session.executor.poster is RecordingPoster)
     }
 
     @MainActor @Test func explicitPointHoldsEvenWhenIdle() throws {
@@ -309,7 +310,7 @@ import Testing
             return bounds
         }
 
-        session.queue = [WireCommand(cmdID: "click", line: "click 200 100", frameSeq: 1, mode: "dry-run")]
+        session.queue = [WireCommand(cmdID: "click", line: "click 200 100", frameSeq: 1, mode: "drive")]
         session.pump()
         let start = BuddyModel.now
         for offset in [0.0, 0.25, 0.6, 1.3] {

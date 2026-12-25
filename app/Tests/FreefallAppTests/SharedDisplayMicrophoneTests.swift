@@ -47,7 +47,7 @@ import FreefallCore
 }
 
 @MainActor
-@Test func seedProfileUsesOneKeyAndKeepsLocalSpeechAndDriveConsent() {
+@Test func seedProfileUsesOneKeyAndKeepsLocalSpeechAndTwoModes() {
     let state = onboardingState()
     state.applyBrainSettings = {}
     state.defaults.removeObject(forKey: "doubaoLive")
@@ -58,13 +58,16 @@ import FreefallCore
     #expect(state.voiceKeptLocal && state.brainArguments.contains("--stt"))
     #expect(state.recipients(includeLive: true) == ["Volcengine Ark (Doubao)"])
     #expect(BrainLaunch.provider(named: "Doubao (Ark)").vendor == "ark")
+    #expect(InputMode.allCases == [.drive, .background])
     #expect(InputMode.allCases.map(\.arkTitle) == [
-        tr("预演", "Dry run"), tr("后台", "Background"), tr("前台", "Drive"), tr("指导", "Guide")
+        tr("前台", "Drive"), tr("后台", "Background")
     ])
     for mode in InputMode.allCases {
         #expect(!mode.arkHint.isEmpty)
-        #expect(BrainLaunch.effectiveMode(requested: mode, provider: Doubao.name, driveConsent: true) == mode)
-        #expect(BrainLaunch.effectiveMode(requested: mode, provider: Doubao.name, driveConsent: false)
-                == (mode == .drive ? .background : mode))
     }
+    #expect(state.mode == .drive)
+    #expect(InputMode.fromPersisted("guide") == .drive)
+    #expect(InputMode.fromPersisted("dry-run") == .drive)
+    #expect(InputMode.fromPersisted(nil) == .drive)
+    #expect(InputMode.fromPersisted("background") == .background)
 }

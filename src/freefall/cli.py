@@ -1094,14 +1094,13 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
     from .tasks import TaskStore
     from .telemetry import Telemetry
 
-    live = bool(args.live)
+    live = True
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
     cleanup.callback(tele.close)
     cleanup.push_async_callback(aclose_all)
-    mode = "LIVE" if live else "dry-run (nothing is injected)"
-    out(f"stardive {__version__} | mode={mode} | session {tele.session_id}")
+    out(f"stardive {__version__} | mode=drive | session {tele.session_id}")
 
     provider = get_provider(cfg.provider, cfg)
     for note in cfg.kept_local:
@@ -1172,8 +1171,9 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
     cleanup.callback(tasks.close)
     from .act.ax import element_chain
     from .act.focus import make_front_app
+    from .modes import ExecutionMode
 
-    soft_turns, hard_turns = cfg.turn_limits_for("drive" if live else "dry-run")
+    soft_turns, hard_turns = cfg.turn_limits_for(ExecutionMode.DRIVE)
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1188,9 +1188,10 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
         # Keyboard lines after a terminal confirmation go back to the target
-        # app first (issue #236). Live only: dry-run never asks.
-        front_app=make_front_app() if live else None,
+        # app first (issue #236).
+        front_app=make_front_app(),
         config=BrainConfig(
+            mode=ExecutionMode.DRIVE,
             max_turns=soft_turns,
             max_turns_hard=hard_turns,
             max_seconds=cfg.max_seconds,
@@ -1199,7 +1200,6 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
             app_response_timeout_s=cfg.app_response_timeout_s,
             coordinate_space=cfg.coordinate_space,
             language=cfg.stt_language,
-            dry_run=not live,
             show_events=not args.quiet,
         ),
     )
@@ -1311,7 +1311,7 @@ async def _run_session(args, cfg: Config, cleanup) -> int:
         f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
     )
     print(f"log: {tele.path}")
-    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    ok = {"done", "asked", "max_turns"}
     return 0 if result.status in ok else 1
 
 
@@ -1439,39 +1439,36 @@ def cmd_run(args) -> int:
         if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
             print(f"error: {why}", file=sys.stderr)
             return 2
-    if args.live:
-        if split_spec(cfg.provider)[0] == "fake":
-            print(
-                f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
-                "so it runs in dry-run only. Pick a real model for --live."
-            )
-            return 2
-        if sys.platform == "win32" and args.no_tap:
-            print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
-            return 2
+    if split_spec(cfg.provider)[0] == "fake":
+        print(
+            f"refusing run: {cfg.provider} is a scripted model that does not look at the screen. "
+            "Pick a real model to run."
+        )
+        return 2
+    if sys.platform == "win32" and args.no_tap:
+        print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
+        return 2
     # Before the live confirmation and before capture starts.
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
     if _is_raixis_spec(cfg.provider) and not _require_cli_login():
         return 3
-    if args.live:
-        cfg.dry_run = False
-        if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
-            from .safety.terminal import ask_line
+    if not args.yes_live:
+        print("Drive mode moves your mouse and types on this computer. Esc twice stops it.")
+        from .safety.terminal import ask_line
 
-            try:
-                answer = ask_line("Type 'live' to continue: ")
-            except EOFError:
-                print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
-                return 2
-            except Exception as exc:  # the flush failed: never read keys typed earlier
-                print(f"aborted: could not clear the keys typed before the prompt ({exc})")
-                return 2
-            if answer.strip() != "live":
-                print("aborted")
-                return 2
+        try:
+            answer = ask_line("Type 'live' to continue: ")
+        except EOFError:
+            print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+            return 2
+        except Exception as exc:  # the flush failed: never read keys typed earlier
+            print(f"aborted: could not clear the keys typed before the prompt ({exc})")
+            return 2
+        if answer.strip() != "live":
+            print("aborted")
+            return 2
     from .safety.acting import AgentActing
 
     try:
@@ -1705,14 +1702,12 @@ def build_parser() -> argparse.ArgumentParser:
         else "speech-to-text spec, e.g. sensevoice:small, whisper-local, openai:gpt-4o-mini-transcribe or off",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
-    mode = r.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
-    mode.add_argument("--live", action="store_true", help="inject real input")
+    r.add_argument("--live", action="store_true", default=True, help="inject real input (default)")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
-    r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
+    r.add_argument("--max-turns", type=int, help="turn limit (default: 10)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
-    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
+    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (non-Windows only)")
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
     )

@@ -174,7 +174,7 @@ async def exercise(home, case):
                 STARDIVE_DISPLAY=screen["key"],
                 STARDIVE_RESULT="1",
             )
-            args = ["--desktop-background", "--mode", "dry-run"]
+            args = ["--desktop-background", "--mode", "drive"]
             if private:
                 args = ["--private", "VisionSample0", "--mode", "background"]
                 env["STARDIVE_BOUND_INSTANCE"] = targets["VisionSample0"]

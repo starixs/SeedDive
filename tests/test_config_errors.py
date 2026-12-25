@@ -59,7 +59,7 @@ def test_invalid_numeric_env_raises_config_error(env_name, bad_value, expected, 
         config.load_config()
 
 
-@pytest.mark.parametrize("argv", [["doctor"], ["run", "--dry-run", "--text", "hi"], ["serve"]])
+@pytest.mark.parametrize("argv", [["doctor"], ["run", "--text", "hi"], ["serve"]])
 def test_cli_exits_2_on_invalid_numeric_env(argv, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "absent.toml"])
     monkeypatch.setenv("FREEFALL_FPS", "four")

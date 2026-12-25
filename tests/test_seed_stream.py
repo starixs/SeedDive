@@ -41,7 +41,8 @@ def desktop(monkeypatch):
     cfg = Config(provider=ARK_SEED, live_provider=ARK_SEED, decider="local", grounder="", stt="off")
     s = Session(cfg, ws=SimpleNamespace(send=send))
     s.owner = True
-    s.mode = "guide"
+    s.mode = "drive"
+    s.modes = {"drive", "background"}
     return s, messages, audio
 
 
@@ -137,6 +138,10 @@ def test_native_live_loopback(desktop, monkeypatch):
                         "type": "response.function_call_arguments.done",
                         "items": [{"call_id": "test", "name": "act", "arguments": "{}"}],
                     },
+                ]:
+                    await peers[0].send(json.dumps(event))
+                await until(lambda: received("conversation.item.create"))
+                for event in [
                     {"type": "response.canceled"},
                     {"type": "response.output_audio.delta", "delta": "AQE="},
                     {"type": "response.created", "response_id": "b"},
@@ -144,12 +149,17 @@ def test_native_live_loopback(desktop, monkeypatch):
                     {"type": "response.done"},
                 ]:
                     await peers[0].send(json.dumps(event))
-                await until(lambda: any(d.get("final") and d.get("role") == "agent" for _, d in messages))
-                await until(lambda: received("conversation.item.create"))
+                await until(
+                    lambda: any(
+                        kind == "live.activity" and d.get("who") == "agent" and d.get("active") is False and not d.get("interrupted")
+                        for kind, d in messages
+                    )
+                )
                 reply = received("conversation.item.create")[0]["items"][0]
                 assert reply["call_id"] == "test" and not json.loads(reply["content"][0]["text"])["ok"]
                 assert audio == [bytes([0, 1])]
                 assert any(d.get("interrupted") for _, d in messages)
+                assert any(d.get("final") and d.get("role") == "agent" for _, d in messages)
                 assert not any(kind == "computer.commands" for kind, _ in messages)
                 assert any(d.get("text") == "允许本次" and d.get("role") == "user" for _, d in messages)
             finally:
@@ -208,7 +218,7 @@ def test_either_pump_or_desktop_can_end_both_streams(desktop, monkeypatch, reaso
         if reason == "escape":
             await s.receive(control("computer.input.nack", scope="escape"))
         elif reason == "mode":
-            await s.call("set_mode", mode="dry-run")
+            await s.call("set_mode", mode="background")
         elif reason == "disconnect":
             peer.push("error")
         await until(lambda: any(k == "live.state" and not d["on"] for k, d in messages))

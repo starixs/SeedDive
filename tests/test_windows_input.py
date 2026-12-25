@@ -296,7 +296,6 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
         'type "abcdef"\ntype "ghijkl"\npress enter\ndone "typed"\n',
     ]
     brain, provider, backend, _ = make(scripts, platform="windows", early_done_threshold=None, verify_done=False)
-    brain.cfg.dry_run = False
     backend.max_type_chars = 10
     try:
         result = asyncio.run(brain.run("type the code and submit it"))
@@ -325,7 +324,6 @@ def _held_after_turn_one(monkeypatch, script: str, **cfg):
     brain, provider, backend, _ = make(
         [script, 'done "ok"\n'], early_done_threshold=None, verify_done=False, max_turns=2, **cfg
     )
-    brain.cfg.dry_run = False
     backend.max_type_chars = 10
     try:
         asyncio.run(brain.run("type it with shift held"))
@@ -357,7 +355,7 @@ def test_a_release_still_runs_after_a_background_refusal(monkeypatch):
         monkeypatch,
         'hold shift\npress alt+tab\nrelease shift\ndone "switched"\n',
         platform="windows",
-        background=True,
+        mode="background",
         app_client=True,
         app_response_timeout_s=0.05,
     )
@@ -385,10 +383,10 @@ def test_send_input_failure_surfaces_uipi(monkeypatch):
 @windows_only
 def test_backend_factory_selects_by_platform():
     from freefall.act.backend import make_input_backend
-    from freefall.act.quartz import DryRunBackend
+    from freefall.act.quartz import RecordingBackend
     from freefall.act.windows import WindowsBackend
 
-    assert isinstance(make_input_backend(False), DryRunBackend)
+    assert isinstance(make_input_backend(False), RecordingBackend)
     assert isinstance(make_input_backend(True), WindowsBackend)
 
 

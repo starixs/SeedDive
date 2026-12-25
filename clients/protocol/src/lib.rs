@@ -104,39 +104,26 @@ pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    /// Plan every event, post nothing. The default.
+    /// Post real foreground input with physical takeover (default).
     #[default]
-    DryRun,
-    /// Act on the bound target app only, without the user's pointer.
-    Background,
-    /// Post real input; needs explicit drive consent.
     Drive,
-    /// Explain, point and draw; never act. The client refuses every
-    /// input-posting command itself, whatever the brain sends.
-    Guide,
+    /// Act on the bound target app only, without moving the user's pointer.
+    Background,
 }
 
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::DryRun => "dry-run",
-            Mode::Background => "background",
             Mode::Drive => "drive",
-            Mode::Guide => "guide",
+            Mode::Background => "background",
         }
     }
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
-            "dry-run" => Some(Mode::DryRun),
-            "background" => Some(Mode::Background),
             "drive" => Some(Mode::Drive),
-            "guide" => Some(Mode::Guide),
+            "background" => Some(Mode::Background),
             _ => None,
         }
-    }
-    /// Modes where nothing is ever posted to an app.
-    pub fn posts_nothing(self) -> bool {
-        matches!(self, Mode::DryRun | Mode::Guide)
     }
 }
 
@@ -202,8 +189,6 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<brain::Capture>,
     pub capabilities: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drive_consent: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -292,8 +277,6 @@ pub struct ClientState {
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
     pub pointer: Point,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drive_consent: Option<bool>,
 }
 
 /// The client's identity for a control's nearest enclosing row. Only
@@ -660,12 +643,13 @@ mod tests {
 
     #[test]
     fn modes_use_wire_names() {
-        assert_eq!(serde_json::to_string(&Mode::DryRun).unwrap(), "\"dry-run\"");
+        assert_eq!(serde_json::to_string(&Mode::Drive).unwrap(), "\"drive\"");
+        assert_eq!(serde_json::to_string(&Mode::Background).unwrap(), "\"background\"");
         assert_eq!(Mode::parse("drive"), Some(Mode::Drive));
-        assert_eq!(Mode::default(), Mode::DryRun);
-        assert_eq!(serde_json::to_string(&Mode::Guide).unwrap(), "\"guide\"");
-        assert_eq!(Mode::parse("guide"), Some(Mode::Guide));
-        assert!(Mode::Guide.posts_nothing() && Mode::DryRun.posts_nothing() && !Mode::Background.posts_nothing());
+        assert_eq!(Mode::parse("background"), Some(Mode::Background));
+        assert_eq!(Mode::parse("dry-run"), None);
+        assert_eq!(Mode::parse("guide"), None);
+        assert_eq!(Mode::default(), Mode::Drive);
     }
 
     #[test]
@@ -746,11 +730,11 @@ mod tests {
     #[test]
     fn parses_commands_and_rejects_unknown_events() {
         let text = r#"{"type":"computer.commands","id":"e","session":"s","ts":1,
-            "data":{"cmds":[{"cmd_id":"c1","line":"click 10 20","seq":3,"frame_seq":3,"mode":"dry-run",
+            "data":{"cmds":[{"cmd_id":"c1","line":"click 10 20","seq":3,"frame_seq":3,"mode":"drive",
             "target":{"x":10,"y":20,"display":1}}]}}"#;
         match BrainEvent::parse(text).unwrap() {
             BrainEvent::Commands(c) => {
-                assert_eq!(c.cmds[0].mode, Some(Mode::DryRun));
+                assert_eq!(c.cmds[0].mode, Some(Mode::Drive));
                 assert_eq!(c.cmds[0].target.unwrap().display, Some(1));
             }
             other => panic!("{other:?}"),

@@ -59,15 +59,15 @@ def test_session_chords_are_macos_only():
 @pytest.mark.parametrize("mode", ["private_drive", "background"])
 def test_a_lock_chord_is_refused_with_the_rest_of_its_turn(monkeypatch, mode):
     as_brain_host(monkeypatch, "macos")
+    extra = {"mode": "background"} if mode == "background" else {"private_drive": True}
     brain, provider, backend, _ = make(
         ['press ctrl+cmd+q\ntype "x"\ndone "locked"\n', 'done "ok"\n'],
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
         early_done_threshold=None,
-        **{mode: True},
+        **extra,
     )
-    brain.cfg.dry_run = False
     result = asyncio.run(brain.run("lock the screen"))
     assert backend.posted == []
     assert result.turns == 2
@@ -86,7 +86,6 @@ def test_private_drive_feedback_off_macos_does_not_claim_keys_go_to_the_app(monk
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     asyncio.run(brain.run("open the run box"))
     ctx2 = provider.calls[1]["messages"][1].content
     assert "refused: in Private mode system shortcuts and screenshots are not sent" in ctx2

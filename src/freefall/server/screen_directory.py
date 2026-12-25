@@ -65,7 +65,7 @@ class ScreenDirectory:
         b = self.brain
         # Older background clients map open to a process-wide menu. Only the
         # new client can open an exact local directory without taking focus.
-        native = not b.cfg.background or (
+        native = not b.cfg.mode.is_background or (
             "ax.directory.local" in self.s.capabilities and self.s.owner and self.s.current in self.s.user_tasks
         )
         gesture = "open" if result_only_navigation(b.task) and native else "double"
@@ -100,13 +100,7 @@ class ScreenDirectory:
                 # Native rows already use the captured frame. A model grid would
                 # round the hit twice and break the exact command bound to the token.
                 x, y = table.center(1, "pixels")
-                if b.cfg.guide:
-                    label = "选中后按 ⌘O" if gesture == "shortcut" else "双击此文件夹"
-                    self.lines = [f"point {x} {y} {quote(label)}", f"say {quote(label + '，打开后核对窗口标题。')}"]
-                else:
-                    self.lines = [f"click {x} {y}", "press cmd+o"] if gesture == "shortcut" else [f"double {x} {y}"]
-                    if b.cfg.dry_run:
-                        self.lines.append('done "已预演打开步骤，未操作文件夹。"')
+                self.lines = [f"click {x} {y}", "press cmd+o"] if gesture == "shortcut" else [f"double {x} {y}"]
                 return
         if (
             status in ("ambiguous", "missing")

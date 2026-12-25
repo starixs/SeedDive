@@ -326,7 +326,6 @@ final class AppState: ObservableObject {
         set { if edition == .openSource { defaults.set(newValue, forKey: "providerPickedForMe") } }
     }
     var pickingFirstModel = false
-    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
     /// Ask before spending money or deleting in local Mac user tasks.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
     @Published var countdown: Int {
@@ -1140,9 +1139,8 @@ final class AppState: ObservableObject {
         return LiveProviders.forApp(standard, edition: edition)
     }
     /// Realtime engine spec used for typed commands when Qwen Live / Multi-step
-    /// mode is active. Excludes first-run demos, forced dry-runs, and replays.
     var textLiveProvider: String? {
-        guard !firstLook, forcedMode == nil, usesSkydive else { return nil }
+        guard !firstLook, demo != .running, usesSkydive else { return nil }
         return selectedLiveProvider
     }
     var usesRaixis: Bool { provider == RaixisAccount.providerName }
@@ -1213,12 +1211,6 @@ final class AppState: ObservableObject {
         current != nil || pendingDecision != nil || menuBarActivity.isActive || awaitingLiveStart || live || listening || wantsLive || !pendingText.isEmpty
     }
 
-    var canReturnToGuide: Bool {
-        (effectiveMode == .background || effectiveMode == .drive)
-            && (current != nil || pendingDecision != nil || !pendingText.isEmpty || menuBarActivity.displayLabel == .working
-                || menuBarActivity.displayLabel == .thinking || menuBarActivity.displayLabel == .waiting)
-    }
-
     var waitingForDecision: Bool {
         pendingDecision != nil || (status == .connected &&
             (label == .waiting || current?.steps.contains { $0.ok && $0.status == .waiting } == true))
@@ -1237,7 +1229,6 @@ final class AppState: ObservableObject {
     func takeBackControl() {
         if live || session?.hasDrainingLive == true { endLive(notify: true) }
         stop()
-        mode = .guide
     }
 
 
@@ -1469,7 +1460,6 @@ final class AppState: ObservableObject {
             } else { cancelLiveStart() }
         }
     }
-    var forcedMode: InputMode?
     var session: ClientSession? {
         didSet {
             if oldValue !== session, oldValue != nil { replay.disconnected() }
@@ -1548,7 +1538,7 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
+        mode = InputMode.fromPersisted(d.string(forKey: "mode"))
         brainURL = edition == .official ? StarDive.defaultBrainURL
             : (d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL)
         localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
@@ -1591,7 +1581,6 @@ final class AppState: ObservableObject {
             d.set(true, forKey: "providerPickedForMe")
         }
         storedProviderName = initialProvider
-        driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
@@ -2015,11 +2004,6 @@ final class AppState: ObservableObject {
         menuBarText.title
     }
 
-    /// What the session gets: Demo forces dry run whatever the mode switch says.
-    var effectiveMode: InputMode {
-        BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
-    }
-
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
@@ -2313,7 +2297,6 @@ final class AppState: ObservableObject {
         }
         if demo == .running {
             demo = .failed(why)
-            forcedMode = nil  // the next session uses the mode the user picked
         } else if !unsent.isEmpty {
             lastFailedRequest = unsent.last?.text
             if restore { draft = unsent.map { $0.originalDraft ?? $0.text }.joined(separator: "\n") }
@@ -2347,8 +2330,7 @@ final class AppState: ObservableObject {
         } else {
             cfg.brainURL = url
         }
-        cfg.mode = effectiveMode
-        cfg.driveConsent = driveConsent
+        cfg.mode = mode
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
@@ -2639,7 +2621,7 @@ final class AppState: ObservableObject {
             }
         }
         var writtenTask: String?
-        s.events.guide = { [weak self, weak s] mark in
+        s.events.overlayMark = { [weak self, weak s] mark in
             guard let self, let s, self.session === s else { return }
             guard mark.kind == "answer", let text = mark.label else { return }
             if s.overlay?.drawing.store.items.contains(where: { $0.spec.shape == .answer && $0.spec.text == text }) == true {
@@ -2751,7 +2733,6 @@ final class AppState: ObservableObject {
         s.events.confirmationShown = { [weak self, weak s] request in
             guard let self, let s, self.session === s else { return }
             let direct = self.live && self.status == .connected && self.current == nil
-                && (s.config.mode == .background || s.config.mode == .drive)
             self.liveConfirmation = direct ? .pending(request.confirm_id) : nil
             pending = HistoryDecision(request, session: self.brainSession, tasks: self.tasks)
         }
@@ -2772,7 +2753,7 @@ final class AppState: ObservableObject {
         }
         s.events.commandDone = { [weak self, weak s] c, out in
             guard let s, self?.session === s else { return }
-            if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
+            if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok) }
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self, weak s] e in
@@ -2839,7 +2820,7 @@ final class AppState: ObservableObject {
             }
             return
         }
-        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false, dryRun: false) }
+        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
         let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
         if let notice = voiceErrorNotice(for: e) {
             overlay.model.showError(notice.short)
@@ -2856,10 +2837,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// `replay`: History's "Replay in Dry-run". The title may have been written
-    /// by the model or the Live model, so the brain starts it as a model task
-    /// (origin "model") and it never becomes a remembered task or preference.
-    func ask(_ text: String, replay: Bool = false, references: GuidePoints? = nil) {
+    /// `replay`: History replay. The title may have been written by the model
+    /// or Live model, so the brain starts it as a model task (origin "model")
+    /// and it never becomes a remembered task or preference.
+    func ask(_ text: String, replay: Bool = false) {
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2872,7 +2853,6 @@ final class AppState: ObservableObject {
             return  // the draft stays, so the request can be sent again once it is fixed
         }
         if needsTarget {
-            guard references == nil else { showProblem(Self.pointingExpired); return }
             var request = PendingText(text: t, replay: replay)
             if !replay {
                 if text == draft && text != t { request.originalDraft = text }
@@ -2900,14 +2880,9 @@ final class AppState: ObservableObject {
             releaseCommandFocus()
         }
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            guard session.sendText(t, replay: replay, references: references,
-                                   liveProvider: replay ? nil : textLiveProvider) else {
-                showProblem(Self.pointingExpired)
-                return
-            }
+            session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
             if !replay { draft = "" }
         } else {
-            guard references == nil else { showProblem(Self.pointingExpired); return }
             // Sent once the session is up (the brain may take a few seconds to start).
             if usesSeedModel && !quietSessions && !firstLook {
                 guard pendingText.isEmpty else {
@@ -2942,8 +2917,7 @@ final class AppState: ObservableObject {
         model = BrainLaunch.provider(named: "Demo", edition: .openSource).defaultModel
     }
 
-    /// A safe first run: a dry-run session (nothing is posted to any app) with
-    /// the picked model, or the scripted Demo model when no key is set.
+    /// Offline self-test / demo run using a non-OS recording poster.
     func runDemo() {
         if let missing = missingKey {
             demo = .failed(missing + " Or go back and pick the Demo model.")
@@ -2953,14 +2927,10 @@ final class AppState: ObservableObject {
         demoInstant = false
         demoSaid = ""
         demoTaskID = nil
-        forcedMode = .dryRun
-        pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
+        pendingText = ["Find the most obvious button on screen and say what it does."]
         connect()
     }
 
-    /// The first value moment, before any key: an instant command in a dry
-    /// run. The brain matches "scroll down" before any model call, so it
-    /// works with no model key and makes no network call.
     var demoInstant = false
     static let instantDemoText = "scroll down"
 
@@ -2969,7 +2939,6 @@ final class AppState: ObservableObject {
         demoInstant = true
         demoSaid = ""
         demoTaskID = nil
-        forcedMode = .dryRun
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }
@@ -2990,14 +2959,14 @@ final class AppState: ObservableObject {
         firstLook ? BrainLaunch.spec(provider: OnboardingFlow.firstLookProvider, model: "", edition: .openSource) : providerSpec
     }
 
-    /// A session that captures nothing: plain gray frames, no input tap, no
-    /// voice and no Keychain read. `drawOnScreen`: the companion may still
-    /// show where it would act (the first look); the self-test draws nothing.
+    /// A session that captures nothing: plain gray frames, no input tap,
+    /// recording poster only, no voice and no Keychain read.
     static func withoutCapture(_ base: SessionConfig, drawOnScreen: Bool) -> SessionConfig {
         var cfg = base
         cfg.linkedDisplays = nil
         cfg.captureEnabled = false
         cfg.blankFrames = true
+        cfg.recordInputOnly = true
         cfg.inputTap = false
         cfg.previewTargets = drawOnScreen && base.previewTargets
         cfg.speakLive = false
@@ -3007,8 +2976,6 @@ final class AppState: ObservableObject {
         return cfg
     }
 
-    /// "See it work first": "scroll down" as a dry run, before any key,
-    /// consent or permission. The brain matches it before any model call.
     func runFirstLook() {
         guard firstLookAvailable, !firstLook else { return }
         firstLook = true
@@ -3016,28 +2983,19 @@ final class AppState: ObservableObject {
         firstLookMS = nil
         firstLookTaskID = nil
         firstLookStarted = audioClock()
-        forcedMode = .dryRun
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }
 
-    /// Closes the first look's session, and stops its brain while the consent
-    /// is not given. After the consent the next connect restarts the brain
-    /// with the chosen model and its keys (BrainProcess.ensure restarts on a
-    /// new model spec or new keys).
     func endFirstLook() {
         firstLook = false
-        forcedMode = nil
         pendingText.removeAll()
         session?.close()
         session = nil
         status = .off
-        // No Demo brain stays behind before the consent; after it, the next
-        // connect restarts the brain with the chosen model anyway.
         if !disclosureAccepted && brainIsRunning() { stopOwnBrain() }
     }
 
-    /// Called from task updates; finishes the demo and returns to the chosen mode.
     func demoProgress(_ t: TaskUpdated) {
         if firstLook {
             if firstLookTaskID == nil { firstLookTaskID = t.task_id }
@@ -3054,8 +3012,7 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let planned = tasks.first { $0.run == key }?.steps.count ?? 0
         demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
-            : .failed(t.notes?.last ?? tr("预演在完成前已停止。", "The dry run stopped before it finished."))
-        forcedMode = nil
+            : .failed(t.notes?.last ?? tr("演示在完成前已停止。", "The demo stopped before it finished."))
         connect()
     }
 
@@ -3728,10 +3685,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    static var pointingExpired: String {
-        tr("共享画面已变，位置没有送出。请在同一画面重新指一次。", "The shared view changed. Point again within the same view.")
-    }
-
     func discardListening() {
         guard listening, !live else { return }
         mic.stop()
@@ -3741,16 +3694,13 @@ final class AppState: ObservableObject {
         session?.discardAudio()
     }
 
-    func stopListening(references: GuidePoints? = nil) {
+    func stopListening() {
         guard listening, !live else { return }
         mic.stop()
         endAudioCapture()
         overlay.model.setMicLevel(0)
         listening = false
-        if session?.endAudio(references: references) == false {
-            showProblem(Self.pointingExpired)
-            return
-        }
+        session?.endAudio()
         overlay.model.set(state: .thinking)
     }
 
@@ -3785,7 +3735,7 @@ final class AppState: ObservableObject {
 
     func showAnswer(_ text: String, question: Bool = false, options: [String] = []) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
+        guard !t.isEmpty, demo != .running, !firstLook else { return }
         let cleanedOptions: [String] = question
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
@@ -3809,7 +3759,7 @@ final class AppState: ObservableObject {
         answerIsProblem = false
         progress(.thinking)
         if live, usesSkydive, let session, status == .connected, disclosureAccepted {
-            _ = session.sendText(chosen, replay: false, references: nil, liveProvider: nil)
+            _ = session.sendText(chosen, replay: false, liveProvider: nil)
         } else {
             ask(chosen)
         }
@@ -3891,12 +3841,10 @@ final class AppState: ObservableObject {
     /// An Insert waits for its `type` command or for the brain's error.
     var insertPending = false
 
-    func insertFinished(ok: Bool, dryRun: Bool) {
+    func insertFinished(ok: Bool) {
         guard insertPending else { return }
         insertPending = false
-        answerNote = !ok ? tr("插入未执行", "Insert did not run")
-            : dryRun ? tr("预演模式：仅展示计划，未实际输入", "Dry run: planned, nothing typed")
-            : tr("已插入", "Inserted")
+        answerNote = !ok ? tr("插入未执行", "Insert did not run") : tr("已插入", "Inserted")
     }
 
     /// Task ids of this session already in memory (ids restart per brain session).
@@ -3968,9 +3916,9 @@ final class AppState: ObservableObject {
         var history = t
         history.title = HistoryText.clean(t.title)
         history.notes = t.notes?.map(HistoryText.clean)
-        TaskBook.update(history, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
-        if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
+        if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: firstLook || demo == .running),
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
@@ -3984,7 +3932,7 @@ final class AppState: ObservableObject {
             let verb = String(c.line.prefix { $0.isLetter || $0 == "_" })
             let label = ["click": "点击", "type": "输入", "open": "打开应用", "scroll": "滚动",
                          "key": "按键", "drag": "拖动", "move": "移动"][verb] ?? "操作"
-            let result = !out.ok ? "执行失败" : c.mode == InputMode.dryRun.rawValue ? "预演" : "客户端已回执"
+            let result = !out.ok ? "执行失败" : "客户端已回执"
             run.archive.event("action", detail: "\(label) · \(result)")
         }
         if !out.ok {

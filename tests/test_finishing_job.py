@@ -44,9 +44,8 @@ async def app():
             await send(
                 ws,
                 "session.create",
-                mode="dry-run",
-                modes=["dry-run", "background", "drive"],
-                drive_consent=True,
+                mode="drive",
+                modes=["drive", "background"],
                 **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )

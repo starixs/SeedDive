@@ -148,8 +148,7 @@ impl ChannelMonitor {
         )
     }
 
-    /// A monitor with no OS side, for modes that post nothing (dry-run,
-    /// Guide) when no real monitor could start: it never reports anything,
+    /// A monitor with no OS side for offline tests: it never reports anything,
     /// in particular never a disconnect (which would read as a stop).
     pub fn idle() -> ChannelMonitor {
         let (tx, rx) = channel();

@@ -458,7 +458,7 @@ func lateLiveUserTranscriptLeavesAgentReplyAlone(retired: Bool) throws {
     state.setLive(true)
     #expect(state.live && mic.starts == 1)
 
-    state.mode = .guide  // closes the session and reconnects; the brain fails
+    state.mode = state.mode == .drive ? .background : .drive  // closes the session and reconnects; the brain fails
     #expect(!state.live && mic.stops == 1)
 
     now += 5
@@ -1352,7 +1352,7 @@ func islandWakeRejectsLateFrames(reason: String) throws {
     case "edit": island.send(.edit)
     case "mode":
         state.quietSessions = true
-        state.mode = state.mode == .guide ? .background : .guide
+        state.mode = state.mode == .drive ? .background : .drive
     case "approval":
         state.overlay.model.requestConfirm(id: "wake", summary: "Confirm", countdown: 5)
         island.send(.invoke)

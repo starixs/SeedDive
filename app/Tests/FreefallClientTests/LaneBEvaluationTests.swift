@@ -46,7 +46,6 @@ struct LaneBEvaluationTests {
 
             var config = SessionConfig()
             config.mode = appKind == "FinderBackground" ? .background : .drive
-            config.driveConsent = true
             config.captureEnabled = false
             config.inputTap = false
             config.confirmations = true
@@ -208,7 +207,6 @@ struct LaneBEvaluationTests {
                     finderDeleteChordCount += 1
                     var configDrive = SessionConfig()
                     configDrive.mode = .drive
-                    configDrive.driveConsent = true
                     configDrive.captureEnabled = false
                     configDrive.inputTap = false
                     let finderSession = ClientSession(config: configDrive, overlay: overlay, poster: poster)
@@ -366,7 +364,6 @@ struct LaneBEvaluationTests {
         let poster = RecordingPoster()
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = true
         config.captureEnabled = false
         config.inputTap = true
         let session = ClientSession(config: config, overlay: nil, poster: poster)
@@ -408,10 +405,11 @@ struct LaneBEvaluationTests {
         #expect(poster.log.contains { $0.0.kind == .mouseUp })
     }
 
-    @Test("Default Dry-Run never creates an OS poster, Guide posts 0 events, and unknown AXPressMenu result never replays")
-    func dryRunZeroDeliveryAndUnknownEffectNeverReplays() {
-        let dryExec = Executor(mode: .dryRun)
-        #expect(dryExec.poster is RecordingPoster, "Dry-run must never attach CGEventPoster")
+    @Test("RecordingPoster isolates offline execution and unknown AXPressMenu result never replays")
+    func recordingPosterAndUnknownEffectNeverReplays() {
+        let recPoster = RecordingPoster()
+        let recExec = Executor(mode: .drive, poster: recPoster)
+        #expect(recExec.poster is RecordingPoster)
         let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
         for cmd in [
             Command.click(x: 500, y: 500, button: .left, count: 1),
@@ -419,22 +417,10 @@ struct LaneBEvaluationTests {
             Command.press(keys: ["cmd", "delete"]),
             Command.drag(x1: 100, y1: 100, x2: 300, y2: 300),
         ] {
-            let out = dryExec.execute(cmd, mapping: map)
-            #expect(out.ok && out.via == "dry-run")
+            let out = recExec.execute(cmd, mapping: map)
+            #expect(out.ok && out.via == "hid-events")
         }
-        #expect(dryExec.postedCount == 0, "Dry-run must never deliver real OS events")
-
-        let guidePoster = RecordingPoster()
-        let guideExec = Executor(mode: .guide, poster: guidePoster)
-        for cmd in [
-            Command.click(x: 500, y: 500, button: .left, count: 1),
-            Command.type(text: "hello"),
-            Command.press(keys: ["cmd", "delete"]),
-        ] {
-            let out = guideExec.execute(cmd, mapping: map)
-            #expect(!out.ok && out.via == "none")
-        }
-        #expect(guidePoster.log.isEmpty, "Guide mode must never post any OS event")
+        #expect(!recPoster.log.isEmpty)
 
         let target = ProcessIdentity(pid: 61001, startSec: 1, startUsec: 0)
         let bgExec = Executor(mode: .background, targetApp: "Finder")

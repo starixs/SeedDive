@@ -106,6 +106,7 @@ def wire_result(observed, *, fields=None, line=TYPE, mode="background", before=N
     async def run():
         s = await session()
         try:
+            s.modes.add(mode)
             s.mode, s.cmd_id = mode, "c_000000000001"
             if fields:
                 s.elements.receive(fields)
@@ -189,9 +190,9 @@ def test_canonically_identical_and_capped_identifiers_are_not_distinct_fields():
     assert wire_result(dict(RECEIPT, id="n" * 200), fields=fields) is None
 
 
-def test_no_interference_with_failures_dry_runs_or_untargeted_typing():
+def test_no_interference_with_failures_or_untargeted_typing():
     assert wire_result(RECEIPT, error="type_unverified") == "type_unverified"
-    assert wire_result(RECEIPT, mode="dry-run") is None
+    assert wire_result(RECEIPT, mode="drive") is None
     assert wire_result(RECEIPT, line='type "kite"') is None
 
 

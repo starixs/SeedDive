@@ -1777,7 +1777,6 @@ class QwenDirectLiveAgent:
         speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
         authority: _TurnAuthority | None = None,
         text_input: bool = False,
-        selection: Any = None,
         readonly: bool = False,
         prestreamed_audio: bool = False,
     ) -> bool:
@@ -1796,7 +1795,6 @@ class QwenDirectLiveAgent:
             app=app_name,
             last_scroll=self._last_fast_lane_scroll,
             pending_ask_options=self._pending_ask_options,
-            has_selection=selection is not None,
             readonly=readonly,
             allow_open=self._can_open() and self._target_valid(),
         )
@@ -1831,7 +1829,6 @@ class QwenDirectLiveAgent:
             self.enable_roi_guard
             and intent.kind == "click"
             and planned.target_norm is not None
-            and self.s.mode not in ("guide", "dry-run")
         ):
             newest = self._newest_roi_frame(raw_frame)
             if newest is not None:
@@ -1947,7 +1944,6 @@ class QwenDirectLiveAgent:
         text: str,
         *,
         pointer: tuple[int, int] | None = None,
-        selection: Any = None,
     ) -> bool:
         """Queue a typed user instruction on this live agent, superseding any active turn."""
         cleaned = text.strip()
@@ -1965,7 +1961,7 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
-        self._queue.put_nowait(("text", (cleaned, cursor, selection, authority)))
+        self._queue.put_nowait(("text", (cleaned, cursor, authority)))
         return True
 
     def _current_page_key(self) -> tuple[str, str]:
@@ -1995,10 +1991,9 @@ class QwenDirectLiveAgent:
         *,
         text_input: bool = False,
         authority: _TurnAuthority | None = None,
-        selection: Any = None,
     ) -> bool:
         """Hand off an explicit long strategy (e.g. 2048) to the local verified strategy runner."""
-        if selection is not None or not self._can_try_live_strategy(text):
+        if not self._can_try_live_strategy(text):
             return False
         if authority is not None and (reason := self._turn_block_reason(authority)):
             await self._reject_blocked(reason, text_input=text_input)
@@ -2020,7 +2015,6 @@ class QwenDirectLiveAgent:
         text: str,
         *,
         pointer: tuple[int, int] | None = None,
-        selection: Any = None,
     ) -> None:
         """Run one typed turn without opening a microphone, then close the model socket."""
         cleaned = text.strip()
@@ -2039,7 +2033,7 @@ class QwenDirectLiveAgent:
         self._opened = None
         self._opened_windows_fg = None
         try:
-            if await self._try_live_strategy(cleaned, text_input=True, authority=authority, selection=selection):
+            if await self._try_live_strategy(cleaned, text_input=True, authority=authority):
                 return
             if await self._try_local_fast_lane(
                 cleaned,
@@ -2047,7 +2041,6 @@ class QwenDirectLiveAgent:
                 speech_cursor=cursor,
                 authority=authority,
                 text_input=True,
-                selection=selection,
             ):
                 return
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
@@ -2065,7 +2058,6 @@ class QwenDirectLiveAgent:
                 speech_cursor=cursor,
                 authority=authority,
                 text_input=True,
-                selection=selection,
                 skip_fast_lane=True,
             )
         finally:
@@ -2157,7 +2149,7 @@ class QwenDirectLiveAgent:
                     break
                 continue
             if kind == "text":
-                text_cmd, cursor, selection, authority = payload
+                text_cmd, cursor, authority = payload
                 if self._active_turn is not None and not self._active_turn.done():
                     self._cancel_event.set()
                     self._active_turn.cancel()
@@ -2173,7 +2165,6 @@ class QwenDirectLiveAgent:
                         speech_cursor=cursor,
                         authority=authority,
                         text_input=True,
-                        selection=selection,
                     )
                 )
                 self.turn = self._active_turn
@@ -2228,7 +2219,6 @@ class QwenDirectLiveAgent:
         inbox = getattr(self.s, "display_inbox", None)
         return (
             self.s.mode,
-            self.s.consent,
             self.s.capture_mode,
             self.s.target_app,
             self.s.display,
@@ -2475,7 +2465,6 @@ class QwenDirectLiveAgent:
         authority: _TurnAuthority | None = None,
         local_transcript: str = "",
         text_input: bool = False,
-        selection: Any = None,
         skip_fast_lane: bool = False,
     ) -> None:
         if stop and audio_pcm:
@@ -2539,21 +2528,6 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        if text_input and selection is not None:
-            resolved = selection() if callable(selection) else selection
-            if resolved is None:
-                await self._emit_reply("共享画面已变，位置没有送出。请在同一画面重新指一次。", text_input=True)
-                if not self._closed and not self.s.stopping:
-                    await self.s.label("Listening")
-                self._busy = False
-                return
-            sel_frame, sel_points = resolved
-            coords = ", ".join(
-                f"{chr(65 + idx)}=({logical_to_norm(px, py, sel_frame.width, sel_frame.height)[0]}, "
-                f"{logical_to_norm(px, py, sel_frame.width, sel_frame.height)[1]})"
-                for idx, (px, py) in enumerate(sel_points)
-            )
-            pending_text = f"[用户标记位置: {coords}]\n{pending_text}".rstrip()
         current_live_ctx = self._current_live_context()
         if current_live_ctx != self._synced_live_context or self._can_open() != self._synced_open_enabled:
             self.context.system_prompt = self._build_system_prompt(mark_synced=True)
@@ -2586,7 +2560,6 @@ class QwenDirectLiveAgent:
                     fast_lane_text,
                     text_input=text_input,
                     authority=turn_authority,
-                    selection=selection,
                 )
             except BaseException:
                 self._busy = False
@@ -2607,7 +2580,6 @@ class QwenDirectLiveAgent:
                     speech_cursor=speech_cursor,
                     authority=turn_authority,
                     text_input=text_input,
-                    selection=selection,
                     readonly=readonly_intent,
                     prestreamed_audio=prestreamed_audio,
                 )
@@ -2622,13 +2594,9 @@ class QwenDirectLiveAgent:
                 self._busy = False
                 self._arm_idle_disconnect()
                 return
-        if self.s.mode == "guide":
-            pending_text = (
-                "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
-            ).rstrip()
-        elif display_readonly and self.s.mode != "dry-run":
+        if display_readonly:
             pending_text = f"{_READONLY_DISPLAY_HINT}\n{pending_text}".rstrip()
-        elif readonly_intent and self.s.mode != "dry-run":
+        elif readonly_intent:
             pending_text = f"{_READONLY_HINT}\n{pending_text}".rstrip()
         if (audio_pcm or text_input) and self._unconfirmed:
             # The warm socket still has the model's proposed lines, including
@@ -2901,7 +2869,7 @@ class QwenDirectLiveAgent:
                 pending_text = ""
                 pending_pcm = None
                 pending_prestreamed = False
-                if not step_pcm and readonly_intent and self.s.mode not in ("guide", "dry-run"):
+                if not step_pcm and readonly_intent:
                     base_text = step_text or turn_rec.user_text
                     if _READONLY_HINT not in base_text:
                         step_text = f"{base_text}\n{_READONLY_HINT}" if base_text else _READONLY_HINT
@@ -3159,12 +3127,8 @@ class QwenDirectLiveAgent:
                                 next_tier = "inspect"
                                 next_inspect_src = "click_loop"
                         if control == "blocked":
-                            # Keep the visual guidance and any explicit observation step.
-                            blocked_by = (
-                                "guide"
-                                if rcpt == "blocked_mode:guide"
-                                else ("read_only_display" if rcpt == "read_only_display" else "readonly")
-                            )
+                            # Keep the visual annotations and any explicit observation step.
+                            blocked_by = "read_only_display" if rcpt == "read_only_display" else "readonly"
                             control = "continue"
                         elif control == "inspect":
                             next_tier = "inspect"
@@ -3379,19 +3343,11 @@ class QwenDirectLiveAgent:
                 if blocked_by and control == "continue" and not self.adapter.last_telemetry.error:
                     control = "blocked"
                     if not executed:
-                        executed.append(
-                            "blocked_mode:guide"
-                            if blocked_by == "guide"
-                            else ("read_only_display" if blocked_by == "read_only_display" else "blocked_readonly")
-                        )
+                        executed.append("read_only_display" if blocked_by == "read_only_display" else "blocked_readonly")
                     notice = (
-                        "当前为指导模式，未执行键鼠操作。"
-                        if blocked_by == "guide"
-                        else (
-                            "目标屏幕为只读参考屏，未执行操作。请在「隐私与共享」里将该屏设为操作屏后再试。"
-                            if blocked_by == "read_only_display"
-                            else "当前请求仅做说明或标注，未执行键鼠操作。"
-                        )
+                        "目标屏幕为只读参考屏，未执行操作。请在「隐私与共享」里将该屏设为操作屏后再试。"
+                        if blocked_by == "read_only_display"
+                        else "当前请求仅做说明或标注，未执行键鼠操作。"
                     )
                     await self._emit_reply(notice, text_input=text_input)
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
@@ -3619,7 +3575,6 @@ class QwenDirectLiveAgent:
                 and not self._closed
                 and not revoked_mid_turn
                 and (audio_pcm or text_input)
-                and self.s.mode != "dry-run"
                 and not contains_sensitive_secret(completed_title)
             ):
                 self._last_reported_goal = goal_key
@@ -3674,12 +3629,7 @@ class QwenDirectLiveAgent:
                         self._arm_idle_disconnect()
 
     def _can_open(self) -> bool:
-        return (
-            not self.bypass_gate
-            and offers_open(self.s)
-            and self.s.mode in self.s.modes
-            and (self.s.mode != "drive" or self.s.consent)
-        )
+        return not self.bypass_gate and offers_open(self.s) and self.s.mode in self.s.modes
 
     def _target_valid(self) -> bool:
         if not self._can_open():
@@ -3885,7 +3835,6 @@ class QwenDirectLiveAgent:
         # Pre-click anti-loop guard: block a 3rd blind click inside the same 16px dead zone.
         if (
             progress is not None
-            and self.s.mode not in ("guide", "dry-run")
             and not readonly
             and cmd.verb in ("click", "double_click", "right_click")
         ):
@@ -3906,7 +3855,6 @@ class QwenDirectLiveAgent:
         # Pre-click `<0.1 ms` zero-decode ROI mutation guard: consume Metal 32x32 RGB tile grid first.
         if (
             self.enable_roi_guard
-            and self.s.mode not in ("guide", "dry-run")
             and not readonly
             and cmd.verb in ("click", "double_click", "right_click")
         ):
@@ -3938,7 +3886,7 @@ class QwenDirectLiveAgent:
             return "invalid_line", "failed"
 
         mode = self.s.mode
-        ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly, mode=mode)
+        ro_decision = evaluate_readonly_dispatch(parsed.verb, readonly=readonly)
         if ro_decision.blocked:
             if ro_decision.receipt == "blocked_readonly":
                 if display_readonly:

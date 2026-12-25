@@ -338,7 +338,7 @@ def wire_gate_verdicts(reported, lines, gate_held=()):
     async def go():
         s = Session(Config(decider="fake"))
         try:
-            s.mode = "dry-run"
+            s.mode = "drive"
             s.platform = "macos"
             s.cmd_id = "c_test"
             s.state["held"] = reported

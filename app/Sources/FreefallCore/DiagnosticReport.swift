@@ -182,7 +182,7 @@ public enum DiagnosticReport {
         "agent": ["skydive", "planner", "seed"],
         "ev": ["session_start", "step", "tool", "turn_end", "session_end"],
         "in": ["voice", "text", "wake", "routine", "other"],
-        "mode": ["drive", "background", "guide", "dry-run", "other"],
+        "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
         "tier": ["cruise", "inspect", "recalled", "other"],
         "inspect_src": ["none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn", "other"],
@@ -213,7 +213,7 @@ public enum DiagnosticReport {
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
         "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
         "skipped_stale_context", "stale_target", "stale_view", "no_ack", "effect_unknown",
-        "rejected", "blocked_readonly", "blocked_mode_guide", "open_not_found",
+        "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
     ]

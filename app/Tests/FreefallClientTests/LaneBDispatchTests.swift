@@ -13,7 +13,6 @@ import Testing
                          confirmations: Bool = true) -> ClientSession {
         var config = SessionConfig()
         config.mode = mode
-        config.driveConsent = true
         config.captureEnabled = false
         config.inputTap = false
         config.seedDirect = true
@@ -410,7 +409,6 @@ extension LaneBNativeBoundaryTests {
     @MainActor @Test func idleDoubleEscapeRecordsOneStopAndTapFailureRefusesDrive() throws {
         var cfg = SessionConfig()
         cfg.mode = .drive
-        cfg.driveConsent = true
         cfg.captureEnabled = false
         let session = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
         session.start(installTap: { _ in false }, ready: { Issue.record("Connected without takeover tap") })

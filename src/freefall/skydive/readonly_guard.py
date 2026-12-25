@@ -21,7 +21,7 @@ READONLY_BLOCKED_VERBS = frozenset(MUTATING | {"move", "release"})
 
 @dataclass(frozen=True)
 class ReadonlyDecision:
-    """Result of evaluating a parsed command verb under mode + readonly state."""
+    """Result of evaluating a parsed command verb under turn readonly state."""
 
     blocked: bool
     receipt: str
@@ -33,25 +33,10 @@ def evaluate_readonly_dispatch(
     verb: str,
     *,
     readonly: bool,
-    mode: str,
 ) -> ReadonlyDecision:
     """Evaluate server-side pre-block and client-side wire `readonly_mode` flag."""
     is_blocked_input = verb in READONLY_BLOCKED_VERBS
 
-    if mode == "guide":
-        return ReadonlyDecision(
-            blocked=True,
-            receipt="blocked_mode:guide",
-            control="blocked",
-            wire_readonly_mode=True,
-        )
-    if mode == "dry-run":
-        return ReadonlyDecision(
-            blocked=True,
-            receipt="blocked_mode:dry-run",
-            control="failed",
-            wire_readonly_mode=True if readonly else None,
-        )
     if readonly:
         if is_blocked_input:
             return ReadonlyDecision(

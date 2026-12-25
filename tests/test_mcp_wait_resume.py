@@ -49,7 +49,7 @@ def test_resume_wait_on_the_original_task(monkeypatch, tmp_path):
                 answer.set_result(reply)
                 await session.job
 
-        brain = SimpleNamespace(run=plan, cfg=SimpleNamespace(guide=False), said=[])
+        brain = SimpleNamespace(run=plan, cfg=SimpleNamespace(mode="drive"), said=[])
         monkeypatch.setattr(session, "brain", lambda *a, **kw: brain)
         poll_clock(monkeypatch, poll)
         async with asyncio.timeout(5), create_connected_server_and_client_session(mcp.build(session)) as client:

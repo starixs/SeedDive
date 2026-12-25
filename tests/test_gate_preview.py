@@ -22,7 +22,7 @@ def planner(monkeypatch, *lines):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
 
 
-async def run_task(mode="dry-run", approve=True, stop_when=None):
+async def run_task(mode="drive", approve=True, stop_when=None):
     """Every event of one typed task: commands acknowledged, confirmations
     answered with `approve`, until the task ends (or, after a declined
     confirmation, half a second later, then Stop)."""
@@ -43,6 +43,10 @@ async def run_task(mode="dry-run", approve=True, stop_when=None):
                 if e["type"] == "computer.commands":
                     for c in d["cmds"]:
                         await ack(ws, c)
+                        if c["line"].startswith("click"):
+                            from test_server import frame
+                            seq = s.ring.seq + 1
+                            await ws.send(frame(seq, color="gray"))
                 elif e["type"] == "confirm.request":
                     await send(ws, "confirm.reply", confirm_id=d["confirm_id"], approved=approve)
                     if not approve and declined_at is None:

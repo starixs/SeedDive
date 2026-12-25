@@ -29,7 +29,7 @@ async def conversation(spec, speaker, pcm, expected):
         turn_busy=lambda: False,
         stopping=False,
         acting=False,
-        mode="guide",
+        mode="drive",
         target_app=None,
         capture_mode="screen",
         display=1,

@@ -37,8 +37,8 @@ def create():
         displays=displays(),
         capture="screen",
         capabilities=["live.shared-displays", CAPABILITY],
-        mode="dry-run",
-        modes=["dry-run"],
+        mode="drive",
+        modes=["drive"],
     )
 
 

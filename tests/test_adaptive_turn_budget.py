@@ -120,14 +120,12 @@ def test_mode_turn_limits_define_soft_and_hard_budgets():
     assert (BACKGROUND_MAX_TURNS_HARD, DRIVE_MAX_TURNS_HARD) == (10, 16)
     assert cfg.turn_limits_for("drive") == (10, 16)
     assert cfg.turn_limits_for("background") == (6, 10)
-    assert cfg.turn_limits_for("guide") == (6, 6)
-    assert cfg.turn_limits_for("dry-run") == (6, 6)
 
 
 @pytest.mark.parametrize("turns", [1, 4, 8, 25])
 def test_explicit_user_max_turns_caps_both_soft_and_hard_in_every_mode(turns):
     cfg = Config(max_turns=turns)
-    for mode in ("drive", "background", "guide", "dry-run"):
+    for mode in ("drive", "background"):
         assert cfg.turn_limits_for(mode) == (turns, turns)
 
 
@@ -138,8 +136,6 @@ def test_explicit_user_max_turns_caps_both_soft_and_hard_in_every_mode(turns):
         ("drive", True, {}, (10, 16)),
         ("background", False, {}, (6, 10)),
         ("background", True, {}, (6, 10)),
-        ("guide", False, {}, (6, 6)),
-        ("dry-run", False, {}, (6, 6)),
         ("drive", False, {"max_turns": 7}, (7, 7)),
         ("background", True, {"max_turns": 12}, (12, 12)),
     ],
@@ -148,7 +144,7 @@ def test_session_wires_soft_and_hard_turn_limits_across_modes_and_scopes(mode, p
     async def run():
         s = Session(Config(provider="fake", decider="fake", **cfg))
         s.local = False
-        s.mode, s.consent, s.modes = mode, True, {"dry-run", "background", "drive", "guide"}
+        s.mode, s.modes = mode, {"background", "drive"}
         if private:
             s.capture_mode = "app"
             s.target_app = "Finder"
@@ -233,16 +229,6 @@ def test_endless_genuine_progress_caps_strictly_at_hard_limit():
     assert result.stop_detail == "hard_limit"
     assert _clicks(backend) == 5
     assert len(planner.calls) == 5
-
-
-@pytest.mark.parametrize("mode_kw", [{"guide": True}, {"dry_run": True}])
-def test_guide_and_dry_run_never_auto_extend(mode_kw):
-    script = "inspect 10 10 100 100\n" if mode_kw.get("guide") else [f"click {100 + i * 20} 100\n" for i in range(6)]
-    brain, _, _, _ = make(script, max_turns=3, max_turns_hard=6, early_done_threshold=None, **mode_kw)
-    result = asyncio.run(brain.run("check screen"))
-    assert result.status == "max_turns"
-    assert result.turns == 3
-    assert result.extensions == 0
 
 
 # ------------------------------------------------------------------ anti-stall / noise / oscillation
@@ -493,7 +479,7 @@ def test_session_records_sanitized_continuation_context_on_max_turns():
 
         try:
             await session.plan(
-                SimpleNamespace(run=fake_run, cfg=SimpleNamespace(guide=False), said=[]),
+                SimpleNamespace(run=fake_run, cfg=SimpleNamespace(mode="drive"), said=[]),
                 task,
             )
             return session.history, [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
@@ -635,8 +621,6 @@ def test_fixed_turn_budget_last_turn_early_done_waits_for_matching_late_elements
         (["click 670 475\n"], {"early_done_threshold": 0.8}, True, False),
         (["wait 10\n"], {"early_done_threshold": 0.8}, False, False),
         (["click 670 475\n"], {"early_done_threshold": 0.8}, False, True),
-        (["click 670 475\n"], {"dry_run": True, "early_done_threshold": 0.8}, False, False),
-        (["inspect 10 10 100 100\n"], {"guide": True, "early_done_threshold": 0.8}, False, False),
         (['open "Safari"\n'], {"app_client": True, "early_done_threshold": 0.8}, False, False),
     ],
 )
@@ -650,7 +634,7 @@ def test_fixed_turn_budget_skips_elements_wait_without_last_turn_verification(
     async def run():
         held = False
         kw = dict(max_turns=1, max_turns_hard=None, **cfg)
-        brain, _, _, _ = make(script, **kw) if (kw.get("dry_run") or kw.get("guide")) else _live(script, **kw)
+        brain, _, _, _ = _live(script, **kw)
         if clear_decider:
             brain.decider = None
         brain.elements = elements

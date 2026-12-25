@@ -69,16 +69,16 @@ class _ChunkedAdapter(ModelSessionAdapter):
             self.last_telemetry.error = self._error
 
 
-def _mac_session(mode: str = "guide"):
+def _mac_session(mode: str = "drive"):
     holder: list[Session | None] = [None]
     ws = _FakeWS(holder)
     s = holder[0] = Session(Config(stt="none"), ws)
-    s.mode, s.consent = mode, mode == "drive"
+    s.mode = mode
     s.modes.add(mode)
     return s, ws
 
 
-def _windows_session(monkeypatch, mode: str = "guide"):
+def _windows_session(monkeypatch, mode: str = "drive"):
     s = Client("success").session
     s.platform, s.owner, s.desktop, s.mode = "windows", True, windows_ui, mode
     s.modes.add(mode)
@@ -258,8 +258,8 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
     ]
 
     async def run():
-        s_mac, ws = _mac_session("guide")
-        s_win, ask = _windows_session(monkeypatch, "guide")
+        s_mac, ws = _mac_session("drive")
+        s_win, ask = _windows_session(monkeypatch, "drive")
         a_mac = s_mac.live = QwenDirectLiveAgent(s_mac, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
         a_win = s_win.live = QwenDirectLiveAgent(s_win, RAIXIS_SKYDIVE, stream_dsl_deltas=True)
         a_win.adapter = _ChunkedAdapter(chunks)
@@ -337,10 +337,10 @@ def test_failed_windows_ink_segment_never_replays_the_line(monkeypatch):
 @pytest.mark.parametrize("reason", ["takeover", "model_error", "unclosed_quote"])
 def test_streamed_callout_cancel_clears_mac_and_windows(monkeypatch, reason):
     async def run(platform: str):
-        s, ws = _mac_session("guide") if platform == "mac" else (None, None)
+        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
         ask = None
         if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "guide")
+            s, ask = _windows_session(monkeypatch, "drive")
 
         async def do_cancel():
             agent._cancel_event.set()
@@ -379,7 +379,7 @@ def test_streamed_callout_cancel_clears_mac_and_windows(monkeypatch, reason):
 
 def test_invalid_followup_callout_preserves_committed_overlay():
     async def run():
-        s, ws = _mac_session("guide")
+        s, ws = _mac_session("drive")
         chunks = ['callout 420 280 tone=info "已确认提示"\n', 'callout 1200 280 tone=warn "越界无效"\n', "done ok\n"]
         agent = s.live = QwenDirectLiveAgent(s, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
         await agent.start()
@@ -417,14 +417,14 @@ def test_callout_and_malformed_lines_never_dispatch_input_in_drive_or_guide(monk
         finally:
             await agent.close()
 
-    async def run_guide():
-        s, ask = _windows_session(monkeypatch, "guide")
+    async def run_readonly():
+        s, ask = _windows_session(monkeypatch, "drive")
         reply = 'click 500 500\ntype 误输入\ncallout 420 280 tone=warn "请用户自行确认"\narrow 100 100 420 280 tone=error "指向这里"\ndone 仅提示\n'
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([reply]), stream_dsl_deltas=True)
         await agent.start()
         try:
             s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "别点只标注", text_input=True)
             assert agent.stats["commands_dispatched"] == 0
             assert {"text", "arrow"} <= {c.kwargs["shape"] for c in ask.await_args_list}
             assert (
@@ -435,7 +435,7 @@ def test_callout_and_malformed_lines_never_dispatch_input_in_drive_or_guide(monk
             await agent.close()
 
     asyncio.run(run_drive())
-    asyncio.run(run_guide())
+    asyncio.run(run_readonly())
 
 
 def test_skydive_runtime_executes_streamed_callout():
@@ -494,10 +494,10 @@ def test_option_split_and_followup_error_preserve_committed_overlay(monkeypatch,
     expected = [("text", "已确认提示")] if case == "option_split" else [("text", "已确认"), ("text", "已确认提示")]
 
     async def run(platform: str):
-        s, ws = _mac_session("guide") if platform == "mac" else (None, None)
+        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
         ask = None
         if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "guide")
+            s, ask = _windows_session(monkeypatch, "drive")
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=_ChunkedAdapter(chunks, error=error), stream_dsl_deltas=True, max_steps=1
         )
@@ -526,10 +526,10 @@ def test_option_split_and_followup_error_preserve_committed_overlay(monkeypatch,
 )
 def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
     async def run(platform: str):
-        s, ws = _mac_session("guide") if platform == "mac" else (None, None)
+        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
         ask = None
         if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "guide")
+            s, ask = _windows_session(monkeypatch, "drive")
 
         async def trigger_hold():
             s.note_frames_held("secure")

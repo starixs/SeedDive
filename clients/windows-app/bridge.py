@@ -85,7 +85,7 @@ _ROUTED_COMPANIES = {
     "microsoft": "Microsoft",
     "cohere": "Cohere",
 }
-MODES = {"dry-run": "预演", "guide": "指导", "background": "后台操作", "drive": "前台控制"}
+MODES = {"drive": "前台控制", "background": "后台操作"}
 send_lock = threading.Lock()
 
 
@@ -310,8 +310,8 @@ def live_route(speech, profile):
 
 
 def text_live_provider(provider, mode, profile):
-    """Route drive/guide typed commands through hosted Qwen Live when the verified account supports it."""
-    if provider == "raixis" and mode in ("drive", "guide") and profile and profile.get("qwenRealtime") is True:
+    """Route typed commands through hosted Qwen Live when the verified account supports it."""
+    if provider == "raixis" and mode in ("drive", "background") and profile and profile.get("qwenRealtime") is True:
         return RAIXIS_QWEN_LIVE
     return None
 
@@ -738,11 +738,10 @@ def task_args(mode, app, text, *, island=False):
         args.append("--island-task")
     elif not app and mode == "background":
         args.append("--desktop-background")
-    if args:
-        mode = "dry-run"  # The client upgrades only a verified desktop launch.
     if app:
         args += ["--private", app]
-    return args + ["--mode", mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
+    cli_mode = "drive" if (island or (not app and mode == "background")) else mode
+    return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
@@ -1603,10 +1602,10 @@ class Task:
                 not island
                 or route[0] != "raixis"
                 or route[1] not in ("raixis-live", "local-live")
-                or req.get("mode") not in ("drive", "guide", "dry-run")
+                or req.get("mode") not in ("drive", "background")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
-                raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台、指导或预演模式。")
+                raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
             if req["speech"] == "local-live":
                 local_model(req)
             self.live_id = req["stream"]
@@ -1650,8 +1649,6 @@ class Task:
         app, description, original_pin = selected
         pin = original_pin.copy()
         mode, text = req["mode"], req["text"].strip()
-        if mode == "drive" and req.get("drive") is not True:
-            raise Failure("请先在安全设置中开启前台控制。")
         spec, label, cost, service_keys = service
         profile = None
         if self.provider == "raixis":
@@ -2246,7 +2243,7 @@ def record_history_entry(req, *, status, result, started):
             id=f"{int(started * 1000)}-{os.getpid()}",
             title=title,
             status=status,
-            mode=str(req.get("mode") or "dry-run"),
+            mode=str(req.get("mode") or "drive"),
             provider=str(req.get("provider") or "raixis"),
             scope=str(req.get("label") or req.get("scope") or ""),
             result=redact(str(result or "").strip())[:600],

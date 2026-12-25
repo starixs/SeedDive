@@ -23,7 +23,7 @@ import Testing
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))  // Live's company accepted
     state.overlay.model.set(state: .listening)
 
-    state.mode = .guide  // closes the session and reconnects because Live is on
+    state.mode = .drive  // closes the session and reconnects because Live is on
 
     #expect(starts == 1)
     #expect(state.status == .unreachable("The brain could not start."))
@@ -105,7 +105,7 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     state.live = true
     var starts = 0
     state.ensureBrain = { _, _ in starts += 1 }
-    state.mode = .guide
+    state.mode = .drive
     #expect(!state.live && state.session == nil && starts == 0)
     state.voiceLocal = true
     state.setLive(true)

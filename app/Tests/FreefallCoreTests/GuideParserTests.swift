@@ -47,19 +47,12 @@ import Testing
         #expect(rejected("ink wiggle 1 2")?.contains("ink needs") == true)
     }
 
-    @Test func onlyShowingLinesAreGuideSafe() {
-        let acting = [#"open "Safari""#, "move 5 5", "click 5 5", "double 5 5", "drag 1 1 9 9", "scroll 5 5 0 40", #"type "hi""#, "press return",
-                      "hold shift", "release shift", "release all", "hold mouse", "release mouse", "press #1", #"type #1 "Jev""#, "focus #1"]
+    @Test func showLinesAreNonMutating() {
         let showing = [#"say "hi""#, #"point 40 18 "Search""#, "point #2", "circle 40 18 10", "arrow 10 80 40 18",
                        "highlight 4 10 80 16", "clear", "wait 10", #"note "x""#, "inspect 0 0 10 10", #"done "ok""#, #"task add "x""#]
-        for line in acting {
-            let c = cmd(line)
-            #expect(c != nil && c?.isGuideSafe == false, "\(line)")
-        }
         for line in showing {
             let c = cmd(line)
-            #expect(c != nil && c?.isGuideSafe == true, "\(line)")
-            #expect(c?.isMutating == false, "\(line)")
+            #expect(c != nil && c?.isMutating == false, "\(line)")
         }
         #expect(cmd("point 1 1")?.isShow == true && cmd(#"say "x""#)?.isShow == false)
     }
@@ -74,9 +67,14 @@ import Testing
         }
     }
 
-    @Test func scriptedProviderMayGuide() {
-        #expect(BrainLaunch.effectiveMode(requested: .guide, provider: "Demo", driveConsent: false) == .guide)
-        #expect(BrainLaunch.effectiveMode(requested: .drive, provider: "Demo", driveConsent: true) == .dryRun)
-        #expect(SessionCreate(displays: [], mode: .guide, inputBackend: "none").modes == ["dry-run", "guide"])
+    @Test func inputModeHasOnlyDriveAndBackgroundWithDriveDefault() {
+        #expect(InputMode.allCases == [.drive, .background])
+        #expect(InputMode.defaultMode == .drive)
+        #expect(InputMode.fromPersisted(nil) == .drive)
+        #expect(InputMode.fromPersisted("guide") == .drive)
+        #expect(InputMode.fromPersisted("dry-run") == .drive)
+        #expect(InputMode.fromPersisted("background") == .background)
+        #expect(SessionCreate(displays: [], mode: .drive, inputBackend: "cgevent").modes == ["drive"])
+        #expect(SessionCreate(displays: [], mode: .background, inputBackend: "ax+pid").modes == ["background"])
     }
 }

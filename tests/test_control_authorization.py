@@ -18,7 +18,6 @@ def test_card_needs_live_mic_and_client_decision(monkeypatch, text, match):
             s.capabilities = set(s.capabilities) | {"ax.controls"}
             s.current = 3
             s.user_tasks.add(3)
-            s.consent = True
             a = s.live
             card = asyncio.create_task(
                 s.request("id", "confirm.request", 2, confirm_id="id", cmd_id="step", summary="发送", countdown_s=10)

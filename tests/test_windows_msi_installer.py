@@ -229,9 +229,9 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
-    # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("No clicks or keystrokes during a preview.")
-    assert notice < START.index('"%CLIENT%"') and "Review each planned step before acting." in START
+    # Says plainly, before anything, that Windows starts in foreground (drive) mode with Esc-twice stop.
+    notice = START.index("Foreground (drive) by default; move mouse to take over.")
+    assert notice < START.index('"%CLIENT%"') and "Press Esc twice to end a task." in START
     assert 'start "StarDive brain" /min "%HERE%stardive-brain.cmd" --only-named-hosted' in body
     # The MSI adds only bin to PATH. Display a command without running it.
     timeout = START.split("echo The brain did not answer within a minute.", 1)[1].split("pause", 1)[0]
@@ -243,7 +243,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
     assert '"!CLIENT!" --text "!TASK!"' in body
-    assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    assert "--mode" not in body, "the Start menu entry runs in the client's default mode, drive"
 
 
 _FAKE_CLIENT = r"""@echo off

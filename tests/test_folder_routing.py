@@ -11,7 +11,7 @@ from test_completion_feedback import listing
 from test_typed_element_receipt import session
 
 
-@pytest.mark.parametrize("mode", ["guide", "dry-run", "drive", "background"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
     "task,rows,planned",
     [
@@ -34,7 +34,6 @@ def test_open_route_uses_the_original_request(monkeypatch, mode, task, rows, pla
             s.mode = mode
             s.modes = {mode}
             s.platform = "macos"
-            s.consent = True
             frame = s.ring.push(Frame(b"finder", 1280, 831, s.clock.now()))
             s.elements.put(listing(frame.seq, "Home", rows))
             s.start_instant = Mock()
@@ -121,14 +120,14 @@ def test_full_truncated_table_may_lose_the_status_bar(monkeypatch, kind, header,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["guide", "dry-run", "drive", "background"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 def test_directory_capable_screen_keeps_full_app_like_folder_name(monkeypatch, mode):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
         s = await session()
         try:
-            s.mode, s.modes, s.platform, s.consent = mode, {mode}, "macos", True
+            s.mode, s.modes, s.platform = mode, {mode}, "macos"
             s.capture_mode, s.target_app = "screen", None
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory"}
             s.ring.push(Frame(b"finder", 1280, 831, s.clock.now()))

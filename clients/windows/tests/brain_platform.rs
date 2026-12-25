@@ -80,8 +80,8 @@ fn the_brain_plans_ctrl_for_the_windows_client() {
             break;
         }
     }
-    let planned = c.results[0].observed.as_ref().unwrap()["planned"].to_string();
-    assert!(planned.contains("key_down control"), "{planned}");
-    assert!(!planned.contains("cmd"), "{planned}");
-    assert!(h.posted.borrow().is_empty(), "dry-run posts nothing");
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    let joined = posted.join(" ");
+    assert!(joined.contains("key_down control"), "{joined}");
+    assert!(!joined.contains("cmd"), "{joined}");
 }

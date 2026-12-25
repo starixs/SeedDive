@@ -3,12 +3,12 @@
 //! ```text
 //! stardive-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session]
 //!                  [--text "..." | --stay SECONDS]
-//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
+//!                  [--mode drive|background] [--private NAME] [--seconds N]
 //! ```
 //!
-//! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
-//! scripted accessibility tree, input recorder): nothing on this machine is
-//! captured or touched. Without `--fake` the OS backends are used once they
+//! Drive (foreground) is the default. `--fake` uses the fake backends (fixture
+//! frame, scripted accessibility tree, input recorder): nothing on this machine
+//! is captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
-        mode: Mode::DryRun,
+        mode: Mode::Drive,
         private: None,
         fake: false,
         seconds: 30,
@@ -80,7 +80,7 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
                 ));
             }
             "--text" => a.text = Some(value()?),
-            "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
+            "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is drive or background")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--stay" => a.stay = value()?.parse().map_err(|_| "stay must be a number of seconds")?,
@@ -89,11 +89,6 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
             "--help" | "-h" => help = true,
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
-    }
-    // Headless arguments cannot grant Drive. The Windows GUI entry point
-    // asks separately for a single, owned, private task after parsing.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // session.create limits target_app to 256 Unicode characters.
     if a.private.as_ref().is_some_and(|name| name.chars().count() > 256) {
@@ -115,7 +110,7 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
     Ok((!help).then_some(a))
 }
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--private NAME] [--seconds N] [--yes]";
 
 /// Print a local help page without starting a service, opening a capture
 /// portal or requesting input permissions. Keep machine-readable runs quiet.
@@ -140,19 +135,18 @@ fn print_local(arg: &str, name: &str, platform: &str, extra: Option<&str>) -> bo
         "-h" | "--help" => {
             println!("StarDive {version}   /   {platform} preview\n");
             println!("usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]");
-            println!("       [--mode dry-run|background|guide] [--private NAME]");
+            println!("       [--mode drive|background] [--private NAME]");
             println!("       [--fake] [--seconds N] [--yes]");
             if let Some(line) = extra {
                 println!("{line}");
             }
-            println!("\n  dry-run      Preview the plan without clicking or typing (default).");
-            println!("  guide        Ask for guidance. You control the desktop.");
+            println!("\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop.");
             println!("  background   Send input to the selected app. Press Esc twice to stop.");
             println!("\n--text runs one task. A positive --stay keeps the session open for MCP.");
-            println!("Both share the full display by default, even in dry-run. Use --private for one app.");
+            println!("Both share the full display by default. Use --private for one app.");
             println!("--fake uses a synthetic desktop. --yes accepts the data recipients.");
             println!("For a connection check, omit --text and --stay (--stay 0 is the default).");
-            println!("\nTry  {name} --fake --mode dry-run --text \"find the search field\"");
+            println!("\nTry  {name} --fake --mode drive --text \"find the search field\"");
         }
         _ => return false,
     }
@@ -164,9 +158,8 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     pid: 4242,
     start_time: 1,
 };
-/// Brain errors that refuse the request itself: the model has no key, or a
-/// scripted demo model was asked to act outside dry-run.
-const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
+/// Brain errors that refuse the request itself (e.g. missing API key).
+const REFUSED_REQUEST: [&str; 1] = ["missing_key"];
 /// What a connection check prints when there is no task or positive stay.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -311,12 +304,10 @@ pub fn run_with_output(
         && client_name.starts_with("stardive-windows/")
         && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     cfg.mode = a.mode;
-    if a.mode == Mode::Drive || (a.mode == Mode::Background && a.private.is_none()) {
+    if a.mode == Mode::Background && a.private.is_none() {
         if !verified || a.fake || cfg.platform.as_deref() != Some("windows") || !a.yes || a.text.is_none() {
             return Err("control requires an authorized desktop session".into());
         }
-        // The Windows entry point obtains separate, native consent for this run.
-        cfg.drive_consent = a.mode == Mode::Drive;
     }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -340,7 +331,7 @@ pub fn run_with_output(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
-    if verified && cfg!(windows) && matches!(a.mode, Mode::Drive | Mode::DryRun) {
+    if verified && cfg!(windows) && a.mode == Mode::Drive {
         use crate::safety::PointerTolerance;
         c.set_pointer_tolerance(match std::env::var("STARDIVE_POINTER_TOLERANCE").as_deref() {
             Ok("sensitive") => PointerTolerance::Sensitive,
@@ -814,8 +805,7 @@ fn wait_for_task_with_live<T: Transport>(
     let mut last_frame = Duration::ZERO;
     let mut paint = PaintChecks::default();
     let observe_input = c.cfg.owner_token.is_some()
-        && c.cfg.client_name.starts_with("stardive-windows/")
-        && !c.cfg.mode.posts_nothing();
+        && c.cfg.client_name.starts_with("stardive-windows/");
     let mut pacer = FramePacer::default();
     let loop_origin = Instant::now();
     pacer.note_sent(loop_origin, c.last_frame_captured_at());
@@ -1305,8 +1295,7 @@ mod tests {
         for (client, mode, rect, warn) in [
             (linux, "background", outside, true),
             (linux, "background", [16, 401, 65, 44], false),
-            (linux, "dry-run", outside, false),
-            (linux, "guide", outside, false),
+            (linux, "drive", outside, false),
             ("stardive-windows/0.0.2", "background", outside, false),
         ] {
             let (url, brain) = stub_brain(anthropic_brain());
@@ -1401,7 +1390,7 @@ mod tests {
         let path = |n| format!(r"C:\{}\App.exe", "界".repeat(n));
         let (limit, over) = (path(245), path(246));
         assert_eq!(limit.chars().count(), 256);
-        for mode in ["background", "dry-run", "guide"] {
+        for mode in ["background", "drive"] {
             let parse = |name| parse_args(&s(&["--mode", mode, "--private", name]));
             assert_eq!(parse(&limit).unwrap().private, Some(limit.clone()));
             assert_eq!(
@@ -1451,11 +1440,6 @@ mod tests {
                 "stardive-linux/0.2",
                 "missing_key",
                 "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start StarDive from that terminal.",
-            ),
-            (
-                "stardive-linux/0.2",
-                "dry_run_only",
-                "The demo model only runs in dry run.",
             ),
         ];
         for (client, code, message) in cases {
@@ -1755,7 +1739,6 @@ mod tests {
         let (backends, _) = fakes::backends(Some(FAKE_TARGET));
         let mut cfg = ClientConfig::new("test");
         cfg.mode = Mode::Drive;
-        cfg.drive_consent = true;
         let mut c = Client::new(cfg, transport, backends);
         let created = json!({"session": "s_1", "brain": "test"});
         brain
@@ -1958,14 +1941,14 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn drive_is_the_default_and_legacy_modes_are_rejected() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
-            (Mode::DryRun, true, DEFAULT_BRAIN_URL)
+            (Mode::Drive, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap().mode, Mode::Drive);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
@@ -1973,7 +1956,7 @@ mod tests {
             "full screen binds no app, so background could never act"
         );
         for mode in ["dry-run", "guide"] {
-            assert!(parse_args(&s(&["--mode", mode])).is_ok(), "{mode} needs no --private");
+            assert!(parse_args(&s(&["--mode", mode])).is_err(), "{mode} was removed");
         }
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());

@@ -94,7 +94,6 @@ enum Probe {
             let out = exec.execute(cmd, mapping: mapping)
             let obs = out.observed.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             print("  \(out.ok ? "ok  " : "FAIL") \(p.raw)  via=\(out.via)\(out.error.map { " error=\($0)" } ?? "")  \(obs)")
-            if mode == .dryRun { for e in out.planned { print("        \(e.describe)") } }
             usleep(120_000)
         }
         exec.releaseAll()

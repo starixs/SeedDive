@@ -32,7 +32,6 @@ def test_user_controls_are_classified_without_remote_scoring(monkeypatch, role, 
             s.capabilities = set(s.capabilities) | {"ax.controls"}
             s.current = 3
             s.user_tasks.add(3)
-            s.consent = True
 
             async def slow(*args, **kw):
                 await asyncio.sleep(1.2)
@@ -65,7 +64,6 @@ def test_no_remote_check_or_late_decision_when_local_target_is_stale(monkeypatch
             s.capabilities = set(s.capabilities) | {"ax.controls"}
             s.current = 1
             s.user_tasks.add(1)
-            s.consent = True
             decider = SimpleNamespace(name="fixture", decide=AsyncMock())
             gate = WireGate(s, decider)
             cmd = parse_line("press #1", elements=table(row(1, "详情")))

@@ -27,7 +27,7 @@ public enum PostError: Error, CustomStringConvertible, Equatable {
     }
 }
 
-/// Records events instead of posting them (dry-run and tests).
+/// Records events instead of posting them (self-test and offline tests).
 public final class RecordingPoster: EventPoster {
     public private(set) var log: [(OSEvent, PostTarget)] = []
     public init() {}

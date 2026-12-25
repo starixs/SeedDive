@@ -102,6 +102,9 @@ impl Accessibility for FakeAccessibility {
             AxAction::Insert(_) => "ax-insert",
         })
     }
+    fn open_folder(&mut self, target: TargetBinding, element: &AxElement) -> Result<&'static str, String> {
+        self.act(target, element, &AxAction::Press)
+    }
 }
 
 /// Records what would be posted and what the agent would hold. `fail_after`
@@ -126,10 +129,6 @@ impl Input for FakeInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
-        assert!(
-            !mode.posts_nothing(),
-            "dry-run and guide must never reach an input backend"
-        );
         let cut = self.fail_after.borrow_mut().take();
         for e in events.iter().take(cut.unwrap_or(usize::MAX)) {
             self.posted.borrow_mut().push((mode, e.clone()));

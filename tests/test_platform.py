@@ -11,7 +11,7 @@ from brain_host import as_brain_host
 from ws_test_server import socket_dir, ws_connection
 
 from freefall import instant, platforms
-from freefall.brain.prompt import SYSTEM_PROMPT, GUIDE_PROMPT, system_prompt
+from freefall.brain.prompt import SYSTEM_PROMPT, system_prompt
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
@@ -31,14 +31,11 @@ def test_pc_prompts_use_ctrl_shortcuts(platform):
         assert pc in p, pc
     # Other parts of the prompt are unchanged.
     assert "Never send, delete, buy, post or submit" in p
-    guide = system_prompt(platform=platform, guide=True)
-    assert "their Mac" not in guide and "computer" in guide
 
 
 def test_macos_prompt_and_the_fallback_to_the_brains_own_os(monkeypatch):
     mac = system_prompt(platform="macos")
     assert "operates a macOS computer" in mac and "cmd+l" in mac
-    assert system_prompt(guide=True, platform="macos") == GUIDE_PROMPT
     with pytest.raises(ValueError):
         system_prompt(platform="amiga")
     # No platform named (older clients): the brain's own OS, as before.
@@ -55,7 +52,7 @@ def test_session_create_reads_the_platform(monkeypatch):
     async def create(**extra):
         s = Session(Config(provider="fake", decider="fake"))
         try:
-            await s.create({"mode": "dry-run", "modes": ["dry-run"], **extra})
+            await s.create({"mode": "drive", "modes": ["drive"], **extra})
             return s.platform, s.brain().cfg.platform, WireGate(s, None)
         finally:
             s.tasks.close()
@@ -127,7 +124,7 @@ def test_a_windows_session_plans_ctrl_end_to_end(monkeypatch):
         hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
         with socket_dir() as tmp:
             async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-                await send(ws, "session.create", mode="dry-run", modes=["dry-run"], platform="windows")
+                await send(ws, "session.create", mode="drive", modes=["drive"], platform="windows")
                 await until(ws, "session.created", brain="freefall/0.2")
                 await ws.send(frame())
                 await send(ws, "media.frame.meta", seq=17, display=1)

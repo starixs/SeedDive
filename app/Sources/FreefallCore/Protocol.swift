@@ -115,12 +115,17 @@ public struct DisplayInfo: Codable, Equatable, Sendable {
 }
 
 public enum InputMode: String, Codable, CaseIterable, Sendable {
-    case dryRun = "dry-run"
-    case background
+    /// Foreground control (default): uses real mouse and keyboard with physical takeover.
     case drive
-    /// Explain, point and draw; never act. The executor refuses every acting
-    /// command in this mode (Command.isGuideSafe) and posts no OS event.
-    case guide
+    /// Background control: acts inside the shared/bound app without moving the user's pointer.
+    case background
+
+    public static let defaultMode: InputMode = .drive
+
+    /// Parse a persisted UserDefaults value, normalizing any removed legacy mode to `.drive`.
+    public static func fromPersisted(_ raw: String?) -> InputMode {
+        raw.flatMap(InputMode.init(rawValue:)) ?? .defaultMode
+    }
 }
 
 public struct SessionCreate: Codable, Equatable, Sendable {
@@ -139,12 +144,12 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
                 capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
-        self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
+        self.modes = [mode.rawValue]
         self.mode = mode.rawValue
         self.input_backend = inputBackend
         self.target_app = targetApp
@@ -485,12 +490,11 @@ public struct InputNack: Codable, Equatable, Sendable {
     }
 }
 
-/// A typed request. `replay: true` (History's "Replay in Dry-run") starts it
-/// as a model task (origin "model"): a replayed title may be model text, so
-/// it never becomes a remembered task or preference. Absent = typed by the user.
+/// A typed request. `replay: true` starts it as a model task (origin "model"):
+/// a replayed title may be model text, so it never becomes a remembered task
+/// or preference. Absent = typed by the user.
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
-    public var guide_points: GuidePoints? = nil
     public var replay: Bool?
     public var routine_only: Bool? = nil
     /// The app's on-device transcript of a push to talk the brain could not
@@ -610,25 +614,10 @@ public struct FrameMeta: Codable, Equatable, Sendable {
 
 // MARK: - Typed payloads (brain -> client)
 
-/// Locations in a single shared frame, in the same pixel space as `Mapping`.
-/// These are references in a question, never executable commands.
-public struct GuidePoints: Codable, Equatable, Sendable {
-    public struct Pixel: Codable, Equatable, Sendable {
-        public let x: Int
-        public let y: Int
-        public init(x: Int, y: Int) { self.x = x; self.y = y }
-    }
-
-    public let seq: UInt32
-    public let points: [Pixel]
-    public init(seq: UInt32, points: [Pixel]) { self.seq = seq; self.points = points }
-}
-
 public struct SessionCreated: Codable, Equatable, Sendable {
     public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
     public var speech_fallback_id: Bool? = nil
-    public var guide_points: Bool? = nil
     public var routines: Bool? = nil
     public var session: String
     public var brain: String?

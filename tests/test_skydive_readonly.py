@@ -134,7 +134,7 @@ class _RecordingClient(Client):
         self.session.local = False
         self.session.platform = "macos"
         self.session.capture_mode = "screen"
-        self.session.modes = {"drive", "background", "guide", "dry-run"}
+        self.session.modes = {"drive", "background"}
         self.session.mode = mode
         self.draws: list[dict[str, Any]] = []
         self.agent_texts: list[str] = []
@@ -520,7 +520,7 @@ def test_authority_change_while_streaming_aborts_before_dispatch(monkeypatch, re
             if reason == "frame_held":
                 client.session.frames_held = "paused"
             else:
-                client.session.mode = "guide"
+                client.session.mode = "background"
 
         monkeypatch.setattr(agent, "wait_for_speech", change_scope)
         try:
@@ -715,19 +715,3 @@ def test_non_transcribing_adapter_not_held_and_previous_readonly_does_not_bleed(
             await agent.close()
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["guide", "dry-run"])
-def test_guide_and_dry_run_original_restrictions_preserved(monkeypatch, mode):
-    client, agent, _ = asyncio.run(
-        _run_turns(
-            monkeypatch,
-            [_WireTurn(transcript="翻译一下这段", deltas=["click 500 500\ndraw_label 200 200 标注\ndone 完成\n"])],
-            mode=mode,
-        )
-    )
-    assert client.commands == [] and agent.stats["commands_dispatched"] == 0
-    if mode == "guide":
-        assert agent.stats["draws_emitted"] == 1 and client.agent_texts == ["当前为指导模式，未执行键鼠操作。"]
-    else:
-        assert agent.stats["last_error"] == "blocked_mode:dry-run" and client.agent_texts == ["操作未确认，已停止。"]

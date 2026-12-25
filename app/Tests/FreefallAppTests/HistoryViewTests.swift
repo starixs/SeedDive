@@ -4,8 +4,8 @@ import Testing
 
 @Test func historyDetailIgnoresASelectionHiddenBySearch() {
     let date = Date(timeIntervalSince1970: 0)
-    let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "dryRun")
-    let matching = TaskRecord(id: "2", title: "Draft notes", state: "done", started: date, mode: "dryRun")
+    let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "drive")
+    let matching = TaskRecord(id: "2", title: "Draft notes", state: "done", started: date, mode: "drive")
 
     #expect(HistoryView.detailTask(from: [unrelated, matching], matching: "NOTES", selection: unrelated.id)?.id == matching.id)
     #expect(HistoryView.detailTask(from: [unrelated], matching: "notes", selection: unrelated.id) == nil)
@@ -14,8 +14,8 @@ import Testing
 
 @Test func historySearchIgnoresLeadingAndTrailingWhitespace() {
     let date = Date(timeIntervalSince1970: 0)
-    let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "dryRun")
-    let matching = TaskRecord(id: "2", title: "Draft notes", state: "done", started: date, mode: "dryRun")
+    let unrelated = TaskRecord(id: "1", title: "Shopping", state: "done", started: date, mode: "drive")
+    let matching = TaskRecord(id: "2", title: "Draft notes", state: "done", started: date, mode: "drive")
     let tasks = [unrelated, matching]
 
     #expect(HistoryView.filter(tasks, matching: "  draft notes\n") == [matching])
@@ -24,7 +24,7 @@ import Testing
 }
 
 @Test func historyDistinguishesQueuedAndStoppedTasks() {
-    var task = TaskRecord(id: "1", title: "Draft", state: "queued", started: .distantPast, mode: "dryRun")
+    var task = TaskRecord(id: "1", title: "Draft", state: "queued", started: .distantPast, mode: "drive")
     #expect(task.historyStatus.glyph == .todo)
     #expect(task.historyStatus.label == "Queued")
 

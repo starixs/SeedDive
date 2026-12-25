@@ -167,7 +167,6 @@ extension LocalAXGuardTests {
     @MainActor private func checkClick(_ scenario: String, provider: String, change: String? = nil) async {
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = true
         config.captureEnabled = false
         config.autoConfirm = true
         let poster = RecordingPoster()
@@ -364,7 +363,6 @@ extension LocalAXGuardTests {
     func skydiveKeyboardAndSemanticFallback(_ scenario: String) async {
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = true
         config.captureEnabled = false
         let poster = RecordingPoster()
         let overlay = OverlayController()

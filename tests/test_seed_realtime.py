@@ -766,7 +766,7 @@ def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["drive", "guide", "background", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch, mode):
     from freefall import raixis_auth
     from freefall.config import RAIXIS_REALTIME, RAIXIS_SEED, Config
@@ -789,7 +789,6 @@ def test_raixis_live_session_stays_on_hosted_transport(peer, monkeypatch, mode):
         s.mode = mode
         s.modes.add(mode)
         s.owner = True
-        s.consent = mode == "drive"
         try:
             peer.push("session.created")
             await s.live_start(RAIXIS_REALTIME)

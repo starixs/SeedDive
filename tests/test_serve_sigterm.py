@@ -144,7 +144,7 @@ def test_a_connected_app_session_is_closed_not_dropped(home):
 
     async def run():
         async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as ws:
-            await ws.send(json.dumps({"type": "session.create", "data": {"mode": "dry-run", "modes": ["dry-run"]}}))
+            await ws.send(json.dumps({"type": "session.create", "data": {"mode": "drive", "modes": ["drive"]}}))
             async with asyncio.timeout(10):
                 while json.loads(await ws.recv())["type"] != "session.created":
                     pass

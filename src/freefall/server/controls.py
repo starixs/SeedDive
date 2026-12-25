@@ -122,12 +122,10 @@ class Proposal:
     options: tuple
     direct: bool = False
 
-    def line(self, guide):
+    def line(self):
         if not self.direct or len(self.options) != 1:
             return None
         n = self.options[0].n
-        if guide:
-            return f'point #{n} "这里"'
         return f"type #{n} {quote(self.request.text)}" if self.request.text else f"press #{n}"
 
     def choose(self, words):

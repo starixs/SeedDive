@@ -116,7 +116,6 @@ import Testing
         for t in PointerTolerance.allCases {
             #expect(t.effective(for: .background) == .standard)
             #expect(t.effective(for: .drive) == t)
-            #expect(t.effective(for: .dryRun) == t)
         }
     }
 }

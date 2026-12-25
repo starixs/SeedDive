@@ -66,7 +66,7 @@ def test_the_lock_is_fixed_per_user_not_per_data_dir(tmp_path, monkeypatch):
 
 
 def test_a_live_run_refuses_while_another_agent_acts():
-    brain, _, backend, _ = make('click 10 10\ndone "x"\n', dry_run=False, app_response_timeout_s=0.01)
+    brain, _, backend, _ = make('click 10 10\ndone "x"\n', app_response_timeout_s=0.01)
     with acting.acting():
         with pytest.raises(AgentActing):
             asyncio.run(brain.run("click it"))
@@ -75,7 +75,7 @@ def test_a_live_run_refuses_while_another_agent_acts():
 
 def test_a_live_run_holds_the_lock_while_it_acts():
     seen = []
-    brain, _, _, _ = make('click 10 10\ndone "x"\n', dry_run=False, app_response_timeout_s=0.01)
+    brain, _, _, _ = make('click 10 10\ndone "x"\n', app_response_timeout_s=0.01)
     execute = brain.executor.execute
 
     async def check_then_execute(cmd, frame):
@@ -93,11 +93,12 @@ def test_a_live_run_holds_the_lock_while_it_acts():
         pass  # let go once the run ended
 
 
-@pytest.mark.parametrize("cfg", [{"dry_run": True}, {"dry_run": False, "guide": True}])
-def test_dry_run_and_guide_do_not_take_it(cfg):
-    brain, _, _, _ = make('done "x"\n', app_response_timeout_s=0.01, **cfg)
+@pytest.mark.parametrize("mode", ["drive", "background"])
+def test_both_modes_take_the_acting_lock(mode):
+    brain, _, _, _ = make('done "x"\n', app_response_timeout_s=0.01, mode=mode)
     with acting.acting():
-        asyncio.run(brain.run("look"))
+        with pytest.raises(AgentActing):
+            asyncio.run(brain.run("look"))
 
 
 def test_an_unwritable_home_refuses_with_a_plain_message(tmp_path, monkeypatch, capsys):
@@ -113,7 +114,7 @@ def test_an_unwritable_home_refuses_with_a_plain_message(tmp_path, monkeypatch, 
             pass
 
     monkeypatch.setattr(cli, "_run_async", refused)
-    args = cli.build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
+    args = cli.build_parser().parse_args(["run", "--yes-live", "--text", "x", "--provider", "openai:gpt-4o"])
     assert cli.cmd_run(args) == 2
     err = capsys.readouterr().err
     assert "home folder is writable" in err and "Traceback" not in err
@@ -158,6 +159,6 @@ def test_the_cli_says_why_it_refused(monkeypatch, capsys):
         raise AgentActing()
 
     monkeypatch.setattr(cli, "_run_async", refused)
-    args = cli.build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
+    args = cli.build_parser().parse_args(["run", "--yes-live", "--text", "x", "--provider", "openai:gpt-4o"])
     assert cli.cmd_run(args) == 2
     assert "Another StarDive agent is acting" in capsys.readouterr().err

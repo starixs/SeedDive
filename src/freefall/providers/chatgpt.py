@@ -24,7 +24,7 @@ What StarDive does and does not do here:
   empty folder. The model gets exactly one tool, `freefall_commands`, which
   hands StarDive command lines back.
 - Lines from that tool are yielded as plain text, so they go through the same
-  LineParser, safety gate and mode (dry-run, background, drive) as every other
+  LineParser, safety gate and mode (drive, background) as every other
   provider. If Codex starts any other tool, the turn is interrupted and the
   step fails closed.
 

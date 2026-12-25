@@ -365,7 +365,6 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         s = Session(Config(provider="fake:scripted", decider="local", stt="none"), _WS())
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.ring.push(raw_frame)
         s.ring.push(newer_frame)

@@ -1,4 +1,4 @@
-"""Drive consent, confirmations and the Live provider are the brain's own
+"""Confirmations and the Live provider are the brain's own
 settings (public #958). Only the app that started the brain, which presents
 the owner token it handed the brain, may loosen them; any other client (freefall
 connect, the Rust clients, a remote client) can only make them stricter."""
@@ -33,7 +33,7 @@ async def _create(hub, **data):
     """session.create on `hub`; the brain's first answer, or the close."""
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-            await ws.send(json.dumps({"type": "session.create", "data": {"modes": ["dry-run"], **data}}))
+            await ws.send(json.dumps({"type": "session.create", "data": {"modes": ["drive"], **data}}))
             try:
                 async with asyncio.timeout(3):
                     return json.loads(await ws.recv())
@@ -90,88 +90,48 @@ def test_mcp_control_still_reaches_the_apps_session(monkeypatch):
                 control = await asyncio.start_unix_server(hub.control, str(path))
             monkeypatch.setattr(mcp, "socket_path", lambda _port: path)
             async with control, ws_connection(hub.websocket, tmp + "/ws") as app:
-                await app.send(json.dumps({"type": "session.create", "data": {"modes": ["dry-run"], **owner_fields()}}))
+                await app.send(json.dumps({"type": "session.create", "data": {"modes": ["drive"], **owner_fields()}}))
                 async with asyncio.timeout(3):
                     assert json.loads(await app.recv())["type"] == "session.created"
                 assert (await _create(hub)).code == 1008  # a stranger is refused; the app stays the only session
                 bridge = mcp.Bridge()
                 assert await bridge.call("tasks") == []
                 assert bridge.local is None  # the app's session answered, not a local fallback
-                assert await bridge.call("set_mode", mode="dry-run") == {"mode": "dry-run"}
+                assert await bridge.call("set_mode", mode="drive") == {"mode": "drive"}
                 assert len(hub.sessions) == 1
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("token", [None])
-def test_another_client_cannot_turn_confirmations_off_or_allow_drive(token):
+def test_another_client_cannot_turn_confirmations_off(token):
     """On a brain started by hand any local client may connect, but only to
     make the brain's own settings stricter."""
 
     async def run():
-        async with client("background", owner_token=token, drive_consent=True, confirmations=False) as (ws, s):
+        async with client("background", owner_token=token, confirmations=False) as (ws, s):
             assert not s.owner
             assert s.confirmations is True
-            assert s.consent is False
-            with pytest.raises(ValueError):
-                s.validate_mode("drive")
-            # A later client.state cannot grant Drive either.
-            await send(ws, "client.state", drive_consent=True)
-            await asyncio.sleep(0.05)
-            assert s.consent is False
-
-    asyncio.run(run())
-
-
-def test_another_client_asking_for_drive_at_session_create_is_refused():
-    async def run():
-        # The brain closes the socket: Drive without consent (policy violation).
-        with pytest.raises(ConnectionClosed):
-            async with client("drive", owner_token=None, drive_consent=True):
-                pass
 
     asyncio.run(run())
 
 
 def test_the_app_that_started_the_brain_sets_the_users_settings():
     async def run():
-        async with client("background", drive_consent=True, confirmations=False) as (ws, s):
+        async with client("background", confirmations=False) as (ws, s):
             assert s.owner
             assert s.confirmations is False
-            assert s.consent is True
             s.validate_mode("drive")
-            await send(ws, "client.state", drive_consent=False)  # the user turned it off
-            await asyncio.sleep(0.05)
-            assert s.consent is False
 
     asyncio.run(run())
 
 
 def test_any_client_may_make_a_session_stricter():
     async def run():
-        s = Session(Config(confirmations=False, drive_allowed=True))
+        s = Session(Config(confirmations=False))
         try:
-            await s.create({"modes": ["dry-run", "drive"], "confirmations": True, "drive_consent": False})
-            assert s.confirmations is True and s.consent is False
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_drive_allowed_in_the_brains_config_lets_other_clients_ask_for_drive():
-    async def run():
-        s = Session(Config(drive_allowed=True))
-        try:
-            await s.create({"modes": ["dry-run", "drive"], "drive_consent": True, "confirmations": False})
-            assert s.consent is True
-            assert s.confirmations is True  # confirmations stay the brain's: on
-        finally:
-            await s.close()
-        s = Session(Config())  # drive_allowed is off by default
-        try:
-            await s.create({"modes": ["dry-run", "drive"], "drive_consent": True})
-            assert s.consent is False
+            await s.create({"modes": ["drive", "background"], "confirmations": True})
+            assert s.confirmations is True
         finally:
             await s.close()
 
@@ -182,7 +142,7 @@ def test_the_brains_own_confirmations_off_applies_to_every_client():
     async def run():
         s = Session(Config(confirmations=False))
         try:
-            await s.create({"modes": ["dry-run"]})
+            await s.create({"modes": ["drive"]})
             assert s.confirmations is False
         finally:
             await s.close()
@@ -192,7 +152,7 @@ def test_the_brains_own_confirmations_off_applies_to_every_client():
 
 def test_another_client_cannot_pick_a_cloud_live_provider():
     async def run():
-        async with client("dry-run", owner_token=None) as (_, s):
+        async with client("drive", owner_token=None) as (_, s):
             with pytest.raises(LiveStartError, match="not allowed"):
                 await s.live_start("openai-realtime:gpt-realtime")
             assert s.live is None
@@ -207,9 +167,9 @@ def test_the_owner_token_leaves_the_environment_and_the_session_data(monkeypatch
     monkeypatch.setenv(OWNER_TOKEN_ENV, "short")
     assert take_owner_token() is None  # too short to be the app's random token
     hub = Hub(Config(), owner_token=APP_OWNER_TOKEN)
-    data = {**owner_fields(), "owner_token": APP_OWNER_TOKEN, "modes": ["dry-run"]}
+    data = {**owner_fields(), "owner_token": APP_OWNER_TOKEN, "modes": ["drive"]}
     assert hub.is_owner(data)
-    assert data == {"modes": ["dry-run"]}  # never stored or logged with the rest
+    assert data == {"modes": ["drive"]}  # never stored or logged with the rest
 
 
 def test_without_an_owner_token_no_client_is_the_owner():

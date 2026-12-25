@@ -13,7 +13,7 @@ from freefall.types import Frame
 
 
 @pytest.mark.parametrize("scope", ["screen", "app"])
-@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry-run"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize("source", ["voice", "typed"])
 @pytest.mark.parametrize("reply", ["", "第二个", "changed", "model", "button"])
 def test_control_roundtrip(monkeypatch, scope, mode, source, reply):
@@ -24,7 +24,6 @@ def test_control_roundtrip(monkeypatch, scope, mode, source, reply):
             s.platform = None
             s.capture_mode = scope
             s.target_app = "Fixture" if scope == "app" else None
-            s.consent = True
             s.capabilities = set(s.capabilities) | {"ax.controls", "ax.query", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['say "候选 #2"\npress #1\n'] * 3)
@@ -96,10 +95,9 @@ def test_control_roundtrip(monkeypatch, scope, mode, source, reply):
                     return
             assert len(model.calls) == int(reply in ("model", "button"))
             assert len(actions) == 1
-            assert actions[0]["line"].startswith("point " if mode == "guide" else "press #3" if reply else "press #1")
-            if mode in ("drive", "background"):
-                assert risk.await_count == 0
-                assert actions[0]["element"] == {"table": "ui_fixture", "n": 3 if reply else 1}
+            assert actions[0]["line"].startswith("press #3" if reply else "press #1")
+            assert risk.await_count == 0
+            assert actions[0]["element"] == {"table": "ui_fixture", "n": 3 if reply else 1}
 
     asyncio.run(run())
 
@@ -113,7 +111,6 @@ def test_single_button_proposal_asks_once_and_never_autoexecutes(monkeypatch, ac
         async with hosted(monkeypatch, mode="drive") as (s, _, messages):
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.platform = None
-            s.consent = True
             s.capture_mode = "screen"
             s.target_app = None
             model = FakeProvider(script=['say "候选 #1"\npress #1\n'])
@@ -170,7 +167,6 @@ def test_folder_offer_never_sends_a_local_name_or_replays_an_old_location(monkey
         async with hosted(monkeypatch, mode="drive") as (s, peer, messages):
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory", "ax.directory.local", "ax.controls"}
             s.platform = None
-            s.consent = True
             s.capture_mode = "screen"
             s.target_app = None
             mock = FakeProvider(script=['say "unexpected"\n'])
@@ -283,7 +279,6 @@ def test_visible_controls_without_compatible_text_field_leaves_planner_unconstra
         async with hosted(monkeypatch, mode="drive") as (s, _, _):
             s.platform = None
             s.capture_mode, s.target_app = "screen", None
-            s.consent = True
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])
@@ -332,7 +327,6 @@ def test_visible_control_ax_focus_failed_falls_back_to_visual_planner(monkeypatc
         async with hosted(monkeypatch, mode="drive") as (s, _, _):
             s.platform = None
             s.capture_mode, s.target_app = "screen", None
-            s.consent = True
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])

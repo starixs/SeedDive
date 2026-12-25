@@ -164,10 +164,11 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     var cfg = SessionConfig()
-    cfg.mode = .dryRun  // nothing can reach the OS
+    cfg.mode = .drive
+    cfg.recordInputOnly = true  // nothing can reach the OS
     let s = ClientSession(config: cfg)
     state.session = s
-    let cmd = WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")
+    let cmd = WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "drive")
     for (status, label) in restingStates {
         state.status = status
         state.label = label
@@ -194,7 +195,8 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
     var cfg = SessionConfig()
-    cfg.mode = .dryRun  // a recording poster: the key goes down nowhere
+    cfg.mode = .drive
+    cfg.recordInputOnly = true  // a recording poster: the key goes down nowhere
     let s = ClientSession(config: cfg)
     state.session = s
     #expect(s.executor.execute(.hold(key: "shift"), mapping: nil).ok)
@@ -300,7 +302,8 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
 
     let state = AppState(store: store)
     var cfg = SessionConfig()
-    cfg.mode = .dryRun
+    cfg.mode = .drive
+    cfg.recordInputOnly = true
     state.session = ClientSession(config: cfg)
 
     let signer = ThreadCheckingSigner()

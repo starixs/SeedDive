@@ -202,7 +202,7 @@ def local_plan(monkeypatch):
 
     monkeypatch.setattr(mcp.Session, "_start_local_capture", capture)
     monkeypatch.setattr(
-        mcp.Session, "brain", Mock(return_value=SimpleNamespace(run=plan, cfg=SimpleNamespace(guide=False), said=[]))
+        mcp.Session, "brain", Mock(return_value=SimpleNamespace(run=plan, cfg=SimpleNamespace(mode="drive"), said=[]))
     )
     return started, release
 

@@ -79,7 +79,7 @@ def setup(monkeypatch):
     s = Session(Config(provider="fake:scripted", stt="none", decider="local"), app)
     holder[0] = s
     s.owner, s.owner_proof = True, "a" * 64
-    s.mode, s.modes, s.consent = "drive", {"drive"}, True
+    s.mode, s.modes = "drive", {"drive"}
     s.capabilities.add("seed.direct")
     return s, app, peer
 
@@ -327,7 +327,7 @@ def test_replay_continues_after_silent_audio_and_frame_limit():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        replay = PrivateReplay(model="test", mode="dry-run", capture="app")
+        replay = PrivateReplay(model="test", mode="drive", capture="app")
         replay.byte_budget = 600
         replay.start()
         for i in range(3):
@@ -355,7 +355,7 @@ def test_replay_rotates_between_turns_and_reopens():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        replay = PrivateReplay(model="test", mode="dry-run", capture="app")
+        replay = PrivateReplay(model="test", mode="drive", capture="app")
         replay.event_budget = 6
         replay.start()
         for turn in (1, 2):
@@ -372,7 +372,7 @@ def test_replay_rotates_between_turns_and_reopens():
             replay.command(None, {"ok": True})
             replay.record_event("turn_end", {"turn": turn})
         await replay.close()
-        other = PrivateReplay(model="test", mode="dry-run", capture="app")
+        other = PrivateReplay(model="test", mode="drive", capture="app")
         await other.close()
         assert other.dir != replay.dir and read_index(other.dir)["events"] == []
         parts = list(volumes(replay.dir))
@@ -392,7 +392,7 @@ def test_open_turn_preserves_pending_wire_audio_across_volumes():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        replay = PrivateReplay(model="test", mode="dry-run", capture="app")
+        replay = PrivateReplay(model="test", mode="drive", capture="app")
         replay.event_budget = 2
         replay.start()
         replay.record_event("utterance", {"turn": 1})
@@ -417,7 +417,7 @@ def test_replay_snapshot_survives_final_write_failure(monkeypatch):
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        replay = PrivateReplay(model="test", mode="dry-run", capture="app")
+        replay = PrivateReplay(model="test", mode="drive", capture="app")
         replay.start()
         replay.detail("wire", raw="invalid", direction="recv", socket=1)
         replay.record_event("turn_end", {"turn": 1, "status": "done"})
@@ -506,7 +506,7 @@ def test_no_transcript_is_invented_for_an_all_zero_segment(monkeypatch):
         monkeypatch.setattr(local_speech, "is_bundled", lambda _: True)
         transcribe = AsyncMock(return_value="unexpected")
         monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", transcribe)
-        r = PrivateReplay(model="test", mode="guide", capture="screen")
+        r = PrivateReplay(model="test", mode="drive", capture="screen")
         r.start()
         r.voice(bytes(16000), 7)
         await r.close()
@@ -520,7 +520,7 @@ def test_end_detail_stays_with_full_turn():
     from freefall.skydive.private_replay import PrivateReplay
     from freefall.skydive.replay import replay
 
-    rec = PrivateReplay(model="test", mode="dry-run", capture="app")
+    rec = PrivateReplay(model="test", mode="drive", capture="app")
     rec.event_budget = 2
     rec.record_event("utterance", {"turn": 1})
     rec.record_event("turn_end", {"turn": 1})
@@ -535,7 +535,7 @@ def test_emergency_rotation_keeps_adjacent_step_images_with_references():
     from freefall.skydive.private_replay import PrivateReplay
     from freefall.skydive.replay import replay
 
-    rec = PrivateReplay(model="test", mode="dry-run", capture="app")
+    rec = PrivateReplay(model="test", mode="drive", capture="app")
     rec.event_budget = 1
     rec.record_event("utterance", {"turn": 1})
     expected = ["utterance"]
@@ -571,7 +571,7 @@ def test_new_volume_snapshot_exposes_short_wav_before_close():
     from freefall.skydive.private_replay import PrivateReplay
 
     async def run():
-        rec = PrivateReplay(model="test", mode="dry-run", capture="app")
+        rec = PrivateReplay(model="test", mode="drive", capture="app")
         rec.event_budget = 1
         rec.start()
         rec.record_audio(rec._origin, bytes(640))

@@ -16,7 +16,7 @@ else:
 import bridge  # noqa: E402
 
 req = dict(
-    mode="dry-run",
+    mode="drive",
     scope="screen",
     target="pointer",
     pace=1,
@@ -74,7 +74,7 @@ with (
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == "zh"
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
-    client.stdin.write.assert_called_once_with(b"dry-run\tRaixis-Live\n")
+    client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
     service.stdout = [
         b'SDUI {"event":"speech_stage","stage":"preview","text":"draft only"}\n',
         b'SDUI {"event":"speech_stage","stage":"preview_error"}\n',
@@ -102,7 +102,7 @@ with (
     assert "secret" not in str(emit.call_args_list) and "preview_error" not in str(emit.call_args_list)
     emit.assert_any_call("live", stream=req["stream"], kind="transcript", role="agent", final=True, text="blue")
     emit.assert_any_call("live", stream=req["stream"], kind="turn", state="done")
-    for changes in [dict(provider="ark"), dict(speech="seed"), dict(mode="background")]:
+    for changes in [dict(provider="ark"), dict(speech="seed"), dict(mode="guide"), dict(mode="dry-run")]:
         os.environ["STARDIVE_ISLAND_INPUT"] = "1"
         invalid = bridge.Task()
         invalid.record = Mock()
@@ -125,7 +125,7 @@ with (
         live = bridge.Task()
         live.record = Mock()
         live.run(dict(req, speak=True, read=True, record_replay=True))
-        client.stdin.write.assert_called_once_with(b"dry-run\t" + expected + b"\n")
+        client.stdin.write.assert_called_once_with(b"drive\t" + expected + b"\n")
         emit.assert_any_call("live", stream=req["stream"], kind="route", hosted=True)
         assert not live.reply_voice
         env = spawn.call_args_list[-2].kwargs["env"]
@@ -139,7 +139,7 @@ with (
         local.record = Mock()
         with patch("freefall.audio.windows_asr.installed", return_value=True):
             local.run({**req, "speech": "local-live", "asrModel": spec})
-        client.stdin.write.assert_called_once_with(b"dry-run\tRaixis-Live\n")
+        client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
         assert spawn.call_args_list[-2].kwargs["env"]["STARDIVE_WINDOWS_ASR"] == spec
     with patch("freefall.audio.windows_asr.installed", return_value=False):
         try:

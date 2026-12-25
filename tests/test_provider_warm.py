@@ -65,7 +65,7 @@ async def session(hub, work):
             unix_serve(hub.websocket, tmp + "/ws"),
             unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
         ):
-            await send(ws, "session.create", mode="dry-run", modes=["dry-run"], target_app="FixtureApp")
+            await send(ws, "session.create", mode="drive", modes=["drive"], target_app="FixtureApp")
             async with asyncio.timeout(5):
                 while json.loads(await ws.recv())["type"] != "session.created":
                     pass

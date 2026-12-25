@@ -13,6 +13,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
+from .modes import VALID_MODES
+
 PREFIX = "agent.trace"
 MAX_LINE_LEN = 280
 DEFAULT_LOG_LIMIT = 300
@@ -21,7 +23,7 @@ DEFAULT_LINE_LIMIT = 300
 AGENTS = frozenset({"skydive", "planner", "seed"})
 EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end"})
 INPUT_KINDS = frozenset({"voice", "text", "wake", "routine", "other"})
-MODES = frozenset({"drive", "background", "guide", "dry-run", "other"})
+MODES = VALID_MODES | {"other"}
 CAPTURES = frozenset({"screen", "app", "other"})
 TIERS = frozenset({"cruise", "inspect", "recalled", "other"})
 INSPECT_SOURCES = frozenset({"none", "model", "wait_loop", "scroll_loop", "click_loop", "prev_turn", "other"})
@@ -109,7 +111,6 @@ RECEIPTS = frozenset(
         "effect_unknown",
         "rejected",
         "blocked_readonly",
-        "blocked_mode_guide",
         "open_not_found",
         "open_unavailable",
         "open_needs_location",
@@ -293,8 +294,6 @@ _RECEIPT_ALIASES: dict[str, str] = {
     "field_value_verified": "verified",
     "note_in_session": "note_saved",
     "note_duplicate": "note_saved",
-    "blocked_mode:guide": "blocked_mode_guide",
-    "blocked_mode:dry-run": "blocked_readonly",
 }
 
 

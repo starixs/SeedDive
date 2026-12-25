@@ -162,7 +162,6 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
-    @Published public var questionPoints: [CGPoint] = []
     @Published var islandMode = false
 
     var showsPointer: Bool { visible && (!islandMode || previewing || holdUntil != nil) }

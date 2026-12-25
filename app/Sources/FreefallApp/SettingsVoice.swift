@@ -384,8 +384,8 @@ private struct SkydiveControls: View {
         }
         if !state.live && !draft.replacing {
             HStack {
-                Text(state.effectiveMode.title).font(T.label).foregroundStyle(P.accent)
-                PreferenceHint(state.effectiveMode.note)
+                Text(state.mode.title).font(T.label).foregroundStyle(P.accent)
+                PreferenceHint(state.mode.note)
                 Spacer()
                 Button(tr("更改操作模式", "Change mode")) { state.settingsPane = .general }
                     .buttonStyle(SeedActionLink()).fixedSize()

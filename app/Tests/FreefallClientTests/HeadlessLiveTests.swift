@@ -217,7 +217,8 @@ extension HeadlessLiveTests {
         }
         var cfg = SessionConfig()
         cfg.seedDirect = true
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.sendsMicrophone = true
         let s = ClientSession(config: cfg, overlay: OverlayController())
         let output = Output()
@@ -230,7 +231,7 @@ extension HeadlessLiveTests {
         s.receiveMedia(frame)
         #expect(output.queued.count == 1)
         s.handle(Envelope(type: EventType.commands, ts: 1, data: [
-            "cmds": [["cmd_id": "pending", "line": "wait 500", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "pending", "line": "wait 500", "mode": "drive"]]
         ]))
         #expect(s.inputUnfinished)
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: [
@@ -328,7 +329,8 @@ extension HeadlessLiveTests {
 
     @Test func wireCommandRespectsReadonlyModeAndElapsedCreditMs() throws {
         var cfg = SessionConfig()
-        cfg.mode = .dryRun
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
         cfg.captureEnabled = false
         let s = ClientSession(config: cfg, overlay: OverlayController())
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 2)
@@ -346,8 +348,8 @@ extension HeadlessLiveTests {
             "epoch": 2,
             "readonly_mode": true,
             "cmds": [
-                ["cmd_id": "ro_click", "line": "click 100 100", "mode": "dry-run"],
-                ["cmd_id": "ro_skipped", "line": "wait 10", "mode": "dry-run"],
+                ["cmd_id": "ro_click", "line": "click 100 100", "mode": "drive"],
+                ["cmd_id": "ro_skipped", "line": "wait 10", "mode": "drive"],
             ],
         ]))
         let clickResult = try #require(results.first { $0.cmd_id == "ro_click" })
@@ -360,7 +362,7 @@ extension HeadlessLiveTests {
             "frame_ts": 10.0,
             "epoch": 3,
             "cmds": [
-                ["cmd_id": "credited_wait", "line": "wait 300", "mode": "dry-run", "elapsed_credit_ms": 350.0],
+                ["cmd_id": "credited_wait", "line": "wait 300", "mode": "drive", "elapsed_credit_ms": 350.0],
             ],
         ]))
         let waitResult = try #require(results.first { $0.cmd_id == "credited_wait" })

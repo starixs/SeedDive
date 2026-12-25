@@ -29,9 +29,21 @@ def test_an_unplanned_timing_measures_only_what_happened():
 
 
 def test_pointer_sub_lines_report_no_model_time_and_the_planned_line_still_does(monkeypatch):
+    from freefall.types import Frame
+    from test_pointer import H, W, masked_jpeg
+
     as_brain_host(monkeypatch, "macos")
     pointer = ScriptedPointer(["move 150 100", "click 200 150"])
     brain, _, _ = brain_with(pointer, 'point "Click the Search button"\ndone "ok"\n')
+    orig = brain.executor.execute
+
+    async def execute(cmd, frame):
+        res = await orig(cmd, frame)
+        if cmd.verb == "click":
+            brain.ring.push(Frame(masked_jpeg(outside=True), W, H, brain.clock.now()))
+        return res
+
+    brain.executor.execute = execute
     result = asyncio.run(brain.run("search"))
     subs = [t for t in result.timings if "  [point " in t.command]
     assert len(subs) == 2

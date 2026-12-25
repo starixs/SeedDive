@@ -168,7 +168,6 @@ fn client_payloads_round_trip_with_every_field() {
     let s = spec();
     check::<SessionCreate>(&s, "SessionCreate");
     check::<Display>(&s, "Display");
-    check::<GuidePoints>(&s, "GuidePoints");
     check::<InputAudioEnd>(&s, "InputAudioEnd");
     check::<InputTextAppend>(&s, "InputTextAppend");
     check::<LiveStop>(&s, "LiveStop");

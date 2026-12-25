@@ -101,7 +101,6 @@ def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
         holder[0] = s
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         cfg.provider = "fake:scripted"
         cfg.decider = "local"
 
@@ -144,22 +143,17 @@ def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
         )
         await agent.close()
 
-        # 2. Guide mode: MUST block mutating clicks while STILL allowing ink.draw overlays!
+        # 2. Readonly intent (ADR 0002): MUST block mutating clicks while STILL allowing ink.draw overlays!
         ws2 = _FakeWS(holder)
         s2 = Session(cfg, ws2)
         holder[0] = s2
-        s2.mode = "guide"
+        s2.mode = "drive"
         adapter2 = _StubAdapter(["click 500 500\ndraw_label 300 400 点这里\ndone 仅标注\n"])
         agent2 = QwenDirectLiveAgent(s2, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter2, max_steps=2)
         s2.live = agent2
         await agent2.start()
         s2.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-        for i in range(0, len(pcm), step):
-            s2.media(HEADER.pack(2, 0.2 + i / 48000.0, i // step + 1) + pcm[i : i + step])
-        for _ in range(50):
-            if agent2.stats["draws_emitted"] >= 1:
-                break
-            await asyncio.sleep(0.02)
+        await agent2._run_utterance(None, "别点只标注", text_input=True)
         assert not [m for m in ws2.messages if m.get("type") == "computer.commands"]
         assert any(m.get("type") == "ink.draw" and (m.get("data") or {}).get("shape") == "text" for m in ws2.messages)
         await agent2.close()
@@ -190,7 +184,7 @@ def test_streamed_ink_never_draws_partial_coordinates_or_replays_finished_segmen
         holder = [None]
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none"), ws)
-        s.mode = "guide"
+        s.mode = "drive"
 
         def shapes(kind):
             return [m["data"]["params"] for m in ws.messages if m["type"] == "ink.draw" and m["data"]["shape"] == kind]
@@ -241,7 +235,7 @@ def test_direct_delivers_text_only_answers_once_without_replaying_input():
         holder = [None]
         ws = _FakeWS(holder)
         session = holder[0] = Session(Config(stt="none"), ws)
-        session.mode = "guide"
+        session.mode = "drive"
         adapter = _StubAdapter(
             ["invoice", "答案\n是蓝色。", "click 450", "1. 双击 52", " \n", "done 好了\n", "ask 哪个？"]
         )
@@ -292,7 +286,7 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
     async def run():
         holder = [None]
         session = holder[0] = Session(Config(stt="none"), _FakeWS(holder))
-        session.mode = "guide"
+        session.mode = "drive"
         replies = (
             ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 18 + ["done checked\n"]
         )
@@ -302,7 +296,7 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
         await agent.start()
         try:
             session.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400))
-            await agent._run_utterance(bytes(640))
+            await agent._run_utterance(None, "别点只看", text_input=True)
             assert agent.context.compactions == 2
             snapshot = agent.context.live_snapshot()
             assert "LABEL_R73" in snapshot and "unsent" not in snapshot
@@ -542,7 +536,7 @@ def test_direct_history_miss_is_not_reported_as_recalled():
         holder = [None]
         session = Session(Config(stt="none"), _FakeWS(holder))
         holder[0] = session
-        session.mode = "guide"
+        session.mode = "drive"
         adapter = _StubAdapter(["load_history 999\n", "done ok\n"])
         agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, max_steps=2)
         await agent.start()
@@ -928,7 +922,6 @@ def test_qwen_direct_inspect_requests_high_res_frame_and_reaches_2048_budget():
         holder[0] = s
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         if with_cap:
             s.capabilities.add("frame.inspect")
         adapter = _InspectAdapter(["inspect\n", "done 看清了\n"])

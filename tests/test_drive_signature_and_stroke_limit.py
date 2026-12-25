@@ -72,11 +72,6 @@ def test_the_prompt_states_the_limits_the_code_enforces(platform):
     assert f"at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke" in prompt
 
 
-def test_guide_mode_gets_neither_line():
-    prompt = system_prompt(guide=True, platform="macos")
-    assert "signature" not in prompt.lower() and "strokes" not in prompt
-
-
 # ------------------------------------------------------------ strokes a turn
 
 
@@ -179,7 +174,7 @@ def test_moves_with_no_button_held_are_not_points():
 def _session(mode):
     s = Session(Config(provider="fake", decider="fake"))
     s.local = False
-    s.mode, s.consent, s.modes = mode, True, {"dry-run", "background", "drive"}
+    s.mode, s.modes = mode, {"background", "drive"}
     s.ring.push(Frame(b"test", 80, 60, 0))
     return s
 

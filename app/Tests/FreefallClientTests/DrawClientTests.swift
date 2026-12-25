@@ -11,10 +11,11 @@ import Testing
 @MainActor @Suite struct DrawClientTests {
     let m = Mapping(shotW: 1000, shotH: 500, display: DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 500, heightPt: 250, scale: 2))
 
-    /// A Guide session with an overlay (never shown) and a fake screen.
-    func session(fields: [CGRect] = [], mode: InputMode = .guide) -> (ClientSession, Box<[(String, ExecOutcome)]>, Box<[DrawEvent]>) {
+    /// A recording session with an overlay (never shown) and a fake screen.
+    func session(fields: [CGRect] = [], mode: InputMode = .drive) -> (ClientSession, Box<[(String, ExecOutcome)]>, Box<[DrawEvent]>) {
         var cfg = SessionConfig()
         cfg.mode = mode
+        cfg.recordInputOnly = true
         cfg.inputTap = false
         let s = ClientSession(config: cfg, overlay: OverlayController())
         s.latest = m
@@ -32,7 +33,7 @@ import Testing
     /// running on the main actor can delay all callbacks. Keep a three-second
     /// stall budget per observed advance and require the full, ordered batch
     /// before reading the board or enqueueing another command.
-    func run(_ s: ClientSession, _ done: Box<[(String, ExecOutcome)]>, _ lines: [String], mode: String = "guide") async throws {
+    func run(_ s: ClientSession, _ done: Box<[(String, ExecOutcome)]>, _ lines: [String], mode: String = "drive") async throws {
         let before = done.value.count
         let expected = before + lines.count
         s.queue += lines.enumerated().map { WireCommand(cmdID: "c\(before + $0.offset)", line: $0.element, mode: mode) }
@@ -127,7 +128,7 @@ import Testing
     }
 
     @Test func drawLinesRunInEveryModeAndPostNothing() async throws {
-        for mode in [InputMode.dryRun, .background] {
+        for mode in InputMode.allCases {
             let (s, done, _) = session(mode: mode)
             try await run(s, done, [#"box 10 10 50 50 "Next""#], mode: mode.rawValue)
             #expect(done.value.first?.1.ok == true, "\(mode)")
@@ -136,11 +137,11 @@ import Testing
         }
     }
 
-    @Test func aGuideAnswerWaitsForEarlierInkButNotAnUnrelatedAXRead() async throws {
+    @Test func anAnswerWaitsForEarlierInkButNotAnUnrelatedAXRead() async throws {
         let (s, done, _) = session()
         let store = try #require(s.overlay?.drawing.store)
-        let answer = WireCommand(cmdID: "first", line: #"answer "Ready""#, mode: "guide")
-        let box = WireCommand(cmdID: "box", line: "box 0 0 40 40", mode: "guide")
+        let answer = WireCommand(cmdID: "first", line: #"answer "Ready""#, mode: "drive")
+        let box = WireCommand(cmdID: "box", line: "box 0 0 40 40", mode: "drive")
         s.readingElements = true
         s.axWork.suspend()
         defer { s.axWork.resume() }
@@ -152,7 +153,7 @@ import Testing
         }
         #expect(store.items.map { $0.spec.text } == ["Ready"])
         #expect(done.value.count == 1 && done.value.first?.1.ok == true)
-        s.queue = [box, WireCommand(cmdID: "second", line: #"answer "Later""#, mode: "guide")]
+        s.queue = [box, WireCommand(cmdID: "second", line: #"answer "Later""#, mode: "drive")]
         s.pump()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
@@ -170,7 +171,7 @@ import Testing
             s.readingElements = true
             s.axWork.suspend()
             defer { s.axWork.resume() }
-            s.queue = [WireCommand(cmdID: "pending", line: #"answer "Pending""#, mode: "guide")]
+            s.queue = [WireCommand(cmdID: "pending", line: #"answer "Pending""#, mode: "drive")]
             s.pump()
             if hold { s.framesHeld = (.noAccess, 0) } else { s.halt(nack: nil) }
             await withCheckedContinuation { continuation in
@@ -441,7 +442,7 @@ import Testing
         let overlay = try #require(s.overlay)
         overlay.islandMode = true
         var acknowledged = 0.0
-        s.events.guide = { _ in acknowledged = BuddyModel.now }
+        s.events.overlayMark = { _ in acknowledged = BuddyModel.now }
         try await run(s, done, ["pen 100 400 100 0 0 -50"])
         let pen = try #require(overlay.drawing.store.items.first)
         #expect(pen.start <= acknowledged && pen.place.points.count == 3)

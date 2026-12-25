@@ -186,7 +186,6 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.ring.push(f1)
         s.ring.push(f2)
@@ -352,7 +351,6 @@ def test_readonly_click_then_inspect_delivers_step2_valid_done():
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.ring.push(_frame_with_grid(Image.new("RGB", (640, 400), (240, 240, 240)), seq=1))
 
@@ -470,7 +468,6 @@ def test_fast_lane_denial_feedback_context_sync_roi_guard_and_zero_double_dial(m
         s.owner = True
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.platform = "macos"
         s.displays = {1: {"id": 1, "origin": [0, 0], "width_pt": 1280, "height_pt": 800, "scale": 1}}
         s.state["frontmost_app"] = "Safari"

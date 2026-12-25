@@ -31,11 +31,11 @@ import Testing
     var earlier = TaskRecord(id: "1", title: "完成", state: "done", started: Date(), mode: "background")
     earlier.steps = [Step(id: "1", line: "old", text: "历史步骤", status: .waiting)]
     state.tasks = [earlier]
-    #expect(state.canReturnToGuide && state.canStop)
+    #expect(state.canStop)
     #expect(!state.waitingForDecision)
     state.takeBackControl()
     #expect(!state.live && !state.wantsLive && state.pendingText.isEmpty)
-    #expect(state.mode == .guide && !state.canReturnToGuide)
+    #expect(state.mode == .background)
     #expect(state.draft == "继续写" && state.tasks == [earlier])
 }
 
@@ -134,11 +134,11 @@ import Testing
     #expect(island.phase == .typing && state.draft == "未发")
     #expect(client.connection.sentEvents == 0 && state.mode == .background && state.consent == before)
     island.send(.dismiss)
-    client.events.guide(GuideMark(kind: "answer", label: "可选中的正文"))
+    client.events.overlayMark(OverlayMark(kind: "answer", label: "可选中的正文"))
     island.refresh()
     #expect(island.phase == .reply && island.content == .text("可选中的正文"))
     state.session = nil
-    client.events.guide(GuideMark(kind: "answer", label: "过期回复"))
+    client.events.overlayMark(OverlayMark(kind: "answer", label: "过期回复"))
     #expect(state.answer == "可选中的正文")
 }
 
@@ -163,12 +163,12 @@ import Testing
     client.events.say("先看左上角")
     island.refresh()
     #expect(store.items.last?.spec.text == "先看左上角" && island.phase == .listening)
-    state.tasks = [TaskRecord(id: "outline", title: "总结", state: "active", started: Date(), mode: "guide")]
+    state.tasks = [TaskRecord(id: "outline", title: "总结", state: "active", started: Date(), mode: "drive")]
     let written = "## 概要\n1. 重点"
     let card = DrawItem(spec: DrawSpec(shape: .answer, text: written),
                         place: DrawPlacement(rect: .zero), start: BuddyModel.now)
     try store.add(card)
-    client.events.guide(GuideMark(kind: "answer", label: written))
+    client.events.overlayMark(OverlayMark(kind: "answer", label: written))
     client.events.say("已经总结好了")
     #expect(store.items.last?.id == card.id && store.items.last?.spec.text == written)
     state.tasks = []
@@ -182,7 +182,7 @@ import Testing
     #expect(state.pendingDecision != nil && store.items.last?.id == card.id)
     state.overlay.model.advance(pointer: .zero, now: c.start + 30.1)
     #expect(state.pendingDecision == nil && store.items.last?.id == card.id)
-    state.tasks = [TaskRecord(id: "next", title: "下一问", state: "active", started: Date(), mode: "guide")]
+    state.tasks = [TaskRecord(id: "next", title: "下一问", state: "active", started: Date(), mode: "drive")]
     client.events.say("第二个问题的回答")
     #expect(store.items.count == 1 && store.items.last?.spec.text == "第二个问题的回答")
     state.live = false

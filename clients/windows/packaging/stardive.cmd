@@ -1,7 +1,7 @@
 @echo off
 rem StarDive (the Start menu entry): start the bundled brain in its own window
 rem unless one already answers, then ask for tasks and run each one with the
-rem Windows client in its default mode, dry-run: nothing is clicked or typed.
+rem Windows client in its default foreground (drive) mode.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem stardive-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
@@ -14,8 +14,7 @@ set "CLIENT=%HERE%bin\stardive-windows.exe"
 
 echo   StarDive     /     Windows
 echo   ------------------------------------------------------
-echo   Dry run      Review each planned step before acting.
-echo   Controls     No clicks or keystrokes during a preview.
+echo   Mode         Foreground (drive) by default; move mouse to take over.
 echo   Privacy      Read the sharing prompt before each session.
 echo   Stop         Press Esc twice to end a task.
 echo   ------------------------------------------------------

@@ -1,6 +1,6 @@
 import Foundation
 
-/// One OS input event. Pure value, so dry-run, tests and live backends see
+/// One OS input event. Pure value, so recording tests and live backends see
 /// exactly the same plan. Mirrors `act/events.py`.
 public struct OSEvent: Equatable, Sendable {
     public enum Kind: String, Sendable {

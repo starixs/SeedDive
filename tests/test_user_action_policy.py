@@ -39,7 +39,7 @@ def user_gate(mode="drive", **changes):
     return WireGate(SimpleNamespace(**session), decider)
 
 
-@pytest.mark.parametrize("mode", ["drive", "background", "dry-run", "guide"])
+@pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize(
     "line,task",
     [
@@ -89,7 +89,6 @@ def test_high_risk_is_still_confirmed_without_model(line, task, targets):
         dict(user_tasks=set()),
         dict(capabilities=set()),
         dict(platform="windows"),
-        dict(consent=False),
     ],
 )
 def test_external_or_unscoped_action_keeps_existing_checks(monkeypatch, changes):

@@ -36,7 +36,6 @@ class Observation:
 def eligible(session, brain, text: str) -> dict[str, Strategy]:
     if (
         session.local
-        or session.mode in ("dry-run", "guide")
         or not (
             resolve_platform(session.platform) == "macos"
             or (

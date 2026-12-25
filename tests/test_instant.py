@@ -355,7 +355,7 @@ class NoNetwork:
 
 
 @asynccontextmanager
-async def client(mode="dry-run", platform=None, **cfg):
+async def client(mode="drive", platform=None, **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
@@ -366,8 +366,7 @@ async def client(mode="dry-run", platform=None, **cfg):
                 ws,
                 "session.create",
                 mode=mode,
-                modes=["dry-run", "background", "drive"],
-                drive_consent=True,
+                modes=["drive", "background"],
                 **({"platform": platform} if platform else {}),
                 **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
@@ -425,16 +424,20 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
     to_command, to_ack = [], []
 
     async def run():
-        async with client("dry-run") as (ws, s):
-            for _ in range(7):
+        async with client("drive") as (ws, s):
+            colors = ["gray", "silver", "white", "blue", "red", "green", "yellow"]
+            for color in colors:
                 t0 = time.perf_counter()
                 await send(ws, "input.text.append", text="scroll down")
                 c = (await until(ws, "computer.commands"))["cmds"][0]
                 to_command.append((time.perf_counter() - t0) * 1000)
-                assert c["line"] == "scroll 64 48 0 360" and c["mode"] == "dry-run"
+                assert c["line"] == "scroll 64 48 0 360" and c["mode"] == "drive"
                 await ack(ws, c)
                 report = await until(ws, "clock.report", cmd_id=c["cmd_id"])
                 to_ack.append((time.perf_counter() - t0) * 1000)
+                seq = s.ring.seq + 1
+                await ws.send(frame(seq, color=color, ts=1.0 + seq))
+                await send(ws, "media.frame.meta", seq=seq, display=7)
                 # No model wrote the line: not measured, never a made-up 0 ms.
                 assert report["inf"] is None and report["net"] is None and report["line"] is None
                 assert report["obs"] is not None
@@ -517,20 +520,6 @@ def test_scroll_down_is_done_only_when_the_screen_moves(monkeypatch, mode):
     asyncio.run(run())
 
 
-def test_dry_run_scroll_does_not_wait_for_the_screen(monkeypatch):
-    NoNetwork(monkeypatch)
-
-    async def run():
-        async with client("dry-run") as (ws, s):
-            await send(ws, "input.text.append", text="scroll down")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await until(ws, "task.updated", title="scroll down", state="done")
-            await asyncio.wait_for(s.job, 1)
-            assert not s.stopped
-
-    asyncio.run(run())
-
-
 def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
 
@@ -607,9 +596,10 @@ async def request(ws, s, text, refuse_clicks=False):
                     lines.append(c["line"])
                     refused = refuse_clicks and c["line"].startswith("click")
                     await ack(ws, c, ok=not refused, error="stale_target" if refused else None)
-                    if refused:  # the planner looks again at a newer frame
+                    if refused or c["line"].startswith(("scroll", "click")):
                         seq = s.ring.newest().seq + 1
-                        await ws.send(frame(seq))
+                        color = "gray" if seq % 2 else "silver"
+                        await ws.send(frame(seq, color=color, ts=1.0 + seq))
                         await send(ws, "media.frame.meta", seq=seq, display=7)
             data = event["data"]
             if event["type"] == "task.updated" and data["title"] == text and data["state"] != "active":
@@ -646,7 +636,7 @@ def test_again_repeats_a_scroll_only_while_no_other_input_went_out(monkeypatch, 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # stand-in planner: a task's start checks that one is set
 
     async def run():
-        async with client("dry-run", decider="fake") as (ws, s):
+        async with client("drive", decider="fake") as (ws, s):
             assert await request(ws, s, "scroll down") == ["scroll 20 20 0 360"]
             for text in between:
                 await request(ws, s, text.removesuffix("!refuse"), refuse_clicks=text.endswith("!refuse"))
@@ -671,7 +661,7 @@ def test_another_page_after_a_click_is_a_page_not_the_old_scroll(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     async def run():
-        async with client("dry-run", decider="fake") as (ws, s):
+        async with client("drive", decider="fake") as (ws, s):
             await request(ws, s, "scroll down 5")
             right_after = await request(ws, s, "another page")
             await request(ws, s, "pick the pricing result")
@@ -687,11 +677,11 @@ def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
     NoNetwork(monkeypatch)
 
     async def run():
-        async with client("dry-run", stt="fake:click") as (ws, s):
+        async with client("drive", stt="fake:click") as (ws, s):
             await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 1200)  # a square wave, not silence
             await send(ws, "input.audio.end", pointer=dict(x=132, y=74))
             c = (await until(ws, "computer.commands"))["cmds"][0]
-            assert c["line"] == "click 64 48" and c["mode"] == "dry-run"
+            assert c["line"] == "click 64 48" and c["mode"] == "drive"
             await ack(ws, c)
             await until(ws, "task.updated", title="click", state="done")
 
@@ -718,7 +708,7 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
     )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
 
     async def run():
-        async with client("dry-run", decider="fake") as (ws, s):
+        async with client("drive", decider="fake") as (ws, s):
             await send(ws, "input.text.append", text="find the cheapest flight")
             await until(ws, "computer.label.updated", label="Thinking")
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])  # the model's done line

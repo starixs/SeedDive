@@ -76,9 +76,10 @@ final class FakeRecognizer: OnDeviceRecognizer {
 
     // MARK: - Through the session
 
-    func session(_ r: FakeRecognizer?, mode: InputMode = .dryRun) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
+    func session(_ r: FakeRecognizer?, mode: InputMode = .drive) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
         var cfg = SessionConfig()
         cfg.mode = mode
+        cfg.recordInputOnly = true
         cfg.inputTap = false
         cfg.captureEnabled = false
         cfg.onDeviceSpeech = r
@@ -206,7 +207,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     @Test(arguments: ["echo", "legacy", "declined"])
     func aFallbackCanTakeOnlyItsOwnCompletedRecordingOnce(_ peer: String) async throws {
         let r = FakeRecognizer()
-        let (s, sent, errors) = session(r, mode: .guide)
+        let (s, sent, errors) = session(r, mode: .drive)
         defer { s.close() }
         #expect(s.capabilities.contains("audio.fallback_id"))
         let required = peer == "echo"
@@ -244,7 +245,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     @Test(arguments: ["stop", "close", "discard", "Live", "Paused", "Listening"])
     func onlyAnUninterruptedReleaseRetainsItsFallback(_ edge: String) async throws {
         let r = FakeRecognizer()
-        let (s, sent, errors) = session(r, mode: .guide)
+        let (s, sent, errors) = session(r, mode: .drive)
         defer { if edge != "close" { s.close() } }
         connected(s, echoesID: true)
         talk(s)
@@ -270,7 +271,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     @Test(arguments: ["holding", "ended", "other", "untagged", "invalid", "stopped again", "different session", "legacy"])
     func thePauseForAnEarlierLocalStopCannotEraseTheNextPress(_ edge: String) async throws {
         let r = FakeRecognizer()
-        let (s, sent, _) = session(r, mode: .guide)
+        let (s, sent, _) = session(r, mode: .drive)
         defer { s.close() }
         connected(s, echoesID: edge == "legacy" ? nil : true)
         talk(s)

@@ -145,7 +145,6 @@ def _new_session(ws: _SteppingWS, *, cfg: Config | None = None) -> Session:
     s.owner = True
     s.mode = "drive"
     s.modes.add("drive")
-    s.consent = True
     s.platform = "macos"
     s.media(HEADER.pack(1, 1.0, 1) + _distinct_jpeg(0))
     return s

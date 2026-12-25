@@ -151,12 +151,6 @@ def test_denial():
             raise AssertionError("denial was ignored")
         assert deny.call_count == 1 and t.client is None and t.service.poll() is not None
         print("PASS real probe, simulated No, no capture client")
-        try:
-            bridge.Task().run(dict(req, mode="drive", drive=False))
-        except bridge.Failure as error:
-            assert "前台控制" in str(error)
-        else:
-            raise AssertionError("missing drive gate")
     for switch in ("--desktop-background", "--desktop-drive"):
         result = sp.run([bridge.CLIENT, switch, "--text", "fixture", "--yes"], capture_output=True, timeout=5)
         assert result.returncode == 2 and "未授权" in result.stderr.decode()
@@ -239,7 +233,7 @@ def test_raixis_only_surface():
 
 def test_source_surface():
     """Use the real DPAPI store and the real recipient probe, with no capture or inference."""
-    req = dict(op="task", scope="screen", target="pointer", text="Sample", mode="dry-run", tolerance="standard", pace=1)
+    req = dict(op="task", scope="screen", target="pointer", text="Sample", mode="background", tolerance="standard", pace=1)
     with (
         patch.dict(os.environ),
         patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
@@ -348,7 +342,7 @@ def test_transport(provider, success=False, *, memory=False, previous=None):
                     url,
                     "--fake",
                     "--mode",
-                    "dry-run",
+                    "drive",
                     "--seconds",
                     "14",
                     "--yes",

@@ -16,7 +16,6 @@ def mac_host(monkeypatch):
 def test_completion_trace_links_turn_action_observation_verdict_without_text():
     brain, _, _, _ = make(
         ["double 20 40\nwait 1\n", 'done "private answer"\n'],
-        dry_run=False,
         app_response_timeout_s=0.01,
         early_done_threshold=None,
     )
@@ -32,7 +31,7 @@ def test_completion_trace_links_turn_action_observation_verdict_without_text():
 
 def navigation(script, **kwargs):
     brain, provider, backend, decider = make(
-        script, dry_run=False, platform="macos", app_client=True, background=True, app_response_timeout_s=0.02, **kwargs
+        script, platform="macos", app_client=True, mode="background", app_response_timeout_s=0.02, **kwargs
     )
     return brain, provider, backend, decider
 
@@ -272,7 +271,7 @@ def test_visible_control_and_shortcut_policy_is_mac_acting_only():
     mac = system_prompt(platform="macos", app_client=True)
     assert "selection alone" in mac and "visible button" in mac
     assert "Prefer keyboard shortcuts inside an app" not in mac
-    for options in (dict(platform="windows"), dict(platform="macos", guide=True), dict(platform="linux")):
+    for options in (dict(platform="windows"), dict(platform="linux")):
         assert "selection alone" not in system_prompt(app_client=True, **options)
 
 
@@ -305,7 +304,7 @@ def test_mac_element_guidance_allows_list_gestures_without_changing_other_client
         assert "press #N selects" not in other
 
 
-@pytest.mark.parametrize("mode", ["background", "private_drive", "guide", "dry_run"])
+@pytest.mark.parametrize("mode", ["background", "private_drive"])
 @pytest.mark.parametrize("task", ["打开百度云盘 PDF", "打开蚯蚓 APP"])
 def test_named_folder_context_across_mac_modes(mode, task):
     from freefall.elements import ElementStore
@@ -315,32 +314,21 @@ def test_named_folder_context_across_mac_modes(mode, task):
         ['say "ok"\n'],
         platform="macos",
         app_client=True,
-        dry_run=mode == "dry_run",
-        guide=mode == "guide",
+        mode="background" if mode == "background" else "drive",
         private_drive=mode == "private_drive",
-        background=mode == "background",
         max_turns=1,
     )
     brain.elements = ElementStore()
     brain.elements.put(listing(brain.ring.seq, "Home", [target + ".txt", target]))
     log = []
     brain.completion_trace = log.append
-    result = asyncio.run(brain.run(task))
+    asyncio.run(brain.run(task))
     assert any("hint=folder row=6" in entry for entry in log)
     assert target not in "\n".join(log)
-    if mode in ("dry_run", "guide"):
-        assert not provider.calls
-        assert result.status == "done"
-        commands = [t.command for t in result.timings]
-        if mode == "guide":
-            assert len(commands) == 2 and commands[0].startswith("point #6 ") and commands[1].startswith("say ")
-        else:
-            assert len(commands) == 2 and commands[0] == "double 185 150" and "预演" in result.summary
-    else:
-        assert "double 185 150" in provider.calls[0]["messages"][1].content
+    assert "double 185 150" in provider.calls[0]["messages"][1].content
 
 
-@pytest.mark.parametrize("mode", ["private_drive", "guide", "dry_run"])
+@pytest.mark.parametrize("mode", ["private_drive", "background"])
 @pytest.mark.parametrize("case", ["ambiguous", "stale", "multistep", "other_platform", "missing_kind"])
 def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatch):
     from freefall.elements import ElementStore
@@ -351,8 +339,7 @@ def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatc
         ['say "ok"\n'],
         platform="windows" if case == "other_platform" else "macos",
         app_client=True,
-        dry_run=mode == "dry_run",
-        guide=mode == "guide",
+        mode="background" if mode == "background" else "drive",
         private_drive=mode == "private_drive",
         max_turns=1,
     )
@@ -367,14 +354,13 @@ def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatc
     assert not any("hint=folder" in entry for entry in log)
 
 
-@pytest.mark.parametrize("background", [True, False])
-def test_spoken_folder_without_ax_does_not_repeat_double_when_open_is_unverified(background):
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_spoken_folder_without_ax_does_not_repeat_double_when_open_is_unverified(mode):
     brain, provider, *_ = make(
         ["double 170 118\ndouble 170 118\n"] * 3,
-        dry_run=False,
         platform="macos",
         app_client=True,
-        background=background,
+        mode=mode,
         app_response_timeout_s=0.01,
         early_done_threshold=0.8,
     )
@@ -400,10 +386,9 @@ def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expecte
 
     brain, provider, *_ = make(
         ["double 170 118\n", "double 170 118\n"],
-        dry_run=False,
         platform="macos",
         app_client=True,
-        background=False,
+        mode="drive",
         app_response_timeout_s=0.02,
         decider=FakeDecider({"risk": 0, "step_done": score}),
     )
@@ -421,19 +406,18 @@ def test_drive_screen_checks_a_fresh_folder_view_before_finishing(score, expecte
     assert [t.command for t in result.timings] == ["double 170 118"]
 
 
-@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("mode", ["background", "drive"])
 @pytest.mark.parametrize("opened", [True, False])
-def test_screen_navigation_rechecks_changed_view_without_new_input(background, opened):
+def test_screen_navigation_rechecks_changed_view_without_new_input(mode, opened):
     from freefall.decide.fake import FakeDecider
     from freefall.types import Frame
 
     judge = FakeDecider({"risk": 0})
     brain, *_ = make(
         ["double 170 118\n"],
-        dry_run=False,
         platform="macos",
         app_client=True,
-        background=background,
+        mode=mode,
         app_response_timeout_s=0.05,
         decider=judge,
     )

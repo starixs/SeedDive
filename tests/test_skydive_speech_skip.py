@@ -370,7 +370,7 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
 
         try:
             await s.create(
-                {"modes": ["drive"], "mode": "drive", "drive_consent": True, "capture": "app", "target_app": "Notes"}
+                {"modes": ["drive"], "mode": "drive", "capture": "app", "target_app": "Notes"}
             )
             await start(s, True)
             replay = s.live.replay

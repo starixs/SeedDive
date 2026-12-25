@@ -68,7 +68,7 @@ def test_instant_pointer_keeps_its_frame_mapping(phase, change):
         s.emit = emit
         try:
             displays = [dict(id=d, origin=[x, 50], width_pt=64, height_pt=48) for d, x in [(7, 100), (8, 164)]]
-            await s.create(dict(mode="dry-run", capture="screen", displays=displays))
+            await s.create(dict(mode="drive", capture="screen", displays=displays))
             s.media(frame(17))
             if change.startswith("new-"):
                 await meta(17, 7)
@@ -110,7 +110,7 @@ def test_instant_pointer_preserves_windows_approval_and_mapping_checks(case, exp
         try:
             s.desktop = Mock()
             s.owner, s.platform, s.mode = True, "windows", "drive"
-            s.modes, s.consent, s.cmd_id = ["drive"], True, "c_1"
+            s.modes, s.cmd_id = {"drive"}, "c_1"
             s.request = AsyncMock(return_value={"ok": True})
             s.media(frame(17))
             original = s.ring.newest()
@@ -161,11 +161,13 @@ async def until(ws, kind, **fields):
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **create):
+async def client(mode="drive", **create):
     """A session from the app that started the brain (it proves the owner
     token); owner_token=None: any client of a brain started by hand (no
     owner token), which serves every local client."""
     token = create.pop("owner_token", APP_OWNER_TOKEN)
+    create.pop("drive_consent", None)
+    modes = create.pop("modes", ["drive", "background"])
     hub = Hub(
         Config(provider="fake", decider="fake", stt="fake:search"),
         owner_token=None if token is None else APP_OWNER_TOKEN,
@@ -178,7 +180,7 @@ async def client(mode="dry-run", **create):
                 ws,
                 "session.create",
                 mode=mode,
-                modes=["dry-run", "background", "drive"],
+                modes=modes,
                 **create,
             )
             await until(ws, "session.created", brain="freefall/0.2")
@@ -221,6 +223,7 @@ def test_streaming_and_audio(monkeypatch):
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["seq"] == 17 and c["target"] == dict(x=4, y=6, display=7)
             await ack(ws, c)
+            await ws.send(frame(18, "gray"))
             assert (await until(ws, "clock.report"))["disp"] >= 0
             ready.set()
             await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
@@ -375,39 +378,31 @@ def test_confirmations_off_never_asks():
     asyncio.run(run())
 
 
-def test_consent_confirmation_and_revocation(monkeypatch):
+def test_confirmation_denial_and_mode_validation(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        async with client() as (ws, s):
+        async with client("drive") as (ws, s):
             with pytest.raises(ValueError):
-                await s.call("set_mode", mode="drive")
-            await send(ws, "client.state", drive_consent=True)
+                await s.call("set_mode", mode="guide")
             await send(ws, "bad")
             await until(ws, "error")
+            await s.call("set_mode", mode="background")
             await s.call("set_mode", mode="drive")
             work = asyncio.create_task(s.call("act", lines=[DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await work)[0]
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
-            await until(ws, "confirm.request")
-            await send(ws, "client.state", drive_consent=False)
-            with pytest.raises(ValueError):
-                await work
-            await until(ws, "computer.label.updated", label="Paused")
-            assert not s.pending
 
     asyncio.run(run())
 
 
-def test_drive_consent_omitted_from_planner_hints():
+def test_frontmost_app_included_in_planner_hints():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "client.state", drive_consent=False, frontmost_app="Notes")
+            await send(ws, "client.state", frontmost_app="Notes")
             await asyncio.sleep(0.05)
             hints = "\n".join(s.brain(planning=False).hints)
-            assert "drive_consent" not in hints
             assert "Notes" in hints
 
     asyncio.run(run())
@@ -439,13 +434,17 @@ def test_private_instant_uses_its_own_first_mapping(text, delivery, expected):
             if event["type"] == "computer.commands":
                 (cmd,) = event["data"]["cmds"]
                 sent.append((cmd["line"], cmd["frame_seq"]))
-                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True, at=0.5)])
                 await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+                if cmd["line"].startswith("scroll"):
+                    await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
+                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
+                    await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
 
         s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
         try:
             display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
             await s.receive(frame(17))
             x = 50 if delivery in ("outside", "moved") else 405
             data = dict(text=text, pointer=dict(x=x, y=5))
@@ -481,13 +480,17 @@ def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
             if event["type"] == "computer.commands":
                 (cmd,) = event["data"]["cmds"]
                 sent.append(cmd)
-                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True, at=0.5)])
                 await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+                if cmd["line"].startswith("scroll"):
+                    await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
+                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
+                    await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
 
         s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
         try:
             display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
 
             async def click(x, y):
                 data = dict(text="click", pointer=dict(x=x, y=y))
@@ -523,15 +526,19 @@ def test_transcript_keeps_the_release_pointer_across_a_typed_request(monkeypatch
             if event["type"] == "computer.commands":
                 (cmd,) = event["data"]["cmds"]
                 sent.append(cmd["line"])
-                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True, at=0.5)])
                 await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
+                if cmd["line"].startswith("scroll"):
+                    await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
+                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
+                    await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
 
         monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
         cfg = Config(stt="fake:fixture", stt_early="on" if early else "off", provider="fake", decider="fake")
         s = Session(cfg, ws=SimpleNamespace(send=record))
         try:
             display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="dry-run", capture="app", target_app="Fixture", displays=[display]))
+            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
             await s.receive(frame(17))
             meta = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
             await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
@@ -596,20 +603,6 @@ def test_stale_instant_click_reports_the_refusal_without_waiting_to_replan(newer
             assert (s.fresh_after is None) == newer_frame
 
     asyncio.run(run())
-
-
-def test_wire_gate_honors_risk_check_off_in_dry_run_only():
-    decider = FakeDecider({"risk": 4})
-    s = Session(Config(decider="fake", risk_check="off"))
-    try:
-        s.cmd_id = "c_test"
-        assert s.mode == "dry-run"
-        gate = WireGate(s, decider)
-        assert gate.mode == "off"
-        verdict = asyncio.run(gate.check(parse_line('type "hello"')))
-        assert verdict.action == "allow" and decider.calls == []
-    finally:
-        s.tasks.close()
 
 
 @pytest.mark.parametrize("mode", ["background", "drive"])
@@ -823,7 +816,7 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
         s = Session(Config(decider="fake"), ws=AsyncMock())
         s.modes.add("drive")
         s.platform, s.mode = "windows", "drive"
-        s.owner = s.consent = True
+        s.owner = True
         s.cmd_id = "test"
         s.mapping_floor = floor
         s.request = AsyncMock(return_value={"ok": True})
@@ -963,7 +956,8 @@ def test_sdk_tools():
             tools = (await c.list_tools()).tools
             assert len(tools) == 11 and all(t.description and t.inputSchema for t in tools)
             assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
-            assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
+            assert (await c.call_tool("freefall_set_mode", {"mode": "guide"})).isError
+            assert (await c.call_tool("freefall_set_mode", {"mode": "dry-run"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")
             assert "probability" in (await c.call_tool("freefall_decide", {"questions": [q]})).content[0].text
             assert "denied" in (await c.call_tool("freefall_act", {"lines": ['type "sudo test"']})).content[0].text
@@ -998,7 +992,7 @@ def test_linux_local_mcp_needs_a_client_only_for_screen_tools(monkeypatch):
                 assert "Linux" in text and "client" in text and "brain" in text and "Quartz" not in text
                 assert "FREEFALL_PORT" in text and "8765" in text
             assert session.capture is None
-            denied = await client.call_tool("freefall_run_task", {"text": "hi", "mode": "drive"})
+            denied = await client.call_tool("freefall_run_task", {"text": "hi", "mode": "background"})
             assert denied.isError and "mode unavailable" in denied.content[0].text
             assert not (await client.call_tool("freefall_tasks", {})).isError
             assert not (await client.call_tool("freefall_stop", {})).isError
@@ -1077,9 +1071,9 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     async def run():
         bridge = Bridge()
         try:
-            assert (await bridge.call("observe"))["mode"] == "dry-run"
-            assert "simulated" in (await bridge.call("act", lines=["click 2 3"]))[0]
-            for mode in ("background", "drive"):
+            assert (await bridge.call("observe"))["mode"] == "drive"
+            assert "ok" in (await bridge.call("act", lines=["click 2 3"]))[0]
+            for mode in ("guide", "dry-run"):
                 with pytest.raises(ValueError):
                     await bridge.call("set_mode", mode=mode)
         finally:
@@ -1346,7 +1340,7 @@ def test_session_create_rejects_malformed_displays(display):
         session = Session(Config())
         try:
             with pytest.raises(ValueError):
-                await session.create({"modes": ["dry-run"], "displays": [display]})
+                await session.create({"modes": ["drive"], "displays": [display]})
         finally:
             await session.close()
 

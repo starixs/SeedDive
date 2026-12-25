@@ -208,7 +208,7 @@ def test_multi_volume_rotation_preserves_whole_session_ids(monkeypatch, capsys):
 )
 def test_fragment_follows_the_socket_until_commit_or_clear(ending, expected, capsys):
     async def run():
-        rec = PrivateReplay(model="test", mode="dry-run", capture="app")
+        rec = PrivateReplay(model="test", mode="drive", capture="app")
         rec.event_budget = 1
         rec.start()
         pcm = b"\x01\x02" * 320
@@ -242,7 +242,7 @@ def test_fragment_follows_the_socket_until_commit_or_clear(ending, expected, cap
 
 def test_unpublished_final_volume_cannot_return_a_partial_index(monkeypatch, capsys):
     async def run():
-        rec = PrivateReplay(model="test", mode="dry-run", capture="app")
+        rec = PrivateReplay(model="test", mode="drive", capture="app")
         rec.event_budget = 1
         snapshot = rec._snapshot
 

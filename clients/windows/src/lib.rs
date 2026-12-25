@@ -155,7 +155,6 @@ fn desktop_ready(a: &Args, owned: bool) -> bool {
         && !a.fake
         && a.yes
         && a.stay == 0
-        && a.mode == freefall_client_core::protocol::Mode::DryRun
         && a.private.as_ref().is_none_or(|app| !app.trim().is_empty())
 }
 
@@ -387,7 +386,7 @@ mod tests {
             assert!(!island_task(&mut a.clone(), true, true, bad.as_bytes()));
         }
         for app in [None, a.private.clone()] {
-            for mode in ["drive", "background", "dry-run", "guide"] {
+            for mode in ["drive", "background"] {
                 let mut task = Args {
                     private: app.clone(),
                     ..a.clone()
@@ -397,6 +396,9 @@ mod tests {
                 assert_eq!(task.mode.as_str(), mode);
                 assert_eq!(task.text.as_deref(), Some("查看样例"));
             }
+        }
+        for rejected in ["dry-run\t查看样例\n", "guide\t查看样例\n"] {
+            assert!(!island_task(&mut a.clone(), true, true, rejected.as_bytes()));
         }
     }
 
@@ -428,7 +430,10 @@ mod tests {
             true
         ));
         assert!(!desktop_candidate(&Args { fake: true, ..a }, true));
-        assert!(runner::parse_args(&["--mode".into(), "drive".into()]).is_err());
+        assert_eq!(
+            runner::parse_args(&["--mode".into(), "drive".into()]).unwrap().mode,
+            freefall_client_core::protocol::Mode::Drive
+        );
     }
 
     #[test]
@@ -482,9 +487,14 @@ mod tests {
             true,
             true
         ));
-        for mode in [Mode::Background, Mode::DryRun, Mode::Guide] {
-            assert!(!should_prewarm_catalog(&Args { mode, ..base.clone() }, true, true));
-        }
+        assert!(!should_prewarm_catalog(
+            &Args {
+                mode: Mode::Background,
+                ..base.clone()
+            },
+            true,
+            true
+        ));
     }
 
     #[test]

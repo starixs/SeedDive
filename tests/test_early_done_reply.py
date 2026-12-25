@@ -9,7 +9,7 @@ import asyncio
 import pytest
 
 from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.brain import Brain, BrainConfig
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
@@ -94,7 +94,7 @@ def _run_case(
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
-    backend = DryRunBackend()
+    backend = RecordingBackend()
     ks = KillSwitch()
     turn2_done = asyncio.Event()
     hold_turn2 = None if wait_for_stream_end else asyncio.Event()
@@ -131,7 +131,6 @@ def _run_case(
         killswitch=ks,
         config=BrainConfig(
             max_turns=3,
-            dry_run=False,
             early_done_threshold=0.80,
             app_response_timeout_s=0.01,
         ),
@@ -146,7 +145,7 @@ def _run_case(
     return result, brain, backend, decider, task_titles, task_notes
 
 
-def _scrolls(backend: DryRunBackend) -> list:
+def _scrolls(backend: RecordingBackend) -> list:
     return [e for e in backend.posted if e.kind == "scroll"]
 
 

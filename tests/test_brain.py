@@ -5,7 +5,7 @@ import pytest
 
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.brain import Brain, BrainConfig, timing_table
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
@@ -22,7 +22,7 @@ def make(script, decider=None, delay=0.0, **cfg):
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
-    backend = DryRunBackend()
+    backend = RecordingBackend()
     ks = KillSwitch()
     provider = FakeProvider(script=script, chunk=5, delay_s=delay)
     decider = decider or FakeDecider({"risk": 0, "step_done": 0.9})
@@ -34,7 +34,7 @@ def make(script, decider=None, delay=0.0, **cfg):
         gate=SafetyGate(decider, platform=cfg.get("platform")),  # the brain's platform, if the test names one
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(**{"max_turns": 3, **cfg}),
+        config=BrainConfig(**{"max_turns": 3, "app_response_timeout_s": 0.01, **cfg}),
         printer=lambda msg: None,
     )
     return brain, provider, backend, decider
@@ -44,7 +44,9 @@ def test_lines_after_a_rejected_line_never_run():
     # The type is over the length limit, so it is rejected; the Return after
     # it would submit whatever the field already held (public #1503).
     long = "x" * 2001
-    brain, provider, backend, _ = make([f'click 10 10\ntype "{long}"\npress return\n', 'done "ok"\n'])
+    brain, provider, backend, _ = make(
+        [f'click 10 10\ntype "{long}"\npress return\n', 'done "ok"\n'], early_done_threshold=None
+    )
     result = asyncio.run(brain.run("test"))
     assert result.status == "done"
     assert [t.command for t in result.timings] == ["click 10 10", 'done "ok"']
@@ -113,7 +115,8 @@ def test_portuguese_pointing_words_respect_the_selected_language(language, utter
 
 def test_commands_dispatch_while_model_is_still_streaming():
     script = "click 10 10\n" + "x" * 200 + '\ndone "ok"\n'
-    brain, provider, backend, _ = make(script, delay=0.005)
+    brain, provider, backend, _ = make(script, delay=0.005, early_done_threshold=None)
+    _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("test"))
     assert result.status == "done"
     first = result.timings[0]
@@ -153,14 +156,14 @@ def test_cancelled_run_releases_held_input():
 
 def test_context_carries_held_modifiers_and_confirmed_commands():
     scripts = ["hold shift\nclick 5 5\n", 'release shift\ndone "ok"\n']
-    brain, provider, backend, _ = make(scripts)
+    brain, provider, backend, _ = make(scripts, early_done_threshold=None)
     result = asyncio.run(brain.run("select things"))
     assert result.status == "done" and result.turns == 2
     second_ctx = provider.calls[1]["messages"][1].content
     assert "Held modifiers: shift" in second_ctx
     # Held keys no longer need a confirmation: only sends, deletes, payments, credentials do.
-    assert "click 5 5 (ok, simulated" in second_ctx and "would ask user" not in second_ctx
-    assert "Mode: dry-run" in second_ctx
+    assert "click 5 5 (ok" in second_ctx and "would ask user" not in second_ctx
+    assert "Mode: dry-run" not in second_ctx and "Mode: guide" not in second_ctx
     assert brain.executor.held.describe() == "none"
 
 
@@ -178,7 +181,6 @@ def test_rejected_lines_feed_back_and_risky_commands_are_flagged():
 
 def test_live_mode_denies_unconfirmed_risky_action():
     brain, provider, backend, _ = make(['type "delete everything"\ndone "x"\n'], decider=FakeDecider({"risk": 4}))
-    brain.cfg.dry_run = False
     brain.gate.live = True  # no confirm callback -> deny
     result = asyncio.run(brain.run("t"))
     assert backend.posted == []
@@ -229,12 +231,12 @@ def test_note_and_task_commands_update_store():
     assert brain.tasks.notes() == ["the button is blue"]
 
 
-def test_done_with_low_step_done_is_unverified_in_dry_run():
-    brain, provider, backend, _ = make(['done "searched"\n'], decider=FakeDecider({"risk": 0, "step_done": 0.0}))
+def test_done_with_low_step_done_retries_then_reports_unverified():
+    brain, provider, backend, _ = make(['done "searched"\n'] * 3, decider=FakeDecider({"risk": 0, "step_done": 0.0}))
     result = asyncio.run(brain.run("t"))
     assert result.status == "unverified" and result.verified_p == 0.0
-    assert "step_done p=0.00" in result.error and "dry-run" in result.error
-    assert len(provider.calls) == 1
+    assert "step_done p=0.00" in result.error
+    assert len(provider.calls) == 3
 
 
 def clicks(backend):
@@ -246,7 +248,6 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
     scripts = ["click 10 10\n", 'click 20 20\ndone "x"\n']
     decider = FakeDecider({"risk": 0, "step_done": 0.9}, delay_s=0.05)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
-    brain.cfg.dry_run = False
     result = asyncio.run(brain.run("t"))
     assert result.status == "done" and result.verified_p == 0.9 and result.turns == 1
     assert "step_done" in result.summary
@@ -260,20 +261,17 @@ def test_early_step_done_below_threshold_lets_the_turn_act():
     scripts = ["click 10 10\n", 'click 20 20\ndone "x"\n']
     decider = FakeDecider({"risk": 0, "step_done": 0.6}, delay_s=0.05)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
-    brain.cfg.dry_run = False
     _screen_moves_after_each_action(brain)  # a click that changes nothing is not done (public #624)
     result = asyncio.run(brain.run("t"))
     assert result.status == "done" and result.turns == 2 and result.summary == "x"
     assert len(clicks(backend)) == 2
 
 
-def test_early_step_done_is_off_in_dry_run_and_when_disabled():
+def test_early_step_done_is_off_when_disabled():
     scripts = ["click 10 10\n", 'done "x"\n']
-    for dry, thr in ((True, 0.8), (False, None)):
-        brain, provider, backend, decider = make(scripts, app_response_timeout_s=0.05, early_done_threshold=thr)
-        brain.cfg.dry_run = dry
-        result = asyncio.run(brain.run("t"))
-        assert result.turns == 2 and result.summary == "x"
+    brain, provider, backend, decider = make(scripts, app_response_timeout_s=0.05, early_done_threshold=None)
+    result = asyncio.run(brain.run("t"))
+    assert result.turns == 2 and result.summary == "x"
 
 
 def test_small_changes_never_trigger_needs_replan():
@@ -306,7 +304,6 @@ def test_a_new_window_is_never_a_small_change():
 def test_done_with_low_step_done_keeps_going_in_live_mode():
     scripts = ['done "too early"\n', 'done "really done"\n']
     brain, provider, backend, _ = make(scripts, decider=FakeDecider({"risk": 0, "step_done": 0.1}), max_turns=2)
-    brain.cfg.dry_run = False
     result = asyncio.run(brain.run("t"))
     assert len(provider.calls) == 2
     assert "not done yet" in provider.calls[1]["messages"][1].content
@@ -323,7 +320,6 @@ def test_step_done_timeout_does_not_report_success_or_repeat_an_action():
     brain, provider, backend, _ = make(
         'click 10 10\ndone "selected"\n',
         decider=TimeoutDecider({"risk": 0}),
-        dry_run=False,
         app_response_timeout_s=0.01,
     )
     _screen_moves_after_each_action(brain)  # the click selected the row
@@ -340,17 +336,16 @@ def test_missing_step_done_probability_is_unverified():
         async def decide(self, questions, **kwargs):
             return [Answer("step_done", "predicate")]
 
-    brain, *_ = make('done "ready"\n', decider=NoProbability(), dry_run=False)
+    brain, *_ = make('done "ready"\n', decider=NoProbability())
     result = asyncio.run(brain.run("check the label"))
     assert result.status == "unverified" and result.verified_p is None
 
 
-def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
-    for options in ({"dry_run": True}, {"dry_run": False, "verify_done": False}):
-        brain, *_ = make('done "ready"\n', **options)
-        brain.decider = None
-        result = asyncio.run(brain.run("check the label"))
-        assert result.status == "done" and result.verified_p is None
+def test_missing_verifier_preserves_explicit_opt_out():
+    brain, *_ = make('done "ready"\n', verify_done=False)
+    brain.decider = None
+    result = asyncio.run(brain.run("check the label"))
+    assert result.status == "done" and result.verified_p is None
 
 
 def test_a_question_to_the_user_ends_the_run_instead_of_asking_again():
@@ -358,7 +353,7 @@ def test_a_question_to_the_user_ends_the_run_instead_of_asking_again():
     asks must hand over to the user, not start another turn on the same
     screen and ask the same question again until max_turns."""
     question = 'say "Should I search YouTube or Google?"\n'
-    brain, provider, backend, _ = make(question, max_turns=6, dry_run=False, app_response_timeout_s=0.01)
+    brain, provider, backend, _ = make(question, max_turns=6, app_response_timeout_s=0.01)
     result = asyncio.run(brain.run("search for news"))
     assert result.status == "asked" and result.turns == 1
     assert result.summary == "Should I search YouTube or Google?"
@@ -369,7 +364,7 @@ def test_saying_while_acting_or_waiting_is_not_a_question():
     # Narration with an action, or with a wait for the page, keeps the run going.
     for turn in ('say "Opening Chrome"\npress cmd+space\n', 'say "Waiting for the page"\nwait 100\n'):
         brain, provider, _, _ = make(
-            [turn, 'done "ok"\n'], dry_run=False, app_response_timeout_s=0.01, early_done_threshold=None
+            [turn, 'done "ok"\n'], app_response_timeout_s=0.01, early_done_threshold=None
         )
         result = asyncio.run(brain.run("open chrome"))
         assert result.status == "done" and result.turns == 2, turn
@@ -379,7 +374,6 @@ def test_saying_while_drawing_is_not_a_question():
     # A say with a drawing shows the user something; the run keeps going.
     brain, provider, _, _ = make(
         ['circle 40 18 12\nsay "This is the button"\n', 'done "ok"\n'],
-        dry_run=False,
         app_response_timeout_s=0.01,
         early_done_threshold=None,
     )
@@ -393,7 +387,6 @@ def test_a_question_after_some_work_still_hands_over():
         scripts,
         decider=FakeDecider({"risk": 0, "step_done": 0.1}),
         max_turns=6,
-        dry_run=False,
         app_response_timeout_s=0.01,
     )
     result = asyncio.run(brain.run("open the result"))
@@ -404,7 +397,6 @@ def _live(script, decider=None, **cfg):
     return make(
         script,
         decider=decider or FakeDecider({"risk": 0, "step_done": 0.1}),
-        dry_run=False,
         app_response_timeout_s=0.01,
         **{"max_turns": 6, **cfg},
     )
@@ -510,7 +502,6 @@ def test_scrolling_that_changes_nothing_is_stuck():
 def test_press_return_with_no_screen_change_gives_actionable_feedback():
     brain, provider, _, _ = make(
         ["press return\n", 'done "clicked submit"\n'],
-        dry_run=False,
         app_response_timeout_s=0.01,
         early_done_threshold=None,
     )

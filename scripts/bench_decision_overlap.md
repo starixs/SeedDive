@@ -60,10 +60,9 @@ null), a stream that ran to exhaustion, and a turn whose action ran.
 The measured interval covers the real `Brain.run` loop, including its
 normal lock and cleanup. Setup and rendering of the three fixtures happen
 outside it. The CLI uses a temporary home for the lock. The brain takes its
-ordinary scheduling path because dry-run scheduling skips early checks.
-The executor always uses `DryRunBackend` with live input disabled. Confirmation
-remains enabled and an unanswered request is refused. Neither the decision
-thresholds nor the stop rules change.
+ordinary scheduling path while the executor always uses `RecordingBackend`
+with live input disabled. Confirmation remains enabled and an unanswered
+request is refused. Neither the decision thresholds nor the stop rules change.
 
 All frames, provider responses and decisions are synthetic. The experiment
 measures scheduling, with no model calls, desktop input, capture or network.

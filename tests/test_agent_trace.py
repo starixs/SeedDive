@@ -181,7 +181,6 @@ def test_qwen_direct_emits_per_step_inspect_and_2048_traces_without_private_text
         holder[0] = s
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         s.capabilities.add("frame.inspect")
         s.capabilities.add("vision.tile_grid")
 
@@ -274,7 +273,6 @@ def test_qwen_direct_traces_hires_no_cap_when_client_lacks_frame_inspect(capsys)
         holder[0] = s
         s.mode = "drive"
         s.modes.add("drive")
-        s.consent = True
         # No "frame.inspect" capability advertised (e.g. Windows / multi-display).
 
         adapter = _InspectStubAdapter(["inspect\n", "done ok\n"])

@@ -303,23 +303,6 @@ def test_failed_line_cannot_be_submitted_again_by_a_new_call(monkeypatch, step):
     asyncio.run(run())
 
 
-def test_guide_refusal_does_not_become_a_success_reply(monkeypatch):
-    async def run():
-        async with desktop(monkeypatch, "guide", capabilities={"seed.direct"}) as d:
-            audio = voice(d, monkeypatch)
-            d.call("bad", "cua_run_code", view=1, code='cua.press("enter");')
-            assert not (await d.result("bad"))["ok"]
-            d.peer.push("response.created", response_id="after")
-            pcm(d, "after")
-            d.peer.push("response.output_text.done", response_id="after", text="已发送")
-            await finish(d, "after")
-            assert len(captions(d)) == 1 and "指导模式" in captions(d)[0]
-            assert not d.commands
-            audio.assert_not_awaited()
-
-    asyncio.run(run())
-
-
 def test_failed_local_notice_does_not_lose_the_model_receipt(monkeypatch):
     async def run():
         async with desktop(monkeypatch, "drive", capabilities={"seed.direct"}) as d:

@@ -52,30 +52,39 @@ import Testing
         #expect(try meta(nil)["captured"] == nil)  // older brains see the same meta as before
     }
 
-    // MARK: Executor, dry-run
+    // MARK: Executor mode matching
 
-    @Test func wireModeCannotUpgradeInput() {
+    @Test func wireModeMustMatchSessionMode() {
         var config = SessionConfig()
         config.mode = .drive
-        let s = ClientSession(config: config)
-        func backend(_ mode: String?) -> InputMode? {
-            s.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: mode))?.mode
+        config.recordInputOnly = true
+        let drive = ClientSession(config: config)
+        func driveBackend(_ mode: String?) -> InputMode? {
+            drive.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: mode))?.mode
         }
-        #expect(backend("dry-run") == .dryRun)
-        #expect(backend("drive") == nil)
-        #expect(backend("background") == nil)
-        #expect(backend(nil) == nil)
-        s.userStop()
-        #expect(backend("dry-run") == nil)
+        #expect(driveBackend("drive") == .drive)
+        #expect(driveBackend("background") == nil)
+        #expect(driveBackend("guide") == nil)
+        #expect(driveBackend("dry-run") == nil)
+        #expect(driveBackend(nil) == nil)
+        drive.userStop()
+        #expect(driveBackend("drive") == nil)
+
+        config.mode = .background
+        let bg = ClientSession(config: config)
+        #expect(bg.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: "background"))?.mode == .background)
+        #expect(bg.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: "drive")) == nil)
+        #expect(bg.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: "guide")) == nil)
+        #expect(bg.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: "dry-run")) == nil)
     }
 
     @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
         let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
-        // No target app: no element command runs, in any mode (Guide refuses it before looking).
+        // No target app: no element command runs, in any mode.
         for mode in InputMode.allCases {
-            let out = Executor(mode: mode).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
-            #expect(!out.ok && out.error == (mode == .guide ? Executor.guideRefusal : "no_target_app") && out.planned.isEmpty)
+            let out = Executor(mode: mode, poster: RecordingPoster()).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            #expect(!out.ok && out.error == "no_target_app" && out.planned.isEmpty)
         }
         // The element belongs to another process than the target: refused before any AX read or action.
         let finder = Executor(mode: .background, targetApp: "com.apple.finder")
@@ -84,7 +93,7 @@ import Testing
             #expect(!out.ok && out.error == "off_target_element" && finder.postedCount == 0)
         }
         // Element lines never run through the pixel path.
-        let out = Executor(mode: .dryRun).execute(.pressElement(n: 1), mapping: nil)
+        let out = Executor(mode: .drive, poster: RecordingPoster()).execute(.pressElement(n: 1), mapping: nil)
         #expect(!out.ok && out.error?.hasPrefix("bad_command") == true)
     }
 
@@ -361,11 +370,12 @@ import Testing
         #expect(poster.log.allSatisfy { $0.1 != .system })
     }
 
-    @Test func dryRunSessionChecksElementsAgainstItsTarget() {
+    @Test func driveSessionChecksElementsAgainstItsTarget() {
         var config = SessionConfig()
         config.targetApp = "FixtureApp"
+        config.recordInputOnly = true
         let s = ClientSession(config: config)
-        #expect(s.backend(for: WireCommand(cmdID: "c", line: "press #1", mode: "dry-run"))?.targetApp == "FixtureApp")
+        #expect(s.backend(for: WireCommand(cmdID: "c", line: "press #1", mode: "drive"))?.targetApp == "FixtureApp")
     }
 
     @Test func failedChordReleasesPostedModifier() {
@@ -383,11 +393,11 @@ import Testing
         #expect(ex.held.isEmpty)
     }
 
-    /// New defaults: Background (acting), the whole screen, confirmations on.
-    @Test func sessionDefaultsAreBackgroundScreenAndConfirm() {
+    /// Defaults: Drive (foreground acting), the whole screen, confirmations on.
+    @Test func sessionDefaultsAreDriveScreenAndConfirm() {
         let c = SessionConfig()
-        #expect(c.mode == .background && c.captureMode == .screen && c.confirmations)
-        #expect(!c.isPrivate && !c.interruptsOnInput)  // your own input does not stop Background
+        #expect(c.mode == .drive && c.captureMode == .screen && c.confirmations)
+        #expect(!c.isPrivate && c.interruptsOnInput)  // Drive stops when you touch the mouse
         var priv = SessionConfig()
         priv.targetApp = "FixtureApp"
         #expect(!priv.isPrivate)  // a target app alone is not Private mode
@@ -398,11 +408,9 @@ import Testing
         var screenWithTarget = c
         screenWithTarget.targetApp = "FixtureApp"
         #expect(ClientSession(config: screenWithTarget).executor.restrictClicksToTarget == false)
-        var drive = c
-        drive.mode = .drive
-        #expect(drive.interruptsOnInput)  // Drive and Dry-run still stop when you touch the mouse
-        drive.mode = .dryRun
-        #expect(drive.interruptsOnInput)
+        var background = c
+        background.mode = .background
+        #expect(!background.interruptsOnInput)  // your own input does not stop Background
     }
 
     /// Screen mode: drive clicks are not limited to the target's windows
@@ -610,12 +618,14 @@ import Testing
     }
 
     @MainActor @Test func stopCancelsWaitAndQueue() async throws {
-        let s = ClientSession(config: SessionConfig())
+        var cfg = SessionConfig()
+        cfg.recordInputOnly = true
+        let s = ClientSession(config: cfg)
         var results = [String]()
         s.events.commandDone = { cmd, _ in results.append(cmd.cmd_id) }
         s.queue = [
-            WireCommand(cmdID: "before", line: "wait 10", frameSeq: nil, mode: "dry-run"),
-            WireCommand(cmdID: "after", line: "press a", frameSeq: nil, mode: "dry-run")
+            WireCommand(cmdID: "before", line: "wait 10", frameSeq: nil, mode: "drive"),
+            WireCommand(cmdID: "after", line: "press a", frameSeq: nil, mode: "drive")
         ]
         s.pump()
         #expect(s.busy)
@@ -625,22 +635,21 @@ import Testing
         #expect(!s.busy && s.queue.isEmpty && s.inFlight == nil)
     }
 
-    @Test func dryRunPlansButPostsNothing() {
+    @Test func recordingPosterPlansAndRecordsWithoutOS() {
         let rec = RecordingPoster()
-        let ex = Executor(mode: .dryRun, poster: rec)
+        let ex = Executor(mode: .drive, poster: rec)
         let m = Mapping(shotW: 1280, shotH: 831, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2))
         let out = ex.execute(.click(x: 640, y: 415, button: .left, count: 1), mapping: m)
         #expect(out.ok)
-        #expect(out.via == "dry-run")
+        #expect(out.via == "hid-events")
         #expect(out.planned.map(\.kind) == [.mouseMove, .mouseDown, .mouseUp])
-        #expect(ex.postedCount == 0)
         #expect(out.cursor != nil)
         // the recorder saw the plan, nothing went to the OS
         #expect(rec.log.count == 3)
     }
 
-    @Test func dryRunTracksAndReleasesHeldInput() {
-        let ex = Executor(mode: .dryRun, poster: RecordingPoster())
+    @Test func executorTracksAndReleasesHeldInput() {
+        let ex = Executor(mode: .drive, poster: RecordingPoster())
         _ = ex.execute(.hold(key: "shift"), mapping: nil)
         _ = ex.execute(.holdMouse(button: .left), mapping: nil)
         #expect(ex.held.names == ["shift", "mouse_left"])
@@ -685,14 +694,14 @@ import Testing
     }
 
     @Test func pointerCommandWithoutFrameFails() {
-        let ex = Executor(mode: .dryRun, poster: RecordingPoster())
+        let ex = Executor(mode: .drive, poster: RecordingPoster())
         let out = ex.execute(.click(x: 1, y: 1, button: .left, count: 1), mapping: nil)
         #expect(!out.ok)
         #expect(out.error == "no_frame_mapping")
     }
 
     @Test func nonInputCommandsAreAcknowledgedAsNoop() {
-        let ex = Executor(mode: .dryRun, poster: RecordingPoster())
+        let ex = Executor(mode: .drive, poster: RecordingPoster())
         #expect(ex.execute(.say(text: "hi"), mapping: nil).via == "noop")
         #expect(ex.execute(.note(text: "x"), mapping: nil).ok)
     }

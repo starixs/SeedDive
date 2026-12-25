@@ -55,8 +55,6 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drive_consent: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,
@@ -76,26 +74,9 @@ pub struct SessionCreate {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct GuidePoint {
-    pub x: u32,
-    pub y: u32,
-}
-
-/// Pixel locations on one shared frame, never instructions to click.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct GuidePoints {
-    pub seq: u32,
-    pub points: Vec<GuidePoint>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct InputAudioEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<Point>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guide_points: Option<GuidePoints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard: Option<bool>,
 }
@@ -106,8 +87,6 @@ pub struct InputTextAppend {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<Point>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guide_points: Option<GuidePoints>,
     /// A History replay: the task starts with origin model, never remembered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<bool>,
@@ -207,8 +186,6 @@ pub struct ClientState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
     pub pointer: Point,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drive_consent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<AxFocus>,
     /// While the client holds frames (a password field it cannot hide, or

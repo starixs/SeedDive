@@ -138,7 +138,7 @@ enum Shots {
         s.raixisStatus = .signedOut  // and `stardive whoami` is never run for a shot
         s.status = .connected
         s.label = .waiting
-        s.mode = .background
+        s.mode = .drive
         let now = Date()
         func step(_ id: String, _ line: String, _ text: String, _ st: Step.Status, _ c: [Double], waited: Double? = nil) -> Step {
             var x = Step(id: id, line: line, text: text, status: st)
@@ -165,7 +165,7 @@ enum Shots {
         t1.steps[2].applicationName = tr("通讯录", "Contacts")
         t1.approvals = [HistoryApproval(commandID: "a3", action: .click, date: now.addingTimeInterval(-594))]
         let t2 = TaskRecord(id: "7", title: tr("在访达重命名季度汇报", "Rename the Q4 deck in Finder"), state: "done", started: now.addingTimeInterval(-7200), ended: now.addingTimeInterval(-7186), mode: "background")
-        let t3 = TaskRecord(id: "6", title: tr("在邮件中查找酒店发票", "Find the Kitehouse invoice in Mail"), state: "done", started: now.addingTimeInterval(-14400), ended: now.addingTimeInterval(-14378), mode: "dry-run")
+        let t3 = TaskRecord(id: "6", title: tr("在邮件中查找酒店发票", "Find the Kitehouse invoice in Mail"), state: "done", started: now.addingTimeInterval(-14400), ended: now.addingTimeInterval(-14378), mode: "drive")
         let t4 = TaskRecord(id: "5", title: tr("预约周四下午的评审会", "Book Thursday 3 pm with Sam"), state: "stopped", started: now.addingTimeInterval(-90000), ended: now.addingTimeInterval(-89991), mode: "background")
         s.tasks = [current, t1, t2, t3, t4]
         return s

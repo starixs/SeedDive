@@ -15,7 +15,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({provider,speech})=>{
-    localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"dry-run",micDevice:"mock-mic",speechLanguage:"zh"});
+    localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};

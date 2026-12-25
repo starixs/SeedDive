@@ -60,7 +60,7 @@ def test_mcp_outcome_survives_a_failed_run_done_write(monkeypatch, verb, result,
         s.tasks.note(note, other.id)
         s.tasks.done(other.id)
         async with create_connected_server_and_client_session(build(s)) as client:
-            started = await client.call_tool("freefall_run_task", {"text": title, "mode": "dry-run"})
+            started = await client.call_tool("freefall_run_task", {"text": title, "mode": "drive"})
             assert not started.isError
             task_id = json.loads(started.content[0].text)["task_id"]
             await asyncio.wait_for(s.job, timeout=5)

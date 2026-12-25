@@ -24,18 +24,19 @@ def push(session, seq):
 
 async def setup():
     s = Session(Config(provider="fake", decider="fake", frames_per_turn=4, log_sessions=False), ws=AsyncMock())
-    await s.create(dict(mode="guide", modes=["guide"], capture="app", target_app="Fixture", capabilities=["draw"]))
+    await s.create(dict(mode="drive", modes=["drive"], capture="app", target_app="Fixture", capabilities=["draw"]))
     s.request = AsyncMock(return_value={"ok": True})
     received = []
     model = FakeProvider()
 
     async def stream(messages, *, images, **kw):
         received.append(["zoom" if f.label else f.seq for f in images])
-        yield 'answer "A heading"\n'
+        yield 'answer "A heading"\ndone "ok"\n'
 
     model.stream = stream
     b = s.brain(planning=True, model=model)
     b.cfg.max_turns = 1
+    b.cfg.verify_done = False
     b.cfg.frames_held_max_s = 0
     return s, b, received
 
@@ -47,7 +48,7 @@ def test_hold_arrives_while_the_planner_waits_for_elements(recover):
         try:
             push(s, 1)
 
-            async def read(seq, width, height):
+            async def read(seq, width, height, **_kw):
                 if seq == 1:
                     s.note_frames_held(HELD)
                     if recover:
@@ -140,7 +141,7 @@ def test_only_use_tables_confirmed_in_the_current_capture(scenario, usable):
                 for seq in range(4, 5 + s.cfg.ring_size):
                     push(s, seq)
             wait = b.elements.wait_for
-            b.elements.wait_for = lambda *args: wait(*args, timeout=0)
+            b.elements.wait_for = lambda *args, **_kw: wait(*args, timeout=0)
             b.provider = model = FakeProvider(script='answer "A heading"\n')
             await b.run("Read the heading")
             prompt = model.calls[0]["messages"][-1].content
@@ -178,7 +179,7 @@ def test_an_early_table_cannot_cross_a_pause_or_stop(boundary):
             push(s, 2)
             await s.fresh()
             wait = b.elements.wait_for
-            b.elements.wait_for = lambda *args: wait(*args, timeout=0)
+            b.elements.wait_for = lambda *args, **_kw: wait(*args, timeout=0)
             b.provider = model = FakeProvider(script='answer "A heading"\n')
             await b.run("Read the heading")
             prompt = model.calls[0]["messages"][-1].content

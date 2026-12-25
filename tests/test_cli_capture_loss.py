@@ -10,7 +10,7 @@ from PIL import Image
 
 from freefall import cli, providers
 from freefall.act import backend
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.capture import backends, displays
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
@@ -28,7 +28,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
     attempts = failures = 0
     at = {}  # perf_counter of the first failed grab and the key release
 
-    class Recorder(DryRunBackend):
+    class Recorder(RecordingBackend):
         def post(self, event):
             super().post(event)
             if event.kind == "key_down":
@@ -49,7 +49,8 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
                 retried.set()
             at.setdefault("failed", time.perf_counter())
             raise OSError("display lost")
-        return Image.new("RGB", (64, 48))
+        color = "gray" if any(e.kind == "mouse_down" for e in recorder.posted) else "black"
+        return Image.new("RGB", (64, 48), color)
 
     async def stream(*args, images, **kwargs):
         turns.append(images[-1].seq)
@@ -72,12 +73,12 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))
-    cfg = Config(provider="fake:demo", decider="local", fps=100, runs_dir=str(tmp_path), data_dir=str(tmp_path))
+    cfg = Config(provider="ollama:demo", decider="local", fps=100, runs_dir=str(tmp_path), data_dir=str(tmp_path))
     # A heartbeat while the CLI opens its task store would give the same
     # image a second frame number before the first planner turn.
     cfg.heartbeat_s = cfg.max_seconds
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    rc = cli.main(["run", "--text", "test", "--no-tap"])
+    rc = cli.main(["run", "--yes-live", "--text", "test", "--no-tap"])
     output = capsys.readouterr().out
     assert turns == [1]
     if when == "startup":

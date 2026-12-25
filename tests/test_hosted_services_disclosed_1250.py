@@ -162,7 +162,7 @@ def test_session_created_reports_speech_to_text():
     async def created():
         ws = WS()
         cfg = Config(provider="fake:demo", decider=HOSTED_DECIDER, stt=HOSTED_STT)
-        await Session(cfg, ws=ws).create({"mode": "dry-run", "modes": ["dry-run"]})
+        await Session(cfg, ws=ws).create({"mode": "drive", "modes": ["drive"]})
         return next(e for e in ws.sent if e["type"] == "session.created")
 
     ev = asyncio.run(created())

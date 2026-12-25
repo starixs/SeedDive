@@ -22,7 +22,7 @@ struct DecoupleVoicePauseFromTaskTests {
     private func makeOfficialIsland(
         suite: String,
         mic: ShortcutDecoupleTestMic = ShortcutDecoupleTestMic(),
-        mode: InputMode = .guide
+        mode: InputMode = .drive
     ) -> (IslandSession, AppState, ClientSession, ShortcutDecoupleTestMic, UserDefaults) {
         _ = NSApplication.shared
         let store = UserDefaults(suiteName: suite)!

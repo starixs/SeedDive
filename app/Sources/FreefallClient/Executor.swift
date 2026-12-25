@@ -8,13 +8,13 @@ public struct ExecOutcome: Sendable {
     public var ok: Bool
     public var error: String?
     /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
-    /// "hid-events", "dry-run", "virtual", "noop".
+    /// "hid-events", "virtual", "noop".
     public var via: String
     /// Session-clock time when the OS event (or AX call) was issued.
     public var postedAt: Double?
     /// AX read-back and other facts for `computer.command.results.observed`.
     public var observed: [String: String]
-    /// The OS events this command maps to (always filled, also in dry-run).
+    /// The OS events this command maps to.
     public var planned: [OSEvent]
     /// Global target point, when the command has one.
     public var cursor: CGPoint?
@@ -44,12 +44,11 @@ public struct ExecOutcome: Sendable {
     }
 }
 
-/// Runs parsed commands in one of three modes.
+/// Runs parsed commands in one of two modes.
 ///
-/// * dry-run: plans OS events, posts nothing.
+/// * drive (default): real `CGEventPost` to the HID stream (moves the pointer).
 /// * background: AX first (press, focus, insert text, confirm), else
 ///   `CGEventPostToPid` to the target app; the real pointer never moves.
-/// * drive: real `CGEventPost` to the HID stream (moves the pointer).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
 /// Every posted event carries `StarDive.eventTag`.
@@ -277,21 +276,16 @@ public final class Executor {
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
         self.targetApp = targetApp
-        // Dry-run and Guide never get a poster that can reach the OS.
-        self.poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
+        self.poster = poster ?? CGEventPoster()
         self.clock = clock
     }
 
     public var inputBackend: String {
         switch mode {
-        case .dryRun, .guide: return "none"
         case .background: return "ax+pid"
         case .drive: return "cgevent"
         }
     }
-
-    /// Guide mode's refusal, for every command that is not guide-safe.
-    public static let guideRefusal = "guide_mode: Guide never acts; point, circle or say instead"
 
     // MARK: - Target resolution
 
@@ -360,28 +354,22 @@ public final class Executor {
         }
         injected.begin()
         defer { injected.end() }
-        // Guide never acts: refused before planning, so nothing is posted or held.
-        if mode == .guide && !cmd.isGuideSafe {
-            return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
-        }
         // Lock, log out and Force Quit chords: never, whatever the mode or the
         // path (AX, pid or HID), including keys held earlier. Where keys go only
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
-        if mode != .dryRun && mode != .guide {
-            if case .holdMouse = cmd, let display = linkedDisplay {
-                let current = pointerLocation()
-                let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
-                guard let p, display.contains(p.x, p.y) else {
-                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
-                }
+        if case .holdMouse = cmd, let display = linkedDisplay {
+            let current = pointerLocation()
+            let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
+            guard let p, display.contains(p.x, p.y) else {
+                return ExecOutcome(ok: false, error: "off_target_window", via: "none")
             }
-            if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
-                return ExecOutcome(ok: false, error: why, via: "none")
-            }
-            if case .type = cmd, shortcutModifierHeld {
-                return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
-            }
+        }
+        if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
+            return ExecOutcome(ok: false, error: why, via: "none")
+        }
+        if case .type = cmd, shortcutModifierHeld {
+            return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
         }
         if singleWindow != nil {
             guard mode == .background, restrictClicksToTarget, targetApp != nil, linkedDisplay == nil,
@@ -426,7 +414,7 @@ public final class Executor {
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
-        if let guardCheck = localAXGuard, (mode == .drive || mode == .background), cmd.isMutating, let pt = cursor {
+        if let guardCheck = localAXGuard, cmd.isMutating, let pt = cursor {
             switch guardCheck.review(point: pt, verb: cmd.verb) {
             case .proceed:
                 break
@@ -437,15 +425,6 @@ public final class Executor {
             }
         }
         switch mode {
-        case .guide:
-            // Only guide-safe commands get here, and they plan no input
-            // (a wait plans a sleep, which the session runs off this queue).
-            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), cursor: cursor)
-        case .dryRun:
-            held = planHeld
-            for e in planned { try? poster.post(e, to: .system) }
-            return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
-                               planned: planned, cursor: cursor)
         case .drive:
             // Drive retains the physical gesture. Never use the first click
             // of a bound directory request to activate another application.
@@ -1370,14 +1349,12 @@ public final class Executor {
         return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
     }
 
-    /// `open "name"`: no input events. Dry-run resolves and reports only.
-    /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. Drive
-    /// reports only the opened app's display name for verification.
+    /// `open "name"`: no input events. Background opens without bringing
+    /// anything forward; drive brings it forward. A session with a target app
+    /// opens only that app. Drive reports only the opened app's display name
+    /// for verification.
     func open(_ name: String, bindLive: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
-        // execute() refuses this first in Guide; kept here too so no path opens an app.
-        if mode == .guide { return fail(Self.guideRefusal) }
         let target: OpenTarget
         do {
             if let url = try OpenTarget.linkURL(name) {
@@ -1414,9 +1391,6 @@ public final class Executor {
         case .folder:
             kind = "folder"
             if targetApp != nil { return fail("off_target_app") }
-        }
-        if mode == .dryRun {
-            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         if let veto = activePreDispatchCheck?() { return fail(veto) }
         let t = clock.now()
@@ -1481,15 +1455,11 @@ public final class Executor {
     }
 
     /// `copy X Y W H`: the picture the brain sent with the command goes to the
-    /// clipboard. No input events. Dry-run reports only; Guide refuses.
+    /// clipboard. No input events.
     public func copyPicture(_ png: Data?) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
-        if mode == .guide { return fail(Self.guideRefusal) }
         guard let png, !png.isEmpty, png.count <= Self.maxClipboardPNG,
               png.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { return fail("bad_command: copy came without a picture") }
-        if mode == .dryRun {
-            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["copied": "picture"])
-        }
         let t = clock.now()
         guard writeClipboard(png) else { return fail("copy_failed") }
         return ExecOutcome(ok: true, via: "clipboard", postedAt: t, observed: ["copied": "picture"])
@@ -1564,7 +1534,6 @@ public final class Executor {
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
-        if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         let pid: pid_t
         if visibleOnly {
             guard axOnly, held.isEmpty, selection == nil, isCurrent(), !node.isSecure else { return fail("stale_target") }
@@ -1580,7 +1549,7 @@ public final class Executor {
             pid = match.processIdentifier
         }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
-        if pid == ownPID, mode == .background || mode == .drive, !cmd.isShow { return refuseOwnInput([]) }
+        if pid == ownPID, !cmd.isShow { return refuseOwnInput([]) }
         if expected.rowID != nil || expected.dialog != nil {
             guard isCurrent(), !cancelled, !node.isSecure else { return fail("stale_target") }
         }
@@ -1596,7 +1565,7 @@ public final class Executor {
         guard isCurrent(), !cancelled else { return fail("stale_target") }
         if !cmd.isShow {
             if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
-            if mode != .dryRun && !held.isEmpty && lastPID != pid {
+            if !held.isEmpty && lastPID != pid {
                 releaseAll()
                 return fail("target_changed")
             }
@@ -1623,9 +1592,6 @@ public final class Executor {
             var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)
             if now.frame.count == 4 { out.area = CGRect(x: now.frame[0], y: now.frame[1], width: now.frame[2], height: now.frame[3]) }
             return out
-        }
-        if mode == .dryRun {
-            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
         }
         lastPID = pid
         let app = AXNode.application(pid: pid)
@@ -1766,7 +1732,6 @@ public final class Executor {
         }
         guard !names.isEmpty else { return [] }
         switch mode {
-        case .dryRun, .guide: break
         case .drive:
             // Private Drive posted keys to the shared app: release them there.
             let keys: PostTarget = keysPID.map { .process($0) } ?? .system

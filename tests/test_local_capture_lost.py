@@ -126,7 +126,7 @@ async def test_the_first_frame_after_a_lost_grab_lets_it_act_again(s, backends):
     await eventually(lambda: s.frames_held is None)
     again = await s.call("observe")
     assert again["seq"] > first["seq"] and again["jpeg"] != first["jpeg"]
-    assert "simulated" in (await s.call("act", lines=["click 2 3"]))[0]
+    assert "ok" in (await s.call("act", lines=["click 2 3"]))[0]
 
 
 @run
@@ -290,5 +290,5 @@ async def test_a_healthy_local_capture_is_unchanged(s, backends):
     await eventually(lambda: s.ring.newest().seq > first["seq"])
     second = await s.call("observe")
     assert second["jpeg"] != first["jpeg"] and s.frames_held is None
-    assert "simulated" in (await s.call("act", lines=["click 2 3"]))[0]
+    assert "ok" in (await s.call("act", lines=["click 2 3"]))[0]
     assert s.capture.stats["errors"] == 0 and len(backends.made) == 1

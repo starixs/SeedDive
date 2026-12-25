@@ -145,7 +145,7 @@ for(const [config,defaultAsk,expected] of [[p,true,true],[{...p,confirmRisky:tru
   assert.equal(sample.tasks[0].confirmRisky,expected);
 }
 console.log("PASS local and standard build defaults plus persisted confirmation preference");
-for(const patch of [{drive:false},{mode:"background"},{mode:"dry-run"},{mode:"guide"},{target:""}]){
+for(const patch of [{mode:"background"},{target:""}]){
   const {ids,tasks}=island({...p,...patch});
   ids.keyboard.onclick();
   assert.equal(tasks.length,0);
@@ -161,7 +161,7 @@ assert.equal(tasks[0].compose,undefined);
 assert.equal(tasks[0].text,"retained");
 ids.more.onclick();
 assert.equal(panels.at(-1),"settings");
-for(const mode of ["drive","background","guide","dry-run"]){
+for(const mode of ["drive","background"]){
   const run=island({...p,mode});
   run.ids.keyboard.onclick();
   run.ids.prompt.value="test";
@@ -172,6 +172,14 @@ for(const mode of ["drive","background","guide","dry-run"]){
   run.ids.prompt.onkeydown(enter);
   assert.equal(run.tasks.length,1);
   assert.equal(run.tasks[0].mode,mode);
+}
+// Legacy persisted modes normalize to drive (foreground default).
+for(const legacy of ["dry-run","guide"]){
+  const run=island({...p,mode:legacy});
+  run.ids.keyboard.onclick();
+  run.ids.prompt.value="legacy";
+  run.ids.prompt.onkeydown(enter);
+  assert.equal(run.tasks[0].mode,"drive");
 }
 console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider and target, other modes, retained draft and IME");
 (async()=>{

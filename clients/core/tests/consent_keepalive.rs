@@ -103,7 +103,7 @@ fn pongs_during_consent_but_only_shares_after_acceptance() {
 fn declining_sends_no_request_or_frame() {
     let (result, grabs) = run("n", |mut ws, answer| {
         // Dispatching a command here would send a result before the pong.
-        let command = json!({"cmds":[{"cmd_id":"c1", "line":"press a", "mode":"dry-run"}]});
+        let command = json!({"cmds":[{"cmd_id":"c1", "line":"press a", "mode":"drive"}]});
         ws.send(Message::text(encode(ev::COMMANDS, Some("s"), 0., 2, &command)))
             .unwrap();
         ws.send(Message::Ping(Default::default())).unwrap();

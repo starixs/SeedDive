@@ -14,7 +14,7 @@ from freefall.brain import Brain, BrainConfig, system_prompt
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
+from freefall.act.quartz import RecordingBackend
 from freefall.commands import (
     NORM1000,
     PIXELS,
@@ -234,11 +234,11 @@ def run_brain(w, h, scripts):
         provider=provider,
         decider=decider,
         ring=ring,
-        executor=Executor(DryRunBackend(), clock, ks),
+        executor=Executor(RecordingBackend(), clock, ks),
         gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(max_turns=2),
+        config=BrainConfig(max_turns=2, app_response_timeout_s=0.01, early_done_threshold=None),
         printer=lambda m: None,
     )
     return brain, provider, asyncio.run(brain.run("search for Jev"))
@@ -256,5 +256,5 @@ def test_brain_executes_grid_lines_in_frame_pixels(w, h, line, expected):
     assert result.timings[0].command == expected
     # The model gets the grid back, in its own words, never the pixels.
     ctx2 = provider.calls[1]["messages"][1].content
-    assert f"{line} (ok, simulated)" in ctx2 and expected not in ctx2
+    assert f"{line} (ok)" in ctx2 and expected not in ctx2
     assert "0-1000 grid" in provider.calls[0]["messages"][0].content

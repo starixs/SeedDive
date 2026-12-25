@@ -50,7 +50,7 @@ class PointerError(ValueError):
 
 @dataclass
 class PointResult:
-    status: str  # done | pressed (dry-run) | impossible | timeout | stopped | error
+    status: str  # done | pressed | impossible | timeout | stopped | error
     detail: str = ""
     steps: int = 0
     step_ms: list[float] = field(default_factory=list)  # request sent -> step received
@@ -264,8 +264,8 @@ class DexterPointer:
         """Run one instruction to done, impossible, timeout or a stop.
 
         stop_after_press: end with status "pressed" once the first click,
-        double click, right click, drag or scroll line ran. Dry-run uses it:
-        nothing changes on screen there, so Dexter would never see "done".
+        double click, right click, drag or scroll line ran (for offline tests
+        where the screenshot does not change).
         """
         self._stop_after_press = stop_after_press
         if not instruction.strip():

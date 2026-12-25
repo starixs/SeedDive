@@ -171,7 +171,7 @@ def attach(session):
 
 def restore_context(session, previous):
     """Rebase monotonic stamps between Windows' one-job Python processes."""
-    from .session import GUIDE_HISTORY, HISTORY_TTL_S, TASK_HISTORY
+    from .session import HISTORY_TTL_S, TASK_HISTORY
 
     if not isinstance(previous, dict) or session.desktop_memory is None:
         return
@@ -180,11 +180,6 @@ def restore_context(session, previous):
         t = session.clock.from_mono(stamp)
         if 0 <= now - t <= HISTORY_TTL_S:
             session._history.append((t, mode, question, answer, user))
-    for stamp, question, answer in previous.get("guide", [])[-GUIDE_HISTORY:]:
-        t = session.clock.from_mono(stamp)
-        if 0 <= now - t <= HISTORY_TTL_S:
-            session._guide_history_times.append(t)
-            session.guide_history.append((question, answer))
 
 
 def save_context(session):
@@ -197,12 +192,7 @@ def save_context(session):
         for t, mode, q, a, user in session._history
         if (question := clean(q, 300)) and (answer := clean(a, 400))
     ]
-    guide = [
-        [t0 + t, question, answer]
-        for t, (q, a) in zip(session._guide_history_times, session.guide_history, strict=True)
-        if (question := clean(q, 300)) and (answer := clean(a, 600))
-    ]
-    send("private_context", value=dict(tasks=tasks, guide=guide))
+    send("private_context", value=dict(tasks=tasks))
 
 
 # A 2048-byte PCM16 packet spans 42.7 ms at 24 kHz. The UI pipe can
@@ -579,25 +569,6 @@ async def show(session, cmd, frame):
         if verb in ("box", "highlight", "ellipse"):
             args.update(x=x, y=y, w=w, h=h)
     return await ask_ui(session, "draw", 3, shape=verb, args=args, **geometry)
-
-
-def selection(session):
-    raw = os.environ.get("STARDIVE_GUIDE_POINTS")
-    if not raw or session.mode != "guide":
-        return None
-    frame = session.ring.newest()
-    geo = surface(session, frame)
-    if not geo:
-        return None
-    x, y, w, h = geo["region"]
-    try:
-        points = [
-            {"x": int((px - x) * frame.width // w), "y": int((py - y) * frame.height // h)}
-            for px, py in json.loads(raw)
-        ]
-    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
-        return None
-    return session._guide_selection({"seq": frame.seq, "points": points})
 
 
 async def transcribe(model, pcm, *, on_fallback=None):

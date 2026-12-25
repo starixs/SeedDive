@@ -10,11 +10,11 @@ WebSocket like the macOS app does.
 ```
 stardive-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--text "..." | --stay SECONDS] [--seconds N]
-                 [--mode dry-run|background|guide] [--private APP]
+                 [--mode drive|background] [--private APP]
 stardive-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
-Dry-run is the default. Full screen is the default capture scope; `--private
+`drive` (foreground) is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). Background
 mode needs `--private APP`: it only acts on the bound app, and a full-screen
@@ -51,7 +51,7 @@ text may already have reached the app.
 For a connection check without screen capture, omit both `--text` and
 `--stay`. A zero `--stay` duration is the same as omitting it.
 
-A positive `--stay` duration keeps capture active even in dry-run. Use
+A positive `--stay` duration keeps capture active. Use
 `--fake` for synthetic frames. The client sends no task of its own, so an
 external driver can use the session. The MCP tool `freefall_observe`
 returns the newest frame and accessibility element table (`#N` ids).
@@ -90,8 +90,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
-the agent) applies while commands run or the agent holds a key or button,
-and not in background or guide mode, as in the macOS app: the rest of the
+the agent) applies while commands run or the agent holds a key or button in
+drive mode, and not in background mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
 Esc twice may not reach StarDive while a window running as administrator
@@ -99,11 +99,8 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `stardive-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`stardive-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+The drive fixes above are tested with fakes on
+any OS and, on the Windows runner, by `tests/e2e_windows.rs`.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -238,16 +235,15 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where StarDive was installed and that it is in the
   Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
-  entry "StarDive" (all users) runs `stardive.cmd`. It first says that the
-  launcher previews each task in Dry run mode and does not
-  click or type yet. It starts the brain in its own minimized window through
-  `stardive-brain.cmd`, unless a brain already answers. It waits up to a
-  minute for the connection check to pass (`stardive-windows --fake` with no
-  task: fake backends, so the check installs no input hooks and captures no
-  screen), then asks for tasks and runs each one with `stardive-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
-  the build writes them with CRLF line ends. Apps and features lists StarDive
-  with links to the project and its issues, and removes it.
+  entry "StarDive" (all users) runs `stardive.cmd`. It starts the brain in its
+  own minimized window through `stardive-brain.cmd`, unless a brain already
+  answers. It waits up to a minute for the connection check to pass
+  (`stardive-windows --fake` with no task: fake backends, so the check installs
+  no input hooks and captures no screen), then asks for tasks and runs each one
+  with `stardive-windows` in `drive` mode (default). `cmd.exe` runs both
+  launchers, so no new program ships for them; the build writes them with CRLF
+  line ends. Apps and features lists StarDive with links to the project and its
+  issues, and removes it.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
   the MSI's own database and fails unless it ships `stardive.cmd`, both

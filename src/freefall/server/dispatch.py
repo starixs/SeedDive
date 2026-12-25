@@ -18,7 +18,7 @@ from io import BytesIO
 from PIL import Image
 from .. import draw
 from ..windows_timing import mark as timeline_mark
-from ..act.quartz import DryRunBackend
+from ..act.quartz import RecordingBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.completion import (
     ExplorerGoal,
@@ -34,7 +34,6 @@ from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
     ELEMENT_REF_VERBS,
-    GUIDE_VERBS,
     MUTATING,
     SHOW_VERBS,
     Command,
@@ -465,14 +464,13 @@ class WireGate(SafetyGate):
         self.direct = direct
         self.live_step = live_step
         cfg = session.cfg
-        live = session.mode != "dry-run"
         super().__init__(
             decider,
-            live=live,
+            live=True,
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
-            mode="off" if direct else "mutating" if live else cfg.risk_check,
+            mode="off" if direct else "mutating",
             confirmations=not direct and getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
@@ -520,8 +518,7 @@ class WireGate(SafetyGate):
             and "ax.controls" in getattr(s, "capabilities", ())
             and resolve_platform(s.platform) == "macos"
             and getattr(s, "current", None) in getattr(s, "user_tasks", ())
-            and s.mode in ("drive", "background", "guide", "dry-run")
-            and (s.mode != "drive" or getattr(s, "consent", False))
+            and s.mode in ("drive", "background")
         )
 
     def _windows_local_task(self):
@@ -531,15 +528,14 @@ class WireGate(SafetyGate):
             and s.owner
             and resolve_platform(s.platform) == "windows"
             and getattr(s, "desktop", None) is not None
-            and s.mode in ("drive", "background", "guide", "dry-run")
-            and (s.mode != "drive" or getattr(s, "consent", True))
+            and s.mode in ("drive", "background")
         )
 
     def _uses_local_approval_policy(self):
         return self._local_user_task() or self._windows_local_task()
 
     def _owner_controls(self):
-        return self.s.mode in ("drive", "background") and self._local_user_task()
+        return self._local_user_task()
 
     def verified_control(self, cmd, held):
         table = self.control_table
@@ -617,7 +613,6 @@ class WireGate(SafetyGate):
             and resolve_platform(s.platform) == "macos"
             and "ax.directory.local" in s.capabilities
             and s.mode in ("drive", "background")
-            and (s.mode != "drive" or s.consent)
             and s.current in s.user_tasks
             and cmd.verb == "double"
             and route.lines == [cmd.raw]
@@ -781,18 +776,6 @@ class WireGate(SafetyGate):
             reason=v.reason,
         )
         return await super().finalize(cmd, v)
-
-
-class DryRunOnly(ValueError):
-    """A scripted (fake:) planner asked to act outside dry-run."""
-
-    MESSAGE = (
-        "The Demo model is scripted and runs in dry-run only. "
-        "Switch to Dry-run, or pick a real model for Background or Drive."
-    )
-
-    def __init__(self, message: str = MESSAGE):
-        super().__init__(message)
 
 
 # How the apps name each keyed vendor (Settings > Models).
@@ -988,9 +971,8 @@ class LiveStep:
 
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
-        super().__init__(DryRunBackend(), session.clock)
+        super().__init__(RecordingBackend(), session.clock)
         self.s = session
-        # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.locate_open = False
         self.open_receipt = None
@@ -1049,11 +1031,6 @@ class WireSink(Executor):
         check_field = cmd.verb == "el_type" and s.mode == "background" and bool(s.target_app)
         retry = self._type_retry if check_field else None
         self._type_retry = None
-        if self.scripted and not s.scripted_ok(s.mode):
-            return ExecResult(cmd, error="dry_run_only")
-        if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
-            # The brain refuses these first; this holds even if a caller skips it.
-            return ExecResult(cmd, error="guide_mode: Guide never acts")
         linked = self.display_request is not None
         if linked and not _plain_reply(cmd):
             self.only_replies = False
@@ -1067,13 +1044,11 @@ class WireSink(Executor):
         # Desktop drawings go straight to the local UI, before the input checks below.
         desktop = getattr(s, "desktop", None)
         desktop_draw = desktop and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in {"point_at", "el_point"})
-        if (
-            ((s.mode == "guide" and not linked) or desktop_draw)
-            and not (desktop_draw and cmd.verb == "clear")
-            and s.frame_hold(frame) is not None
-        ):
+        if desktop_draw and cmd.verb != "clear" and s.frame_hold(frame) is not None:
             return ExecResult(cmd, error=s.held_message())
         if cmd.verb == "say" and not linked:
+            if frame is not None and s.frame_hold(frame) is not None:
+                return ExecResult(cmd, error=s.held_message())
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
@@ -1301,7 +1276,7 @@ class WireSink(Executor):
                     trace_guard("row_changed")
                     return ExecResult(cmd, error="folder_target_mismatch")
                 if opening:
-                    if s.mode != "dry-run" and selected != (goal, frame.seq):
+                    if selected != (goal, frame.seq):
                         trace_guard("no_selection_proof" if selected is None else "selection_expired")
                         return ExecResult(cmd, error="selection_unverified")
                 elif not goal.contains(source, cmd.args):
@@ -1753,7 +1728,7 @@ class WireSink(Executor):
                 delay = {"0": 0.65, "1": 0.2}.get(os.getenv("STARDIVE_PACE"), 0)
                 if delay:
                     await asyncio.sleep(delay)
-        if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:
+        if cmd.verb == "copy" and not self.clipboard_said:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True
             await s.emit("say", text=CLIPBOARD_NOTICE)
@@ -1839,7 +1814,7 @@ def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
     if mode == "drive" and error == "open_needs_location":
         return RECOVERY_HINTS[error]
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str) or mode != "background":
         return None
     return RECOVERY_HINTS.get(error.split(":")[0].strip())
 
@@ -1927,7 +1902,6 @@ class SessionBrain(Brain):
             "repeat_skipped",
             "turn_retry",
             "decision_error",
-            "guide_refused",
             "private_refused",
             "background_refused",
             "done_check",
@@ -1943,7 +1917,7 @@ class SessionBrain(Brain):
         chosen = getattr(self, "chosen_control", None)
         self.control_request = None
         self.control_frame = frame
-        if turn != 1 or not isinstance(self.executor, WireSink) or self._directory_lines or self.guide_selection:
+        if turn != 1 or not isinstance(self.executor, WireSink) or self._directory_lines:
             return self.table, []
         s = self.executor.s
         if (
@@ -1970,7 +1944,7 @@ class SessionBrain(Brain):
                 return None, ['say "未能重新核实刚才的目标，请确认当前窗口。"']
             return self.table, []
         proposal = resolve(req, table, chosen=chosen)
-        if line := proposal.line(self.cfg.guide):
+        if line := proposal.line():
             self.control_step = frame
             self.gate.control_table = table
             self.gate.control_command = line
@@ -1994,8 +1968,6 @@ class SessionBrain(Brain):
             or proposal.options[0].role not in {"AXButton", "AXLink"}
             or "ax.controls.confirm" not in s.capabilities
             or not self.gate.confirmations
-            or self.cfg.guide
-            or self.cfg.dry_run
             or not self.gate._owner_controls()
         ):
             return None
@@ -2122,7 +2094,7 @@ class SessionBrain(Brain):
             self.executor.stopping = self._stopping
             self.executor.trace_receipt = self._progress
             self.executor.folder_context = lambda: (
-                (self.task, self.table) if self._navigation or self._demo_lines else (None, None)
+                (self.task, self.table) if self._navigation else (None, None)
             )
             self.executor.releasing = lambda: self._releasing
 
@@ -2284,7 +2256,6 @@ class SessionBrain(Brain):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
-            # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
@@ -2321,7 +2292,7 @@ class SessionBrain(Brain):
         # Where the line will act, so the overlay can fly there while the gate
         # decides (feedback only: nothing is posted before the gate allows it,
         # and a denied or stopped line never reaches the client).
-        preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
+        preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" else None
         cmd_id = s.cmd_id
         timeline_mark("command_ready", cmd_id=cmd_id, verb=cmd.verb)
         if self.gate.direct:
@@ -2406,14 +2377,6 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("display choice required")
             self.killswitch.trigger("read_only_display")
-            return
-        if error and self.cfg.guide and s.sent_cmd_id != cmd_id and s.frame_hold(frame) is not None:
-            # This reply never left the brain. A capture hold is not an
-            # optional drawing failure that can complete a Guide turn.
-            if cmd.verb in ("say", "answer", "el_answer") and self.said and self.said[-1] == cmd.args.get("text"):
-                self.said.pop()
-            reason = s.held_message() if s.frames_held else "the screen paused before the reply could be delivered"
-            self.killswitch.trigger(reason)
             return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
@@ -2582,10 +2545,8 @@ class SessionBrain(Brain):
         cmd_id = timing.extra.get("cmd_id")
         if cmd_id is None:
             # Refused in the brain before it got a command id (a system
-            # shortcut in Background mode, guide mode, a drawing past its
-            # limit): the client never ran it, so there is nothing to time.
-            # Outside dry-run such a line still gets an app-response watcher,
-            # and report_updates used to crash the task here (public #1226).
+            # shortcut in Background mode or a drawing past its limit): the
+            # client never ran it, so there is nothing to time.
             return
         c = timing.clocks()
         timeline_mark("command_clocks", cmd_id=cmd_id, clocks=c)
@@ -2637,7 +2598,6 @@ class SessionBrain(Brain):
                 and ((s.capture_mode == "screen" and not s.target_app) or s.private_capture)
                 and "ax.directory" in s.capabilities
                 and "ax.query" in s.capabilities
-                and not self.guide_selection
                 and (names := names_for(self.task))
                 and (source := s.ring.newest())
             ):
@@ -2645,7 +2605,7 @@ class SessionBrain(Brain):
                 await route.prepare(source, names)
                 self._directory_lines = route.lines
                 if route.token:
-                    self._navigation = not self.cfg.guide and not self.cfg.dry_run
+                    self._navigation = True
                     self.executor.screen_directory = route
                     self.gate.directory = route
             elif spoken_folder(self.task):
@@ -2779,8 +2739,6 @@ class SessionBrain(Brain):
                 or steps[0].extra.get("verdict") == "deny"
             ):
                 result.status, result.error = "unverified", "未能核实控件操作。"
-            elif self.cfg.dry_run or self.cfg.guide:
-                result.status, result.summary = "done", "已显示目标，未执行操作。"
             else:
                 s = self.executor.s
                 fresh = await s.ring.wait_for(
@@ -2905,7 +2863,6 @@ class SessionBrain(Brain):
             and isinstance(self.executor, WireSink)
             and not self.executor.scripted
             and self.executor.live_action is None
-            and not self.cfg.dry_run
         )
         if self._check_workflow:
             self.executor.open_receipt = None

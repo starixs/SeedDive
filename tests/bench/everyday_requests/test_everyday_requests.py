@@ -100,7 +100,7 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
                 ws,
                 "session.create",
                 mode="background",
-                modes=["dry-run", "background", "drive"],
+                modes=["drive", "background"],
                 **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[0, 0])],
             )

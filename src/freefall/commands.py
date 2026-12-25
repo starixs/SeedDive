@@ -16,7 +16,7 @@ One command per line; a line is executed as soon as its newline arrives.
                          puts the picture on the clipboard)
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
-    point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
+    point X Y ["label"] | point #N ["label"]        (overlay pointer, never acts)
     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
     box, ellipse, line, stroke, step, label, card, text, pen, marker, erase,
     answer                                          (drawings and the answer
@@ -96,17 +96,13 @@ MAX_STROKES_PER_TURN = 6
 MAX_STROKE_POINTS = 40
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
-# Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
-# (el_point), drawings and the answer card only draw on the client's overlay.
+# Show verbs only draw on the client's overlay (`point X Y` / `point #N`,
+# shapes, ink, and the answer card) and never post OS input.
 SHOW_VERBS = {"point_at", "el_point"} | draw.ALL_DRAW_VERBS
 # Element-id lines the client resolves in its table (acting or not).
 ELEMENT_REF_VERBS = ELEMENT_VERBS | {"el_point"} | draw.ELEMENT_DRAW_VERBS
 # Lines with screenshot coordinates (grid conversion, stale checks).
 COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
-# Everything Guide mode lets through. Anything else (including `open`) is
-# refused in code (brain and client), so a verb added later is refused until
-# it is listed here.
-GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture

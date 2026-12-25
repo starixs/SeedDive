@@ -155,7 +155,7 @@ def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, f
     monkeypatch.setattr(instant, "match", lambda *a, **k: seen.append(k.get("app")) or real(*a, **k))
 
     async def run():
-        async with client("dry-run") as (ws, s):
+        async with client("drive") as (ws, s):
             s.target_app = target
             await send(ws, "client.state", held=[], frontmost_app=front)
             await send(ws, "input.text.append", text="reload")

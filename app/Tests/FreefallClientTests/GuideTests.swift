@@ -473,96 +473,24 @@ final class FakeSink: PCMSink {
         #expect(plainRaster.opaqueCount > 0 && plainRaster.opaqueCount < 400)
     }
 
-    static let acting: [Command] = [
-        .move(x: 5, y: 5), .click(x: 5, y: 5, button: .left, count: 1), .click(x: 5, y: 5, button: .right, count: 2),
-        .double(x: 5, y: 5), .drag(x1: 1, y1: 1, x2: 9, y2: 9), .scroll(x: 5, y: 5, dx: 0, dy: 40), .type(text: "hello"),
-        .press(keys: ["return"]), .press(keys: ["cmd", "a"]), .hold(key: "shift"), .release(key: "shift"), .release(key: "all"),
-        .holdMouse(button: .left), .releaseMouse, .pressElement(n: 1), .typeElement(n: 1, text: "Jev"), .focusElement(n: 1),
-        .open(target: "Safari"),
-    ]
     let m = Mapping(shotW: 1000, shotH: 500, display: DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 500, heightPt: 250, scale: 2))
 
-    // MARK: Guide never acts
+    // MARK: Showing commands and overlay marks
 
-    @Test func everyActingCommandIsRefusedInGuideMode() {
-        let poster = RecordingPoster()
-        let ex = Executor(mode: .guide, targetApp: "FixtureApp", poster: poster)
-        for c in Self.acting {
-            let out = ex.execute(c, mapping: m)
-            #expect(!out.ok && out.error == Executor.guideRefusal && out.planned.isEmpty, "\(c)")
+    @Test func showingCommandsRunAndPostNothing() {
+        for mode in InputMode.allCases {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: mode, poster: poster)
+            let show: [Command] = [.say(text: "hi"), .pointAt(x: 500, y: 250, label: "Here"), .draw(DrawSpec(shape: .circle, nums: [10, 10, 5])),
+                                   .draw(DrawSpec(shape: .arrow, nums: [0, 0, 9, 9])), .draw(DrawSpec(shape: .highlight, nums: [1, 1, 9, 9])),
+                                   .draw(DrawSpec(shape: .pen, nums: [1, 1, 9, 9])), .draw(DrawSpec(shape: .answer, text: "Hi")),
+                                   .clearInk, .note(text: "x"),
+                                   .wait(ms: 0), .inspect(x: 0, y: 0, w: 10, h: 10)]
+            for c in show { #expect(ex.execute(c, mapping: m).ok, "\(mode) \(c)") }
+            let p = ex.execute(.pointAt(x: 500, y: 250, label: "Here"), mapping: m)
+            #expect(p.via == "overlay" && p.cursor == CGPoint(x: 350.3, y: 175.3))
+            #expect(poster.log.allSatisfy { $0.0.kind == .sleep } && ex.postedCount == 0)
         }
-        // Element lines are refused before any target lookup or AX read.
-        let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
-        for c: Command in [.pressElement(n: 1), .typeElement(n: 1, text: "x"), .focusElement(n: 1)] {
-            let out = ex.executeElement(c, node: AXNode.application(pid: 1), expected: snap, mapping: m)
-            #expect(!out.ok && out.error == Executor.guideRefusal, "\(c)")
-        }
-        #expect(poster.log.isEmpty && ex.postedCount == 0 && ex.held.isEmpty)
-        // A Guide executor without an injected poster never gets one that reaches the OS.
-        #expect(Executor(mode: .guide).poster is RecordingPoster)
-        #expect(Executor(mode: .guide).inputBackend == "none")
-    }
-
-    /// `open` posts no OS events but opens an app: Guide must refuse it
-    /// before the executor's open path, so performOpen never runs.
-    @Test func guideNeverOpensAnApp() {
-        #expect(CommandParser.parse(#"open "Safari""#)?.command == .open(target: "Safari"))
-        #expect(Command.open(target: "Safari").isGuideSafe == false)
-        for target: String? in [nil, "Safari"] {  // with and without a target app
-            let ex = Executor(mode: .guide, targetApp: target, poster: RecordingPoster())
-            var resolved = 0, opened = 0
-            ex.resolveOpen = { _ in resolved += 1; return .app(path: "/Applications/Safari.app") }
-            ex.performOpen = { _, _ in opened += 1; return nil }
-            let out = ex.execute(.open(target: "Safari"), mapping: m)
-            #expect(!out.ok && out.error == Executor.guideRefusal && out.via == "none")
-            #expect(ex.open("Safari").error == Executor.guideRefusal)  // the open path refuses on its own too
-            #expect(opened == 0 && resolved == 0 && ex.postedCount == 0)
-        }
-        // The same executor in Background does reach performOpen (the stubs are live).
-        let bg = Executor(mode: .background, poster: RecordingPoster())
-        var opened = 0
-        bg.resolveOpen = { _ in .app(path: "/Applications/Safari.app") }
-        bg.performOpen = { _, _ in opened += 1; return nil }
-        #expect(bg.execute(.open(target: "Safari"), mapping: m).ok && opened == 1)
-    }
-
-    @Test func showingCommandsRunInGuideAndPostNothing() {
-        let poster = RecordingPoster()
-        let ex = Executor(mode: .guide, poster: poster)
-        let show: [Command] = [.say(text: "hi"), .pointAt(x: 500, y: 250, label: "Here"), .draw(DrawSpec(shape: .circle, nums: [10, 10, 5])),
-                               .draw(DrawSpec(shape: .arrow, nums: [0, 0, 9, 9])), .draw(DrawSpec(shape: .highlight, nums: [1, 1, 9, 9])),
-                               .draw(DrawSpec(shape: .pen, nums: [1, 1, 9, 9])), .draw(DrawSpec(shape: .answer, text: "Hi")),
-                               .clearInk, .note(text: "x"),
-                               .wait(ms: 0), .inspect(x: 0, y: 0, w: 10, h: 10)]
-        for c in show { #expect(ex.execute(c, mapping: m).ok, "\(c)") }
-        let p = ex.execute(.pointAt(x: 500, y: 250, label: "Here"), mapping: m)
-        #expect(p.via == "overlay" && p.cursor == CGPoint(x: 350.3, y: 175.3))
-        #expect(poster.log.isEmpty && ex.postedCount == 0)
-    }
-
-    @MainActor @Test func guideSessionRefusesAClickLineFromTheWire() async {
-        var cfg = SessionConfig()
-        cfg.mode = .guide
-        let s = ClientSession(config: cfg)
-        s.latest = m
-        var done: [(String, ExecOutcome)] = []
-        var marks: [GuideMark] = []
-        s.events.commandDone = { c, out in done.append((c.line, out)) }
-        s.events.guide = { marks.append($0) }
-        s.queue = [WireCommand(cmdID: "c1", line: "click 500 250", mode: "guide"),
-                   WireCommand(cmdID: "c2", line: #"point 500 250 "Search""#, mode: "guide")]
-        s.pump()  // the click runs on the executor queue; its refusal comes back on main
-        await waitUntil { done.count == 2 }  // then the point line runs
-        #expect(done.count == 2 && done[0].0 == "click 500 250" && done[0].1.error == Executor.guideRefusal)
-        #expect(done[1].1.ok && done[1].1.via == "overlay")
-        #expect(marks == [GuideMark(kind: "point", point: CGPoint(x: 350.3, y: 175.3), rect: CGRect(x: 350.3, y: 175.3, width: 0, height: 0),
-                                    label: "Search")])
-        #expect(s.executor.postedCount == 0)
-        // A line for another mode is not run by a Guide session.
-        s.queue = [WireCommand(cmdID: "c3", line: "click 1 1", mode: "background")]
-        s.pump()
-        #expect(done.last?.1.error == "mode_unavailable")
-        #expect(!cfg.interruptsOnInput)  // the user's own clicks never stop a Guide answer
     }
 
     // MARK: Overlay marks and the companion
@@ -581,7 +509,7 @@ final class FakeSink: PCMSink {
         // `point #N` lands on the element's frame, read again on the client.
         let area = CGRect(x: 200, y: 100, width: 80, height: 20)
         let el = ClientSession.mark(for: .pointElement(n: 1, label: "Search"), mapping: m, area: area, at: CGPoint(x: 240, y: 110))
-        #expect(el == GuideMark(kind: "point", point: CGPoint(x: 240, y: 110), rect: area, label: "Search"))
+        #expect(el == OverlayMark(kind: "point", point: CGPoint(x: 240, y: 110), rect: area, label: "Search"))
         #expect(ClientSession.mark(for: .clearInk, mapping: nil)?.kind == "clear")
         #expect(ClientSession.mark(for: .click(x: 1, y: 1, button: .left, count: 1), mapping: m) == nil)
     }
@@ -627,8 +555,8 @@ final class FakeSink: PCMSink {
 
     func sayEnvelope(_ text: String) -> Envelope { Envelope(type: EventType.say, ts: 0, data: ["text": .string(text)]) }
 
-    @MainActor @Test func sayLinesAreSpokenInDryRunAndBackgroundWithoutACloudKey() {
-        for mode: InputMode in [.dryRun, .background, .guide] {
+    @MainActor @Test func sayLinesAreSpokenInDriveAndBackgroundWithoutACloudKey() {
+        for mode: InputMode in InputMode.allCases {
             var cfg = SessionConfig()
             cfg.mode = mode
             cfg.speech = SpeechSettings(enabled: true, engine: .openai)  // the cloud voice picked, but there is no key

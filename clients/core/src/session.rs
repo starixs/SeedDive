@@ -1,9 +1,8 @@
 //! One client session with the brain: send frames and element tables, run the
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!
-//! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
-//! capture unless the user picks Private mode, confirmations denied by a
-//! client without UI, Esc twice stops everything.
+//! Defaults: drive (foreground) mode, full-screen capture unless the user picks
+//! Private mode, confirmations denied by a client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -27,7 +26,6 @@ pub struct ClientConfig {
     pub client_name: String,
     pub mode: Mode,
     pub scope: CaptureScope,
-    pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
@@ -42,9 +40,8 @@ impl ClientConfig {
     pub fn new(client_name: &str) -> Self {
         ClientConfig {
             client_name: client_name.to_string(),
-            mode: Mode::DryRun,
+            mode: Mode::Drive,
             scope: CaptureScope::FullScreen { display: 1 },
-            drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
@@ -468,10 +465,7 @@ impl<T: Transport> Client<T> {
         self.raixis_qwen_live = false;
         self.interrupted = false;
         self.reset_private_state();
-        let mut modes = vec![Mode::DryRun];
-        if self.cfg.mode != Mode::DryRun {
-            modes.push(self.cfg.mode);
-        }
+        let modes = vec![self.cfg.mode];
         let target_app = match &self.cfg.scope {
             CaptureScope::Private { name, .. } => Some(name.clone()),
             CaptureScope::FullScreen { .. } => None,
@@ -502,16 +496,11 @@ impl<T: Transport> Client<T> {
             displays,
             modes,
             mode: self.cfg.mode,
-            input_backend: if self.cfg.mode.posts_nothing() {
-                "dry-run".into()
-            } else {
-                self.b.input.name().into()
-            },
+            input_backend: self.b.input.name().into(),
             target_app,
             // The brain requires an explicit shared scope to negotiate private clicks.
             capture: advertise_private_click.then_some(brain::Capture::App),
             capabilities,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -1036,7 +1025,6 @@ impl<T: Transport> Client<T> {
                         && self.cfg.platform.as_deref() == Some("windows")
                         && self.cfg.owner_token.is_some()
                         && self.cfg.mode == Mode::Drive
-                        && self.cfg.drive_consent
                         && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
                         && self.b.capture.verify_display().is_ok()
                     {
@@ -1071,8 +1059,7 @@ impl<T: Transport> Client<T> {
                     && (binding.is_some()
                         || (self.cfg.platform.as_deref() == Some("windows")
                             && self.cfg.owner_token.is_some()
-                            && self.cfg.mode == Mode::Drive
-                            && self.cfg.drive_consent))
+                            && self.cfg.mode == Mode::Drive))
                 {
                     self.b.capture.verify_display()?;
                     self.b.ax.inspect(binding, m.region, m.frame).unwrap_or_default()
@@ -1188,7 +1175,7 @@ impl<T: Transport> Client<T> {
                 let real_action = observed
                     .get("via")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|via| !matches!(via, "noop" | "overlay" | "dry-run" | "none"));
+                    .is_some_and(|via| !matches!(via, "noop" | "overlay" | "none"));
                 if real_action {
                     let posted = match (input_posted, ax_posted) {
                         (Some(t), None) | (None, Some(t)) if t >= pre_run && t <= post_run => t,
@@ -1369,7 +1356,7 @@ impl<T: Transport> Client<T> {
             self.invalidate_private_frames();
             return (Err("focus_unverified".into()), None);
         }
-        if safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, true).is_err() {
+        if safety::check_mode(self.cfg.mode, c.mode, true).is_err() {
             return (Err("focus_unverified".into()), None);
         }
         if self.live_single_window(display, chain.mapping) != Some(chain.keep)
@@ -1443,7 +1430,7 @@ impl<T: Transport> Client<T> {
             self.invalidate_private_frames();
             return Err("stale_target".into());
         }
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, true)?;
+        safety::check_mode(self.cfg.mode, c.mode, true)?;
         let display = self.cfg.scope.display();
         let Some(chain) = self.private_chain else {
             return Err("stale_target".into());
@@ -1632,14 +1619,11 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         self.b.capture.verify_display()?;
         let can_bind = target.is_some() || (self.cfg.owner_token.is_some() && self.b.input.screen_background());
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, can_bind)?;
+        safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
         if line.is_element() || c.open_folder.is_some() {
             return self.run_element(c, &line);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
-            if self.cfg.mode == Mode::DryRun {
-                return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
-            }
             // The brain's own `release all` ends a drag where the pointer is.
             let released = self.release(false);
             return Ok(json!({ "via": "hid-events", "released": released }));
@@ -1670,9 +1654,8 @@ impl<T: Transport> Client<T> {
                     };
                     vec![plan::PlannedEvent::MouseUp { button }]
                 }
-                Mode::DryRun if bare => return Ok(json!({ "via": "dry-run", "planned": ["release mouse"] })),
-                _ if bare => return Err("bad_command: release mouse needs a held button".into()),
-                _ => events,
+                Mode::Background if bare => return Err("bad_command: release mouse needs a held button".into()),
+                Mode::Background => events,
             }
         } else {
             events
@@ -1682,10 +1665,6 @@ impl<T: Transport> Client<T> {
             _ => None,
         }) {
             self.show_pointer(x, y);
-        }
-        if self.cfg.mode == Mode::DryRun {
-            let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
-            return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         if c.single_window.is_some() {
             let via = self.b.input.guarded_arrow(&events, target.ok_or("stale_target")?)?;
@@ -1775,9 +1754,6 @@ impl<T: Transport> Client<T> {
 
     fn release(&mut self, back: bool) -> Vec<String> {
         self.unreported_buttons.clear();
-        if self.cfg.mode.posts_nothing() {
-            return Vec::new();
-        }
         let res = if back {
             self.b.input.let_go()
         } else {
@@ -1822,8 +1798,7 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app in dry-run. A native activation must not escape a private binding.
+    /// `open "name"`: no input events. A native activation must not escape a private binding.
     fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
@@ -1831,11 +1806,7 @@ impl<T: Transport> Client<T> {
         {
             return Err("off_target_app".into());
         }
-        if self.cfg.mode == Mode::DryRun {
-            return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
-        }
         if self.cfg.mode == Mode::Drive
-            && self.cfg.drive_consent
             && self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.owner_token.is_some()
             && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
@@ -1953,14 +1924,6 @@ impl<T: Transport> Client<T> {
         if let Ok((x, y)) = m.to_global(current.x + current.w / 2, current.y + current.h / 2) {
             self.show_pointer(x, y);
         }
-        if self.cfg.mode == Mode::DryRun {
-            let verb = match action {
-                AxAction::Press => "press",
-                AxAction::Focus => "focus",
-                AxAction::Insert(_) => "insert",
-            };
-            return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
-        }
         let via = if c.open_folder.is_some() {
             self.b.ax.open_folder(target, &current)?
         } else {
@@ -1973,11 +1936,11 @@ impl<T: Transport> Client<T> {
     /// session for good; other user input NACKs what is in flight.
     ///
     /// Takeover follows the macOS client: it applies while commands are in
-    /// flight or the agent holds a key or button, and not in background or
-    /// guide mode (the user keeps working elsewhere there). Esc twice applies
-    /// in every mode. Both let go of whatever the agent holds.
+    /// flight or the agent holds a key or button, and not in background mode
+    /// (the user keeps working elsewhere there). Esc twice applies in every
+    /// mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        let interrupts = self.cfg.mode == Mode::Drive;
         let busy = interrupts
             && (!self.queue.is_empty() || !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -2025,7 +1988,6 @@ impl<T: Transport> Client<T> {
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
         };
         self.send(ev::CLIENT_STATE, &state)
     }
@@ -2867,8 +2829,6 @@ mod tests {
             json!({"cmd_id":"l15","line":"say \"hi\"","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"d1","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3}),
             json!({"cmd_id":"d2","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"drive"}),
-            json!({"cmd_id":"d3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"dry-run"}),
-            json!({"cmd_id":"d4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"guide"}),
             json!({"cmd_id":"b1","line":"click 2000 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
             json!({"cmd_id":"b2","line":"click 1 1","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
         ];
@@ -3475,15 +3435,7 @@ mod tests {
         check_cap(&|c, _| c.owner_token = None, false);
         check_cap(&|c, _| c.owner_token = Some(" ".into()), false);
         check_cap(&|c, _| c.scope = CaptureScope::FullScreen { display: 1 }, false);
-        check_cap(&|c, _| c.mode = Mode::DryRun, false);
-        check_cap(&|c, _| c.mode = Mode::Guide, false);
-        check_cap(
-            &|c, _| {
-                c.mode = Mode::Drive;
-                c.drive_consent = true;
-            },
-            false,
-        );
+        check_cap(&|c, _| c.mode = Mode::Drive, false);
 
         // Unverified handshake or non-Qwen route never binds and refuses after_click.
         for (handshake, route) in [
@@ -4022,7 +3974,6 @@ mod tests {
         let (mut c, mut peer, h, _, handle) = bind_at_seq1();
         assert!(c.capture_once().unwrap());
         c.cfg.mode = Mode::Drive;
-        c.cfg.drive_consent = true;
         assert_eq!(
             send_cmd(&mut c, &mut peer, json!([btype("t1", "x", 2, "c1")]))[0]["error"],
             "focus_unverified"

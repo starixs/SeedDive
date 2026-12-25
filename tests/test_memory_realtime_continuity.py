@@ -94,49 +94,6 @@ def test_seed_realtime_agent_receives_live_context(tmp_path):
     asyncio.run(run())
 
 
-def test_guide_history_carries_over_to_acting_modes_only_when_memory_on(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script='done "ok"\n')
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-
-    async def run():
-        async with client("background", platform="macos") as (ws, s):
-            s.modes.add("guide")
-            s.mode = "guide"
-            await send(ws, "memory.set", text="Stated preferences: 默认用中文回复")
-            await send(ws, "client.state", held=[])
-            await asyncio.sleep(0.05)
-
-            s.guide_history.append(("导出按钮在哪里？", 'answer "在右上角菜单里"'))
-            s._guide_history_times.append(s.clock.now())
-
-            # Switching to background carries Guide Q&A as untrusted reference context.
-            s.mode = "background"
-            hints = "\n".join(s.brain(planning=True).hints)
-            assert "Earlier Guide-mode Q&A" in hints
-            assert HISTORY_START in hints
-            assert "导出按钮在哪里？" in hints
-            assert "no desktop action was executed" in hints
-
-            # Dry-run never inherits acting or guide carryover hints.
-            s.mode = "dry-run"
-            assert "Earlier Guide-mode Q&A" not in "\n".join(s.brain(planning=True).hints)
-
-            # Expired guide history is dropped.
-            s.mode = "background"
-            s._guide_history_times[0] = s.clock.now() - HISTORY_TTL_S - 1
-            assert "Earlier Guide-mode Q&A" not in "\n".join(s.brain(planning=True).hints)
-
-            # Memory off suppresses carryover even for fresh guide history.
-            s._guide_history_times[0] = s.clock.now()
-            await send(ws, "memory.set", text="")
-            await send(ws, "client.state", held=[])
-            await asyncio.sleep(0.05)
-            assert "Earlier Guide-mode Q&A" not in "\n".join(s.brain(planning=True).hints)
-
-    asyncio.run(run())
-
-
 # ---------------------------------------------------------------------------
 # 2. Chinese AX resolution (zero-latency local grounding in Live)
 # ---------------------------------------------------------------------------

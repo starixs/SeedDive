@@ -260,7 +260,7 @@ struct DoubleEscapePauseTests {
         mic.hasInputDevice = true
         island.send(.invoke)
         #expect(state.live && mic.starts == 1)
-        state.mode = .guide
+        state.mode = state.mode == .drive ? .background : .drive
         island.refresh()
         #expect(!state.live && island.phase == .listening && island.size == unifiedSize)
 

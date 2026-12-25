@@ -120,8 +120,9 @@ struct QwenDirectEntryTests {
         #expect(open.textLiveProvider == nil)
 
         open.liveProvider = LiveProviders.qwenDirect
-        open.forcedMode = .dryRun
+        open.firstLook = true
         #expect(open.textLiveProvider == nil)
+        open.firstLook = false
 
         var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisSkydive)
         let data = try JSONEncoder().encode(payload)

@@ -327,13 +327,15 @@ def test_windows_capture_never_silently_ignores_exclusions():
         backends.make_backend("auto", ["secret"])
 
 
-def test_cli_dry_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
+def test_cli_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
     from contextlib import nullcontext
 
     import mss
-    from freefall import cli
+    from freefall import cli, providers
     from freefall.act import backend
+    from freefall.act.quartz import RecordingBackend
     from freefall.capture import displays
+    from freefall.providers.fake import DEMO_SCRIPT, FakeProvider
     from freefall.types import DisplayGeometry
 
     display = DisplayGeometry(2, -1280, -80, 1280, 720, 1, False)
@@ -343,26 +345,33 @@ def test_cli_dry_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):
         regions.append(region)
         return SimpleNamespace(size=(1280, 720), bgra=bytes(1280 * 720 * 4))
 
+    rec = RecordingBackend()
     monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(displays, "list_displays", lambda: [display])
     monkeypatch.setattr(displays, "cursor_position", lambda: (-100, 100))
     monkeypatch.setattr(mss, "MSS", lambda: nullcontext(SimpleNamespace(grab=grab)))
-    monkeypatch.setattr(backend, "live_backend", lambda: pytest.fail("unexpected live input"))
+    monkeypatch.setattr(backend, "live_backend", lambda: rec)
+    monkeypatch.setattr(providers, "get_provider", lambda *a, **kw: FakeProvider("demo", DEMO_SCRIPT))
+    monkeypatch.setattr(
+        "freefall.act.interrupt.UserInputMonitor",
+        lambda *a, **kw: SimpleNamespace(
+            start=lambda: True, stop=lambda: None, failed_reason=None, idle_for=lambda: 999.0, error=None
+        ),
+    )
     monkeypatch.setattr(
         cli,
         "load_config",
         lambda *_: cli.Config(
-            provider="fake:demo",
+            provider="ollama:demo",
             decider="local",
+            confirmations=False,
             data_dir=str(tmp_path),
             runs_dir=str(tmp_path),
         ),
     )
-    assert cli.main(["run", "--text", "demo", "--no-tap"]) == 0
+    assert cli.main(["run", "--yes-live", "--text", "demo"]) == 0
     assert regions[0] == {"left": -1280, "top": -80, "width": 1280, "height": 720}
-    output = capsys.readouterr().out
-    assert "dry-run (nothing is injected)" in output
-    assert "mouse_move(-639.5,280.5)" in output
+    assert any(e.kind == "mouse_move" and (e.x, e.y) == (-639.5, 280.5) for e in rec.posted)
 
 
 def test_windows_cannot_disable_live_hooks(monkeypatch, capsys):
@@ -370,5 +379,5 @@ def test_windows_cannot_disable_live_hooks(monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(cli, "_run_async", lambda *_: pytest.fail("unexpected live input"))
-    assert cli.main(["run", "--live", "--yes-live", "--provider", "ollama:test", "--no-tap"]) == 2
+    assert cli.main(["run", "--yes-live", "--provider", "ollama:test", "--no-tap"]) == 2
     assert "requires the Esc" in capsys.readouterr().out

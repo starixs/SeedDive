@@ -33,7 +33,7 @@ def test_mcp_keeps_notes_and_outcomes_by_id_when_the_planner_switches_tasks(monk
 
             model = FakeProvider(script=f'task activate {queued.id}\nnote "{added}"\nsay "{question}"\n')
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: model)
-            started = await client.call_tool("freefall_run_task", {"text": title, "mode": "dry-run"})
+            started = await client.call_tool("freefall_run_task", {"text": title, "mode": "drive"})
             assert not started.isError
             run_id = json.loads(started.content[0].text)["task_id"]
             await asyncio.wait_for(session.job, timeout=5)

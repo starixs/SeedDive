@@ -9,7 +9,6 @@ struct FinalReviewGateTests {
     @MainActor private func makeSkydiveSession(poster: RecordingPoster, overlay: OverlayController? = nil) -> ClientSession {
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = true
         config.captureEnabled = false
         config.inputTap = false
         config.confirmations = false
@@ -368,7 +367,6 @@ struct FinalReviewGateTests {
         let overlay = OverlayController()
         var config = SessionConfig()
         config.mode = .drive
-        config.driveConsent = true
         config.captureEnabled = false
         config.inputTap = false
         config.confirmations = true

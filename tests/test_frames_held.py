@@ -103,12 +103,10 @@ def test_mcp_shows_judges_and_acts_on_nothing_while_frames_are_held(op, args):
 
 def test_a_malformed_hold_rejects_the_whole_report():
     async def run():
-        async with client("drive", drive_consent=True) as (ws, s):
-            assert s.consent
-            # The same report withdraws Drive consent; it is refused as a whole,
-            # so nothing in it is half applied.
-            await state(ws, frames_held=12, drive_consent=False)
-            assert s.frames_held is None and s.consent and s.state.get("drive_consent") is not False
+        async with client("drive") as (ws, s):
+            await send(ws, "client.state", held=[], frontmost_app="Other", pointer={"x": 1, "y": 1}, frames_held=12)
+            await asyncio.sleep(0.05)
+            assert s.frames_held is None and s.state.get("frontmost_app") != "Other"
 
     asyncio.run(run())
 
@@ -129,7 +127,7 @@ def test_done_is_not_judged_from_a_frame_held_back():
 def test_a_done_check_that_times_out_while_held_names_the_hold():
     from test_brain import make
 
-    brain, _, _, _ = make('done "saved"\n', max_turns=1, frames_held_max_s=0.2, verify_done=True, dry_run=False)
+    brain, _, _, _ = make('done "saved"\n', max_turns=1, frames_held_max_s=0.2, verify_done=True)
     checks = []
 
     def held():

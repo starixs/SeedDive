@@ -58,7 +58,6 @@ def test_a_screenshot_chord_is_refused_with_the_rest_of_its_turn(monkeypatch):
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     result = asyncio.run(brain.run("put a screenshot in the note"))
     # Neither the chord nor the paste after it reached the client.
     keys = [e.key for e in backend.posted if e.kind == "key_down"]
@@ -79,16 +78,15 @@ def test_spotlight_is_refused_in_private_drive(monkeypatch):
         app_response_timeout_s=0.05,
         early_done_threshold=None,
     )
-    brain.cfg.dry_run = False
     asyncio.run(brain.run("open Terminal"))
     assert backend.posted == []
 
 
 def test_the_session_sets_private_drive_only_for_drive_with_a_shared_app():
     async def run():
-        async with client("drive", drive_consent=True, target_app="FixtureApp", capture="app") as (_, s):
+        async with client("drive", target_app="FixtureApp", capture="app") as (_, s):
             assert s.brain().cfg.private_drive
-        async with client("drive", drive_consent=True, capture="screen") as (_, s):
+        async with client("drive", capture="screen") as (_, s):
             assert not s.brain().cfg.private_drive
         async with client("background", target_app="FixtureApp", capture="app") as (_, s):
             assert not s.brain().cfg.private_drive

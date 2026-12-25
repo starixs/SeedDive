@@ -132,7 +132,7 @@ class AccountTests(unittest.TestCase):
                         scope="screen",
                         target="pointer",
                         text="Sample",
-                        mode="dry-run",
+                        mode="drive",
                         tolerance="standard",
                         pace=1,
                         provider=provider,
@@ -149,7 +149,7 @@ class AccountTests(unittest.TestCase):
                 else:
                     saved.assert_not_called()
                     self.assertEqual(start.kwargs["env"]["FREEFALL_OLLAMA_BASE_URL"], "http://localhost:11434/v1")
-                client.stdin.write.assert_called_once_with(b"dry-run\tSample\n")
+                client.stdin.write.assert_called_once_with(b"drive\tSample\n")
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_open_source_all_providers_custom_model_and_base_url(self, _):
@@ -266,7 +266,7 @@ class AccountTests(unittest.TestCase):
                             scope="screen",
                             target="pointer",
                             text="Sample",
-                            mode="dry-run",
+                            mode="drive",
                             tolerance="standard",
                             pace=1,
                             provider=provider,

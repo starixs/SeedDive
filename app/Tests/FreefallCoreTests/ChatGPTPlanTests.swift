@@ -12,8 +12,7 @@ import Testing
         // No Codex credential goes to the brain: only the usual accounts.
         #expect(BrainLaunch.brainKeyAccounts(provider: p.name, liveProvider: "gemini-live:x") ==
                 ["GEMINI_API_KEY", "OPENAI_API_KEY"])
-        // A real planner: real modes stay available (the gate still checks every line).
-        #expect(BrainLaunch.effectiveMode(requested: .background, provider: p.name, driveConsent: false) == .background)
+        #expect(!p.scripted)
     }
 
     @Test func findsCodexInUsualFoldersThenAbsolutePathOnly() {

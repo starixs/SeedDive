@@ -159,7 +159,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
             raw=AsyncMock(),
             timings=[NS(extra={"error": error})],
             confirmed=[],
-            cfg=NS(guide=False, dry_run=False),
+            cfg=NS(mode="drive"),
         )
         planner = NS(hints=[], executor=NS())
         s.brain = Mock(side_effect=[direct, planner])
@@ -192,7 +192,7 @@ def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
                 raw=AsyncMock(),
                 timings=[NS(extra=extra)],
                 confirmed=[],
-                cfg=NS(guide=False, dry_run=False),
+                cfg=NS(mode="drive"),
             )
         )
         await s.run_instant(task, intent)

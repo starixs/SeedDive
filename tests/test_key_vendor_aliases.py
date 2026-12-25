@@ -68,7 +68,7 @@ def test_app_runs_openai_responses_when_openai_key_is_set(monkeypatch):
     spec = "openai-responses:gpt-5.4-mini"
 
     async def run():
-        async with _session(Config(provider=spec, decider="local"), "dry-run") as (_, s):
+        async with _session(Config(provider=spec, decider="local"), "drive") as (_, s):
             with pytest.raises(MissingKey) as exc:
                 s.require_key(spec)
             assert exc.value.env == "OPENAI_API_KEY"

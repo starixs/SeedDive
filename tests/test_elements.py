@@ -267,7 +267,7 @@ async def client(
     hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-            create = dict(mode=mode, modes=modes or ["dry-run", "background", "drive", mode])
+            create = dict(mode=mode, modes=modes or ["drive", "background"])
             if target:
                 create["target_app"] = target
             if platform:
@@ -563,12 +563,12 @@ def test_windows_refused_insert_needs_a_current_table(monkeypatch, confirmed):
 
 def test_local_executor_refuses_element_commands():
     from freefall.act.executor import Executor
-    from freefall.act.quartz import DryRunBackend
+    from freefall.act.quartz import RecordingBackend
     from freefall.clock import SessionClock
 
     async def run():
         cmd = parse_line("press #1", elements=table(FIELD))
-        res = await Executor(DryRunBackend(), SessionClock()).execute(cmd, None)
+        res = await Executor(RecordingBackend(), SessionClock()).execute(cmd, None)
         assert res.error and not res.events
 
     asyncio.run(run())

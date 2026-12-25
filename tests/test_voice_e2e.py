@@ -243,7 +243,7 @@ def wire(cfg, body, monkeypatch):
                 await c.send(
                     "session.create",
                     mode="background",
-                    modes=["dry-run", "background"],
+                    modes=["drive", "background"],
                     target_app="FixtureApp",
                     capture="app",
                     platform="macos",

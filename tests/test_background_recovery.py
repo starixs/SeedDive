@@ -32,7 +32,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from freefall.commands import GUIDE_VERBS, MUTATING, Command, grid_to_frame, parse_line
+from freefall.commands import MUTATING, SHOW_VERBS, Command, grid_to_frame, parse_line
 
 
 def planner(monkeypatch, turns, seen):
@@ -184,7 +184,7 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
     planner(monkeypatch, [["press cmd+l"], ['done "x"']], seen)
 
     async def run():
-        async with client(mode, platform="macos", drive_consent=True) as (ws, s):
+        async with client(mode, platform="macos") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="open Safari and search for kites")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -197,15 +197,14 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
 
 def test_recoverable_table_and_prompts():
     assert recoverable("no_target_app", "background") == RECOVERY_HINTS["no_target_app"]
-    assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
+    assert recoverable("off_target_app", "background") and recoverable("open_not_found", "background")
     assert recoverable("element_disabled: Save", "background") == RECOVERY_HINTS["element_disabled"]
     assert (
         recoverable("background_focus: focusing would steal the foreground", "background")
         == (RECOVERY_HINTS["background_focus"])
     )
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
-    for mode in ("drive", "guide"):
-        assert recoverable("no_target_app", mode) is None
+    assert recoverable("no_target_app", "drive") is None
     for error in ("stale_target", "open_failed", "", None, "deny"):
         assert recoverable(error, "background") is None
     # The terminal runner has no open command: its prompt is unchanged.
@@ -214,7 +213,6 @@ def test_recoverable_table_and_prompts():
     assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
     for platform in ("windows", "linux"):
         assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
-    assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
 
 
 async def run_tasks(ws, s, texts, via="user"):
@@ -266,7 +264,7 @@ def test_windows_background_names_the_bound_app_on_each_turn(monkeypatch, tmp_pa
     ("platform", "mode", "target"),
     [
         ("windows", "background", None),
-        ("windows", "dry-run", "FixturePad"),
+        ("windows", "drive", "FixturePad"),
         ("macos", "background", "FixturePad"),
         ("linux", "background", "FixturePad"),
     ],
@@ -358,7 +356,7 @@ def test_earlier_tasks_expire_and_do_not_cross_a_mode_change(monkeypatch):
             s._history[0] = (t - HISTORY_TTL_S - 1, *rest)
             assert [q for q, _, _ in s.history] == ["new task"]
             # A mode change drops them for good, also after switching back.
-            s.mode = "dry-run"
+            s.mode = "drive"
             assert s.history == []
             s.mode = "background"
             assert s.history == [] and s._history == []
@@ -499,7 +497,7 @@ def test_copy_alone_does_not_wait_for_a_preview_when_verification_is_off(monkeyp
 def test_copy_grammar():
     ok = parse_line("copy 10 20 300 200", width=1280, height=800)
     assert ok.verb == "copy" and ok.args == dict(x=10, y=20, w=300, h=200)
-    assert "copy" in MUTATING and "copy" not in GUIDE_VERBS
+    assert "copy" in MUTATING and "copy" not in SHOW_VERBS
     for bad in ("copy 10 20", "copy 10 20 3 200", "copy 5000 20 300 200", "copy a b c d"):
         assert not isinstance(parse_line(bad, width=1280, height=800), Command), bad
     # Written on the 0-1000 grid, it is converted like inspect.
@@ -515,7 +513,7 @@ def test_drive_uses_the_display_name_reported_for_an_opened_app(monkeypatch):
     planner(monkeypatch, [['open "Δ42"', 'done "OK"']], seen)
 
     async def run():
-        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+        async with client("drive", platform="macos") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="Δ42")
             cmd = (await until(ws, "computer.commands"))["cmds"][0]
@@ -555,8 +553,6 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
 
     async def run():
         create = dict(platform="macos", target_app="FixtureApp", capture="app")
-        if mode == "drive":
-            create["drive_consent"] = True
         async with client(mode, **create) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.exclude_bundle_ids = ["com.example.hidden"]

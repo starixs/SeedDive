@@ -483,7 +483,7 @@ class QwenDuplex:
     def preview(self, c):
         a = self.agent
         frame = a.s.ring.newest()
-        if not frame or a.s.frame_hold(frame) or a._unconfirmed or a._inspect_next_turn or a.s.mode == "guide":
+        if not frame or a.s.frame_hold(frame) or a._unconfirmed or a._inspect_next_turn:
             return
         c.frame = frame
         scaled = scale_frame(frame.jpeg, frame_ts=frame.t, seq=frame.seq, tier="cruise", budget_tokens=a.cruise_budget)

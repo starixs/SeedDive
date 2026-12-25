@@ -90,23 +90,20 @@ def match_fast_lane(
     last_scroll: tuple[float, int, int] | None,
     now: float | None = None,
     pending_ask_options: Sequence[str] = (),
-    has_selection: bool = False,
     readonly: bool = False,
     allow_open: bool = True,
 ) -> tuple[instant.Intent | None, float]:
     """Match a deterministic high-frequency command locally in <1 ms.
 
     Returns `(intent, elapsed_ms)`. Returns `(None, elapsed_ms)` for anything
-    ambiguous, multi-step, read-only, guide-only, selection-bound, or answering
-    a pending disambiguation choice so it falls through to the cloud model.
+    ambiguous, multi-step, read-only, or answering a pending disambiguation
+    choice so it falls through to the cloud model.
     """
     t0 = time.perf_counter()
     cleaned = text.strip() if isinstance(text, str) else ""
     norm_phrase = cleaned.rstrip(" .!。！").strip()
     if (
         not cleaned
-        or has_selection
-        or mode in ("guide", "dry-run")
         or readonly
         or norm_phrase in _FAST_LANE_AMBIGUOUS_PHRASES
         or (norm_phrase in _FAST_LANE_BROWSER_PAGINATION and not instant.is_browser(app))

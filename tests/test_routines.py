@@ -23,6 +23,7 @@ class App:
         self.approve = True
         self.reply = {"ok": True}
         self.after = None
+        self.auto_frame = False
         self.blocked = asyncio.Event()
         self.session = Session(
             Config(
@@ -49,6 +50,13 @@ class App:
             self.commands.append(cmd)
             if self.after:
                 self.after = self.after(self)
+            elif self.auto_frame and cmd["line"].startswith(("press ", "type ", "click ")):
+                seq = self.session.ring.seq + 1
+                self.session.media(HEADER.pack(1, 0.1 + seq * 0.05, seq) + jpeg(color="gray" if seq % 2 else "silver"))
+                if (latest := self.session.elements.latest) is not None:
+                    self.session.elements.receive(
+                        dict(table=latest.table, frame_seq=seq, frame=[latest.width, latest.height], unchanged=True)
+                    )
             if self.reply is None:
                 self.blocked.set()
                 return
@@ -85,13 +93,14 @@ class App:
 
 
 @asynccontextmanager
-async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True):
+async def app(tmp_path, monkeypatch, *, mode="drive", enabled=True):
     def unexpected(*args):
         pytest.fail("a clean replay must not construct a planner")
 
     monkeypatch.setattr("freefall.server.session.get_provider", unexpected)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 1.0}))
     client = App(tmp_path)
+    client.auto_frame = True
     try:
         await client.session.create(
             dict(mode=mode, modes=[mode], target_app="FixtureApp", capabilities=["routines"] if enabled else [])
@@ -123,7 +132,7 @@ def test_save_then_replay_uses_the_current_elements_and_zero_planner_requests(tm
             assert replay["state"] == "done" and "routine" not in replay
             assert second.lines == ['type #9 "Jev"', "press #8"]
             assert [c["element"]["table"] for c in second.commands] == ["table2", "table3"]
-            assert all(c["mode"] == "dry-run" for c in second.commands)
+            assert all(c["mode"] == "drive" for c in second.commands)
             assert len(second.data("computer.safety.finished")) == len(second.data("clock.report")) == 2
             events = read_run(second.session.telemetry.path)
             assert [e["type"] for e in events] == ["task_start", "run_done"]
@@ -208,16 +217,10 @@ def test_missing_ack_is_not_a_reason_to_repeat_an_action(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_guide_target_capture_and_consent_remain_boundaries(tmp_path, monkeypatch):
+def test_target_and_capture_remain_boundaries(tmp_path, monkeypatch):
     async def run():
-        async with app(tmp_path, monkeypatch, mode="guide") as client:
+        async with app(tmp_path, monkeypatch, mode="drive") as client:
             await client.register()
-            with pytest.raises(ValueError):
-                await client.ask()
-            client.session.modes.add("drive")
-            with pytest.raises(ValueError, match="consent"):
-                await client.session.start("run weekly report", mode="drive", user=True)
-            client.session.mode = "dry-run"
             client.session.capture_mode = "screen"
             with pytest.raises(ValueError):
                 await client.ask()

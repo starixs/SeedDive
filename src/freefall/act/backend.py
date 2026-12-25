@@ -1,10 +1,10 @@
-"""Choose the OS input backend: dry-run records events, live posts them."""
+"""Choose the OS input backend: recording backend captures events offline, live posts them."""
 
 from __future__ import annotations
 
 import sys
 
-from .quartz import DryRunBackend
+from .quartz import RecordingBackend
 
 
 def live_backend():
@@ -17,5 +17,5 @@ def live_backend():
     return QuartzBackend()
 
 
-def make_input_backend(live: bool):
-    return live_backend() if live else DryRunBackend()
+def make_input_backend(live: bool = True):
+    return live_backend() if live else RecordingBackend()

@@ -117,31 +117,6 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
 }
 
 @MainActor
-@Test func pointingExampleRequiresUsableSetupAndNeverReplacesAConflict() {
-    let state = onboardingState()
-    state.keyIsSaved = { _ in true }
-    func page(_ grants: [Bool]) -> OnboardingView {
-        OnboardingView(state: state, flow: .walked(to: .share), previewGrants: grants)
-    }
-    for missing in 0..<3 {
-        #expect(!page((0..<3).map { $0 != missing }).showPointingExample)
-    }
-    let ready = page([true, true, true])
-    #expect(ready.showPointingExample)
-    #expect(ready.footerNote == nil)
-    state.shortcutNote = "Unavailable"
-    #expect(!ready.showPointingExample)
-    #expect(ready.footerNote == "Unavailable")
-    state.shortcutNote = nil
-    state.captureMode = .app
-    state.privateApp = ""
-    #expect(!ready.showPointingExample)
-    state.captureMode = .screen
-    state.provider = "Demo"
-    #expect(!ready.showPointingExample)
-}
-
-@MainActor
 @Test func doubaoIsAvailableDuringManualSetup() async {
     let state = onboardingState()
     state.provider = "Doubao"

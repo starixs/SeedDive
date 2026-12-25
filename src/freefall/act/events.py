@@ -1,4 +1,4 @@
-"""Command -> list of OS input events. Pure, so dry-run and tests see exactly
+"""Command -> list of OS input events. Pure, so offline recorders and tests see exactly
 what live mode would post."""
 
 from __future__ import annotations

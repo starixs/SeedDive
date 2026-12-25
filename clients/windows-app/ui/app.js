@@ -61,7 +61,7 @@ function normalizeVoiceShortcut(value){
   const conflict=voiceShortcutConflict(trimmed);
   return conflict?.blocking?DEFAULT_VOICE_SHORTCUT:trimmed;
 }
-const names = {"dry-run":"预演",background:"后台",drive:"前台",guide:"指导"};
+const names = {drive:"前台",background:"后台"};
 const providers = {
   ollama:"本机 Ollama",
   "openai-compatible":"自定义（OpenAI 兼容）",
@@ -118,9 +118,11 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  drive:true,confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
+  confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT};
 function prefs(raw=localStorage.getItem(prefKey())) {
   const p={...defaults,...JSON.parse(raw || "{}")};
+  if(!["drive","background"].includes(p.mode))p.mode="drive";
+  delete p.drive;
   p.read=p.read===true;
   p.dailyUpdates=p.dailyUpdates===true;
   p.overlayVisible=p.overlayVisible===true;
@@ -738,8 +740,9 @@ function settings(){
       "raixis-live":hostedVoice?"星图锐识 · 实时音视频":"停顿后按句发给星图锐识，回复由本机朗读。"}[p.speech];
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
-    $("hint").textContent={"dry-run":"只预演步骤，不点击或输入。",guide:"显示指引和标注，由你操作。",
-      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",background:"在共享范围内操作，鼠标留给你。"}[p.mode];
+    $("hint").textContent={
+      drive:"回车直接执行，使用真实键鼠。连按两次 Esc 停止。",
+      background:"在共享范围内操作，鼠标留给你。"}[p.mode];
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -752,7 +755,7 @@ function settings(){
   for (const [mode,label] of Object.entries(names)){
     const b=document.createElement("button");
     b.textContent=label; b.dataset.mode=mode;
-    b.onclick=()=>{if(mode==="drive"&&!p.drive){page(5);return;}p.mode=mode; save(p); render();};
+    b.onclick=()=>{p.mode=mode; save(p); render();};
     $("modes").append(b);
   }
   $("speech").onchange=$("speechMode").onchange=$("asrModel").onchange=()=>{
@@ -901,7 +904,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","drive","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=()=>{
       voiceCtrl.stop();
@@ -914,7 +917,6 @@ function settings(){
           onDone:()=>{p.speaker="saved";save(p);render();},
         });
       }
-      if(!p.drive&&p.mode==="drive")p.mode="dry-run";
       save(p);render();
     };
   }
@@ -1762,8 +1764,8 @@ function island(){
       say("请匹配语音服务","请选择「连续语音 · 锐识网关」");
       panel("voice-settings");return;
     }
-    if(p.mode==="background"||!p.target){
-      say("无法开始语音","请选择共享范围和前台、指导或预演模式");return;
+    if(!p.target){
+      say("无法开始语音","请先选择共享范围");return;
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
@@ -2154,7 +2156,7 @@ function island(){
   async function send(event){
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
-    if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>editing[k]!==p[k])
+    if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>editing[k]!==p[k])
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
     }
@@ -2283,7 +2285,7 @@ function island(){
         finally{state(false);}
         if(gen!==generation||!spokenText)return;
         const currentPrefs=prefs();
-        if(["scope","target","provider","ollamaModel","mode","drive","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
+        if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
           || effectiveModel(recordingPrefs)!==effectiveModel(currentPrefs) || effectiveBaseUrl(recordingPrefs)!==effectiveBaseUrl(currentPrefs)){
           input.value=spokenText;
           say("设置已变化","指令已保留，请确认后再试");

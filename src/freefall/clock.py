@@ -7,7 +7,7 @@ The six clocks for one action (all milliseconds):
   transport     request sent -> response headers received
   inference     response headers -> first token of this command's line
                 (for the first command of a turn this is time to first token)
-  dispatch      line complete -> OS event posted (or mapped, in dry-run);
+  dispatch      line complete -> OS event posted;
                 includes the safety gate and any risk decision
   app_response  event posted -> first changed frame after it (screen reacted)
   feedback      that changed frame -> next planner request that includes it

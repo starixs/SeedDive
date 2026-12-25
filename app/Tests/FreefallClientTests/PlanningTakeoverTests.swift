@@ -7,7 +7,7 @@ import Testing
     @MainActor @Test func stopPendingPlanningBeforeTheFirstCommand() {
         var cfg = SessionConfig()
         cfg.mode = .drive
-        cfg.driveConsent = true
+        cfg.recordInputOnly = true
         cfg.captureEnabled = false
         let session = ClientSession(config: cfg)
         session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
@@ -24,7 +24,8 @@ import Testing
 
     @MainActor @Test func takeoverUsesTheExistingInputThresholdAndStopsLateCommands() {
         var config = SessionConfig()
-        config.mode = .dryRun
+        config.mode = .drive
+        config.recordInputOnly = true
         let s = ClientSession(config: config)
         let tap = UserInputTap(clock: s.clock)
         tap.agentBusy = { s.acceptsTakeover }
@@ -38,7 +39,7 @@ import Testing
         #expect(!s.acceptsTakeover && s.connection.sentEvents == 1)
         s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": "Working"]))
         s.handle(Envelope(type: EventType.commands, ts: 1,
-                          data: ["cmds": [["cmd_id": "late", "line": "click 10 10", "mode": "dry-run"]]]))
+                          data: ["cmds": [["cmd_id": "late", "line": "click 10 10", "mode": "drive"]]]))
         #expect(!s.acceptsTakeover && !s.busy && s.queue.isEmpty && s.connection.sentEvents == 1)
         s.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Paused"]))
         #expect(!s.acceptsTakeover)
@@ -46,14 +47,14 @@ import Testing
         #expect(s.acceptsTakeover)
     }
 
-    @MainActor @Test func typingDuringGuideBackgroundOrConfirmationDoesNotCancelTheTask() {
+    @MainActor @Test func typingDuringBackgroundOrConfirmationDoesNotCancelTheTask() {
         for mode in InputMode.allCases {
             var config = SessionConfig()
             config.mode = mode
             let s = ClientSession(config: config)
             #expect(!s.acceptsTakeover)
             s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
-            #expect(s.acceptsTakeover == (mode == .dryRun || mode == .drive))
+            #expect(s.acceptsTakeover == (mode == .drive))
             s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": "Waiting for you"]))
             #expect(!s.acceptsTakeover)
             s.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Listening"]))
@@ -65,9 +66,13 @@ import Testing
 extension PlanningTakeoverTests {
     @MainActor private func seed() -> ClientSession {
         var config = SessionConfig()
-        config.mode = .dryRun
+        config.mode = .drive
+        config.recordInputOnly = true
         config.captureEnabled = false
         let s = ClientSession(config: config)
+        let d = PointerDispatchTests.display
+        let ep = ScreenEndpoint(id: d.id, rect: CGRect(x: d.x, y: d.y, width: d.widthPt, height: d.heightPt), scale: d.scale)
+        s.inventory = { DisplayTopology([ep], main: ep.id) }
         s.startLive(provider: LiveProviders.seedRealtime)
         s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
         s.handle(Envelope(type: EventType.liveActivity, ts: 1, data: ["who": "agent", "active": true]))
@@ -87,8 +92,8 @@ extension PlanningTakeoverTests {
         let pcm = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: Data(count: 480))
         s.receiveMedia(pcm)
         s.handle(Envelope(type: EventType.commands, ts: 1, data: ["cmds": [
-            ["cmd_id": "delay", "mode": "dry-run", "line": "wait 500"],
-            ["cmd_id": "old", "mode": "dry-run", "line": "click 1 1"]
+            ["cmd_id": "delay", "mode": "drive", "line": "wait 500"],
+            ["cmd_id": "old", "mode": "drive", "line": "click 1 1"]
         ]]))
         #expect(s.inputUnfinished)
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: [
@@ -137,14 +142,14 @@ extension PlanningTakeoverTests {
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": true]))
         s.receiveMedia(pcm)
         s.handle(caption)
-        s.handle(Envelope(type: EventType.commands, ts: 2, data: ["cmds": [["cmd_id": "late", "line": "wait 500", "mode": "dry-run"]]]))
+        s.handle(Envelope(type: EventType.commands, ts: 2, data: ["cmds": [["cmd_id": "late", "line": "wait 500", "mode": "drive"]]]))
         #expect(!s.inputUnfinished && output.queued.isEmpty && heard.isEmpty)
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": false, "interrupted": true]))
         s.handle(Envelope(type: EventType.liveActivity, ts: 3, data: ["who": "agent", "active": true]))
         s.receiveMedia(pcm)
         s.handle(caption)
         #expect(output.queued.count == 1 && heard == ["hello"])
-        s.handle(Envelope(type: EventType.commands, ts: 3, data: ["cmds": [["cmd_id": "new", "mode": "dry-run", "line": "wait 500"], ["cmd_id": "next", "mode": "dry-run", "line": "click 1 1"]]]))
+        s.handle(Envelope(type: EventType.commands, ts: 3, data: ["cmds": [["cmd_id": "new", "mode": "drive", "line": "wait 500"], ["cmd_id": "next", "mode": "drive", "line": "click 1 1"]]]))
         #expect(s.inputUnfinished)
         s.userInput(.interrupt)
         #expect(!s.inputUnfinished && output.queued.isEmpty)
@@ -166,7 +171,7 @@ extension PlanningTakeoverTests {
         ])
         func command(_ id: String) {
             s.handle(Envelope(type: EventType.commands, ts: 3, data: ["cmds": [
-                ["cmd_id": .string(id), "mode": "dry-run", "line": "wait 500"]
+                ["cmd_id": .string(id), "mode": "drive", "line": "wait 500"]
             ]]))
         }
         s.handle(manual)
@@ -220,7 +225,7 @@ extension PlanningTakeoverTests {
         let gate = DispatchSemaphore(value: 0)
         s.work.async { gate.wait() }
         s.handle(Envelope(type: EventType.commands, ts: 1, data: [
-            "cmds": [["cmd_id": "queued", "line": "click 10 10", "frame_seq": 1, "mode": "dry-run"]]
+            "cmds": [["cmd_id": "queued", "line": "click 10 10", "frame_seq": 1, "mode": "drive"]]
         ]))
         s.framesHeld = (.noAccess, s.clock.now())
         s.framesHeld = nil
@@ -245,7 +250,7 @@ extension PlanningTakeoverTests {
             s.framesHeld = reason == "hold" ? (.noAccess, s.clock.now()) : nil
             s.handle(Envelope(type: EventType.commands, ts: 1, data: [
                 "frame_seq": .number(Double(seq)), "cmds": [["cmd_id": .string(reason), "line": "click 10 10",
-                "mode": "dry-run", "target": ["x": 10, "y": 10, "display": reason == "display" ? 2 : 1]]]
+                "mode": "drive", "target": ["x": 10, "y": 10, "display": reason == "display" ? 2 : 1]]]
             ]))
             await PointerDispatchTests().waitUntil { results.count > i }
             #expect(results.count == i + 1)
@@ -296,7 +301,7 @@ extension PlanningTakeoverTests {
             let gate = DispatchSemaphore(value: 0)
             s.work.async { gate.wait() }
             s.handle(Envelope(type: EventType.commands, ts: 1, data: [
-                "cmds": [["cmd_id": "drag", "line": "drag 10 10 80 80", "frame_seq": 1, "mode": "dry-run"]]
+                "cmds": [["cmd_id": "drag", "line": "drag 10 10 80 80", "frame_seq": 1, "mode": "drive"]]
             ]))
             s.history.record(seq: 2, ts: s.clock.now(), changedRect: change)
             gate.signal()
@@ -317,7 +322,7 @@ extension PlanningTakeoverTests {
     func seedFrameTablesFollowSafetyAndDelegation(mode: InputMode) async throws {
         var config = SessionConfig()
         config.mode = mode
-        config.driveConsent = true
+        config.recordInputOnly = true
         config.captureEnabled = false
         config.targetApp = "2147483647" // No such macOS PID, so no real AX windows.
         let s = ClientSession(config: config)
@@ -389,8 +394,8 @@ extension PlanningTakeoverTests {
     func hostedVoiceDoesNotOwnPlannerQueue(mode: InputMode) async {
         var config = SessionConfig()
         config.mode = mode
+        config.recordInputOnly = true
         config.captureEnabled = false
-        config.driveConsent = true
         let s = ClientSession(config: config)
         s.startLive(provider: LiveProviders.raixisRealtime)
         s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
@@ -398,7 +403,7 @@ extension PlanningTakeoverTests {
         ]))
         s.handle(Envelope(type: EventType.liveActivity, ts: 1, data: ["who": "agent", "active": true]))
         s.handle(Envelope(type: EventType.commands, ts: 2, data: [
-            "cmds": [["cmd_id": "planner", "line": "wait 300", "mode": "dry-run"]]
+            "cmds": [["cmd_id": "planner", "line": "wait 300", "mode": .string(mode.rawValue)]]
         ]))
         #expect(s.inputUnfinished)
         s.handle(Envelope(type: EventType.liveActivity, ts: 3, data: [
