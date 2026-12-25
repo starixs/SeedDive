@@ -793,8 +793,6 @@ class QwenDirectLiveAgent:
         if purged:
             self.s._pending_fastbrain_purge = False
         if old_store is not self.context.store:
-            self.context._pending.clear()
-            self.context._archive_ids.clear()
             writer_active = self._write_worker is not None and not self._write_worker.done()
             if writer_active and not self._closed:
                 # Close the old store on the single writer after any in-flight write completes.
@@ -807,7 +805,23 @@ class QwenDirectLiveAgent:
     def refresh_user_context(self) -> None:
         """Synchronize latest Session.memory + AppNotes into system instructions without marking warm WS synced."""
         self._memory_revoked = False
+        if isinstance(self.adapter, QwenRealtimeAdapter):
+            self.adapter._recovery_allowed = True
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
+            # If an earlier revocation purge failed, execute it BEFORE allowing new writes
+            # so `_purge_on_exit_prefix` never wipes newly persisted data at session shutdown.
+            if self.context._purge_on_exit_prefix is not None and getattr(self.s, "_pending_fastbrain_purge", False):
+                pending_prefix = self.context._purge_on_exit_prefix
+                self.context._purge_on_exit_prefix = None
+                self.context.writes.put_nowait(
+                    (
+                        self.context._rev,
+                        None,
+                        partial(self.context.store.purge_scope, pending_prefix, vacuum=True),
+                    )
+                )
+            elif self.context._purge_on_exit_prefix is not None and self.context.writes.empty():
+                self.context._purge_on_exit_prefix = None
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
@@ -978,7 +992,8 @@ class QwenDirectLiveAgent:
                     if item is None:
                         break
                     _, _, write_fn = item
-                    is_purge = getattr(write_fn, "func", None) == self.context.store.purge_scope
+                    fn = getattr(write_fn, "func", None)
+                    is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
                     await self.context.persist(*item)
                     if is_purge:
                         self.context._purge_on_exit_prefix = None
@@ -987,7 +1002,8 @@ class QwenDirectLiveAgent:
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
-                    is_purge = item is not None and getattr(item[2], "func", None) == self.context.store.purge_scope
+                    err_fn = getattr(item[2], "func", None) if item is not None else None
+                    is_purge = err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
                     if is_purge:
                         self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
@@ -1103,12 +1119,13 @@ class QwenDirectLiveAgent:
             return trail.latest_in_frame(self.s, frame)
         return None
 
-    def _mark_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame) -> None:
+    def _resolve_ai_pointer_pts(
+        self, verb: str, args: dict[str, Any], raw_frame: Frame
+    ) -> tuple[float, float, tuple[float, float] | None] | None:
         if self.s.mode != "drive" or verb not in ("click", "double", "drag", "move", "scroll"):
-            return
-        trail = getattr(self.s, "pointer_trail", None)
-        if trail is None or raw_frame.width <= 0 or raw_frame.height <= 0:
-            return
+            return None
+        if raw_frame.width <= 0 or raw_frame.height <= 0:
+            return None
         bounds = shared_frame_bounds(self.s, raw_frame)
         if bounds is not None:
             ox, oy, dw, dh = bounds
@@ -1120,7 +1137,7 @@ class QwenDirectLiveAgent:
         px = args.get("x", args.get("x1"))
         py = args.get("y", args.get("y1"))
         if not isinstance(px, (int, float)) or not isinstance(py, (int, float)):
-            return
+            return None
         x_pt = ox + (float(px) / raw_frame.width) * dw
         y_pt = oy + (float(py) / raw_frame.height) * dh
         end_pt = None
@@ -1129,6 +1146,41 @@ class QwenDirectLiveAgent:
                 ox + (float(args["x2"]) / raw_frame.width) * dw,
                 oy + (float(args["y2"]) / raw_frame.height) * dh,
             )
+        return (x_pt, y_pt, end_pt)
+
+    def _begin_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame) -> bool:
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is None:
+            return False
+        pts = self._resolve_ai_pointer_pts(verb, args, raw_frame)
+        if pts is None:
+            return False
+        x_pt, y_pt, end_pt = pts
+        trail.begin_ai_pointer_action(x_pt, y_pt, end_pt=end_pt)
+        self._cursor_pt = None
+        return True
+
+    def _finish_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame, *, sent: bool) -> None:
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is None:
+            return
+        pts = self._resolve_ai_pointer_pts(verb, args, raw_frame)
+        if pts is None:
+            trail._ai_in_flight = False
+            return
+        x_pt, y_pt, end_pt = pts
+        trail.finish_ai_pointer_action(x_pt, y_pt, end_pt=end_pt, sent=sent)
+        if sent:
+            self._cursor_pt = None
+
+    def _mark_ai_pointer_move(self, verb: str, args: dict[str, Any], raw_frame: Frame) -> None:
+        trail = getattr(self.s, "pointer_trail", None)
+        if trail is None:
+            return
+        pts = self._resolve_ai_pointer_pts(verb, args, raw_frame)
+        if pts is None:
+            return
+        x_pt, y_pt, end_pt = pts
         trail.mark_ai_pointer_action(x_pt, y_pt, end_pt=end_pt)
         self._cursor_pt = None
 
@@ -1153,7 +1205,8 @@ class QwenDirectLiveAgent:
                 if ox <= x < ox + dw and oy <= y < oy + dh:
                     return logical_to_norm(x, y, dw, dh, ox, oy)
                 return None
-            if trail.has_ai_barrier:
+            if trail.has_ai_barrier or trail.has_recorded_pointer:
+                # Never fall back to an expired or cleared `_cursor_pt` once trail tracked pointers.
                 return None
         if self._cursor_pt is None:
             return None
@@ -1658,6 +1711,21 @@ class QwenDirectLiveAgent:
             return (int(pointer[0]), int(pointer[1]))
         return self._verified_human_cursor_px(frame)
 
+    def _newest_roi_frame(self, raw_frame: Frame) -> Frame | None:
+        """Prefer the newest frame whose `media.frame.meta` (and tile_grid_rgb) has arrived."""
+        ring = getattr(self.s, "ring", None)
+        if ring is not None:
+            candidates = list(ring.latest(4))
+            for cand in reversed(candidates):
+                if cand.seq > raw_frame.seq and cand.meta.get("meta_received"):
+                    return cand
+            newest = ring.newest()
+            if newest is not None and newest.seq > raw_frame.seq:
+                return newest
+        if self._latest_frame is not None and self._latest_frame.seq > raw_frame.seq:
+            return self._latest_frame
+        return None
+
     async def _try_local_fast_lane(
         self,
         text: str,
@@ -1668,6 +1736,7 @@ class QwenDirectLiveAgent:
         text_input: bool = False,
         selection: Any = None,
         readonly: bool = False,
+        prestreamed_audio: bool = False,
     ) -> bool:
         """Run unambiguous high-frequency commands locally (<2 ms, 0 cloud tokens) via SafetyGate."""
         cleaned = (text or "").strip()
@@ -1713,6 +1782,34 @@ class QwenDirectLiveAgent:
         if planned is None:
             return False
 
+        # Pre-click zero-decode ROI mutation guard for local pointer clicks:
+        # if a sudden popup mutated the target before dispatch, fall back to cloud on the fresh frame.
+        if (
+            self.enable_roi_guard
+            and intent.kind == "click"
+            and planned.target_norm is not None
+            and self.s.mode not in ("guide", "dry-run")
+        ):
+            newest = self._newest_roi_frame(raw_frame)
+            if newest is not None:
+                roi = check_frame_roi_mutation(
+                    raw_frame,
+                    newest,
+                    planned.target_norm[0],
+                    planned.target_norm[1],
+                    mode="pre_click",
+                    mean_diff_threshold=self.roi_threshold,
+                )
+                if roi.mutated:
+                    self.stats["roi_blocks"] += 1
+                    return False
+
+        # Clear any pre-streamed audio BEFORE awaiting `live_act` (which can wait on confirmation
+        # or be cancelled), preventing stale uncommitted audio from lingering on the WS.
+        if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+            with suppress(Exception):
+                await self.adapter.clear_live_audio()
+
         self._pending_ask_options.clear()
         await self.s.label("Working")
         frame_ts = time.monotonic()
@@ -1734,36 +1831,72 @@ class QwenDirectLiveAgent:
         if self.replay:
             step.command_observer = self.replay.command
 
+        results: list[str] = []
+        busy_rejected = False
+        began_ai_cmds: list[Command] = []
+        for cmd in planned.commands:
+            if self._begin_ai_pointer_move(cmd.verb, cmd.args, raw_frame):
+                began_ai_cmds.append(cmd)
         try:
-            await self.s.live_act(planned.lines, step=step)
+            results = await self.s.live_act(planned.lines, step=step) or []
+            busy_rejected = any(isinstance(r, str) and r.startswith("busy:") for r in results)
         finally:
             self.stats["commands_dispatched"] += int(step.sent)
-            if step.sent and not step.not_executed:
-                for cmd in planned.commands:
-                    self._mark_ai_pointer_move(cmd.verb, cmd.args, raw_frame)
+            actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+            for cmd in began_ai_cmds:
+                self._finish_ai_pointer_move(cmd.verb, cmd.args, raw_frame, sent=actually_moved)
+            if not busy_rejected and not self._closed and not self.s.stopping:
+                await self.s.label("Listening")
 
-        self.stats["local_fast_lane_hits"] += 1
-        self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
-        if intent.kind == "open" and step.opened and planned.commands:
-            name, bundle = step.opened
-            self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
-            self._opened_windows_fg = None
-        if intent.kind in ("scroll", "repeat") and step.acknowledged_at is not None and planned.commands:
-            c0 = planned.commands[0]
-            self._last_fast_lane_scroll = (
-                time.monotonic(),
-                int(c0.args.get("dx", 0)),
-                int(c0.args.get("dy", 0)),
+        if busy_rejected:
+            return True
+
+        acknowledged = step.acknowledged_at is not None
+        if step.sent and not getattr(step, "not_executed", False) and not acknowledged:
+            # Dispatched with unknown or rejected outcome: preserve exact anti-replay state.
+            for line, cmd in zip(planned.lines, planned.commands):
+                if cmd.verb in MUTATING:
+                    key = line.casefold() if cmd.verb == "open" else line
+                    self._unknown_lines.add(key)
+                    self._unconfirmed = f"{cmd.verb}->{step.error or 'effect_unknown'}"
+            self.stats["last_error"] = step.error or "effect_unknown"
+            await self._emit_reply("操作未确认，已停止。", text_input=text_input)
+        elif not step.sent:
+            # Denied by SafetyGate or blocked before dispatch: never count as a hit and report clearly.
+            self.stats["last_error"] = step.error or "denied"
+            denied_msg = (
+                "该操作已被安全规则拦截，未执行。"
+                if any(isinstance(r, str) and "denied" in r.lower() for r in results)
+                or step.error in ("denied", "readonly_mode")
+                else "操作未执行，请确认当前画面后再试。"
             )
+            await self._emit_reply(denied_msg, text_input=text_input)
+        else:
+            self.stats["local_fast_lane_hits"] += 1
+            self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
+            self._unconfirmed = ""
+            # Record action in ContextManager so subsequent cloud turns remain coherent.
+            for line in planned.lines:
+                self.context.remember_action(line, "ok")
+            if intent.kind == "open" and step.opened and planned.commands:
+                name, bundle = step.opened
+                self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
+                self._opened_windows_fg = None
+            if intent.kind in ("scroll", "repeat") and planned.commands:
+                c0 = planned.commands[0]
+                self._last_fast_lane_scroll = (
+                    time.monotonic(),
+                    int(c0.args.get("dx", 0)),
+                    int(c0.args.get("dy", 0)),
+                )
+
         self._trace(
             "local_fast_lane",
             intent_kind=intent.kind,
             match_ms=round(planned.match_ms, 3),
             sent=bool(step.sent),
-            ack=step.acknowledged_at is not None,
+            ack=acknowledged,
         )
-        if not self._closed and not self.s.stopping:
-            await self.s.label("Listening")
         return True
 
     def submit_text(
@@ -1809,6 +1942,10 @@ class QwenDirectLiveAgent:
         self._busy = True
         self._active_turn = asyncio.current_task()
         self.turn = self._active_turn
+        # A brand-new user text request supersedes any prior turn's opened-app binding
+        # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
+        self._opened = None
+        self._opened_windows_fg = None
         try:
             if await self._try_local_fast_lane(
                 cleaned,
@@ -1829,6 +1966,7 @@ class QwenDirectLiveAgent:
                 authority=authority,
                 text_input=True,
                 selection=selection,
+                skip_fast_lane=True,
             )
         finally:
             self._busy = False
@@ -2228,6 +2366,7 @@ class QwenDirectLiveAgent:
         local_transcript: str = "",
         text_input: bool = False,
         selection: Any = None,
+        skip_fast_lane: bool = False,
     ) -> None:
         self._busy = True
         self._stale_observe_count = 0
@@ -2321,20 +2460,29 @@ class QwenDirectLiveAgent:
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
 
         fast_lane_text = user_note if text_input else local_transcript
-        if fast_lane_text and await self._try_local_fast_lane(
-            fast_lane_text,
-            speech_cursor=speech_cursor,
-            authority=turn_authority,
-            text_input=text_input,
-            selection=selection,
-            readonly=readonly_intent,
-        ):
-            if prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
-                with suppress(Exception):
-                    await self.adapter.clear_live_audio()
-            self._busy = False
-            self._arm_idle_disconnect()
-            return
+        if not skip_fast_lane and fast_lane_text:
+            handled_fast_lane = False
+            try:
+                handled_fast_lane = await self._try_local_fast_lane(
+                    fast_lane_text,
+                    speech_cursor=speech_cursor,
+                    authority=turn_authority,
+                    text_input=text_input,
+                    selection=selection,
+                    readonly=readonly_intent,
+                    prestreamed_audio=prestreamed_audio,
+                )
+            except BaseException:
+                self._busy = False
+                if not self._closed and not self.s.stopping:
+                    with suppress(Exception):
+                        await self.s.label("Listening")
+                    self._arm_idle_disconnect()
+                raise
+            if handled_fast_lane:
+                self._busy = False
+                self._arm_idle_disconnect()
+                return
         if self.s.mode == "guide":
             pending_text = (
                 "指导模式下请用标注和文字指引用户，不要发出键鼠指令或声称替用户操作。\n" + pending_text
@@ -3577,7 +3725,7 @@ class QwenDirectLiveAgent:
             and not readonly
             and cmd.verb in ("click", "double_click", "right_click")
         ):
-            newest = self.s.ring.newest() or self._latest_frame
+            newest = self._newest_roi_frame(raw_frame)
             if newest is not None and newest.seq > raw_frame.seq:
                 roi = check_frame_roi_mutation(
                     raw_frame,
@@ -3655,11 +3803,15 @@ class QwenDirectLiveAgent:
                     self._redundant_open_forgiven = True
                     return "already_open_foreground", "observe"
                 return "effect_unknown", "failed"
+            began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
             try:
                 await self.s.live_act([line], step=step)
             finally:
                 self.stats["commands_dispatched"] += int(step.sent)
-                if step.sent and not step.not_executed:
+                actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+                if began_ai:
+                    self._finish_ai_pointer_move(parsed.verb, parsed.args, raw_frame, sent=actually_moved)
+                elif actually_moved:
                     self._mark_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 # Cancellation can land during the ACK or subsequent frame
                 # wait. Only unknown/delivered outcomes poison replay; an explicit

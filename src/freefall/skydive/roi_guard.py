@@ -34,7 +34,7 @@ DEFAULT_GRID_TILE_CHANGED_THRESHOLD = 9
 DEFAULT_GRID_MIN_CHANGED_TILES = 3
 DEFAULT_GRID_NOISE_FLOOR = 4
 DEFAULT_GRID_CHROMA_NOISE_FLOOR = 5
-DEFAULT_POST_CLICK_GRID_THRESHOLD = 4.0
+DEFAULT_POST_CLICK_GRID_THRESHOLD = 2.5
 
 # Pixel-patch fallback parameters (only used when tile_grid_rgb is unavailable).
 _PIXEL_CHANNEL_THRESHOLD = 24
@@ -68,6 +68,8 @@ def check_tile_grid_roi_mutation(
     y_norm: float,
     *,
     mode: ROIMode = "pre_click",
+    frame_width: int = 0,
+    frame_height: int = 0,
     peak_threshold: float = DEFAULT_GRID_PEAK_THRESHOLD,
     sum_threshold: float = DEFAULT_GRID_SUM_THRESHOLD,
     chroma_threshold: float = DEFAULT_GRID_CHROMA_THRESHOLD,
@@ -81,9 +83,45 @@ def check_tile_grid_roi_mutation(
     """Zero-decode 3x3 neighborhood ROI check over 32x32 packed RGB tile grids.
 
     Inspects at most 9 tiles (27 bytes each) around normalized `(x_norm, y_norm)`.
+    When `frame_width` and `frame_height` are supplied, scales thresholds for
+    small single-app windows (eliminating 2px caret false positives on 400x600 /
+    640x480) and HiDPI/2K/4K captures (catching 20x20 dangerous icon swaps).
     """
     if len(grid_before) != TILE_GRID_RGB_BYTES or len(grid_after) != TILE_GRID_RGB_BYTES:
         raise ValueError(f"expected {TILE_GRID_RGB_BYTES}-byte 32x32 RGB tile grids")
+
+    eff_peak = float(peak_threshold)
+    eff_sum = float(sum_threshold)
+    eff_chroma = float(chroma_threshold)
+    eff_chroma_sum = float(chroma_sum_threshold)
+    eff_chroma_floor = int(chroma_noise_floor)
+    eff_post = float(post_click_threshold)
+
+    tile_area = (
+        (float(frame_width) / TILE_GRID_COLS) * (float(frame_height) / TILE_GRID_ROWS)
+        if frame_width > 0 and frame_height > 0
+        else 0.0
+    )
+    if tile_area > 0.0:
+        if mode == "pre_click" and tile_area < 650.0:
+            # Small single-app window: a 2x21 (~42px) blinking caret fills a larger
+            # fraction of one tile than on full-screen captures, while a 20x20 icon
+            # fills ~400px (>60% of the tile). Raise the single-tile floor above the
+            # 44px caret ceiling while keeping icon swaps well above threshold.
+            caret_floor = min(68.0, (255.0 * 44.0) / max(1.0, tile_area) + 2.0)
+            eff_peak = max(eff_peak, caret_floor)
+            eff_sum = max(eff_sum, caret_floor + 6.0)
+            eff_chroma = max(eff_chroma, caret_floor)
+            eff_chroma_sum = max(eff_chroma_sum, caret_floor + 4.0)
+        elif mode == "pre_click" and tile_area > 2200.0:
+            # 2K/4K captures: a 20x20 (60% glyph = 240px) blue->red swap dilutes in
+            # larger tiles; smoothly lower chroma sensitivity above the JPEG jitter floor.
+            scale = max(0.35, 2200.0 / tile_area)
+            eff_chroma = max(8.0, eff_chroma * scale)
+            eff_chroma_sum = max(10.0, eff_chroma_sum * scale)
+            eff_chroma_floor = max(2, int(round(eff_chroma_floor * scale)))
+        elif mode == "post_click" and tile_area >= 1800.0:
+            eff_post = max(2.0, min(eff_post, 2.5))
 
     nx = max(0.0, min(1000.0, float(x_norm)))
     ny = max(0.0, min(1000.0, float(y_norm)))
@@ -135,7 +173,7 @@ def check_tile_grid_roi_mutation(
                 peak_chroma = t_chroma
             if t_max >= noise_floor:
                 sum_max += t_max
-            if t_chroma >= chroma_noise_floor:
+            if t_chroma >= eff_chroma_floor:
                 sum_chroma += t_chroma
             if t_max >= tile_changed_threshold:
                 changed_tiles += 1
@@ -143,12 +181,12 @@ def check_tile_grid_roi_mutation(
     score = float(max(peak_max, peak_chroma, sum_max * 0.5, sum_chroma * 0.5))
 
     if mode == "post_click":
-        mutated = peak_max >= post_click_threshold or peak_chroma >= post_click_threshold + 1.0 or changed_tiles >= 2
+        mutated = peak_max >= eff_post or peak_chroma >= eff_post + 1.0 or changed_tiles >= 2
         reason = "grid_post_click_changed" if mutated else "grid_stable"
     else:
-        if peak_chroma >= chroma_threshold or sum_chroma >= chroma_sum_threshold:
+        if peak_chroma >= eff_chroma or sum_chroma >= eff_chroma_sum:
             mutated, reason = True, "grid_chroma_shift"
-        elif peak_max >= peak_threshold or sum_max >= sum_threshold:
+        elif peak_max >= eff_peak or sum_max >= eff_sum:
             mutated, reason = True, "grid_luma_shift"
         elif changed_tiles >= min_changed_tiles:
             mutated, reason = True, "grid_neighborhood_shift"
@@ -298,6 +336,8 @@ def check_frame_roi_mutation(
     gb = frame_tile_grid_rgb(frame_before)
     ga = frame_tile_grid_rgb(frame_after)
     if gb is not None and ga is not None:
+        fw = int(getattr(frame_before, "width", 0) or 0)
+        fh = int(getattr(frame_before, "height", 0) or 0)
         if mode == "post_click":
             return check_tile_grid_roi_mutation(
                 gb,
@@ -305,9 +345,27 @@ def check_frame_roi_mutation(
                 x_norm,
                 y_norm,
                 mode="post_click",
+                frame_width=fw,
+                frame_height=fh,
                 post_click_threshold=max(2.0, min(mean_diff_threshold, DEFAULT_POST_CLICK_GRID_THRESHOLD)),
             )
-        return check_tile_grid_roi_mutation(gb, ga, x_norm, y_norm, mode="pre_click")
+        # Honor caller-supplied non-default mean_diff_threshold as a sensitivity multiplier.
+        scale = 1.0
+        if mean_diff_threshold > 0 and abs(float(mean_diff_threshold) - 22.0) > 1e-6 and abs(float(mean_diff_threshold) - 28.0) > 1e-6:
+            scale = max(0.5, min(3.0, float(mean_diff_threshold) / 22.0))
+        return check_tile_grid_roi_mutation(
+            gb,
+            ga,
+            x_norm,
+            y_norm,
+            mode="pre_click",
+            frame_width=fw,
+            frame_height=fh,
+            peak_threshold=DEFAULT_GRID_PEAK_THRESHOLD * scale,
+            sum_threshold=DEFAULT_GRID_SUM_THRESHOLD * scale,
+            chroma_threshold=DEFAULT_GRID_CHROMA_THRESHOLD * scale,
+            chroma_sum_threshold=DEFAULT_GRID_CHROMA_SUM_THRESHOLD * scale,
+        )
 
     return _check_pixel_roi_mutation(
         frame_before,

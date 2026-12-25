@@ -1800,7 +1800,12 @@ class Session:
         return b
 
     def _purge_managed_fastbrain_db(self) -> None:
-        """Purge the managed fast-brain SQLite store for an authenticated local owner."""
+        """Purge the managed fast-brain SQLite store for an authenticated local owner.
+
+        Performs fast row deletion immediately so all 4 tables read 0 rows at once,
+        then offloads slow VACUUM + WAL truncation to a worker thread whenever an
+        event loop is running so audio/frame/Esc latency stays unaffected.
+        """
         if not self.owner:
             return
         data_dir = getattr(self.cfg, "data_dir", "") or ""
@@ -1814,38 +1819,46 @@ class Session:
             return
         from ..skydive.context import ColdMemoryStore
 
+        def _vacuum_disk() -> None:
+            st = ColdMemoryStore(db_path, encrypt=False)
+            try:
+                st._checkpoint_and_vacuum(force=True, raise_on_error=True)
+            finally:
+                st.close()
+
         try:
             store = ColdMemoryStore(db_path, encrypt=False)
             try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is None:
-                try:
-                    store.purge_scope("", vacuum=True)
-                finally:
-                    store.close()
-            else:
-                try:
-                    store.purge_scope("", vacuum=False)
-                except Exception:
-                    store.close()
-                    raise
-
-                async def _finish_vacuum(target=store) -> None:
-                    try:
-                        await asyncio.to_thread(target._checkpoint_and_vacuum, force=True)
-                    finally:
-                        with suppress(Exception):
-                            await asyncio.to_thread(target.close)
-
-                task = loop.create_task(_finish_vacuum(), name="fastbrain-purge-vacuum")
-                self._live_writes.add(task)
-                task.add_done_callback(self._live_writes.discard)
-            self._pending_fastbrain_purge = False
+                store.purge_scope("", vacuum=False)
+            finally:
+                store.close()
         except Exception as exc:
             self._pending_fastbrain_purge = True
             log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                _vacuum_disk()
+                self._pending_fastbrain_purge = False
+            except Exception as exc:
+                self._pending_fastbrain_purge = True
+                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+            return
+
+        async def _bg_vacuum() -> None:
+            try:
+                await asyncio.to_thread(_vacuum_disk)
+                self._pending_fastbrain_purge = False
+            except Exception as exc:
+                self._pending_fastbrain_purge = True
+                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+
+        task = loop.create_task(_bg_vacuum(), name="fastbrain-db-vacuum")
+        self._live_writes.add(task)
+        task.add_done_callback(self._live_writes.discard)
 
     def set_memory(self, text):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:

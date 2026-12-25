@@ -48,6 +48,21 @@ SKYDIVE_KEYCHAIN_SERVICE = "com.starixs.StarDive"
 SKYDIVE_KEYCHAIN_ACCOUNT = "skydive-memory-key"
 _SECURITY_BIN = "/usr/bin/security"
 _SAFE_KEYCHAIN_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+_KEYCHAIN_KEY_CACHE_LOCK = threading.Lock()
+_KEYCHAIN_KEY_CACHE: dict[tuple[str, str], bytes] = {}
+_DB_MAINT_LOCKS_GUARD = threading.Lock()
+_DB_MAINT_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _db_maint_lock(path: str) -> threading.RLock:
+    """Serialize VACUUM / purge maintenance across concurrent connections to the same SQLite file."""
+    key = str(Path(path).expanduser().resolve()) if path != ":memory:" else ":memory:"
+    with _DB_MAINT_LOCKS_GUARD:
+        lock = _DB_MAINT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_MAINT_LOCKS[key] = lock
+        return lock
 
 # Context-aware sensitive patterns beyond API keys/tokens already handled by redact().
 _SENSITIVE_KV_RE = re.compile(
@@ -302,6 +317,9 @@ def _run_security(argv: list[str], *, input_text: str | None = None) -> subproce
         return None
 
 
+_DEFAULT_RUN_SECURITY = _run_security
+
+
 def _load_keychain_key(
     service: str,
     account: str,
@@ -429,10 +447,20 @@ def load_or_create_local_key(
     want_keychain = (sys.platform == "darwin") if use_keychain is None else use_keychain
     if want_keychain:
         service = keychain_service or _keychain_service()
+        cache_key = (service, SKYDIVE_KEYCHAIN_ACCOUNT)
+        use_cache = security_runner is None and _run_security is _DEFAULT_RUN_SECURITY and not legacy_path.exists()
+        if use_cache:
+            with _KEYCHAIN_KEY_CACHE_LOCK:
+                cached = _KEYCHAIN_KEY_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
         existing, rc = _load_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, runner=security_runner)
         if existing is not None:
             if legacy_path.exists():
                 _secure_unlink(legacy_path)
+            if use_cache:
+                with _KEYCHAIN_KEY_CACHE_LOCK:
+                    _KEYCHAIN_KEY_CACHE[cache_key] = existing
             return existing
         # Non-44 Keychain failure (e.g. locked/user-canceled): never overwrite Keychain.
         if rc is None or rc == 44:
@@ -442,9 +470,15 @@ def load_or_create_local_key(
                     migrated = raw[:32]
                     if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, migrated, runner=security_runner):
                         _secure_unlink(legacy_path)
+                        if security_runner is None and _run_security is _DEFAULT_RUN_SECURITY:
+                            with _KEYCHAIN_KEY_CACHE_LOCK:
+                                _KEYCHAIN_KEY_CACHE[cache_key] = migrated
                     return migrated
             key = os.urandom(32)
             if _save_keychain_key(service, SKYDIVE_KEYCHAIN_ACCOUNT, key, runner=security_runner):
+                if use_cache:
+                    with _KEYCHAIN_KEY_CACHE_LOCK:
+                        _KEYCHAIN_KEY_CACHE[cache_key] = key
                 return key
             _write_key_file_atomic(legacy_path, key)
             return key
@@ -859,8 +893,30 @@ class ColdMemoryStore:
                 else:
                     self._prune_frame_refs()
         if vacuum and self.path != ":memory:":
-            self._checkpoint_and_vacuum(force=True)
+            self._checkpoint_and_vacuum(force=True, raise_on_error=True)
         return removed
+
+    def max_logical_step(self, prefix: str = "") -> int:
+        """Return the highest persisted logical_step for `prefix` (0 if none)."""
+        with self._lock:
+            if prefix:
+                row = self.db.execute(
+                    "SELECT COALESCE(MAX(CASE WHEN logical_step > 0 THEN logical_step ELSE abs(step_id) END), 0) "
+                    "FROM history_items WHERE scope_key = ?",
+                    (prefix,),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT COALESCE(MAX(CASE WHEN logical_step > 0 THEN logical_step ELSE abs(step_id) END), 0) "
+                    "FROM history_items"
+                ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def delete_file(self, path: str) -> None:
+        """Remove a single VFS file entry if present."""
+        with self._lock:
+            self.db.execute("DELETE FROM files WHERE path = ?", (path,))
+            self.db.commit()
 
     def upsert_task(self, task_id: str, title: str, status: str = "active", meta: dict[str, Any] | None = None) -> None:
         now = time.time()
@@ -1331,11 +1387,13 @@ class ColdMemoryStore:
         page_size = int(self.db.execute("PRAGMA page_size").fetchone()[0] or 4096)
         return max(0, pages - free) * page_size
 
-    def _checkpoint_and_vacuum(self, *, force: bool = False) -> bool:
+    def _checkpoint_and_vacuum(self, *, force: bool = False, raise_on_error: bool = False) -> bool:
         if self.path == ":memory:":
             return False
-        with self._lock:
+        with _db_maint_lock(self.path), self._lock:
             if self.db.in_transaction:
+                if raise_on_error:
+                    raise sqlite3.OperationalError("cannot VACUUM inside an active transaction")
                 return False
             try:
                 self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1349,6 +1407,8 @@ class ColdMemoryStore:
                 self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 return True
             except sqlite3.Error:
+                if raise_on_error:
+                    raise
                 return False
 
     def gc(self, *, now: float | None = None, vacuum: bool = False) -> dict[str, int]:

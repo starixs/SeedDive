@@ -18,6 +18,12 @@ from ..commands import Command, parse_line
 from .intent import is_readonly_intent
 from .vision import logical_to_norm
 
+# High-ambiguity phrases that must route to the cloud vision model rather than
+# firing a blind OS shortcut (e.g. "撤回" in WeChat/Feishu means recall a sent
+# message via context menu, NOT Cmd+Z undo).
+_FAST_LANE_AMBIGUOUS_PHRASES = frozenset({"撤回"})
+_FAST_LANE_BROWSER_PAGINATION = frozenset({"下一页", "上一页"})
+
 
 @dataclass(frozen=True)
 class FastLanePlan:
@@ -96,11 +102,14 @@ def match_fast_lane(
     """
     t0 = time.perf_counter()
     cleaned = text.strip() if isinstance(text, str) else ""
+    norm_phrase = cleaned.rstrip(" .!。！").strip()
     if (
         not cleaned
         or has_selection
         or mode in ("guide", "dry-run")
         or readonly
+        or norm_phrase in _FAST_LANE_AMBIGUOUS_PHRASES
+        or (norm_phrase in _FAST_LANE_BROWSER_PAGINATION and not instant.is_browser(app))
         or is_readonly_intent(cleaned)
         or _matches_pending_option(cleaned, pending_ask_options)
     ):
@@ -117,8 +126,13 @@ def match_fast_lane(
     if intent is None:
         return None, (time.perf_counter() - t0) * 1000.0
 
-    if intent.kind == "open" and (not allow_open or capture_mode != "screen"):
-        return None, (time.perf_counter() - t0) * 1000.0
+    if intent.kind == "open":
+        if not allow_open or capture_mode != "screen":
+            return None, (time.perf_counter() - t0) * 1000.0
+        # Enforce fast-brain `open APP_NAME` contract: reject URLs, paths, and folders.
+        target = intent.text.strip()
+        if "://" in target or "/" in target or "\\" in target or target.startswith("~"):
+            return None, (time.perf_counter() - t0) * 1000.0
 
     return intent, (time.perf_counter() - t0) * 1000.0
 

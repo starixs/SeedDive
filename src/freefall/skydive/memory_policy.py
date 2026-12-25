@@ -106,6 +106,10 @@ def upgrade_context_to_managed_disk(
 
     # Bump generation so any in-flight closure referencing `old_store` becomes a no-op.
     context._rev += 1
+    if hasattr(context, "_pending"):
+        context._pending.clear()
+    if hasattr(context, "_archive_ids"):
+        context._archive_ids.clear()
     context.store = new_store
     context._prefix = scope_key if scope_key.endswith("/") else scope_key + "/"
     context._stable_scope = True
@@ -118,6 +122,35 @@ def upgrade_context_to_managed_disk(
     if not has_ram_state:
         context._hydrate_from_store()
     else:
+        # Prevent logical_step collisions with pre-existing disk history by rebasing
+        # RAM step counters strictly above the highest persisted logical_step in this scope.
+        disk_max_step = 0
+        with suppress(Exception):
+            disk_max_step = int(new_store.max_logical_step(context._prefix) or 0)
+        if disk_max_step > 0:
+            context._step_counter += disk_max_step
+            if context._primary_goal is not None:
+                context._primary_goal = replace(
+                    context._primary_goal, step_id=context._primary_goal.step_id + disk_max_step
+                )
+            if context._goal is not None:
+                g_step, g_text, g_wav = context._goal
+                context._goal = (g_step + disk_max_step, g_text, g_wav)
+            if context._steering_notes:
+                rebased_steering = [replace(n, step_id=n.step_id + disk_max_step) for n in context._steering_notes]
+                context._steering_notes.clear()
+                context._steering_notes.extend(rebased_steering)
+            if context._failures:
+                rebased_failures = [replace(f, step_id=f.step_id + disk_max_step) for f in context._failures]
+                context._failures.clear()
+                context._failures.extend(rebased_failures)
+            if context._step_index:
+                rebased_idx = [replace(s, step_id=s.step_id + disk_max_step) for s in context._step_index]
+                context._step_index.clear()
+                context._step_index.extend(rebased_idx)
+            for turn in context._window_turns:
+                turn.step_id += disk_max_step
+
         gen = context._rev
         if context._primary_goal is not None and context._primary_goal.text:
             context._enqueue_write(
@@ -130,19 +163,36 @@ def upgrade_context_to_managed_disk(
                 ),
                 generation=gen,
             )
-        if notes := context._live_notes.strip():
+        notes = context._live_notes.strip()
+        if notes:
             context._enqueue_write(
                 None,
                 partial(new_store.write_file, context._prefix + "vfs/notes.md", notes),
                 generation=gen,
             )
-        if compacted := context._compacted_summary.strip():
+        elif context._primary_goal is not None:
+            # Avoid Frankenstein context where a new RAM goal inherits stale disk notes.
+            context._enqueue_write(
+                None,
+                partial(new_store.delete_file, context._prefix + "vfs/notes.md"),
+                generation=gen,
+            )
+        compacted = context._compacted_summary.strip()
+        if compacted:
             context._enqueue_write(
                 None,
                 partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted),
                 generation=gen,
             )
+        elif context._primary_goal is not None:
+            context._enqueue_write(
+                None,
+                partial(new_store.delete_file, context._prefix + "vfs/compacted.md"),
+                generation=gen,
+            )
         for turn in list(context._window_turns):
+            if turn.frame is not None and hasattr(context, "_pending"):
+                context._pending[turn.step_id] = turn.frame
             record = replace(turn, recalled_frame=None)
             context._enqueue_write(
                 turn.step_id,
