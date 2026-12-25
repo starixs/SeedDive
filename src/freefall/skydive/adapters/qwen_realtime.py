@@ -11,6 +11,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import ssl
 import time
 import weakref
@@ -18,13 +19,13 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 import certifi
-from websockets.asyncio.client import ClientConnection, connect as ws_connect
+from websockets.asyncio.client import ClientConnection
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from ... import raixis_auth
 from ...config import ws_proxy
-from ...live.seed_realtime import _Connect as hosted_connect
+from ...live.seed_realtime import _Connect as ws_connect
 from ...providers.base import ProviderError
 from ..audio import CHUNK_BYTES, wait_for_qwen_session
 from ..context import ContextManager, classify_utterance
@@ -32,6 +33,7 @@ from ..vision import ScaledFrame
 from .base import ModelSessionAdapter, TurnTelemetry
 
 
+hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
 
 
@@ -159,12 +161,22 @@ def _extract_error_code(error: object) -> str:
     if isinstance(error, dict):
         for key in ("code", "type"):
             val = error.get(key)
+            if isinstance(val, int) and val in (402, 429, 4402, 4429):
+                return str(val)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:64]
         return "realtime_error"
     if isinstance(error, str) and error.strip():
         return error.strip()[:64]
     return "realtime_error"
+
+
+def _refusal_status(code: str) -> int | None:
+    if any(k in code for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
+        return 429
+    if any(k in code for k in ("arrearage", "insufficient", "quota", "balance", "payment", "402")):
+        return 402
+    return None
 
 
 def realtime_error_message(error: object, *, hosted: bool = False) -> str:
@@ -180,9 +192,10 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
         return "回复中断，请检查当前画面。"
     if any(k in code for k in ("invalidapikey", "authentication", "unauthorized", "invalid_api_key", "401")):
         return "锐识登录已过期，请重新登录。" if hosted else "千问 API 密钥无效或已过期，请检查密钥设置。"
-    if any(k in code for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
+    status = _refusal_status(code)
+    if status == 429:
         return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
-    if any(k in code for k in ("arrearage", "insufficient", "quota", "balance", "payment", "402")):
+    if status == 402:
         return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
     if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
         return "当前内容未通过安全审核，请换一种说法重试。"
@@ -201,15 +214,49 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
     return "回复中断，请检查当前画面。"
 
 
-def _authorize(base: str, model: str) -> str:
-    token = raixis_auth.get_access_token(api_base_url=base)
-    if not token:
-        raise HostedError("请先登录锐识账号。")
+class GatewayRefusal(HostedError):
+    def __init__(self, message: str, stage: str, status_code: int, retry_after_s: int | None = None):
+        super().__init__(message)
+        self.stage = stage
+        self.status_code = status_code
+        self.sent = stage in ("append", "turn")
+        self.recoverable_goal = True
+        self.retry_after_s = retry_after_s
+
+
+def _refusal(exc: Exception, stage: str) -> GatewayRefusal | None:
+    if isinstance(exc, GatewayRefusal):
+        return exc
+    retry = None
+    if isinstance(exc, InvalidStatus):
+        status = exc.response.status_code
+        retry = raixis_auth.retry_after_seconds(getattr(exc.response, "headers", {}).get("Retry-After"))
+    elif isinstance(exc, ConnectionClosed) and exc.rcvd:
+        status = exc.rcvd.code - 4000
+    elif isinstance(exc, raixis_auth.RaixisAuthError):
+        status = exc.status_code
+        retry = exc.retry_after_s
+    else:
+        return None
+    if status in (402, 429):
+        return GatewayRefusal(hosted_error(exc), stage, status, retry)
+    return None
+
+
+def _check_error(error: object, stage: str) -> None:
+    status = _refusal_status(_extract_error_code(error).lower())
+    if status:
+        retry = None
+        if isinstance(error, dict):
+            retry = raixis_auth.retry_after_seconds(str(error.get("retry_after_s")))
+        raise GatewayRefusal(realtime_error_message(error, hosted=True), stage, status, retry)
+
+
+def _authorize(base: str, model: str, token: str) -> None:
     account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
     models = account.get("realtime_models")
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
         raise HostedError("当前锐识账号未开通千问实时语音。")
-    return token
 
 
 class _ObservedSocket:
@@ -312,10 +359,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         try:
             await self._connect(system_prompt)
         except (Exception, asyncio.CancelledError) as exc:
-            # Only a successful reconnect can resume the preceding turn.
-            # Authentication and dialing can fail before a socket exists.
-            self._clear_voice_goal()
-            self._recovery_allowed = False
+            if self.hosted_session is not None and isinstance(exc, Exception):
+                refusal = _refusal(exc, "handshake")
+                if refusal:
+                    raise refusal from None
+            status = exc.response.status_code if isinstance(exc, InvalidStatus) else getattr(exc, "status_code", None)
+            if isinstance(exc, ConnectionClosed) and exc.rcvd:
+                status = exc.rcvd.code - 4000
+            if status not in (402, 429, 500, 502, 503, 504) and not isinstance(exc, (OSError, asyncio.CancelledError)):
+                self._clear_voice_goal()
+                self._recovery_allowed = False
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if self.hosted_session is None:
@@ -350,22 +403,49 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         except Exception:
             await self.close(abort=True)
 
-    async def _connect(self, system_prompt: str) -> None:
-        connect = ws_connect
-        if self.hosted_session is not None:
-            base = raixis_auth.api_base()
-            token = await asyncio.to_thread(_authorize, base, self.model)
-            url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
-            headers = {
-                **raixis_auth.client_headers(),
-                "Authorization": f"Bearer {token}",
-                "X-SeedDive-Session-Id": self.hosted_session,
-            }
-            connect = hosted_connect  # Seed's connector refuses redirects carrying the bearer.
-        else:
+    async def _dial(self):
+        if self.hosted_session is None:
             url = f"wss://{self.host}/api-ws/v1/realtime?model={self.model}"
-            headers = {"Authorization": f"Bearer {self.api_key}"}
-        raw = await connect(
+            return await self._upgrade(ws_connect, url, {"Authorization": f"Bearer {self.api_key}"})
+        base = raixis_auth.api_base()
+        url = base.replace("http", "ws", 1) + f"/api/seeddive/v1/realtime?model={self.model}"
+        env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip()
+        token = env_token or await asyncio.to_thread(
+            raixis_auth.get_access_token, api_base_url=base, use_env_token=False
+        )
+        if not token:
+            raise HostedError("请先登录锐识账号。")
+        can_refresh = not env_token
+        while True:
+            stage = "account"
+            try:
+                await asyncio.to_thread(_authorize, base, self.model, token)
+                stage = "upgrade"
+                return await self._upgrade(
+                    hosted_connect,
+                    url,
+                    {
+                        **raixis_auth.client_headers(),
+                        "Authorization": f"Bearer {token}",
+                        "X-SeedDive-Session-Id": self.hosted_session,
+                    },
+                )
+            except (InvalidStatus, raixis_auth.RaixisAuthError) as exc:
+                refusal = _refusal(exc, stage)
+                if refusal:
+                    raise refusal from None
+                status = exc.response.status_code if isinstance(exc, InvalidStatus) else exc.status_code
+                if status != 401 or not can_refresh:
+                    raise
+                can_refresh = False
+                session = await asyncio.to_thread(
+                    raixis_auth.refresh_saved_session, api_base_url=base, failed_access_token=token
+                )
+                token = session.access_token
+
+    @staticmethod
+    async def _upgrade(connect, url, headers):
+        return await connect(
             url,
             additional_headers=headers,
             proxy=ws_proxy(url),
@@ -373,13 +453,24 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             open_timeout=10,
             max_size=16 * 1024 * 1024,
         )
+
+    async def _connect(self, system_prompt: str) -> None:
+        raw = await self._dial()
+
+        def check(error):
+            if self.hosted_session is not None:
+                _check_error(error, "handshake")
+
         if self.wire_observer is not None:
             self._socket_ordinal += 1
             self._ws = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
         else:
             self._ws = raw
         try:
-            await wait_for_qwen_session(self._ws, "session.created", 10)
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise asyncio.CancelledError
+            await wait_for_qwen_session(self._ws, "session.created", 10, on_error=check)
             await self._ws.send(
                 json.dumps(
                     {
@@ -394,14 +485,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     }
                 )
             )
-            await wait_for_qwen_session(self._ws, "session.updated")
-        except asyncio.CancelledError:
-            # No turn has started on this socket. Stop and takeover must not
-            # wait for a peer that is already stuck during the handshake.
-            await self.close(abort=True)
-            raise
+            await wait_for_qwen_session(self._ws, "session.updated", on_error=check)
         except BaseException:
-            await self.close()
+            await self.retire_socket(abort=True)
             raise
 
     async def close(self, *, abort: bool = False) -> None:
@@ -453,9 +539,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         """
         if self._ws is None or not pcm_chunk:
             return False
-        await self._ws.send(
-            json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_chunk).decode("ascii")})
-        )
+        try:
+            await self._ws.send(
+                json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm_chunk).decode("ascii")})
+            )
+        except ConnectionClosed as exc:
+            if self.hosted_session is not None and (refusal := _refusal(exc, "append")):
+                raise refusal from None
+            raise
         self._sent_any_audio = True
         self._prestreamed.extend(pcm_chunk)
         return True
@@ -476,7 +567,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         cancel_event: asyncio.Event | None = None,
         prestreamed_audio: bool = False,
         recalled_frame: ScaledFrame | None = None,
+        required_prefix_bytes: int | None = None,
     ) -> AsyncIterator[str]:
+        if required_prefix_bytes is not None:
+            if self._ws is None or len(self._prestreamed) != required_prefix_bytes:
+                raise ConnectionError("audio prefix retired")
+            if audio_pcm is not None and not audio_pcm.startswith(self._prestreamed):
+                raise ValueError("invalid audio prefix")
+            prestreamed_audio = bool(required_prefix_bytes)
         if self._ws is None:
             await self.open(context.system_prompt)
         ws = self._ws
@@ -499,8 +597,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if self._ws is ws:
                 await self.close(abort=True)
             raise
-        except Exception:
+        except Exception as exc:
             recoverable_drop = cancel_event is None or not cancel_event.is_set()
+            if self.hosted_session is not None and (refusal := _refusal(exc, "turn")):
+                raise refusal from None
             raise
         finally:
             # Never reuse a partial response. Reconnect only on the next request.
@@ -909,6 +1009,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     break
                 elif et == "error":
                     raw_err = ev.get("error")
+                    if self.hosted_session is not None:
+                        _check_error(raw_err, "turn")
                     err_probe = str(raw_err or "realtime_error")
                     # Ignore benign delete-not-found races during pruning.
                     if "delete" in err_probe.lower() or "item_id" in err_probe.lower():

@@ -177,9 +177,10 @@ _HTML_NOT_FOUND = (
 class RaixisAuthError(RuntimeError):
     """Raised when Raixis authentication, refresh, or account lookup fails."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None, retry_after_s: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after_s = retry_after_s
 
 
 # ------------------------------------------------------------------ URL checks
@@ -848,6 +849,12 @@ def refresh_saved_session(
         )
 
 
+def retry_after_seconds(value: str | None) -> int | None:
+    if value and value.isascii() and value.isdecimal() and len(value) <= 10:
+        return int(value)
+    return None
+
+
 def is_logged_in(*, store: CredentialStore | None = None) -> bool:
     """Local-only check for an env override token or a saved Raixis session."""
     if os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip():
@@ -949,6 +956,7 @@ def fetch_account(
         raise RaixisAuthError(
             _http_error_message(resp, action="account lookup", secrets_to_scrub=(token,)),
             status_code=resp.status_code,
+            retry_after_s=retry_after_seconds(resp.headers.get("Retry-After")),
         )
     try:
         data = resp.json()

@@ -517,7 +517,9 @@ class _Receiver(Protocol):
     async def recv(self) -> str | bytes: ...
 
 
-async def wait_for_qwen_session(ws: _Receiver, expected: str, timeout_s: float = 8) -> None:
+async def wait_for_qwen_session(
+    ws: _Receiver, expected: str, timeout_s: float = 8, *, on_error: Callable[[object], None] | None = None
+) -> None:
     """Only the expected acknowledgement opens the next stage of the uplink."""
     async with asyncio.timeout(timeout_s):
         while True:
@@ -525,6 +527,8 @@ async def wait_for_qwen_session(ws: _Receiver, expected: str, timeout_s: float =
             if event.get("type") == expected:
                 return
             if event.get("type") == "error":
+                if on_error:
+                    on_error(event.get("error"))
                 raise RuntimeError(f"QwenRealtime handshake failed waiting for {expected}")
 
 
