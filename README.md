@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<p align="center">面向 <b>macOS · Windows · Linux</b> 的原生中文语音桌面控制框架<br />开源版免登录可用自有密钥与本地模型 · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">交流群</a></p>
+<p align="center">面向 <b>macOS · Windows</b> 的原生中文语音桌面控制框架<br />开源版免登录可用自有密钥与本地模型 · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">交流群</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
