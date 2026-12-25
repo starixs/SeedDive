@@ -25,6 +25,7 @@ from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line
 from ..config import RAIXIS_SKYDIVE, Config, split_spec
 from ..providers.base import ProviderError
+from ..redact import batch_redactor
 from ..skydive.adapters.base import ModelSessionAdapter
 from ..skydive.adapters.qwen_realtime import (
     QwenRealtimeAdapter,
@@ -227,10 +228,11 @@ class _LiveContext(ContextManager):
         if generation is not None and generation != self._rev:
             return
         sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
-        turn.user_text = sanitize_memory_text(turn.user_text)
-        turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive)
-        turn.receipt = sanitize_memory_text(receipt)
-        self._record_step_summary(turn)
+        scrub = batch_redactor()
+        turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
+        turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
+        turn.receipt = sanitize_memory_text(receipt, scrub=scrub)
+        self._record_step_summary(turn, scrub=scrub)
         if not self._persistence_enabled:
             return
         if turn.frame is not None:
@@ -2479,6 +2481,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     deferred=deferred,
                     executed=executed,
+                    step_verbs=step_verbs,
                 ):
                     nonlocal \
                         control, \
@@ -3567,9 +3570,9 @@ class QwenDirectLiveAgent:
                         max(0, deadline - self.s.clock.now()),
                     )
 
-                def _click_change_meaningful(candidate: Frame) -> bool:
+                def click_change(candidate: Frame) -> tuple[bool, bool]:
                     if parsed.verb not in ("click", "double"):
-                        return True
+                        return True, False
                     # Zero-decode <0.1ms check: accept immediately if click ROI
                     # changed or a meaningful fraction of screen tiles changed;
                     # ignore tiny unrelated noise (e.g. menu-bar clock tick).
@@ -3582,9 +3585,17 @@ class QwenDirectLiveAgent:
                         mean_diff_threshold=4.0,
                     )
                     if roi.mutated:
-                        return True
+                        return True, False
                     ratio = self.diff_detector.frame_change_ratio(raw_frame, candidate)
-                    return ratio >= self.diff_detector.changed_tile_ratio
+                    if ratio >= self.diff_detector.changed_tile_ratio:
+                        return True, False
+                    # A small change elsewhere in a window (e.g. a result
+                    # digit) may merit observing, but a clock tick cannot.
+                    small = (
+                        ratio >= 0.001
+                        and self.diff_detector.frame_change_ratio(raw_frame, candidate, interior_only=True) >= 0.001
+                    )
+                    return False, small
 
                 changed = await self.s.ring.wait_change_after(acknowledged_at, self.heartbeat_s, step.client_at)
                 # Fast-brain path: zero post-click transition settle delay.
@@ -3595,18 +3606,17 @@ class QwenDirectLiveAgent:
                 while changed is not None:
                     latest = self.s.ring.newest()
                     if latest is not None and latest.jpeg == raw_frame.jpeg:
+                        fallback_changed = None
                         changed = await next_change(latest.seq, obs_deadline)
                         continue
-                    if not _click_change_meaningful(changed):
-                        if self.diff_detector.frame_change_ratio(raw_frame, changed) >= 0.001:
+                    meaningful, small = click_change(changed)
+                    if not meaningful:
+                        if small:
                             fallback_changed = changed
                             small_deadline = min(obs_deadline, self.s.clock.now() + 0.45)
-                            nxt = await next_change(changed.seq, small_deadline)
-                            if nxt is None:
-                                changed = fallback_changed
-                                break
-                            changed = nxt
+                            changed = await next_change(changed.seq, small_deadline)
                             continue
+                        fallback_changed = None
                         changed = await next_change(changed.seq, obs_deadline)
                         continue
                     break

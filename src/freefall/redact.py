@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 
 MARK = "[redacted]"
 
@@ -178,21 +179,34 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     `extra` values, URL credentials and token shapes scrubbed."""
     if not text:
         return text
-    text = text[:MAX_SCAN]
+    return batch_redactor(extra)(text)
+
+
+def batch_redactor(extra: tuple[str, ...] | list[str] = ()) -> Callable[[str], str]:
+    """Take one environment/proxy snapshot for a synchronous group of related fields.
+
+    Keep the returned function local to one operation. New turns and concurrent
+    callers must see their own current settings.
+    """
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
     candidates = (*proxy_passwords(), *extra)
     values = sorted(
         {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
     )
-    for value in values:
-        if value in text:
-            text = text.replace(value, MARK)
-    if "://" in text:
-        text = _TOKEN.sub(_scrub_url_credentials, text)
-    for pattern, repl in _PATTERNS:
-        text = pattern.sub(repl, text)
-    return text
+
+    def scrub(text: str) -> str:
+        text = text[:MAX_SCAN]
+        for value in values:
+            if value in text:
+                text = text.replace(value, MARK)
+        if "://" in text:
+            text = _TOKEN.sub(_scrub_url_credentials, text)
+        for pattern, repl in _PATTERNS:
+            text = pattern.sub(repl, text)
+        return text
+
+    return scrub
 
 
 # A run of key characters, or one with a "****" mask in it (a server echoing

@@ -94,6 +94,21 @@ def _make_frame(img: Image.Image, *, seq: int = 1, t: float = 10.0, with_grid: b
     )
 
 
+@pytest.mark.parametrize("with_grid", [True, False])
+def test_small_repaint_evidence_excludes_screen_edges(with_grid):
+    base = Image.new("RGB", (640, 400), "white")
+    first = _make_frame(base, with_grid=with_grid)
+    detector = TileDiffDetector()
+    for x, y, interior in [(620, 0, False), (0, 380, False), (220, 90, True)]:
+        updated = base.copy()
+        ImageDraw.Draw(updated).rectangle((x, y, x + 18, y + 18), fill="black")
+        frame = _make_frame(updated, seq=2, with_grid=with_grid)
+        # A consecutive-frame aggregate has no location information.
+        frame.meta["tile_rgb_diff_ratio"] = 0.004
+        assert detector.frame_change_ratio(first, frame) == 0.004
+        assert (detector.frame_change_ratio(first, frame, interior_only=True) >= 0.001) is interior
+
+
 def _base_app_screen(w: int = 1280, h: int = 800, *, dark: bool = False) -> Image.Image:
     bg = (28, 30, 36) if dark else (246, 247, 249)
     panel = (40, 44, 52) if dark else (255, 255, 255)

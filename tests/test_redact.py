@@ -215,3 +215,17 @@ def test_ollama_api_key_is_scrubbed_from_provider_errors(mock, monkeypatch):
     mock(lambda r: httpx.Response(401, json={"error": {"message": f"bad key {odd_ollama}"}}))
     err = fail_with(get_provider("ollama:llava", Config()))
     assert odd_ollama not in err and MARK in err
+
+
+def test_batch_redaction_uses_one_snapshot_per_turn_and_refreshes(monkeypatch):
+    from freefall.redact import batch_redactor
+
+    proxy = "synthetic-proxy-password"
+    calls = []
+    monkeypatch.setattr("freefall.redact.proxy_passwords", lambda: calls.append(1) or [proxy])
+    for value in ["fixture-one-123", "fixture-two-456"]:
+        monkeypatch.setenv("BATCH_TEST_API_KEY", value)
+        scrub = batch_redactor()
+        assert scrub(f"say {value}") == f"say {MARK}"
+        assert scrub(f"result {proxy}") == f"result {MARK}"
+    assert len(calls) == 2
