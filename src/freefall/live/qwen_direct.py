@@ -100,6 +100,7 @@ from ..skydive.vision import (
     scale_frame,
 )
 from ..types import Frame
+from ..audio.mic_calibration import AudioEvalLog
 from ..skydive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
 from .speaker_lock import SpeakerExecutionLock
@@ -565,6 +566,7 @@ class QwenDirectLiveAgent:
         record_replay: bool = False,
         initial_epoch: int = 0,
         speaker_lock: SpeakerExecutionLock | None = None,
+        audio_eval: AudioEvalLog | None = None,
         audio_gate: AudioGate | None = None,
         local_transcriber: local_speech.LocalTranscription | None = None,
     ) -> None:
@@ -671,7 +673,7 @@ class QwenDirectLiveAgent:
         )
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None)
         self.duplex = (
-            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber)
+            QwenDuplex(self, self.speaker_lock, audio_gate, local_transcriber, audio_eval)
             if isinstance(self.adapter, QwenRealtimeAdapter)
             else None
         )

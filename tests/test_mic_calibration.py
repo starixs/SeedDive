@@ -1,0 +1,243 @@
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from freefall import cli
+from freefall.audio import read_wav, speaker_embedding, speaker_profile
+from freefall.audio.mic_calibration import (
+    AudioEvalLog,
+    GateProfile,
+    MicAcousticProfile,
+    MicProfileStore,
+    analyze_calibration,
+    gate_profile_for,
+    summarize_eval_log,
+    format_eval_report,
+)
+from freefall.audio.silero import SileroDetector
+from freefall.config import Config
+from freefall.skydive.audio_gate import AudioGate
+from test_fastbrain_audio_gate import tone, gate
+from test_fastbrain_full_duplex_e2e import Client, live, _Peer, _Turn, until, SILENCE
+
+
+def test_mic_models():
+    clean = analyze_calibration(tone(30) * 150, tone(1200) * 500)
+    noisy = analyze_calibration(tone(550) * 150, tone(1200) * 500)
+    assert clean["nearfield_rms_threshold"] < noisy["nearfield_rms_threshold"]
+    assert clean["snr_db"] > 18 and clean["isolation_grade"] == "high_nearfield"
+    assert noisy["snr_db"] < 10 and noisy["isolation_grade"] == "farfield_overlap"
+    assert "声纹" in noisy["diagnosis"]
+    p = MicAcousticProfile("mic", "internal", calibrated=True, **noisy)
+    for model, levels in ((None, [160, 300, 520]), (p, None)):
+        profiles = [gate_profile_for(model, mode_override=m) for m in ("quiet", "auto", "nearfield")]
+        starts = [x.min_rms for x in profiles]
+        assert starts == sorted(set(starts))
+        if levels:
+            assert starts == levels
+        assert [x.vad_threshold for x in profiles] == [0.45, 0.5, 0.62]
+        assert all(x.adaptive_floor and x.calibrated == bool(model) for x in profiles)
+    for kwargs in (
+        dict(min_rms=float("inf")),
+        dict(noise_margin=0.9),
+        dict(hold_min_rms=301),
+        dict(sensitivity_mode="bad"),
+    ):
+        with pytest.raises(ValueError):
+            GateProfile(**kwargs)
+
+
+@pytest.mark.parametrize("a,s", [(63998, 320000), (96001, 320000), (96000, 480002), (96000, 128001), (96000, 320000)])
+def test_invalid(a, s):
+    with pytest.raises(ValueError):
+        analyze_calibration(bytes(a), bytes(s))
+
+
+def test_noise_tracking():
+    prob = 0
+    g = AudioGate(
+        SileroDetector(probability=lambda _: prob), profile=GateProfile(adaptive_floor=True, initial_noise_floor=42)
+    )
+
+    def feed(n, level):
+        for _ in range(n):
+            g.feed_packet(tone(level), target_silence_ms=2000)
+
+    feed(100, 700)
+    assert 490 < g.noise_floor < 500
+    feed(180, 100)
+    assert 68 < g.noise_floor < 75
+    prob = 1
+    feed(15, 3000)
+    assert g.state == "open"
+    floor = g.noise_floor
+    prob = 0
+    feed(60, 3000)
+    assert g.state == "open"
+    assert g.noise_floor == floor
+    g.reset()
+    assert g.noise_floor == 42
+
+
+@pytest.mark.parametrize(
+    "mode,level,field", [("quiet", 300, "calibrated_only_opens"), ("nearfield", 550, "shadow_only_opens")]
+)
+def test_pair(mode, level, field):
+    analysis = analyze_calibration(tone(550 if mode == "nearfield" else 25) * 150, tone(1200) * 500)
+    profile = MicAcousticProfile("usb", "USB", calibrated=True, **analysis)
+    g = gate(profile=gate_profile_for(profile, mode_override=mode))
+    for _ in range(100):
+        g.feed_packet(tone(level), target_silence_ms=2000)
+    m = g.drain_window_metrics()
+    assert m[field] == 1 and m["frames_total"] == 100
+    assert m["opens"] + m["shadow_default_opens"] == 1
+    assert g.drain_window_metrics()["frames_total"] == 0
+
+
+def test_profile_priority_and_recovery(tmp_path, monkeypatch):
+    store = MicProfileStore(tmp_path / "data")
+    monkeypatch.setenv("FREEFALL_MIC_UID", "env")
+    assert store.get_profile().mic_uid == "env"
+    store.set_mode("first", "quiet")
+    store.select_mic("second", "USB")
+    assert store.get_profile().mic_uid == "second"
+    assert store.get_profile("first").sensitivity_mode == "quiet"
+    assert store.path.parent.stat().st_mode & 0o777 == 0o700
+    doc = json.loads(store.path.read_text())
+    doc["profiles"]["second"]["sensitivity_mode"] = "not-a-mode"
+    store.path.write_text(json.dumps(doc))
+    assert store.resolve_gate_profile()[0] == gate_profile_for(None)
+
+
+def test_local_vad_and_pair():
+    if not os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+        pytest.skip("optional local weights")
+
+    def vad():
+        detector = SileroDetector()
+        assert detector.backend == "firered"
+        return detector
+
+    paths = sorted(
+        p for p in (Path(__file__).parent / "fixtures").glob("voice*/*.wav") if p.stem not in ("silence", "cough")
+    )
+    pcm = b"".join(read_wav(p)[0] for p in paths)[:320000]
+    data = analyze_calibration(bytes(96000), pcm, vad=vad())
+    profile = MicAcousticProfile("test", "mic", calibrated=True, **data)
+    g = AudioGate(vad(), profile=gate_profile_for(profile))
+    for i in range(0, len(pcm), 640):
+        g.feed_packet(pcm[i : i + 640])
+    m = g.drain_window_metrics()
+    assert m["opens"] and m["shadow_default_opens"]
+
+
+def test_eval(monkeypatch, tmp_path):
+    path = tmp_path / "audio-eval.jsonl"
+    secret = "不要把这句话写到评估里"
+    log = AudioEvalLog(
+        path,
+        meta=dict(
+            mic_uid="private-uid",
+            device_name="built-in",
+            calibrated=False,
+            sensitivity_mode="auto",
+            vad_backend="injected",
+            profile_snr_db=0,
+            effective_min_rms=300,
+            effective_vad_threshold=0.5,
+            speaker_lock_enabled=False,
+        ),
+    )
+
+    async def run():
+        peer = _Peer([_Turn("done 好", secret)])
+        async with live(monkeypatch, [peer]) as (a, client, mic, dial):
+            a.duplex.audio_eval = log
+            await mic.feed(3000, SILENCE)
+            assert json.loads(path.read_text())["duration_s"] == 60
+            a.duplex.rebind = True
+            await mic.say(secret)
+            await until(lambda: a.turn and a.turn.done())
+
+    asyncio.run(run())
+    raw = path.read_text()
+    assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
+    rows = [json.loads(x) for x in raw.splitlines()]
+    assert [r["kind"] for r in rows] == ["window", "utterance", "window"]
+    assert rows[1]["speech_rms_p50"] > 0
+    for db in (-40, -25):
+        log.write("window", dict(rows[0], ambient_dbfs_p50=db))
+    summary = summarize_eval_log(path)
+    assert {r["noise_bucket"] for r in summary} == {"安静", "日常", "嘈杂"}
+    assert "影子独开" in format_eval_report(summary)
+    log.write("utterance", dict(rows[1], close_reason="speaker_rejected", outcome="discarded"))
+    assert sum(g["speaker_rejections"] for g in summarize_eval_log(path)) == 1
+    with path.open("ab") as f:
+        f.write((raw.encode() * (2100000 // len(raw.encode()) + 1)))
+    log.write("window", rows[0])
+    assert 1000000 < path.stat().st_size < 1200000 and path.stat().st_mode & 0o777 == 0o600
+    assert all(json.loads(x)["kind"] for x in path.read_text().splitlines())
+
+
+def test_cli(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("SKYDIVE_FIRERED_VAD_DIR", raising=False)
+    monkeypatch.setattr(speaker_embedding, "models_ready", lambda _: True)
+    monkeypatch.setattr(
+        speaker_embedding.SpeakerEncoder,
+        "enroll_16k",
+        lambda self, pcm: np.ones(speaker_embedding.DIM, dtype=np.float32) / np.sqrt(speaker_embedding.DIM),
+    )
+    backend = speaker_profile.MemoryProfileBackend()
+    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", lambda: backend)
+    orig = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n: True if n == "sherpa_onnx" else orig(n))
+
+    def run(*args):
+        assert cli.main(["mic-calibrate", *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert not run("status")["calibrated"]
+    assert run("select", "--mic-uid", "usb", "--mic-name", "无线")["device_name"] == "无线"
+    assert run("set-mode", "quiet")["sensitivity_mode"] == "quiet"
+    store = speaker_profile.MacSpeakerProfileStore()
+    for enabled in (False, True):
+        if enabled:
+            store.set_enabled(True, expected_model_sha256=speaker_embedding.MODEL_SHA256)
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(bytes(144000) + tone(1200) * 750)))
+        result = run("calibrate", "--mic-uid", "usb", "--also-enroll-speaker")
+        assert result["speaker_updated"] and result["calibrated"]
+        assert store.load(expected_model_sha256=speaker_embedding.MODEL_SHA256).enabled == enabled
+    assert run("status")["sensitivity_mode"] == "quiet"
+    assert not run("delete", "--mic-uid", "usb")["calibrated"]
+    assert run("report", "--days", "1", "--json") == []
+    assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_session(monkeypatch, tmp_path):
+    async def run():
+        s = Client("success").session
+        s.owner = True
+        s.platform = "macos"
+        s.cfg.data_dir = str(tmp_path)
+        store = MicProfileStore(tmp_path)
+        store.set_mode("usb", "nearfield")
+        monkeypatch.setattr(Config, "api_key", lambda *args: "offline")
+        for mode in ("nearfield", "auto"):
+            await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+            try:
+                assert s.live.duplex.gate.profile.sensitivity_mode == mode
+                assert s.live.duplex.audio_eval.path.parent == tmp_path
+            finally:
+                await s.live_stop()
+            store.path.write_text("{broken")
+
+    asyncio.run(run())

@@ -45,6 +45,9 @@ class Speech:
     seq: int | None = None
     replay_id: int | None = None
     sample_end: int = 0
+    metrics: dict = field(default_factory=dict)
+    close_reason: str = "semantic"
+    evaluated: bool = False
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -87,7 +90,9 @@ class ObserverLane:
 
 
 class QwenDuplex:
-    def __init__(self, agent: QwenDirectLiveAgent, speaker: SpeakerExecutionLock, gate: AudioGate | None, recognizer):
+    def __init__(self, agent: QwenDirectLiveAgent, speaker: SpeakerExecutionLock, gate: AudioGate | None, recognizer, audio_eval=None):
+        self.audio_eval = audio_eval
+        self._packets = 0
         self.agent = agent
         # A custom stream_turn owns the complete request, including its audio.
         self.native_stream = type(agent.adapter).stream_turn is QwenRealtimeAdapter.stream_turn
@@ -191,8 +196,43 @@ class QwenDuplex:
                         # verification, but stop the old input at confirmed onset.
                         speech.interrupted_on_open = True
                         a._interrupt_for_voice()
+                if self.audio_eval:
+                    speech.metrics = self.gate.last_utterance_metrics()
                 self.put("begin", speech)
-            self.put(event.kind, (event, seq))
+            if event.kind == "close":
+                metrics = self.gate.last_utterance_metrics() if self.audio_eval else {}
+                self.put("close", (event.reason, metrics))
+            else:
+                self.put(event.kind, (event, seq))
+        if self.audio_eval:
+            self._packets += 1
+            if self._packets >= 3000:
+                self._window()
+
+    def _window(self):
+        self._packets = 0
+        if self.audio_eval:
+            data = self.gate.drain_window_metrics()
+            if data["frames_total"]:
+                self.audio_eval.write("window", data)
+
+    def _evaluate(self, c, outcome, reason):
+        if not self.audio_eval or c.evaluated:
+            return
+        c.evaluated = True
+        if self.gate.utterance_id == int(c.key[1]):
+            c.metrics = self.gate.last_utterance_metrics()
+        self.audio_eval.write(
+            "utterance",
+            dict(
+                c.metrics,
+                utterance_id=int(c.key[1]),
+                duration_ms=len(c.eou.pcm_buf) // 32,
+                voiced_ms=c.eou.voiced_ms,
+                outcome=outcome,
+                close_reason=reason,
+            ),
+        )
 
     def put(self, kind, value):
         self.events.put_nowait((kind, value))
@@ -202,7 +242,7 @@ class QwenDuplex:
     def flush(self):
         if self.gate.state == "open":
             self.gate.reset()
-            self.put("flush", None)
+            self.put("flush", ("flush", self.gate.last_utterance_metrics() if self.audio_eval else {}))
 
     def release(self, c):
         if c:
@@ -260,6 +300,7 @@ class QwenDuplex:
             self.retire("cancelled")
 
     async def close(self):
+        self._window()
         self.reset()
         await asyncio.gather(*self.cleanup, return_exceptions=True)
         await self.transport.close()
@@ -286,7 +327,8 @@ class QwenDuplex:
                                 c.released = result[0].released_actions
                                 await self.finish(c)
                     elif kind in ("flush", "close"):
-                        if kind == "close" and value[0].reason == "steady":
+                        c.close_reason, c.metrics = value
+                        if c.close_reason == "steady":
                             await self.discard(c, "steady")
                         else:
                             await self.finish(c)
@@ -308,6 +350,7 @@ class QwenDuplex:
             c.replay_id = self.agent.replay.voice(pcm, c.seq, remaining_bytes=remaining)
 
     async def discard(self, c, reason):
+        self._evaluate(c, "discarded", reason)
         if self.current is not c:
             return
         skip_reason = reason if reason in ("frame_held", "sharing_disabled", "scope_changed") else "cancelled"
@@ -467,6 +510,7 @@ class QwenDuplex:
                 if (not c.busy or c.interrupted_on_open) and reason != "cancelled":
                     await a._reject_blocked(reason)
                 return
+        self._evaluate(c, "finished", c.close_reason)
         decision = self.arbiter.decide(
             text,
             is_busy=c.busy,
