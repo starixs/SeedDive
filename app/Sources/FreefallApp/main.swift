@@ -124,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         state.releaseCommandFocus = { [weak self] in self?.islandPanel.finishEditing() }
+        state.islandWindowNumber = { [weak self] in self?.islandPanel.windowNumber }
         state.dismissIsland = { [weak self] in self?.island.send(.dismiss) }
         state.showSettings = { [weak self] pane in
             self?.state.settingsPane = pane
@@ -151,8 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            // Re-arm the CGEventTap automatically once Accessibility is granted.
-            if self.state.voiceShortcutNote != nil || self.state.taskShortcutNote != nil {
+            // Re-arm or re-check the CGEventTap automatically when Accessibility is granted or revoked.
+            if self.state.voiceShortcutNote != nil || self.state.taskShortcutNote != nil
+                || (self.shortcutTap.hasBindings && !self.shortcutTap.isEnabled) {
                 self.registerShortcuts()
             }
         }
@@ -303,21 +305,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let voiceAction: () -> Void = { [weak self] in
             guard let self else { return }
             guard self.state.onboarded else { self.show("onboarding"); return }
-            self.state.session?.noteExemptShortcutTriggered()
             self.island.wakeOrToggleVoice()
         }
         if let voice = c.voiceToggle {
             let others = legacyOthers + [c.taskToggle].compactMap { $0 }
-            if let conflict = ShortcutRules.conflict(voice, others: others), conflict.blocking {
+            if let conflict = ShortcutRules.conflict(voice, others: others, allowLeftShiftOnly: true), conflict.blocking {
                 voiceProblem = conflict.message
             } else if !voice.requiresEventTap && systemHolds(voice) {
                 voiceProblem = SystemShortcuts.note(voice)
             } else if voice.requiresEventTap {
                 voiceNeedsTap = true
-                tapBindings.append(.init(shortcut: voice, action: voiceAction))
+                let hasMods = voice.cgModifierFlags != 0
+                tapBindings.append(.init(
+                    shortcut: voice,
+                    preAction: { [weak self] in self?.state.session?.noteExemptShortcutTriggered(modifiersStillHeld: hasMods) },
+                    action: voiceAction
+                ))
             } else {
+                let hasMods = voice.cgModifierFlags != 0
                 let v = Hotkey(id: 4, keyCode: UInt32(voice.keyCode), modifiers: voice.carbonModifiers,
-                               down: voiceAction, up: {})
+                               down: { [weak self] in
+                                   self?.state.session?.noteExemptShortcutTriggered(modifiersStillHeld: hasMods)
+                                   voiceAction()
+                               }, up: {})
                 if v.registered {
                     voiceHotkey = v
                 } else {
@@ -332,23 +342,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let taskAction: () -> Void = { [weak self] in
             guard let self else { return }
             guard self.state.onboarded else { return }
-            self.state.session?.noteExemptShortcutTriggered()
-            if self.state.canStop {
+            if self.state.hasActiveTask || self.state.listening {
                 self.island.send(.stop)
             }
         }
         if let task = c.taskToggle {
             let others = legacyOthers + [c.voiceToggle].compactMap { $0 }
-            if let conflict = ShortcutRules.conflict(task, others: others), conflict.blocking {
+            if let conflict = ShortcutRules.conflict(task, others: others, allowLeftShiftOnly: true), conflict.blocking {
                 taskProblem = conflict.message
             } else if !task.requiresEventTap && systemHolds(task) {
                 taskProblem = SystemShortcuts.note(task)
             } else if task.requiresEventTap {
                 taskNeedsTap = true
-                tapBindings.append(.init(shortcut: task, action: taskAction))
+                let hasMods = task.cgModifierFlags != 0
+                tapBindings.append(.init(
+                    shortcut: task,
+                    preAction: { [weak self] in self?.state.session?.noteExemptShortcutTriggered(modifiersStillHeld: hasMods) },
+                    action: taskAction
+                ))
             } else {
+                let hasMods = task.cgModifierFlags != 0
                 let t = Hotkey(id: 5, keyCode: UInt32(task.keyCode), modifiers: task.carbonModifiers,
-                               down: taskAction, up: {})
+                               down: { [weak self] in
+                                   self?.state.session?.noteExemptShortcutTriggered(modifiersStillHeld: hasMods)
+                                   taskAction()
+                               }, up: {})
                 if t.registered {
                     taskHotkey = t
                 } else {
@@ -530,11 +548,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             record.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
         }
         if state.live {
-            let pause = m.addItem(withTitle: tr("暂停聆听", "Pause listening"), action: #selector(stopListening), keyEquivalent: "")
+            let pause = m.addItem(withTitle: tr("静音麦克风", "Mute microphone"), action: #selector(stopListening), keyEquivalent: "")
             pause.target = self
             pause.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: nil)
+        } else if state.listeningPaused && state.usesUnifiedIsland {
+            let resume = m.addItem(withTitle: tr("取消静音", "Unmute microphone"), action: #selector(resumeListening), keyEquivalent: "")
+            resume.target = self
+            resume.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
         }
-        if state.canStop {
+        if state.hasActiveTask || state.listening {
             let stop = m.addItem(withTitle: tr("停止任务", "Stop Task"), action: #selector(stopIsland), keyEquivalent: "")
             stop.target = self
             stop.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)
@@ -577,7 +599,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func wakeIsland() { openCommandBox() }
     @objc func stopListening() {
-        if state.live { island.toggleLive() }
+        if state.live { island.wakeOrToggleVoice() }
+    }
+    @objc func resumeListening() {
+        if !state.live { island.wakeOrToggleVoice() }
     }
     @objc func stopIsland() { island.send(.stop) }
 

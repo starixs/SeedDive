@@ -196,11 +196,97 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(tap.handleEvent(isKeyDown: true, keyCode: 6, rawFlags: leftShift, userData: StarDive.eventTag, isAutorepeat: false) == .passThrough)
         #expect(voiceHits == 1)
 
-        // While recording a shortcut in Settings -> pass through!
-        GlobalShortcutTap.suspendedForRecording = true
-        defer { GlobalShortcutTap.suspendedForRecording = false }
+        // While recording a shortcut in Settings -> pass through, with multi-recorder token safety!
+        let tokenA = GlobalShortcutTap.beginRecordingSuspension()
+        let tokenB = GlobalShortcutTap.beginRecordingSuspension()
         #expect(tap.handleEvent(isKeyDown: true, keyCode: 6, rawFlags: leftShift, userData: 0, isAutorepeat: false) == .passThrough)
+        GlobalShortcutTap.endRecordingSuspension(tokenA)
+        // Row B is still recording, so shortcuts must stay suspended until tokenB ends too.
+        #expect(tap.handleEvent(isKeyDown: true, keyCode: 6, rawFlags: leftShift, userData: 0, isAutorepeat: false) == .passThrough)
+        GlobalShortcutTap.endRecordingSuspension(tokenB)
         #expect(voiceHits == 1)
+
+        // Synchronous preAction fires before async action returns; unmatched keyDown clears stale swallowedKeyCodes.
+        var order: [String] = []
+        tap.setBindings([
+            .init(shortcut: .defaultVoiceToggle, preAction: { order.append("pre") }, action: { order.append("act") }),
+        ])
+        #expect(tap.handleEvent(isKeyDown: true, keyCode: 6, rawFlags: leftShift, userData: 0, isAutorepeat: false) == .swallow)
+        #expect(order == ["pre", "act"])
+        // Suppose keyUp was lost to Secure Input; a later normal keyDown(6) without Left Shift clears stale swallow.
+        #expect(tap.handleEvent(isKeyDown: true, keyCode: 6, rawFlags: 0, userData: 0, isAutorepeat: false) == .passThrough)
+        #expect(tap.handleEvent(isKeyDown: false, keyCode: 6, rawFlags: 0, userData: 0, isAutorepeat: false) == .passThrough)
+    }
+
+    @Test func driveModeCapsLockExemptsLeftShiftHoldsPumpUntilReleaseAndIgnoresPostTaskGraceExpiry() async throws {
+        let suite = "DecoupleVoicePauseFromTaskTests.capsLockPump.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite, mode: .drive)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        var sent: [Envelope] = []
+        client.connection.sentTap = { sent.append($0) }
+        client.exemptShortcuts = [.defaultVoiceToggle, .defaultTaskToggle]
+        client.muteModifierGrace = 0.06
+
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
+        island.refresh()
+        sent.removeAll()
+
+        let shiftBit = Shortcut.defaultVoiceToggle.cgModifierFlags
+        let capsBit: UInt64 = 0x0001_0000
+        let leftShiftCapsRaw = shiftBit | capsBit | Shortcut.deviceLeftShiftMask
+
+        // 1. With Caps Lock ON, Left Shift prefix + Z must NOT trigger takeover!
+        client.handleTakeoverDecision(.interrupt, ObservedInput(
+            kind: .flagsChanged, keyCode: nil, userData: 0, time: 1.0, flags: shiftBit | capsBit, rawFlags: leftShiftCapsRaw))
+        #expect(!sent.contains { $0.type == EventType.inputNack })
+
+        client.noteExemptShortcutTriggered(modifiersStillHeld: true)
+        #expect(client.isExemptModifierHoldActive)
+
+        // 2. Releasing Left Shift while Caps Lock remains ON must release the pump hold without interrupting!
+        client.handleTakeoverDecision(.interrupt, ObservedInput(
+            kind: .flagsChanged, keyCode: nil, userData: 0, time: 1.05, flags: capsBit, rawFlags: capsBit))
+        #expect(!client.isExemptModifierHoldActive)
+        #expect(!sent.contains { $0.type == EventType.inputNack })
+
+        // 3. If a task finishes cleanly while a grace timer is pending, timer expiry must NOT send a spurious NACK!
+        client.handleTakeoverDecision(.interrupt, ObservedInput(
+            kind: .flagsChanged, keyCode: nil, userData: 0, time: 2.0, flags: shiftBit, rawFlags: shiftBit | Shortcut.deviceLeftShiftMask))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2.01, data: ["label": "Listening"]))
+        client.handle(Envelope(type: EventType.liveState, ts: 2.02, data: [
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!sent.contains { $0.type == EventType.inputNack })
+        #expect(!state.hasActiveTask)
+    }
+
+    @Test func silentIdleManualMuteClearsDraftCaptureWhenPendingAudioPauseSettles() {
+        let suite = "DecoupleVoicePauseFromTaskTests.silentMuteReset.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+        island.refresh()
+
+        // User was silent and manually mutes -> server emits live.state(on=false, task_active=false)
+        // with NO draft transcript, which ClientSession consumes via pendingAudioPauses.
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
+        island.refresh()
+        #expect(state.draft.isEmpty)
+
+        // A later non-final user transcript must NOT hijack state.draft or force .typing!
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: [
+            "role": "user", "text": "迟到的旧字幕", "final": false]))
+        island.refresh()
+        #expect(state.draft.isEmpty)
+        #expect(island.phase != .typing)
     }
 
     @Test func idleManualMutePreservesVoiceDraftInInputBoxWithoutSubmitting() {

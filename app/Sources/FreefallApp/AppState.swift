@@ -645,6 +645,9 @@ final class AppState: ObservableObject {
     var workingExemptShortcuts: [Shortcut] {
         [workingVoiceToggleShortcut, workingTaskToggleShortcut].compactMap { $0 }
     }
+    /// Set by `AppDelegate` so Drive-mode own-window exemption matches only the
+    /// floating Agent Island (never Settings, History, or Feedback windows).
+    var islandWindowNumber: () -> Int? = { nil }
     /// True while awaiting an optional unsubmitted voice draft emitted right before
     /// `live.state(on: false)` after the user manually muted mid-sentence while idle.
     private var capturingVoiceDraft = false
@@ -988,21 +991,15 @@ final class AppState: ObservableObject {
             pausedByIdleSilence = false
             return
         }
-        let shouldPreserveDraft = preserveDraft && live && !hasActiveTask && keepTask && !byIdleSilence
+        let shouldPreserveDraft = preserveDraft && live && usesSkydive && !hasActiveTask && keepTask && !byIdleSilence
         cancelLiveStart()
         wantsLive = false
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            if shouldPreserveDraft {
-                capturingVoiceDraft = true
-            } else {
-                capturingVoiceDraft = false
-                if live && (!hasActiveTask || !keepTask) {
-                    session?.discardLiveAudio()
-                }
-            }
-            endLive(notify: true, keepTask: keepTask)
+            capturingVoiceDraft = shouldPreserveDraft
+            let discardBeforeStop = !shouldPreserveDraft && live && (!hasActiveTask || !keepTask)
+            endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
 
@@ -1326,7 +1323,9 @@ final class AppState: ObservableObject {
         pendingText.removeAll()
         reviewingReplay = false
         wantsLive = false
-        if (live || session?.hasDrainingLive == true) && !keepingLive { endLive(notify: usesSeedRealtime || usesSkydive) }
+        if (live || session?.hasDrainingLive == true) && !keepingLive {
+            endLive(notify: usesSeedRealtime || usesSkydive, discardAudioFirst: true)
+        }
         if listening {
             listening = false
             mic.stop()
@@ -1342,7 +1341,6 @@ final class AppState: ObservableObject {
     func handleEscapePause() {
         capturingVoiceDraft = false
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
-        if live { session?.discardLiveAudio() }
         cancelCaptureInput()
         if label == .thinking || label == .working { label = .paused }
         if usesUnifiedIsland && wasVoiceActive {
@@ -2442,6 +2440,7 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            self.capturingVoiceDraft = false
             // Only a connection that was up, or a retry, recovers by itself:
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
@@ -2531,6 +2530,11 @@ final class AppState: ObservableObject {
             self.stop()
         }
         s.exemptShortcuts = workingExemptShortcuts
+        s.islandWindowNumber = islandWindowNumber
+        s.events.audioPauseSettled = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.capturingVoiceDraft = false
+        }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.handleEscapePause()
@@ -2851,6 +2855,7 @@ final class AppState: ObservableObject {
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, references: GuidePoints? = nil) {
+        capturingVoiceDraft = false
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3598,7 +3603,8 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false) {
+    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
+        if !notify { capturingVoiceDraft = false }
         let draining = !keepTask && session?.hasDrainingLive == true
         guard live || draining else { return }
         if !live && draining {
@@ -3620,7 +3626,10 @@ final class AppState: ObservableObject {
         liveConfirmation = nil
         mic.stop()
         endAudioCapture()
-        if notify { session?.stopLive(keepTask: keepTask) }
+        if notify {
+            if discardAudioFirst { session?.discardLiveAudio() }
+            session?.stopLive(keepTask: keepTask)
+        }
         overlay.model.setMicLevel(0)
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.

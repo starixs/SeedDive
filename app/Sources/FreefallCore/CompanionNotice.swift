@@ -334,13 +334,13 @@ public enum ListeningGuidance {
     }
 
     public static var settingsHint: String {
-        tr("点击小岛右侧暂停按钮或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起；按唤起快捷键或点麦克风可随时恢复。",
-           "Click Pause on the island or press Esc twice to pause listening and mute; the island hides automatically after a moment. Press the summon shortcut or click the mic to resume.")
+        tr("点击小岛右侧麦克风按钮、按收音快捷键（默认 左⇧Z）或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起；随时可再次按下恢复。",
+           "Click the mic button on the island, press the voice shortcut (default L⇧Z), or press Esc twice to pause listening and mute; the island hides automatically after a moment.")
     }
 
     public static var menuBarLiveHint: String {
-        tr("实时聆听已开启。点小岛暂停或连按两次 Esc 关麦。",
-           "Live listening is on. Click Pause on the island or press Esc twice to mute.")
+        tr("实时聆听已开启。点小岛麦克风按钮（默认 左⇧Z）可只关麦，连按两次 Esc 结束本轮。",
+           "Live listening is on. Click the island mic button (default L⇧Z) to mute without stopping tasks, or press Esc twice to end the turn.")
     }
 
     public static var menuBarPausedHint: String {

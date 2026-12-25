@@ -11,17 +11,37 @@ import os
 final class GlobalShortcutTap {
     struct Binding {
         let shortcut: Shortcut
+        /// Runs synchronously inside the tap callback before swallowing the event
+        /// (must be pure-memory/non-blocking, e.g. noting Drive-mode exemption).
+        let preAction: (() -> Void)?
         let action: () -> Void
+
+        init(shortcut: Shortcut, preAction: (() -> Void)? = nil, action: @escaping () -> Void) {
+            self.shortcut = shortcut
+            self.preAction = preAction
+            self.action = action
+        }
     }
 
     enum Action: Equatable { case passThrough, swallow }
 
-    private static let recordingLock = OSAllocatedUnfairLock(initialState: false)
-    /// True while `ShortcutRecorder` in Settings is capturing a new shortcut so
-    /// the user can press Left Shift + Z / X without the tap swallowing it.
-    static var suspendedForRecording: Bool {
-        get { recordingLock.withLock { $0 } }
-        set { recordingLock.withLock { $0 = newValue } }
+    private static let recordingTokens = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    /// Begin suspending shortcut interception while a `ShortcutRecorder` captures
+    /// keys. Returns a unique token so multiple recorders never clobber each other.
+    @discardableResult
+    static func beginRecordingSuspension() -> UUID {
+        let token = UUID()
+        recordingTokens.withLock { _ = $0.insert(token) }
+        return token
+    }
+
+    static func endRecordingSuspension(_ token: UUID) {
+        recordingTokens.withLock { _ = $0.remove(token) }
+    }
+
+    static var isSuspendedForRecording: Bool {
+        recordingTokens.withLock { !$0.isEmpty }
     }
 
     private var bindings: [Binding] = []
@@ -30,6 +50,8 @@ final class GlobalShortcutTap {
     private var source: CFRunLoopSource?
 
     var isActive: Bool { tap != nil }
+    var isEnabled: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+    var hasBindings: Bool { !bindings.isEmpty }
 
     func setBindings(_ next: [Binding]) {
         bindings = next
@@ -47,16 +69,19 @@ final class GlobalShortcutTap {
         isAutorepeat: Bool,
         dispatchAsync: Bool = false
     ) -> Action {
-        guard !Self.suspendedForRecording else { return .passThrough }
+        guard !Self.isSuspendedForRecording else { return .passThrough }
         guard userData != StarDive.eventTag else { return .passThrough }
         if !isKeyDown {
             return swallowedKeyCodes.remove(keyCode) != nil ? .swallow : .passThrough
         }
         guard let matched = bindings.first(where: { $0.shortcut.matchesEventTap(keyCode: keyCode, rawFlags: rawFlags) }) else {
+            // Clear any stale keyCode whose matching keyUp was lost (e.g. Secure Input).
+            swallowedKeyCodes.remove(keyCode)
             return .passThrough
         }
         swallowedKeyCodes.insert(keyCode)
         if !isAutorepeat {
+            matched.preAction?()
             let fn = matched.action
             if dispatchAsync {
                 DispatchQueue.main.async { fn() }
@@ -71,7 +96,11 @@ final class GlobalShortcutTap {
     /// false when the system refuses (the caller retries when permission arrives).
     @discardableResult
     func start() -> Bool {
-        if tap != nil { return true }
+        if let t = tap {
+            CGEvent.tapEnable(tap: t, enable: true)
+            if CGEvent.tapIsEnabled(tap: t) { return true }
+            stop()
+        }
         let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.keyUp.rawValue)
         let ref = Unmanaged.passUnretained(self).toOpaque()
         let cb: CGEventTapCallBack = { _, type, event, refcon in
@@ -113,7 +142,7 @@ final class GlobalShortcutTap {
         source = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
-        return true
+        return CGEvent.tapIsEnabled(tap: t)
     }
 
     func stop() {

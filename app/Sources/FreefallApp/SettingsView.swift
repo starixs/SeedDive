@@ -370,7 +370,7 @@ struct SettingsView: View {
                 SeedInsetDivider(leading: 16)
                 destination(state.usesPushToTalkShortcut ? tr("打开指令框", "Open the command box") : tr("收音快捷键", "Voice shortcut"),
                             state.workingPrimaryVoiceShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
-                            dot: (state.usesPushToTalkShortcut ? state.openShortcutNote : state.voiceShortcutNote) == nil ? nil : P.hold)
+                            dot: (state.usesPushToTalkShortcut ? state.openShortcutNote != nil : (state.voiceShortcutNote != nil || state.taskShortcutNote != nil)) ? P.hold : nil)
             }
         }
     }

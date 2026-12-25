@@ -58,6 +58,10 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
         self.init(keyCode: key, modifiers: mods)
     }
 
+    /// Device-independent modifier bits excluding CapsLock (`0x10000`) and Fn (`0x800000`),
+    /// so active CapsLock or Fn never breaks shortcut matching or Drive-mode exemption.
+    public static let significantModifierMask: UInt64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
+
     /// Hardware device-side modifier flags in `CGEventFlags.rawValue` /
     /// `NSEvent.ModifierFlags.rawValue` (IOKit `NX_DEVICELSHIFTKEYMASK` / `NX_DEVICERSHIFTKEYMASK`).
     public static let deviceLeftShiftMask: UInt64 = 0x0000_0002
@@ -137,8 +141,9 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
     /// Whether a `flagsChanged` event is a valid modifier prefix for this
     /// shortcut during foreground (`drive`) takeover grace handling.
     public func matchesModifierPrefix(flags: UInt64, rawFlags: UInt64?) -> Bool {
+        let effective = flags & Self.significantModifierMask
         let mask = cgModifierFlags
-        guard mask != 0, flags != 0, (flags & ~mask) == 0 else { return false }
+        guard mask != 0, effective != 0, (effective & ~mask) == 0 else { return false }
         if modifiers.contains(.leftShift), let rawFlags {
             return (rawFlags & Self.deviceLeftShiftMask) != 0
                 && (rawFlags & Self.deviceRightShiftMask) == 0
@@ -344,16 +349,25 @@ public enum ShortcutRules {
     }()
 
     /// Nil when `s` is fine. `other` is the other StarDive shortcut (talk vs stop).
-    public static func conflict(_ s: Shortcut, other: Shortcut? = nil) -> Conflict? {
+    /// `allowLeftShiftOnly` is true ONLY for shortcuts intercepted via `GlobalShortcutTap`
+    /// (`voiceToggle` / `taskToggle`); Carbon-registered shortcuts must reject bare Left Shift
+    /// because Carbon cannot distinguish Left vs Right Shift.
+    public static func conflict(_ s: Shortcut, other: Shortcut? = nil, allowLeftShiftOnly: Bool = false) -> Conflict? {
         if s.keyCode == Shortcut.escapeKeyCode {
             return Conflict(message: tr("Esc 固定用于急停（连按两次停止任务）。", "Esc is kept for stopping: Esc twice always stops everything."), blocking: true)
         }
         if let other, other == s {
             return Conflict(message: tr("说话和停止不能使用同一个快捷键。", "Talk and stop need different shortcuts."), blocking: true)
         }
-        let strong = s.modifiers.subtracting([.shift])
+        let weakModifiers: Set<Shortcut.Modifier> = allowLeftShiftOnly ? [.shift] : [.shift, .leftShift]
+        let strong = s.modifiers.subtracting(weakModifiers)
         if strong.isEmpty && !s.isFunctionKey {
-            return Conflict(message: tr("请加上 ⌃、⌥、⌘ 或使用左 Shift，避免正常打字时误触。", "Add ⌃, ⌥, ⌘ or use Left Shift so normal typing never triggers it."), blocking: true)
+            return Conflict(
+                message: allowLeftShiftOnly
+                    ? tr("请加上 ⌃、⌥、⌘ 或使用左 Shift，避免正常打字时误触。", "Add ⌃, ⌥, ⌘ or use Left Shift so normal typing never triggers it.")
+                    : tr("请加上 ⌃、⌥ 或 ⌘，避免正常打字时误触。", "Add ⌃, ⌥ or ⌘ so normal typing never triggers it."),
+                blocking: true
+            )
         }
         if let k = table[s] {
             return Conflict(message: tr("\(s.display) 已被系统占用，请更换组合键。", "\(s.display) is used by macOS for \(k.name)."), blocking: k.blocking)
@@ -362,19 +376,19 @@ public enum ShortcutRules {
     }
 
     /// True when Settings may save `s`.
-    public static func allowed(_ s: Shortcut, other: Shortcut? = nil) -> Bool {
-        !(conflict(s, other: other)?.blocking ?? false)
+    public static func allowed(_ s: Shortcut, other: Shortcut? = nil, allowLeftShiftOnly: Bool = false) -> Bool {
+        !(conflict(s, other: other, allowLeftShiftOnly: allowLeftShiftOnly)?.blocking ?? false)
     }
 
     /// The same rules against every other StarDive shortcut (talk, stop, open).
-    public static func conflict(_ s: Shortcut, others: [Shortcut]) -> Conflict? {
+    public static func conflict(_ s: Shortcut, others: [Shortcut], allowLeftShiftOnly: Bool = false) -> Conflict? {
         if s.keyCode != Shortcut.escapeKeyCode, others.contains(s) {
             return Conflict(message: tr("\(s.display) 已被 StarDive 其他快捷键占用，请更换。", "\(s.display) is already a StarDive shortcut. Each one needs its own keys."), blocking: true)
         }
-        return conflict(s, other: nil)
+        return conflict(s, other: nil, allowLeftShiftOnly: allowLeftShiftOnly)
     }
 
-    public static func allowed(_ s: Shortcut, others: [Shortcut]) -> Bool {
-        !(conflict(s, others: others)?.blocking ?? false)
+    public static func allowed(_ s: Shortcut, others: [Shortcut], allowLeftShiftOnly: Bool = false) -> Bool {
+        !(conflict(s, others: others, allowLeftShiftOnly: allowLeftShiftOnly)?.blocking ?? false)
     }
 }

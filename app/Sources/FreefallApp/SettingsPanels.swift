@@ -47,7 +47,7 @@ extension SettingsView {
         if !useTalk {
             PreferenceGroup(tr("收音与任务开关", "Voice & task switches"), icon: "mic") {
                 PreferenceRow(tr("唤醒 / 暂停 / 恢复收音", "Wake / Mute / Unmute mic")) {
-                    ShortcutRecorder(current: state.companion.voiceToggle, others: [state.companion.taskToggle], clearable: true) {
+                    ShortcutRecorder(current: state.companion.voiceToggle, others: [state.companion.taskToggle], clearable: true, allowLeftShiftOnly: true) {
                         state.companion.voiceToggle = $0
                     }
                 }
@@ -55,7 +55,7 @@ extension SettingsView {
                 PreferenceHint(tr("待命按一次开麦；收音中只关麦（不中断任务，空闲说到一半只保留草稿不提交）；静音中只开麦。打开 StarDive 时优先覆盖其他应用，右 Shift 仍可正常输入大写字母。",
                                   "Press while idle to open the mic, while listening to mute without interrupting tasks (mid-sentence idle speech is kept as an unsubmitted draft), or while muted to unmute. Takes priority while StarDive is open; Right Shift still types capitals."))
                 PreferenceRow(tr("停止任务（不影响收音）", "Stop task (keeps mic state)")) {
-                    ShortcutRecorder(current: state.companion.taskToggle, others: [state.companion.voiceToggle], clearable: true) {
+                    ShortcutRecorder(current: state.companion.taskToggle, others: [state.companion.voiceToggle], clearable: true, allowLeftShiftOnly: true) {
                         state.companion.taskToggle = $0
                     }
                 }
@@ -101,13 +101,13 @@ extension SettingsView {
                 }
                 if let note = state.openShortcutNote { PreferenceHint(note, color: P.danger) }
                 PreferenceRow(tr("唤醒 / 暂停 / 恢复收音", "Wake / Mute / Unmute mic")) {
-                    ShortcutRecorder(current: state.companion.voiceToggle, others: voiceOthers, clearable: true) {
+                    ShortcutRecorder(current: state.companion.voiceToggle, others: voiceOthers, clearable: true, allowLeftShiftOnly: true) {
                         state.companion.voiceToggle = $0
                     }
                 }
                 if let note = state.voiceShortcutNote { PreferenceHint(note, color: P.danger) }
                 PreferenceRow(tr("停止任务（不影响收音）", "Stop task (keeps mic state)")) {
-                    ShortcutRecorder(current: state.companion.taskToggle, others: taskOthers, clearable: true) {
+                    ShortcutRecorder(current: state.companion.taskToggle, others: taskOthers, clearable: true, allowLeftShiftOnly: true) {
                         state.companion.taskToggle = $0
                     }
                 }

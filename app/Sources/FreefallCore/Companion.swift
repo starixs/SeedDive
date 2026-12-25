@@ -71,11 +71,14 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
         memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
         // A saved shortcut that became unsafe (rules tightened) falls back.
+        // Dedupe voiceToggle/taskToggle only against each other here so unified-mode
+        // users who rebind to ⇧⌘Space or ⌃Space survive restart; push-to-talk
+        // mode enforces collisions against talk/open/stop at registration time.
         if !ShortcutRules.allowed(talk) { talk = Shortcut.defaultTalk }
         if let s = stop, !ShortcutRules.allowed(s, other: talk) { stop = nil }
         if let o = open, !ShortcutRules.allowed(o, others: [talk, stop].compactMap { $0 }) { open = nil }
-        if let v = voiceToggle, !ShortcutRules.allowed(v, others: [talk, stop, open].compactMap { $0 }) { voiceToggle = nil }
-        if let t = taskToggle, !ShortcutRules.allowed(t, others: [talk, stop, open, voiceToggle].compactMap { $0 }) { taskToggle = nil }
+        if let v = voiceToggle, !ShortcutRules.allowed(v, allowLeftShiftOnly: true) { voiceToggle = nil }
+        if let t = taskToggle, !ShortcutRules.allowed(t, others: [voiceToggle].compactMap { $0 }, allowLeftShiftOnly: true) { taskToggle = nil }
     }
 
     public func encode(to encoder: Encoder) throws {

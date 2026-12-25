@@ -130,6 +130,7 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var skydiveStopped: () -> Void = {}
+    public var audioPauseSettled: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
@@ -557,6 +558,9 @@ public final class ClientSession {
     public func close() {
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
         closed = true
@@ -2134,6 +2138,7 @@ public final class ClientSession {
                 if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
                     if !l.on {
                         pendingLiveStops.remove(at: index)
+                        events.audioPauseSettled()
                         if l.task_active != true
                             && provider == LiveProviders.qwenDirect
                             && !pendingLiveStops.contains(provider)
@@ -2147,6 +2152,7 @@ public final class ClientSession {
                 if let provider = l.provider, let index = pendingAudioPauses.firstIndex(of: provider) {
                     if !l.on {
                         pendingAudioPauses.remove(at: index)
+                        events.audioPauseSettled()
                         if l.task_active == true {
                             setDraining(provider: provider, explicit: true)
                         } else if l.task_active == false || !hasActiveLiveWork {
@@ -3446,16 +3452,26 @@ public final class ClientSession {
     var muteModifierGrace: TimeInterval = 0.35
     /// Tests replace this to simulate whether a screen coordinate hits StarDive's own island window.
     var ownWindowCheck: ((Double, Double) -> Bool)?
+    /// Window number of StarDive's floating Agent Island panel, so Drive-mode
+    /// exemption allows clicking the island without exempting Settings/History windows.
+    public var islandWindowNumber: (() -> Int?)?
     private var pendingMuteModifierWork: DispatchWorkItem?
+    private var exemptReleaseCapWork: DispatchWorkItem?
+    private var exemptShortcutAwaitingModifierRelease = false
     private var muteModifierSuppressedUntil: Double = 0
     private var muteModifierHoldActive = false
 
-    private func isOwnWindowPoint(x: Double, y: Double) -> Bool {
+    var isExemptModifierHoldActive: Bool { muteModifierHoldActive }
+
+    private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
         if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
         if let ownWindowCheck { return ownWindowCheck(x, y) }
         let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
         let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
-        return number > 0 && NSApp?.window(withWindowNumber: number) != nil
+        guard number > 0 else { return false }
+        if let islandNum = islandWindowNumber?(), islandNum > 0, number == islandNum { return true }
+        if overlay?.windowNumbers.contains(number) == true { return true }
+        return false
     }
 
     // The listen-only tap runs before AppKit delivers the approval click.
@@ -3466,34 +3482,52 @@ public final class ClientSession {
               overlay?.model.confirm?.id == review.id else { return false }
         if input.kind == .mouseMove { return true }
         guard input.kind == .mouseDown, let x = input.x, let y = input.y else { return false }
-        return isOwnWindowPoint(x: x, y: y)
+        return isOwnIslandWindowPoint(x: x, y: y)
     }
 
     /// Clicking (or nudging the pointer inside) StarDive's own island controls
     /// such as Mute/Unmute must not count as taking over the target app.
-    /// Moving or clicking outside the island still interrupts immediately.
+    /// Moving or clicking outside the island (including Settings/History) still interrupts immediately.
     func isOwnIslandInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
         guard decision == .interrupt,
               (input.kind == .mouseDown || input.kind == .mouseMove),
               let x = input.x, let y = input.y else { return false }
-        return isOwnWindowPoint(x: x, y: y)
+        return isOwnIslandWindowPoint(x: x, y: y)
     }
 
-    private func clearPendingMuteModifier() {
-        pendingMuteModifierWork?.cancel()
-        pendingMuteModifierWork = nil
+    private func releaseExemptModifierHold() {
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
         if muteModifierHoldActive {
             muteModifierHoldActive = false
             DispatchQueue.main.async { [weak self] in self?.pump() }
         }
     }
 
-    /// Called by global shortcut handlers right as an exempted shortcut fires
-    /// so the preceding modifier prefix and immediate modifier release never
-    /// interrupt a running foreground task or trip FinalReviewGate.
-    public func noteExemptShortcutTriggered() {
-        muteModifierSuppressedUntil = clock.now() + 0.5
-        clearPendingMuteModifier()
+    /// Called synchronously by global shortcut handlers right as an exempted
+    /// shortcut fires so the preceding modifier prefix never interrupts a
+    /// running foreground task, and `pump()` stays held until the modifier key
+    /// releases (preventing Shift+Click) with a bounded safety cap.
+    public func noteExemptShortcutTriggered(modifiersStillHeld: Bool = true) {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        muteModifierSuppressedUntil = clock.now() + 2.0
+        if modifiersStillHeld {
+            exemptShortcutAwaitingModifierRelease = true
+            muteModifierHoldActive = true
+            exemptReleaseCapWork?.cancel()
+            let cap = DispatchWorkItem { [weak self] in
+                guard let self, self.exemptReleaseCapWork != nil else { return }
+                self.exemptReleaseCapWork = nil
+                self.exemptShortcutAwaitingModifierRelease = false
+                self.releaseExemptModifierHold()
+            }
+            exemptReleaseCapWork = cap
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: cap)
+        } else {
+            exemptShortcutAwaitingModifierRelease = false
+            releaseExemptModifierHold()
+        }
     }
 
     func handleTakeoverDecision(_ decision: InputArbiter.Decision, _ input: ObservedInput, dispatchAsync: Bool = false) {
@@ -3502,32 +3536,42 @@ public final class ClientSession {
         }
         if decision == .interrupt, !exemptShortcuts.isEmpty {
             if input.kind == .keyDown, let code = input.keyCode {
-                let matched = exemptShortcuts.contains { s in
+                let matched = exemptShortcuts.first { s in
                     if let raw = input.rawFlags {
                         return s.matchesEventTap(keyCode: code, rawFlags: raw)
                     }
                     let mask = s.cgModifierFlags
-                    return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || input.flags == mask)
+                    let effective = (input.flags ?? 0) & Shortcut.significantModifierMask
+                    return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || effective == mask)
                 }
-                if matched {
-                    noteExemptShortcutTriggered()
+                if let matched {
+                    noteExemptShortcutTriggered(modifiersStillHeld: matched.cgModifierFlags != 0)
                     return
                 }
             }
             if input.kind == .flagsChanged, let flags = input.flags {
+                let effective = flags & Shortcut.significantModifierMask
                 let now = clock.now()
-                if now <= muteModifierSuppressedUntil,
-                   flags == 0 || exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: flags, rawFlags: input.rawFlags) }) {
-                    if flags == 0 { muteModifierSuppressedUntil = 0 }
-                    return
+                let inReleaseWindow = exemptShortcutAwaitingModifierRelease || now <= muteModifierSuppressedUntil
+                if inReleaseWindow {
+                    if effective == 0 {
+                        exemptShortcutAwaitingModifierRelease = false
+                        muteModifierSuppressedUntil = 0
+                        releaseExemptModifierHold()
+                        return
+                    }
+                    if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: effective, rawFlags: input.rawFlags) }) {
+                        return
+                    }
                 }
-                if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: flags, rawFlags: input.rawFlags) }) {
+                if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: effective, rawFlags: input.rawFlags) }) {
                     muteModifierHoldActive = true
                     pendingMuteModifierWork?.cancel()
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.pendingMuteModifierWork != nil else { return }
                         self.pendingMuteModifierWork = nil
                         self.muteModifierHoldActive = false
+                        guard !self.closed, self.acceptsTakeover else { return }
                         let now = self.clock.now()
                         self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
                         self.executor.cancel()
@@ -3541,6 +3585,9 @@ public final class ClientSession {
         }
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
         // Synchronous pure-memory fence and executor cancellation before hopping
@@ -3604,6 +3651,9 @@ public final class ClientSession {
         let fenceTs = interruptTs ?? clock.now()
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
         if scope != nil {
