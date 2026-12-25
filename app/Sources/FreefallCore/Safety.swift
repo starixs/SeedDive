@@ -126,9 +126,12 @@ public struct ObservedInput: Equatable, Sendable {
     /// Modifier state after a `flagsChanged` event (device-independent
     /// modifier bits of its CGEventFlags), when known.
     public var flags: UInt64?
+    /// Raw hardware `CGEventFlags.rawValue` (including device L/R Shift bits)
+    /// for `keyDown` and `flagsChanged`, when known.
+    public var rawFlags: UInt64?
 
     public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double, x: Double? = nil, y: Double? = nil,
-                flags: UInt64? = nil) {
+                flags: UInt64? = nil, rawFlags: UInt64? = nil) {
         self.kind = kind
         self.keyCode = keyCode
         self.userData = userData
@@ -136,6 +139,7 @@ public struct ObservedInput: Equatable, Sendable {
         self.x = x
         self.y = y
         self.flags = flags
+        self.rawFlags = rawFlags
     }
 
     public var isOurs: Bool { userData == StarDive.eventTag }

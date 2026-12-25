@@ -1314,6 +1314,8 @@ class Session:
                 if d.get("discard") is True:
                     self.audio_overflow = False
                     self.drop_audio()
+                    if self.live is not None and hasattr(self.live, "discard_audio"):
+                        self.live.discard_audio()
                     return
                 if self.audio_overflow:
                     self.audio_overflow = False
@@ -3731,7 +3733,12 @@ class Session:
             stop_stream = getattr(agent, "stop_stream", None)
             if not self._closed and stop_stream is not None:
                 self._track_retiring_live(agent)
-                await stop_stream(self._live_writes)
+                from ..live.qwen_direct import QwenDirectLiveAgent
+
+                if isinstance(agent, QwenDirectLiveAgent):
+                    await stop_stream(self._live_writes, emit_draft=explicit and not disconnected)
+                else:
+                    await stop_stream(self._live_writes)
             elif keep_task and stop_stream is None:
                 await agent.close(keep_task=True)
             else:

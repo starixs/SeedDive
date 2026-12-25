@@ -283,8 +283,8 @@ struct OnboardingView: View {
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
         if showPointingExample { return nil }
         if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
-            if let key = state.workingOpenShortcut {
-                return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
+            if let key = state.workingPrimaryVoiceShortcut {
+                return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")
             }
             return tr("点菜单栏的 StarDive 即可开始说话。", "Click StarDive in the menu bar to start talking.")
         }

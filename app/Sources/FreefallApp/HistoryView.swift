@@ -201,7 +201,7 @@ struct HistoryView: View {
                 .accessibilityHidden(true)
             Text(noTasks ? tr("还没有任务记录", "No tasks yet") : tr("没有匹配的任务", "No matching tasks"))
                 .font(T.title).foregroundStyle(P.ink)
-            if noTasks, let key = state.workingOpenShortcut {
+            if noTasks, let key = state.workingPrimaryVoiceShortcut {
                 HStack(spacing: 8) {
                     Text(tr("按", "Press")).font(T.callout).foregroundStyle(P.ink2)
                     SeedKeycap(text: key.display)

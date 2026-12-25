@@ -44,42 +44,91 @@ extension SettingsView {
 
     @ViewBuilder var shortcuts: some View {
         let useTalk = state.usesPushToTalkShortcut
-        let openOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.stop] : [state.companion.stop]
-        let stopOthers: [Shortcut?] = useTalk ? [state.companion.talk, state.companion.open] : [state.companion.open]
-        PreferenceGroup(tr("唤起与输入", "Start and talk"), icon: "mic") {
-            if useTalk {
+        if !useTalk {
+            PreferenceGroup(tr("收音与任务开关", "Voice & task switches"), icon: "mic") {
+                PreferenceRow(tr("唤醒 / 暂停 / 恢复收音", "Wake / Mute / Unmute mic")) {
+                    ShortcutRecorder(current: state.companion.voiceToggle, others: [state.companion.taskToggle], clearable: true) {
+                        state.companion.voiceToggle = $0
+                    }
+                }
+                if let note = state.voiceShortcutNote { PreferenceHint(note, color: P.danger) }
+                PreferenceHint(tr("待命按一次开麦；收音中只关麦（不中断任务，空闲说到一半只保留草稿不提交）；静音中只开麦。打开 StarDive 时优先覆盖其他应用，右 Shift 仍可正常输入大写字母。",
+                                  "Press while idle to open the mic, while listening to mute without interrupting tasks (mid-sentence idle speech is kept as an unsubmitted draft), or while muted to unmute. Takes priority while StarDive is open; Right Shift still types capitals."))
+                PreferenceRow(tr("停止任务（不影响收音）", "Stop task (keeps mic state)")) {
+                    ShortcutRecorder(current: state.companion.taskToggle, others: [state.companion.voiceToggle], clearable: true) {
+                        state.companion.taskToggle = $0
+                    }
+                }
+                if let note = state.taskShortcutNote { PreferenceHint(note, color: P.danger) }
+                PreferenceHint(tr("仅停止正在执行的任务，不改变麦克风静音状态。",
+                                  "Stops only the running task without changing microphone mute state."))
+                if state.companion.voiceToggle != .defaultVoiceToggle || state.companion.taskToggle != .defaultTaskToggle {
+                    Button(tr("恢复默认（\(Shortcut.defaultVoiceToggle.display) / \(Shortcut.defaultTaskToggle.display)）",
+                              "Restore defaults (\(Shortcut.defaultVoiceToggle.display) / \(Shortcut.defaultTaskToggle.display))")) {
+                        state.companion.voiceToggle = .defaultVoiceToggle
+                        state.companion.taskToggle = .defaultTaskToggle
+                    }
+                    .buttonStyle(SeedActionLink())
+                }
+            }
+            PreferenceGroup(tr("结束本轮", "End turn"), icon: "stop.circle") {
+                PreferenceRow(tr("结束本轮（停止任务并关麦）", "End turn (stop task & mute)")) {
+                    StopShortcutHint()
+                }
+                PreferenceRow(tr("提交指令 / 取消", "Submit command / Cancel")) {
+                    SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
+                }
+                if let key = state.workingVoiceToggleShortcut {
+                    PreferenceHint(tr("静音后小岛片刻后会自动收起；按 \(key.display) 即可随时唤醒并开麦。",
+                                      "The island hides shortly after muting; press \(key.display) anytime to wake and open the mic."))
+                }
+            }
+        } else {
+            let openOthers: [Shortcut?] = [state.companion.talk, state.companion.stop, state.companion.voiceToggle, state.companion.taskToggle]
+            let voiceOthers: [Shortcut?] = [state.companion.talk, state.companion.stop, state.companion.open, state.companion.taskToggle]
+            let taskOthers: [Shortcut?] = [state.companion.talk, state.companion.stop, state.companion.open, state.companion.voiceToggle]
+            let stopOthers: [Shortcut?] = [state.companion.talk, state.companion.open, state.companion.voiceToggle, state.companion.taskToggle]
+            PreferenceGroup(tr("唤起与输入", "Start and talk"), icon: "mic") {
                 PreferenceRow(tr("按住说话", "Push to talk")) {
-                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open], clearable: false) {
+                    ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open, state.companion.voiceToggle, state.companion.taskToggle], clearable: false) {
                         if let shortcut = $0 { state.companion.talk = shortcut }
                     }
                 }
-            }
-            PreferenceRow(useTalk ? tr("打开指令框", "Open the command box") : tr("唤起小岛", "Summon island")) {
-                ShortcutRecorder(current: state.companion.open, others: openOthers, clearable: true) {
-                    state.companion.open = $0
+                PreferenceRow(tr("打开指令框", "Open the command box")) {
+                    ShortcutRecorder(current: state.companion.open, others: openOthers, clearable: true) {
+                        state.companion.open = $0
+                    }
+                }
+                if let note = state.openShortcutNote { PreferenceHint(note, color: P.danger) }
+                PreferenceRow(tr("唤醒 / 暂停 / 恢复收音", "Wake / Mute / Unmute mic")) {
+                    ShortcutRecorder(current: state.companion.voiceToggle, others: voiceOthers, clearable: true) {
+                        state.companion.voiceToggle = $0
+                    }
+                }
+                if let note = state.voiceShortcutNote { PreferenceHint(note, color: P.danger) }
+                PreferenceRow(tr("停止任务（不影响收音）", "Stop task (keeps mic state)")) {
+                    ShortcutRecorder(current: state.companion.taskToggle, others: taskOthers, clearable: true) {
+                        state.companion.taskToggle = $0
+                    }
+                }
+                if let note = state.taskShortcutNote { PreferenceHint(note, color: P.danger) }
+                if state.companion.talk != .defaultTalk {
+                    Button(tr("恢复为 ⌃Space", "Restore ⌃Space")) { state.companion.talk = .defaultTalk }.buttonStyle(SeedActionLink())
                 }
             }
-            if let note = state.openShortcutNote { PreferenceHint(note, color: P.danger) }
-            if useTalk && state.companion.talk != .defaultTalk {
-                Button(tr("恢复为 ⌃Space", "Restore ⌃Space")) { state.companion.talk = .defaultTalk }.buttonStyle(SeedActionLink())
-            }
-        }
-        PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
-            PreferenceRow(tr("暂停聆听并停止任务", "Pause listening & stop tasks")) {
-                StopShortcutHint()
-            }
-            PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
-                ShortcutRecorder(current: state.companion.stop, others: stopOthers, clearable: true) {
-                    state.companion.stop = $0
+            PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
+                PreferenceRow(tr("结束本轮（停止任务并关麦）", "End turn (stop task & mute)")) {
+                    StopShortcutHint()
                 }
-            }
-            PreferenceRow(tr("提交指令 / 取消", "Submit command / Cancel")) {
-                SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
-            }
-            if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
-            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
-                PreferenceHint(tr("暂停聆听后小岛片刻后会自动收起；按 \(key.display) 唤起小岛即可解除暂停并恢复聆听。",
-                                  "The island hides automatically after pausing; press \(key.display) to summon it and resume listening."))
+                PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
+                    ShortcutRecorder(current: state.companion.stop, others: stopOthers, clearable: true) {
+                        state.companion.stop = $0
+                    }
+                }
+                PreferenceRow(tr("提交指令 / 取消", "Submit command / Cancel")) {
+                    SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
+                }
+                if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
             }
         }
     }
@@ -286,6 +335,9 @@ extension SettingsView {
         }
         .onChange(of: perms.grants) { _, newGrants in
             guard !preview, let newGrants else { return }
+            if newGrants.accessibility && (state.voiceShortcutNote != nil || state.taskShortcutNote != nil) {
+                state.shortcutsChanged?()
+            }
             if newGrants.accessibility && newGrants.screenRecording && !state.screenCaptureRefused && newGrants.microphone == .allowed {
                 state.clearPersistedPermissionFlowResume()
             }

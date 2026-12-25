@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var hotkey: Hotkey?
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
+    var voiceHotkey: Hotkey?
+    var taskHotkey: Hotkey?
+    private let shortcutTap = GlobalShortcutTap()
+    private var shortcutActivationObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
@@ -143,6 +147,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
+        shortcutActivationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            // Re-arm the CGEventTap automatically once Accessibility is granted.
+            if self.state.voiceShortcutNote != nil || self.state.taskShortcutNote != nil {
+                self.registerShortcuts()
+            }
+        }
         state.recordStatus()  // what `stardive-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
         // or without a key is offered the ChatGPT plan without opening Settings.
@@ -227,16 +240,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SystemShortcuts.holds(s, symbolicHotKeys: AppState.symbolicHotKeys, keyboardSources: AppState.keyboardSources)
     }
 
-    /// Talk (hold), open the command box, and the optional extra stop
-    /// shortcut, from Settings. Esc twice is separate (the input tap) and always on.
+    /// Register global shortcuts from Settings:
+    /// - Unified hands-free mode: Voice toggle (default Left Shift + Z) and
+    ///   Task toggle (default Left Shift + X). Esc twice is separate and always on.
+    /// - Push-to-talk mode: legacy talk, open, and stop shortcuts plus optional voice/task toggles.
     func registerShortcuts() {
         hotkey = nil
         stopHotkey = nil
         openHotkey = nil
+        voiceHotkey = nil
+        taskHotkey = nil
+        shortcutTap.stop()
+        shortcutTap.setBindings([])
+
         var taken: [String] = []
+        var tapBindings: [GlobalShortcutTap.Binding] = []
         let useTalk = state.usesPushToTalkShortcut
-        let talk = state.companion.talk
-        refreshIndicator()  // the tooltip names the chosen invoke/talk shortcut
+        let c = state.companion
+        let talk = c.talk
+        refreshIndicator()
+
         if useTalk {
             let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
                            down: { [weak self] in
@@ -246,38 +269,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                            },
                            up: { [weak self] in self?.island.send(.endSpeech) })
             if h.registered { hotkey = h } else { taken.append(talk.display) }
+
+            if let stop = c.stop {
+                let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
+                               down: { [weak self] in self?.island.send(.stop) }, up: {})
+                if s.registered { stopHotkey = s } else { taken.append(stop.display) }
+            }
+
+            var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: talk, stop: c.stop,
+                                                             systemHeld: c.open.map(systemHolds) ?? false)
+            if let open = c.open, openProblem == nil {
+                let o = Hotkey(id: 3, keyCode: UInt32(open.keyCode), modifiers: open.carbonModifiers,
+                               down: { [weak self] in
+                                   guard let self else { return }
+                                   if state.onboarded { island.send(state.automaticIslandVoice ? .invoke : .edit) }
+                                   else { show("onboarding") }
+                               }, up: {})
+                if o.registered {
+                    openHotkey = o
+                } else {
+                    openProblem = CommandBox.openShortcutProblem(open: open, talk: talk, stop: c.stop,
+                                                                 systemHeld: false, registered: false)
+                }
+            }
+            state.openShortcutNote = openProblem
+        } else {
+            state.openShortcutNote = nil
         }
-        if let stop = state.companion.stop {
-            let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
-                           down: { [weak self] in self?.island.send(.stop) }, up: {})
-            if s.registered { stopHotkey = s } else { taken.append(stop.display) }
+
+        let legacyOthers: [Shortcut] = useTalk ? [talk, c.stop, c.open].compactMap { $0 } : []
+        var voiceNeedsTap = false
+        var voiceProblem: String?
+        let voiceAction: () -> Void = { [weak self] in
+            guard let self else { return }
+            guard self.state.onboarded else { self.show("onboarding"); return }
+            self.state.session?.noteExemptShortcutTriggered()
+            self.island.wakeOrToggleVoice()
         }
-        // The open shortcut: refused when it is the active talk or stop shortcut, or
-        // one macOS holds itself; said so in Settings and onboarding.
-        let c = state.companion
-        let activeTalk: Shortcut? = useTalk ? c.talk : nil
-        var openProblem = CommandBox.openShortcutProblem(open: c.open, talk: activeTalk, stop: c.stop,
-                                                         systemHeld: c.open.map(systemHolds) ?? false)
-        if let open = c.open, openProblem == nil {
-            let o = Hotkey(id: 3, keyCode: UInt32(open.keyCode), modifiers: open.carbonModifiers,
-                           down: { [weak self] in
-                               guard let self else { return }
-                               if state.onboarded { island.send(state.automaticIslandVoice ? .invoke : .edit) }
-                               else { show("onboarding") }
-                           }, up: {})
-            if o.registered {
-                openHotkey = o
+        if let voice = c.voiceToggle {
+            let others = legacyOthers + [c.taskToggle].compactMap { $0 }
+            if let conflict = ShortcutRules.conflict(voice, others: others), conflict.blocking {
+                voiceProblem = conflict.message
+            } else if !voice.requiresEventTap && systemHolds(voice) {
+                voiceProblem = SystemShortcuts.note(voice)
+            } else if voice.requiresEventTap {
+                voiceNeedsTap = true
+                tapBindings.append(.init(shortcut: voice, action: voiceAction))
             } else {
-                openProblem = CommandBox.openShortcutProblem(open: open, talk: activeTalk, stop: c.stop,
-                                                             systemHeld: false, registered: false)
+                let v = Hotkey(id: 4, keyCode: UInt32(voice.keyCode), modifiers: voice.carbonModifiers,
+                               down: voiceAction, up: {})
+                if v.registered {
+                    voiceHotkey = v
+                } else {
+                    voiceProblem = tr("\(voice.display) 已被其他应用占用，请更换收音快捷键。",
+                                      "\(voice.display) is already used by another app. Pick another voice shortcut.")
+                }
             }
         }
-        state.openShortcutNote = openProblem
+
+        var taskNeedsTap = false
+        var taskProblem: String?
+        let taskAction: () -> Void = { [weak self] in
+            guard let self else { return }
+            guard self.state.onboarded else { return }
+            self.state.session?.noteExemptShortcutTriggered()
+            if self.state.canStop {
+                self.island.send(.stop)
+            }
+        }
+        if let task = c.taskToggle {
+            let others = legacyOthers + [c.voiceToggle].compactMap { $0 }
+            if let conflict = ShortcutRules.conflict(task, others: others), conflict.blocking {
+                taskProblem = conflict.message
+            } else if !task.requiresEventTap && systemHolds(task) {
+                taskProblem = SystemShortcuts.note(task)
+            } else if task.requiresEventTap {
+                taskNeedsTap = true
+                tapBindings.append(.init(shortcut: task, action: taskAction))
+            } else {
+                let t = Hotkey(id: 5, keyCode: UInt32(task.keyCode), modifiers: task.carbonModifiers,
+                               down: taskAction, up: {})
+                if t.registered {
+                    taskHotkey = t
+                } else {
+                    taskProblem = tr("\(task.display) 已被其他应用占用，请更换任务快捷键。",
+                                     "\(task.display) is already used by another app. Pick another task shortcut.")
+                }
+            }
+        }
+
+        if !tapBindings.isEmpty {
+            shortcutTap.setBindings(tapBindings)
+            if !shortcutTap.start() {
+                let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",
+                                  "Grant Accessibility permission to enable Left Shift global shortcuts.")
+                if voiceNeedsTap && voiceProblem == nil { voiceProblem = permNote }
+                if taskNeedsTap && taskProblem == nil { taskProblem = permNote }
+            }
+        }
+
+        state.voiceShortcutNote = voiceProblem
+        state.taskShortcutNote = taskProblem
+        state.session?.exemptShortcuts = state.workingExemptShortcuts
         let held = useTalk && systemHolds(talk)
         state.shortcutNote = !taken.isEmpty
             ? tr("\(taken.joined(separator: "、")) 已被其他应用占用，请更换快捷键。",
                  "\(taken.joined(separator: " and ")) is already used by another app. Pick another shortcut.")
             : (held ? SystemShortcuts.note(talk) : nil)
+        refreshIndicator()
     }
 
     private var recordingObserver: AnyCancellable?
@@ -334,6 +433,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        shortcutTap.stop()
+        if let obs = shortcutActivationObserver {
+            NotificationCenter.default.removeObserver(obs)
+            shortcutActivationObserver = nil
+        }
         sleepLockMonitor?.stop()
         sleepLockMonitor = nil
         permissionGuide?.dismiss()
@@ -365,8 +469,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if state.automaticIslandVoice && !state.listening {
             voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
         } else if !state.usesPushToTalkShortcut {
-            if let key = state.workingOpenShortcut {
-                voiceHint = tr("按 \(key.display) 唤起小岛。", "Press \(key.display) to summon the island.")
+            if let key = state.workingPrimaryVoiceShortcut {
+                voiceHint = tr("按 \(key.display) 唤醒并开麦。", "Press \(key.display) to wake and open the mic.")
             } else {
                 voiceHint = tr("点击菜单栏图标唤起小岛。", "Click the menu bar icon to summon the island.")
             }

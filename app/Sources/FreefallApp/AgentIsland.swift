@@ -485,13 +485,22 @@ struct AgentIsland: View {
 
     private var pauseListeningButton: some View {
         let savingReplay = state.testRun != nil
+        let runningTask = state.hasActiveTask
+        let keyHint = state.workingVoiceToggleShortcut.map { "（\($0.display)）" } ?? ""
+        let keyHintEn = state.workingVoiceToggleShortcut.map { " (\($0.display))" } ?? ""
+        let taskKeyHint = state.workingTaskToggleShortcut.map { "（\($0.display)）" } ?? ""
+        let taskKeyHintEn = state.workingTaskToggleShortcut.map { " (\($0.display))" } ?? ""
         let help = savingReplay
-            ? tr("仅暂停聆听。本机继续录制，点菜单栏红色计时器停止录制。", "Pause listening only. To stop local recording, click the red menu bar timer.")
-            : ListeningGuidance.pauseHelp
+            ? tr("仅静音麦克风。本机继续录制，点菜单栏红色计时器停止录制。", "Mute microphone only. To stop local recording, click the red menu bar timer.")
+            : runningTask
+            ? tr("暂停收音\(keyHint)，不影响正在执行的任务（点右侧停止按钮\(taskKeyHint)可终止任务）",
+                 "Mute microphone\(keyHintEn); the running task keeps going (click Stop\(taskKeyHintEn) to end the task)")
+            : tr("暂停收音\(keyHint)；说到一半关麦仅保留草稿不提交，不说话时静音可省 Token",
+                 "Mute microphone\(keyHintEn); mid-sentence speech stays as an unsubmitted draft")
         return Button {
             if state.live { session.toggleLive() }
         } label: {
-            Image(systemName: "pause.fill")
+            Image(systemName: "mic.fill")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(isCompactPill ? P.signal : P.accent)
                 .frame(width: 28, height: 28)
@@ -510,34 +519,41 @@ struct AgentIsland: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(savingReplay ? tr("暂停聆听，本机继续录制", "Pause listening and keep recording locally")
-                            : ListeningGuidance.pauseAccessibility)
+        .accessibilityLabel(savingReplay ? tr("静音麦克风，本机继续录制", "Mute microphone and keep recording locally")
+                            : tr("静音麦克风", "Mute microphone"))
         .accessibilityHint(help)
         .help(help)
     }
 
     private var pausedCaption: String {
+        let muteHint = state.workingVoiceToggleShortcut.map(\.display)
         if state.testRun != nil {
-            return tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
+            return tr("本机仍在录制 · 点麦克风取消静音", "Recording locally · Click mic to unmute")
         }
         if state.pausedByIdleSilence {
-            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
-                return tr("静默超时已暂停 · \(key.display) 或点麦恢复", "Paused after silence · \(key.display) or click mic")
+            if let key = muteHint ?? (state.automaticIslandVoice ? state.workingPrimaryVoiceShortcut?.display : nil) {
+                return tr("静默超时已静音 · \(key) 或点麦恢复", "Muted after silence · \(key) or click mic")
             }
-            return tr("静默超时已暂停 · 点麦克风恢复", "Paused after silence · Click mic to resume")
+            return tr("静默超时已静音 · 点麦克风恢复", "Muted after silence · Click mic to unmute")
         }
-        if state.automaticIslandVoice, let key = state.workingOpenShortcut {
-            return tr("\(key.display) 或点麦恢复", "\(key.display) or click mic")
+        if let key = muteHint ?? (state.automaticIslandVoice ? state.workingPrimaryVoiceShortcut?.display : nil) {
+            return tr("已静音省 Token · \(key) 或点麦恢复", "Muted · \(key) or click mic")
         }
         return ListeningGuidance.pausedCaption
     }
 
     private var resumeHelp: String {
+        let keyHint = state.workingVoiceToggleShortcut.map { "（也可按 \($0.display)）" } ?? ""
+        let keyHintEn = state.workingVoiceToggleShortcut.map { " (or press \($0.display))" } ?? ""
         if state.testRun != nil {
-            return tr("继续聆听并恢复传输。本机仍在录制。", "Resume listening and streaming. Local recording is still on.")
+            return tr("取消静音并恢复传输。本机仍在录制。", "Unmute microphone and resume streaming. Local recording is still on.")
         }
-        if state.automaticIslandVoice, let key = state.workingOpenShortcut {
-            return tr("继续聆听，开启麦克风（也可按 \(key.display) 恢复）", "Resume listening and unmute microphone (or press \(key.display))")
+        if state.hasActiveTask {
+            return tr("恢复收音\(keyHint)，不影响正在执行的任务",
+                      "Unmute microphone to resume voice input\(keyHintEn); the running task keeps going")
+        }
+        if state.automaticIslandVoice, let key = state.workingVoiceToggleShortcut ?? state.workingPrimaryVoiceShortcut {
+            return tr("恢复收音，开启麦克风（也可按 \(key.display) 恢复）", "Unmute microphone (or press \(key.display))")
         }
         return ListeningGuidance.resumeHelp
     }
@@ -546,37 +562,48 @@ struct AgentIsland: View {
         Button {
             session.toggleLive()
         } label: {
-            Image(systemName: "mic.fill")
+            Image(systemName: "mic.slash.fill")
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(isCompactPill ? Color.white.opacity(0.92) : P.ink)
+                .foregroundStyle(isCompactPill ? P.danger.opacity(0.92) : P.danger)
                 .frame(width: 28, height: 28)
-                .background(isCompactPill ? Color.white.opacity(0.12) : P.surfaceSunken, in: Circle())
+                .background(isCompactPill ? P.danger.opacity(0.16) : P.danger.opacity(0.10), in: Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        isCompactPill ? Color.white.opacity(0.28) : P.hairlineStrong,
+                        isCompactPill ? P.danger.opacity(0.42) : P.danger.opacity(0.30),
                         lineWidth: 0.75
                     )
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(ListeningGuidance.resumeAccessibility)
+        .accessibilityLabel(tr("取消静音", "Unmute microphone"))
         .accessibilityHint(resumeHelp)
         .help(resumeHelp)
     }
 
     private var stopTaskButton: some View {
-        Button {
+        let taskKeyHint = state.workingTaskToggleShortcut.map { "（\($0.display)）" } ?? ""
+        let taskKeyHintEn = state.workingTaskToggleShortcut.map { " (\($0.display))" } ?? ""
+        return Button {
             session.send(.stop)
         } label: {
             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .fill(P.danger.opacity(0.88))
+                .fill(P.danger.opacity(0.92))
                 .frame(width: 10, height: 10)
+                .frame(width: 28, height: 28)
+                .background(isCompactPill ? P.danger.opacity(0.14) : P.danger.opacity(0.10), in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        isCompactPill ? P.danger.opacity(0.38) : P.danger.opacity(0.28),
+                        lineWidth: 0.75
+                    )
+                )
+                .contentShape(Circle())
         }
-        .buttonStyle(SeedIconButton(size: 28))
+        .buttonStyle(.plain)
         .accessibilityLabel(tr("停止任务", "Stop task"))
-        .help(tr("终止当前任务。连按两次 Esc 可同时暂停聆听",
-                 "Stop this task. Press Esc twice to also pause listening."))
+        .help(tr("仅停止当前任务\(taskKeyHint)，不影响静音状态（连按两次 Esc 可结束本轮）",
+                 "Stop current task only\(taskKeyHintEn) without changing mic mute (press Esc twice to end turn)"))
     }
 
     private var reading: some View {

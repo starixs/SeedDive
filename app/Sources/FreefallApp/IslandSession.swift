@@ -310,6 +310,13 @@ final class IslandSession: ObservableObject {
             self.cancelWait()
             self.schedule()
         }
+        state.onVoiceDraftCaptured = { [weak self] _ in
+            guard let self else { return }
+            self.presented = true
+            self.invitation = false
+            self.editing = true
+            self.refresh()
+        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
@@ -468,8 +475,16 @@ final class IslandSession: ObservableObject {
     }
 
     func toggleLive() {
+        wakeOrToggleVoice()
+    }
+
+    /// Unified voice toggle (Left Shift + Z or mic button):
+    /// - idle/hidden -> summon island & open mic
+    /// - active voice -> mute mic only (keeps running task; idle mid-sentence preserves draft)
+    /// - muted -> unmute mic only (never interrupts or restarts a running task)
+    func wakeOrToggleVoice() {
         if state.live || state.awaitingLiveStart {
-            state.pauseListening()
+            state.pauseListening(keepTask: true, preserveDraft: !state.hasActiveTask)
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true

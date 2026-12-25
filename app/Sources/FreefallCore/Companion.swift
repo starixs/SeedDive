@@ -11,6 +11,10 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
     /// Opens the command box from any app (default ⇧⌘Space; nil = none). It
     /// is how the box opens when the menu-bar icon hides behind the notch.
     public var open: Shortcut? = Shortcut.defaultOpen
+    /// Wake / mute / unmute voice input without interrupting running tasks (default Left Shift + Z; nil = none).
+    public var voiceToggle: Shortcut? = Shortcut.defaultVoiceToggle
+    /// Stop (and in next phase pause/resume) active task without changing mic state (default Left Shift + X; nil = none).
+    public var taskToggle: Shortcut? = Shortcut.defaultTaskToggle
     /// Core Audio device UID of the chosen microphone; nil = system default.
     public var microphoneUID: String?
     /// Remember recent tasks and stated preferences (~/.stardive/memory.json).
@@ -53,21 +57,25 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         if let data = try? JSONEncoder().encode(self) { d.set(data, forKey: Self.defaultsKey) }
     }
 
-    enum CodingKeys: String, CodingKey { case talk, stop, open, microphoneUID, memoryEnabled }
+    enum CodingKeys: String, CodingKey { case talk, stop, open, voiceToggle, taskToggle, microphoneUID, memoryEnabled }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         talk = (try? c.decodeIfPresent(Shortcut.self, forKey: .talk)) ?? Shortcut.defaultTalk
         stop = try? c.decodeIfPresent(Shortcut.self, forKey: .stop)
-        // Settings saved before the open shortcut existed get the default;
+        // Settings saved before the shortcut existed get the default;
         // an explicit "none" (null) stays none.
         open = c.contains(.open) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .open)) ?? nil : Shortcut.defaultOpen
+        voiceToggle = c.contains(.voiceToggle) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .voiceToggle)) ?? nil : Shortcut.defaultVoiceToggle
+        taskToggle = c.contains(.taskToggle) ? (try? c.decodeIfPresent(Shortcut.self, forKey: .taskToggle)) ?? nil : Shortcut.defaultTaskToggle
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
         memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
         // A saved shortcut that became unsafe (rules tightened) falls back.
         if !ShortcutRules.allowed(talk) { talk = Shortcut.defaultTalk }
         if let s = stop, !ShortcutRules.allowed(s, other: talk) { stop = nil }
         if let o = open, !ShortcutRules.allowed(o, others: [talk, stop].compactMap { $0 }) { open = nil }
+        if let v = voiceToggle, !ShortcutRules.allowed(v, others: [talk, stop, open].compactMap { $0 }) { voiceToggle = nil }
+        if let t = taskToggle, !ShortcutRules.allowed(t, others: [talk, stop, open, voiceToggle].compactMap { $0 }) { taskToggle = nil }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -75,6 +83,8 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         try c.encode(talk, forKey: .talk)
         try c.encodeIfPresent(stop, forKey: .stop)
         try c.encode(open, forKey: .open)  // null when turned off, so it is not reset to the default
+        try c.encode(voiceToggle, forKey: .voiceToggle)
+        try c.encode(taskToggle, forKey: .taskToggle)
         try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)
         try c.encode(memoryEnabled, forKey: .memoryEnabled)
     }

@@ -45,8 +45,9 @@ struct ShortcutRecorder: View {
     func start() {
         problem = nil
         recording = true
+        GlobalShortcutTap.suspendedForRecording = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            let s = Shortcut(keyCode: e.keyCode, modifiers: Shortcut.modifiers(fromFlags: UInt64(e.modifierFlags.rawValue)))
+            let s = Shortcut(keyCode: e.keyCode, modifiers: Shortcut.modifiers(fromEventFlags: UInt64(e.modifierFlags.rawValue)))
             if s.keyCode == Shortcut.escapeKeyCode && s.modifiers.isEmpty {
                 stop()
                 return nil
@@ -61,6 +62,7 @@ struct ShortcutRecorder: View {
 
     func stop() {
         recording = false
+        GlobalShortcutTap.suspendedForRecording = false
         if let m = monitor { NSEvent.removeMonitor(m) }
         monitor = nil
     }

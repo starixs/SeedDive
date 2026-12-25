@@ -53,8 +53,9 @@ public final class UserInputTap {
         let code = (kind == .keyDown || kind == .keyUp) ? UInt16(event.getIntegerValueField(.keyboardEventKeycode)) : nil
         let p = isKey ? nil : Optional(event.location)
         let flags = kind == .flagsChanged ? Optional(event.flags.rawValue & modifierMask) : nil
+        let rawFlags = (kind == .keyDown || kind == .flagsChanged) ? Optional(event.flags.rawValue) : nil
         return ObservedInput(kind: kind, keyCode: code, userData: event.getIntegerValueField(.eventSourceUserData), time: time,
-                             x: p.map { Double($0.x) }, y: p.map { Double($0.y) }, flags: flags)
+                             x: p.map { Double($0.x) }, y: p.map { Double($0.y) }, flags: flags, rawFlags: rawFlags)
     }
 
     /// The device-independent modifier bits: caps lock, shift, control,

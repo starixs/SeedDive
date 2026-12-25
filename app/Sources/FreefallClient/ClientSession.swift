@@ -555,6 +555,10 @@ public final class ClientSession {
     }
 
     public func close() {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
         closed = true
         guidePointsEnabled = false
         canDiscardAudio = false
@@ -1333,6 +1337,16 @@ public final class ClientSession {
             send(EventType.inputAudioEnd, ["discard": true])
         } else {
             userStop()
+        }
+    }
+
+    /// Discard in-flight live microphone audio (e.g. before sleep, double-Esc,
+    /// or idle silence pause) without cancelling any running task.
+    public func discardLiveAudio() {
+        invalidateTalk()
+        flushVoice()
+        if canDiscardAudio {
+            send(EventType.inputAudioEnd, ["discard": true])
         }
     }
 
@@ -2763,7 +2777,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive else { return }
         // Let speech and read-only answers flow. A fast planner's first
         // desktop input must not beat an outstanding screen disambiguation.
         var refuseTarget = false
@@ -3425,6 +3439,25 @@ public final class ClientSession {
         model.showStoppedHint(announce: announce)
     }
 
+    /// Global shortcuts exempted from drive-mode takeover interruption so
+    /// toggling mic mute or invoking task controls never causes an accidental NACK.
+    public var exemptShortcuts: [Shortcut] = []
+    /// Grace window while holding modifiers that are a prefix of an exempt shortcut.
+    var muteModifierGrace: TimeInterval = 0.35
+    /// Tests replace this to simulate whether a screen coordinate hits StarDive's own island window.
+    var ownWindowCheck: ((Double, Double) -> Bool)?
+    private var pendingMuteModifierWork: DispatchWorkItem?
+    private var muteModifierSuppressedUntil: Double = 0
+    private var muteModifierHoldActive = false
+
+    private func isOwnWindowPoint(x: Double, y: Double) -> Bool {
+        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
+        if let ownWindowCheck { return ownWindowCheck(x, y) }
+        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
+        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
+        return number > 0 && NSApp?.window(withWindowNumber: number) != nil
+    }
+
     // The listen-only tap runs before AppKit delivers the approval click.
     // While waiting, allow pointing at the card and clicking our own UI.
     // Outside clicks, drags, scrolling, typing and Escape still interrupt.
@@ -3433,30 +3466,108 @@ public final class ClientSession {
               overlay?.model.confirm?.id == review.id else { return false }
         if input.kind == .mouseMove { return true }
         guard input.kind == .mouseDown, let x = input.x, let y = input.y else { return false }
-        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
-        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
-        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
-        return number > 0 && NSApp?.window(withWindowNumber: number) != nil
+        return isOwnWindowPoint(x: x, y: y)
     }
 
-    /// Direct handler wired to `UserInputTap.onDecision` in `start()`.
-    /// Records the hardware timestamp and cancels active execution synchronously on the tap thread
-    /// once, releases held keys immediately on Double-Esc (`.killAll`) without waiting for main-thread
-    /// scheduling, then hops to main for session state teardown.
-    func handleTapDecision(_ d: InputArbiter.Decision, _ input: ObservedInput) {
-        if isReviewInteraction(d, input) { return }
+    /// Clicking (or nudging the pointer inside) StarDive's own island controls
+    /// such as Mute/Unmute must not count as taking over the target app.
+    /// Moving or clicking outside the island still interrupts immediately.
+    func isOwnIslandInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
+        guard decision == .interrupt,
+              (input.kind == .mouseDown || input.kind == .mouseMove),
+              let x = input.x, let y = input.y else { return false }
+        return isOwnWindowPoint(x: x, y: y)
+    }
+
+    private func clearPendingMuteModifier() {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        if muteModifierHoldActive {
+            muteModifierHoldActive = false
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        }
+    }
+
+    /// Called by global shortcut handlers right as an exempted shortcut fires
+    /// so the preceding modifier prefix and immediate modifier release never
+    /// interrupt a running foreground task or trip FinalReviewGate.
+    public func noteExemptShortcutTriggered() {
+        muteModifierSuppressedUntil = clock.now() + 0.5
+        clearPendingMuteModifier()
+    }
+
+    func handleTakeoverDecision(_ decision: InputArbiter.Decision, _ input: ObservedInput, dispatchAsync: Bool = false) {
+        if isReviewInteraction(decision, input) || isOwnIslandInteraction(decision, input) {
+            return
+        }
+        if decision == .interrupt, !exemptShortcuts.isEmpty {
+            if input.kind == .keyDown, let code = input.keyCode {
+                let matched = exemptShortcuts.contains { s in
+                    if let raw = input.rawFlags {
+                        return s.matchesEventTap(keyCode: code, rawFlags: raw)
+                    }
+                    let mask = s.cgModifierFlags
+                    return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || input.flags == mask)
+                }
+                if matched {
+                    noteExemptShortcutTriggered()
+                    return
+                }
+            }
+            if input.kind == .flagsChanged, let flags = input.flags {
+                let now = clock.now()
+                if now <= muteModifierSuppressedUntil,
+                   flags == 0 || exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: flags, rawFlags: input.rawFlags) }) {
+                    if flags == 0 { muteModifierSuppressedUntil = 0 }
+                    return
+                }
+                if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: flags, rawFlags: input.rawFlags) }) {
+                    muteModifierHoldActive = true
+                    pendingMuteModifierWork?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, self.pendingMuteModifierWork != nil else { return }
+                        self.pendingMuteModifierWork = nil
+                        self.muteModifierHoldActive = false
+                        let now = self.clock.now()
+                        self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+                        self.executor.cancel()
+                        self.userInput(.interrupt, at: now, alreadyRecorded: true)
+                    }
+                    pendingMuteModifierWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
+                    return
+                }
+            }
+        }
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
+        // Synchronous pure-memory fence and executor cancellation before hopping
+        // to main so in-flight worker actions observe the takeover immediately.
         var preReleased: [String] = []
-        if d == .interrupt || d == .killAll {
+        let recorded = decision == .interrupt || decision == .killAll
+        if recorded {
             finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
             executor.cancel()
-            if d == .killAll {
+            if decision == .killAll {
                 preReleased = executor.releaseAll()
             }
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.userInput(d, at: input.time, alreadyRecorded: d == .interrupt || d == .killAll,
-                            preReleased: preReleased)
+        if dispatchAsync {
+            DispatchQueue.main.async { [weak self] in
+                self?.userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
+            }
+        } else {
+            userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
         }
+    }
+
+    /// Direct handler wired to `UserInputTap.onDecision` in `start()`.
+    /// Delegates through `handleTakeoverDecision` so own-island and exempt
+    /// shortcut filtering runs before recording a hardware takeover interrupt.
+    func handleTapDecision(_ d: InputArbiter.Decision, _ input: ObservedInput) {
+        handleTakeoverDecision(d, input, dispatchAsync: true)
     }
 
     func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil,
@@ -3491,6 +3602,10 @@ public final class ClientSession {
     func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
               alreadyRecorded: Bool = false, preReleased: [String] = []) {
         let fenceTs = interruptTs ?? clock.now()
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
         if scope != nil {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.

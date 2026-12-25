@@ -4,12 +4,13 @@ import Foundation
 /// (defaults, display, conflicts) are tested without registering anything.
 public struct Shortcut: Codable, Equatable, Hashable, Sendable {
     public enum Modifier: String, Codable, CaseIterable, Comparable, Sendable {
-        case control, option, shift, cmd
+        case control, option, shift, leftShift, cmd
         public var symbol: String {
             switch self {
             case .control: return "⌃"
             case .option: return "⌥"
             case .shift: return "⇧"
+            case .leftShift: return tr("左⇧", "L⇧")
             case .cmd: return "⌘"
             }
         }
@@ -17,7 +18,7 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
         public var carbon: UInt32 {
             switch self {
             case .cmd: return 0x0100
-            case .shift: return 0x0200
+            case .shift, .leftShift: return 0x0200
             case .option: return 0x0800
             case .control: return 0x1000
             }
@@ -45,6 +46,7 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
             switch k {
             case "control", "rightcontrol": mods.insert(.control)
             case "option", "rightoption": mods.insert(.option)
+            case "leftshift": mods.insert(.leftShift)
             case "shift", "rightshift": mods.insert(.shift)
             case "cmd", "rightcmd": mods.insert(.cmd)
             default:
@@ -56,16 +58,39 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
         self.init(keyCode: key, modifiers: mods)
     }
 
+    /// Hardware device-side modifier flags in `CGEventFlags.rawValue` /
+    /// `NSEvent.ModifierFlags.rawValue` (IOKit `NX_DEVICELSHIFTKEYMASK` / `NX_DEVICERSHIFTKEYMASK`).
+    public static let deviceLeftShiftMask: UInt64 = 0x0000_0002
+    public static let deviceRightShiftMask: UInt64 = 0x0000_0004
+
     /// Push to talk, unchanged since 0.1: hold ⌃Space.
     public static let defaultTalk = Shortcut(keyCode: 49, modifiers: [.control])
     /// Open the command box from any app: ⇧⌘Space. Not ⌃⇧Space (the talk
     /// shortcut where macOS holds ⌃Space for input sources), not ⌃⌥ (the
     /// VoiceOver keys), and none of macOS's own Space shortcuts.
     public static let defaultOpen = Shortcut(keyCode: 49, modifiers: [.shift, .cmd])
+    /// Wake / mute / unmute voice input without interrupting running tasks: Left Shift + Z.
+    public static let defaultVoiceToggle = Shortcut(keyCode: 6, modifiers: [.leftShift])
+    /// Stop (and in next phase pause/resume) active task without changing mic state: Left Shift + X.
+    public static let defaultTaskToggle = Shortcut(keyCode: 7, modifiers: [.leftShift])
+
+    /// True when the shortcut uses a device-side modifier (such as Left Shift)
+    /// and therefore must be intercepted via `CGEventTap` rather than Carbon.
+    public var requiresEventTap: Bool { modifiers.contains(.leftShift) }
 
     public var carbonModifiers: UInt32 { modifiers.reduce(0) { $0 | $1.carbon } }
 
-    /// From NSEvent.ModifierFlags raw bits (same values as CGEventFlags).
+    /// Device-independent modifier bits matching `CGEventFlags` / `NSEvent.ModifierFlags`.
+    public var cgModifierFlags: UInt64 {
+        var raw: UInt64 = 0
+        if modifiers.contains(.control) { raw |= 0x0004_0000 }
+        if modifiers.contains(.option) { raw |= 0x0008_0000 }
+        if modifiers.contains(.shift) || modifiers.contains(.leftShift) { raw |= 0x0002_0000 }
+        if modifiers.contains(.cmd) { raw |= 0x0010_0000 }
+        return raw
+    }
+
+    /// From device-independent NSEvent/CGEvent modifier bits.
     public static func modifiers(fromFlags raw: UInt64) -> Set<Modifier> {
         var m = Set<Modifier>()
         if raw & 0x0004_0000 != 0 { m.insert(.control) }
@@ -73,6 +98,52 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
         if raw & 0x0002_0000 != 0 { m.insert(.shift) }
         if raw & 0x0010_0000 != 0 { m.insert(.cmd) }
         return m
+    }
+
+    /// From raw NSEvent/CGEvent flags (including hardware L/R Shift bits) when
+    /// recording a shortcut in Settings: Left Shift alone becomes `.leftShift`;
+    /// Right Shift alone stays `.shift` (rejected) and combined modifiers keep `.shift`.
+    public static func modifiers(fromEventFlags raw: UInt64) -> Set<Modifier> {
+        var m = Set<Modifier>()
+        if raw & 0x0004_0000 != 0 { m.insert(.control) }
+        if raw & 0x0008_0000 != 0 { m.insert(.option) }
+        if raw & 0x0010_0000 != 0 { m.insert(.cmd) }
+        if raw & 0x0002_0000 != 0 {
+            let leftOnly = (raw & deviceLeftShiftMask) != 0 && (raw & deviceRightShiftMask) == 0
+            m.insert(m.isEmpty && leftOnly ? .leftShift : .shift)
+        }
+        return m
+    }
+
+    /// Matches a live CGEvent keyDown against this shortcut, distinguishing
+    /// hardware Left Shift from Right Shift and ignoring Caps Lock / Fn.
+    public func matchesEventTap(keyCode code: UInt16, rawFlags: UInt64) -> Bool {
+        guard code == keyCode else { return false }
+        let nonShiftExpected = modifiers.intersection([.control, .option, .cmd])
+        let nonShiftActual = Self.modifiers(fromFlags: rawFlags).intersection([.control, .option, .cmd])
+        guard nonShiftActual == nonShiftExpected else { return false }
+        let shiftDown = (rawFlags & 0x0002_0000) != 0
+        if modifiers.contains(.leftShift) {
+            return shiftDown
+                && (rawFlags & Self.deviceLeftShiftMask) != 0
+                && (rawFlags & Self.deviceRightShiftMask) == 0
+        }
+        if modifiers.contains(.shift) {
+            return shiftDown
+        }
+        return !shiftDown
+    }
+
+    /// Whether a `flagsChanged` event is a valid modifier prefix for this
+    /// shortcut during foreground (`drive`) takeover grace handling.
+    public func matchesModifierPrefix(flags: UInt64, rawFlags: UInt64?) -> Bool {
+        let mask = cgModifierFlags
+        guard mask != 0, flags != 0, (flags & ~mask) == 0 else { return false }
+        if modifiers.contains(.leftShift), let rawFlags {
+            return (rawFlags & Self.deviceLeftShiftMask) != 0
+                && (rawFlags & Self.deviceRightShiftMask) == 0
+        }
+        return true
     }
 
     /// "⌃Space", "⌥⌘K".
@@ -87,6 +158,7 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
             case .control: return "Control"
             case .option: return "Option"
             case .shift: return "Shift"
+            case .leftShift: return "Left Shift"
             case .cmd: return "Command"
             }
         }
@@ -281,7 +353,7 @@ public enum ShortcutRules {
         }
         let strong = s.modifiers.subtracting([.shift])
         if strong.isEmpty && !s.isFunctionKey {
-            return Conflict(message: tr("请加上 ⌃、⌥ 或 ⌘，避免正常打字时误触。", "Add ⌃, ⌥ or ⌘ so normal typing never triggers it."), blocking: true)
+            return Conflict(message: tr("请加上 ⌃、⌥、⌘ 或使用左 Shift，避免正常打字时误触。", "Add ⌃, ⌥, ⌘ or use Left Shift so normal typing never triggers it."), blocking: true)
         }
         if let k = table[s] {
             return Conflict(message: tr("\(s.display) 已被系统占用，请更换组合键。", "\(s.display) is used by macOS for \(k.name)."), blocking: k.blocking)

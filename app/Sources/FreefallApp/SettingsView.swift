@@ -368,9 +368,9 @@ struct SettingsView: View {
                 SeedInsetDivider(leading: 16)
                 destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
                 SeedInsetDivider(leading: 16)
-                destination(tr("打开指令框", "Open the command box"),
-                            state.workingOpenShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
-                            dot: state.openShortcutNote == nil ? nil : P.hold)
+                destination(state.usesPushToTalkShortcut ? tr("打开指令框", "Open the command box") : tr("收音快捷键", "Voice shortcut"),
+                            state.workingPrimaryVoiceShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
+                            dot: (state.usesPushToTalkShortcut ? state.openShortcutNote : state.voiceShortcutNote) == nil ? nil : P.hold)
             }
         }
     }

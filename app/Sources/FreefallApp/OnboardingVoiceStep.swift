@@ -31,9 +31,9 @@ extension OnboardingView {
     var talkHint: String {
         if let issue = state.shortcutNote { return issue }
         if !state.usesPushToTalkShortcut {
-            if let key = state.workingOpenShortcut?.display {
-                return micGranted ? tr("按 \(key) 唤起小岛直接说话", "Press \(key) to summon the island and speak")
-                    : tr("开启麦克风后，按 \(key) 唤起小岛说话", "Allow microphone access, then press \(key) to speak")
+            if let key = state.workingPrimaryVoiceShortcut?.display {
+                return micGranted ? tr("按 \(key) 唤醒并开麦直接说话", "Press \(key) to wake the island and speak")
+                    : tr("开启麦克风后，按 \(key) 唤醒并开麦说话", "Allow microphone access, then press \(key) to speak")
             }
             return micGranted ? tr("唤起小岛直接说话", "Summon the island to speak")
                 : tr("开启麦克风后，唤起小岛即可直接说话", "Allow microphone access to speak from the island")
