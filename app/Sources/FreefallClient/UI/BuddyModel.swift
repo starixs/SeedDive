@@ -16,13 +16,12 @@ public final class BuddyModel: ObservableObject {
     }
 
     public struct Bubble: Equatable {
-        public enum Style: Equatable { case transcript, say }
+        public enum Style: Equatable { case say }
         public var text: String
         public var style: Style
         public var start: Double
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
         public func visible(at time: Double) -> Int {
-            guard style == .say else { return text.count }
             let per = min(0.022, 0.9 / Double(max(1, text.count)))
             return min(text.count, max(0, Int((time - start) / per)))
         }
@@ -48,12 +47,10 @@ public final class BuddyModel: ObservableObject {
             return min(12.0, hold)
         }
         public func expired(at time: Double) -> Bool {
-            guard style == .say else { return false }
             let typed = min(0.9, 0.022 * Double(text.count))
             return time > start + typed + Self.readingSeconds(for: text) + Theme.Duration.slow
         }
         public func opacity(at time: Double) -> Double {
-            guard style == .say else { return 1 }
             let typed = min(0.9, 0.022 * Double(text.count))
             let fadeStart = start + typed + Self.readingSeconds(for: text)
             return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
@@ -160,10 +157,7 @@ public final class BuddyModel: ObservableObject {
     @Published public var state: BuddyState = .idle
     @Published public var labelText: String = ""
     @Published public private(set) var pose = Pose()
-    @Published public var bubble: Bubble? {
-        didSet { liveCaption = false }
-    }
-    private var liveCaption = false
+    @Published public var bubble: Bubble?
     @Published public var confirm: Confirm?
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
@@ -254,7 +248,6 @@ public final class BuddyModel: ObservableObject {
     public func showError(_ text: String) { set(state: .error, text: CompanionNotice.fit(text)) }
 
     public func say(_ text: String) { onNeedsDisplay?(); bubble = Bubble(text: text, style: .say, start: Self.now) }
-    public func transcript(_ text: String) { onNeedsDisplay?(); bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
     /// Who answered the confirmation pill; logged with every approval.
     public enum ConfirmSource: String, Sendable {
@@ -324,17 +317,6 @@ public final class BuddyModel: ObservableObject {
         if inside, c.hoverStart == nil { c.hoverStart = t }
         if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
         confirm = c
-    }
-
-    /// Track the displayed user caption before notifying observers, who
-    /// may immediately stop Live or replace it with an on-device transcript.
-    func showLiveCaption(_ text: String) {
-        transcript(text)
-        liveCaption = true
-    }
-
-    public func clearLiveCaption() {
-        if liveCaption { bubble = nil }
     }
 
     public func setMicLevel(_ level: Double) {

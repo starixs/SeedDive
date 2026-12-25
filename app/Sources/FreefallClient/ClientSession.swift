@@ -130,7 +130,6 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var skydiveStopped: () -> Void = {}
-    public var audioPauseSettled: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
@@ -288,8 +287,6 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
-    /// The app can stop Live or replace this session before the last caption arrives.
-    public var acceptsLiveCaption: (() -> Bool)?
     lazy var voice: any LiveVoiceOutput = VoicePlayer()
     private var reports = ClientStateReports()
     // Reports are sampled every 500 ms. An earlier focus is a hint only
@@ -1312,9 +1309,7 @@ public final class ClientSession {
             return
         }
         events.log("push to talk: transcribed with Apple's on-device speech (\(e.message))")
-        if saidOnDeviceNotice {
-            overlay?.model.transcript(text)
-        } else {
+        if !saidOnDeviceNotice {
             saidOnDeviceNotice = true
             overlay?.model.say(SpeechFallback.notice)
         }
@@ -2138,7 +2133,6 @@ public final class ClientSession {
                 if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
                     if !l.on {
                         pendingLiveStops.remove(at: index)
-                        events.audioPauseSettled()
                         if l.task_active != true
                             && provider == LiveProviders.qwenDirect
                             && !pendingLiveStops.contains(provider)
@@ -2152,7 +2146,6 @@ public final class ClientSession {
                 if let provider = l.provider, let index = pendingAudioPauses.firstIndex(of: provider) {
                     if !l.on {
                         pendingAudioPauses.remove(at: index)
-                        events.audioPauseSettled()
                         if l.task_active == true {
                             setDraining(provider: provider, explicit: true)
                         } else if l.task_active == false || !hasActiveLiveWork {
@@ -2258,12 +2251,11 @@ public final class ClientSession {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user", t.final == true, t.after_reply != true {
-                    linkedCapture?.prioritize(t.text)
-                    if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
-                }
                 if t.role == "user" {
-                    if t.after_reply != true, acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
+                    if t.final == true, t.after_reply != true {
+                        linkedCapture?.prioritize(t.text)
+                        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+                    }
                 } else {
                     overlay?.model.say(t.text)
                 }

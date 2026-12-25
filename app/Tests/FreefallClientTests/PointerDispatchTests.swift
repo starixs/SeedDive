@@ -290,7 +290,7 @@ import Testing
         let (session, overlay) = PointerDispatchTests().session()
         let model = overlay.model
         overlay.islandMode = true
-        model.transcript("正在听")
+        model.say("正在听")
         model.set(state: .listening)
 
         func paintedBounds(_ scheme: ColorScheme) throws -> CGRect {

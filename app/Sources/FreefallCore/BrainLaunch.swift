@@ -11,7 +11,6 @@ public enum Doubao {
 public enum Bailian {
     public static let key = "DASHSCOPE_API_KEY"
     public static let name = "Qwen (China)"
-    public static let live = "qwen:qwen3.8-omni-flash-realtime"
 }
 
 public enum OpenAICompatible {

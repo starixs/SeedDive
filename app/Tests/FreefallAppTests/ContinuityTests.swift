@@ -270,4 +270,50 @@ struct ContinuityTests {
         #expect(state.questionOptions.isEmpty)
         #expect(state.barDetail.isEmpty)
     }
+
+    @Test func allPipelinesSuppressUserTranscriptAndTaskTitleEchoOnIsland() {
+        _ = NSApplication.shared
+        let state = onboardingState()
+        state.onboarded = true
+        state.quietSessions = true
+        state.status = .connected
+        state.brainSession = "s1"
+        state.provider = Bailian.name
+        state.consent.accept(state.recipients(includeLive: true))
+        state.live = true
+        state.liveReady = true
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.session = client
+        state.wire(client)
+        let island = IslandSession(state: state)
+
+        // 1. Native Qwen Live voice turn notifies via live.activity(who="user", active=false)
+        // with no user transcript, retiring prior question options cleanly.
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: [
+            "role": "agent", "text": "要操作哪个窗口？", "final": true,
+            "kind": "question", "options": ["飞书", "浏览器"],
+        ]))
+        island.refresh()
+        #expect(state.answer == "要操作哪个窗口？" && state.questionOptions == ["飞书", "浏览器"])
+
+        client.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "user", "active": false]))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2.01, data: ["label": "Working"]))
+        island.refresh()
+        #expect(state.answer == nil && state.questionOptions.isEmpty)
+        #expect(state.barDetail.isEmpty)
+        #expect(island.phase == .working && island.content == nil)
+
+        // 2. Even if a legacy backend emits live.transcript(role="user") or a voice task.updated,
+        // the overlay and island never echo the spoken sentence onto screen during processing/working.
+        state.overlay.model.bubble = nil
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2.5, data: ["label": "Listening"]))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: [
+            "role": "user", "text": "打开设置里的蓝牙", "final": true,
+        ]))
+        state.taskUpdated(TaskUpdated(taskID: "9", state: "active", title: "打开设置里的蓝牙", notes: nil, origin: "user"))
+        island.refresh()
+        #expect(state.overlay.model.bubble == nil)
+        #expect(island.phase == .processing)
+        #expect(island.content == nil)
+    }
 }

@@ -651,20 +651,6 @@ final class AppState: ObservableObject {
     /// Set by `AppDelegate` so Drive-mode own-window exemption matches only the
     /// floating Agent Island (never Settings, History, or Feedback windows).
     var islandWindowNumber: () -> Int? = { nil }
-    /// True while awaiting an optional unsubmitted voice draft emitted right before
-    /// `live.state(on: false)` after the user manually muted mid-sentence while idle.
-    private var capturingVoiceDraft = false
-    /// Called by `AppState` when a manual idle mute captures a voice draft so the
-    /// island shows it in the inline input box without submitting.
-    var onVoiceDraftCaptured: (String) -> Void = { _ in }
-
-    func receiveMutedVoiceDraft(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = existing.isEmpty ? trimmed : "\(existing) \(trimmed)"
-        onVoiceDraftCaptured(draft)
-    }
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
@@ -986,7 +972,7 @@ final class AppState: ObservableObject {
         refreshIdleSilenceTimer(forceReset: true)
     }
 
-    func pauseListening(byIdleSilence: Bool = false, keepTask: Bool = true, preserveDraft: Bool = false) {
+    func pauseListening(byIdleSilence: Bool = false, keepTask: Bool = true) {
         testRun?.wantsFirstStream = false
         cancelIdleSilenceTimer()
         let stopDraining = !keepTask && session?.hasDrainingLive == true
@@ -994,14 +980,12 @@ final class AppState: ObservableObject {
             pausedByIdleSilence = false
             return
         }
-        let shouldPreserveDraft = preserveDraft && live && usesSkydive && !hasActiveTask && keepTask && !byIdleSilence
         cancelLiveStart()
         wantsLive = false
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            capturingVoiceDraft = shouldPreserveDraft
-            let discardBeforeStop = !shouldPreserveDraft && live && (!hasActiveTask || !keepTask)
+            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -1064,6 +1048,7 @@ final class AppState: ObservableObject {
     var hostedSkydive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisSkydive }
     var usesSkydive: Bool {
         if usesRaixis { return hostedSkydive }
+        if edition == .openSource && provider == Bailian.name { return true }
         return canChooseSkydive && (usesArk ? skydiveForArk : liveProvider == LiveProviders.qwenDirect)
     }
     /// Official edition and Qwen Multi-step mode rely on hands-free listening
@@ -1128,7 +1113,6 @@ final class AppState: ObservableObject {
     var selectedLiveProvider: String {
         if hostedSkydive { return LiveProviders.raixisSkydive }
         if usesSkydive { return LiveProviders.qwenDirect }
-        if provider == Bailian.name { return Bailian.live }
         if hostedVoice { return LiveProviders.raixisRealtime }
         if usesRaixis { return providerSpec }
         if usesSeedRealtime { return LiveProviders.seedRealtime }
@@ -1344,7 +1328,6 @@ final class AppState: ObservableObject {
     /// listening paused so the island stays on the unified paused pill instead
     /// of falling back to any legacy resting view.
     func handleEscapePause() {
-        capturingVoiceDraft = false
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
         cancelCaptureInput()
         if label == .thinking || label == .working { label = .paused }
@@ -2453,7 +2436,6 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
-            self.capturingVoiceDraft = false
             // Only a connection that was up, or a retry, recovers by itself:
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
@@ -2544,17 +2526,9 @@ final class AppState: ObservableObject {
         }
         s.exemptShortcuts = workingExemptShortcuts
         s.islandWindowNumber = islandWindowNumber
-        s.events.audioPauseSettled = { [weak self, weak s] in
-            guard let self, let s, self.session === s else { return }
-            self.capturingVoiceDraft = false
-        }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.handleEscapePause()
-        }
-        s.acceptsLiveCaption = { [weak self, weak s] in
-            guard let self, let s else { return false }
-            return self.session === s && self.live
         }
         s.events.skydiveStopped = { [weak self, weak s] in
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
@@ -2622,9 +2596,6 @@ final class AppState: ObservableObject {
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
-            if !l.on {
-                self.capturingVoiceDraft = false
-            }
             if !l.on && self.live {
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
                 let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
@@ -2680,19 +2651,9 @@ final class AppState: ObservableObject {
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s else { return }
-            if self.capturingVoiceDraft, line.role == "user", line.final != true {
-                let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
-                    self.capturingVoiceDraft = false
-                    self.receiveMutedVoiceDraft(text)
-                    return
-                }
-            }
             let listeningReady = self.live && self.liveReady
             if listeningReady { self.noteIdleVoiceActivity(force: true) }
             guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
-            // Hosted ASR / Skydive may not emit a separate user activity event.
-            // Retire the visible answer and pending options without deleting conversation history.
             if line.role == "user" {
                 guard listeningReady else { return }
                 if (self.hostedVoice || self.usesSkydive), line.final == true, line.after_reply != true {
@@ -2712,15 +2673,21 @@ final class AppState: ObservableObject {
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
             if self.liveReady { self.noteIdleVoiceActivity(force: true) }
-            if activity.who == "user", activity.active {
-                if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
-                if !self.questionOptions.isEmpty { self.questionOptions = [] }
-                if self.usesSkydive && !self.answerIsProblem {
-                    self.answer = nil
-                    if self.turnProgress == .question { self.progress(.idle) }
+            if activity.who == "user" {
+                if activity.active || self.usesSkydive {
+                    if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
+                    if !self.questionOptions.isEmpty { self.questionOptions = [] }
+                    if self.usesSkydive && !self.answerIsProblem {
+                        if !activity.active { self.clearTaskFeedback() }
+                        partialReply = nil
+                        self.answer = nil
+                        if self.turnProgress == .question {
+                            self.progress(activity.active ? .idle : .thinking)
+                        }
+                    }
                 }
             }
-            guard self.usesSeedModel else { return }
+            guard self.usesSeedModel && !self.usesSkydive else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
                 if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
                     self.answer = nil
@@ -2738,6 +2705,7 @@ final class AppState: ObservableObject {
             switch self.label {
             case .paused: self.progress(.idle)
             case .thinking where self.turnProgress != .failedStep: self.progress(.thinking)
+            case .working where self.turnProgress != .failedStep: self.progress(.working)
             case .listening, .idle:
                 if !self.drainingLiveTask && (self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting) {
                     self.progress(.idle)
@@ -2868,7 +2836,6 @@ final class AppState: ObservableObject {
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, references: GuidePoints? = nil) {
-        capturingVoiceDraft = false
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3069,7 +3036,6 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
-        capturingVoiceDraft = false
         userInitiatedStop = true
         clearAwaitingTarget()
         lastFailedRequest = nil
@@ -3523,7 +3489,6 @@ final class AppState: ObservableObject {
             return .failed
         }
         listeningPaused = false
-        capturingVoiceDraft = false
         live = true
         liveDetail = tr("正在启动…", "Starting")
         replay = .idle
@@ -3617,7 +3582,6 @@ final class AppState: ObservableObject {
     }
 
     func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
-        if !notify { capturingVoiceDraft = false }
         let draining = !keepTask && session?.hasDrainingLive == true
         guard live || draining else { return }
         if !live && draining {
@@ -3632,7 +3596,6 @@ final class AppState: ObservableObject {
         voiceRetry = nil
         voiceRetryCount = 0
         connectedSince = nil
-        overlay.model.clearLiveCaption()
         replay.stop(waitForReply: notify)
         live = false
         liveDetail = nil

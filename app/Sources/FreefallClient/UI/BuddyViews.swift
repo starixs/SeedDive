@@ -238,14 +238,12 @@ public struct VoiceCaption: View {
     public let time: Double
     public let tailOnLeft: Bool
     public var body: some View {
-        let transcript = bubble.style == .transcript
         let shown = String(bubble.text.prefix(bubble.visible(at: time)))
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                if transcript { Image(systemName: "waveform").font(TypeScale.caption).foregroundStyle(Ink.ink2) }
-                else { SeedMark(size: 14) }
-                Text(transcript ? tr("你说", "You") : "StarDive")
-                    .font(TypeScale.caption).foregroundStyle(transcript ? Ink.ink2 : Ink.accent)
+                SeedMark(size: 14)
+                Text("StarDive")
+                    .font(TypeScale.caption).foregroundStyle(Ink.accent)
             }
             Text(shown).font(TypeScale.bubble).foregroundStyle(Ink.ink).lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)

@@ -289,14 +289,13 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(island.phase != .typing)
     }
 
-    @Test func idleManualMutePreservesVoiceDraftInInputBoxWithoutSubmitting() {
-        let suite = "DecoupleVoicePauseFromTaskTests.idleDraft.\(UUID().uuidString)"
+    @Test func idleManualMuteDiscardsAudioWithoutOpeningVoiceDraft() {
+        let suite = "DecoupleVoicePauseFromTaskTests.idleMuteDiscard.\(UUID().uuidString)"
         let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
         defer { store.removePersistentDomain(forName: suite); client.close() }
         var sent: [Envelope] = []
         client.connection.sentTap = { sent.append($0) }
 
-        // Wake voice with Left Shift + Z from hidden idle state.
         #expect(island.phase == .hidden)
         island.wakeOrToggleVoice()
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
@@ -305,22 +304,20 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(state.live && island.phase == .listening)
         sent.removeAll()
 
-        // User is idle, manually mutes via Left Shift + Z mid-sentence -> sends live.stop (NO discard before stop).
+        // Manual idle mute discards unfinished audio and never opens a transcribed draft.
         island.wakeOrToggleVoice()
         #expect(state.listeningPaused && !state.live)
+        #expect(sent.contains { $0.type == EventType.inputAudioEnd && $0.data["discard"]?.bool == true })
         #expect(sent.contains { $0.type == EventType.liveStop })
-        #expect(!sent.contains { $0.type == EventType.inputAudioEnd })
 
-        // Brain emits non-final user transcript draft right before live.state(on=false).
         client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
-            "role": "user", "text": "帮我打开飞书给", "final": false]))
+            "role": "user", "text": "不应转成草稿", "final": false]))
         client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
             "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
         island.refresh()
 
-        // Draft must be visible in the inline input box and NEVER auto-submitted!
-        #expect(state.draft == "帮我打开飞书给")
-        #expect(island.phase == .typing)
+        #expect(state.draft.isEmpty)
+        #expect(island.phase != .typing)
         #expect(!sent.contains { $0.type == EventType.inputTextAppend })
     }
 

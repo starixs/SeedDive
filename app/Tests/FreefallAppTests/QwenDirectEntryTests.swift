@@ -12,8 +12,9 @@ struct QwenDirectEntryTests {
         defer { store.removePersistentDomain(forName: suite) }
         store.set(provider, forKey: "provider")
         let initial = AppState(store: store, edition: .openSource)
-        let fallback = provider == Bailian.name ? Bailian.live : LiveProviders.appDefault
-        #expect(initial.selectedLiveProvider == fallback)
+        let expectedInitial = provider == Bailian.name ? LiveProviders.qwenDirect : LiveProviders.appDefault
+        #expect(initial.selectedLiveProvider == expectedInitial)
+        #expect(initial.usesSkydive == (provider == Bailian.name))
         initial.liveProvider = LiveProviders.qwenDirect
         initial.realtimeOnWake = initial.liveProvider
 
@@ -37,12 +38,11 @@ struct QwenDirectEntryTests {
         #expect(official.brainAccounts.isEmpty)
     }
 
-    @Test(arguments: ["Local", Bailian.name])
-    func switchingEnginesPreservesWakeChoice(provider: String) {
+    @Test func switchingEnginesPreservesWakeChoice() {
         let suite = "QwenDirectEntryTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
-        store.set(provider, forKey: "provider")
+        store.set("Local", forKey: "provider")
         let state = AppState(store: store, edition: .openSource)
         let settings = SettingsView(state: state)
         state.realtimeOnWake = nil
@@ -54,9 +54,9 @@ struct QwenDirectEntryTests {
         state.realtimeOnWake = state.selectedLiveProvider
         settings.liveEnginePicker.selection = LiveProviders.appDefault
         let restored = AppState(store: store, edition: .openSource)
-        #expect(restored.selectedLiveProvider == (provider == Bailian.name ? Bailian.live : LiveProviders.appDefault))
+        #expect(restored.selectedLiveProvider == LiveProviders.appDefault)
         #expect(restored.automaticIslandVoice)
-        #expect(settings.liveStreamNote.contains(provider == Bailian.name ? qwen : "Google"))
+        #expect(settings.liveStreamNote.contains("Google"))
         #expect(state.brainEnvironment["FREEFALL_BAILIAN_PLATFORM"] == nil)
         #expect(settings.liveEnginePicker.options.first?.title == tr("标准", "Standard"))
         #expect(settings.liveEnginePicker.options.last?.title == tr("多步任务", "Multi-step tasks"))
@@ -88,9 +88,12 @@ struct QwenDirectEntryTests {
         open.needsDisclosure = false
 
         open.provider = Bailian.name
-        open.liveProvider = LiveProviders.qwenDirect
+        open.liveProvider = LiveProviders.appDefault
+        #expect(open.usesSkydive)
+        #expect(open.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)
 
+        open.provider = "Local"
         open.liveProvider = LiveProviders.appDefault
         #expect(open.textLiveProvider == nil)
 

@@ -261,7 +261,7 @@ struct AgentIsland: View {
         switch session.content {
         case .text(let line): return line
         case .annotations(let ids): return tr("已标出 \(ids.count) 处", "\(ids.count) places marked")
-        default: return state.current?.title ?? state.barDetail
+        default: return state.barDetail
         }
     }
 
@@ -368,8 +368,6 @@ struct AgentIsland: View {
                              ? signalDescription
                              : state.liveConfirmationNote ?? ListeningGuidance.listeningCaption)
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
-                    } else if !state.live && !session.transcript.isEmpty {
-                        Text(session.transcript).font(T.caption).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)
@@ -454,8 +452,8 @@ struct AgentIsland: View {
                             VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
                         }
                     }
-                    if !message.isEmpty || !session.transcript.isEmpty {
-                        Text(message.isEmpty ? session.transcript : message)
+                    if !message.isEmpty {
+                        Text(message)
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
                     }
                 }
@@ -495,8 +493,8 @@ struct AgentIsland: View {
             : runningTask
             ? tr("暂停收音\(keyHint)，不影响正在执行的任务（点右侧停止按钮\(taskKeyHint)可终止任务）",
                  "Mute microphone\(keyHintEn); the running task keeps going (click Stop\(taskKeyHintEn) to end the task)")
-            : tr("暂停收音\(keyHint)；说到一半关麦仅保留草稿不提交，不说话时静音可省 Token",
-                 "Mute microphone\(keyHintEn); mid-sentence speech stays as an unsubmitted draft")
+            : tr("暂停收音\(keyHint)，不说话时静音可省 Token",
+                 "Mute microphone\(keyHintEn) while silent")
         return Button {
             if state.live { session.toggleLive() }
         } label: {

@@ -133,9 +133,9 @@ import Testing
         let list = control(state)
         #expect(menu(Bailian.name) == ["qwen3-vl-plus", "qwen3.8-flash", "qwen3.7-plus"])
         let settings = SettingsView(state: state)
-        #expect(state.selectedLiveProvider == Bailian.live)
+        #expect(state.usesSkydive)
+        #expect(state.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(settings.qwenVoiceModel == "qwen3.8-omni-flash-realtime")
-        settings.liveEnginePicker.selection = LiveProviders.qwenDirect
         for name in ["qwen3.8-flash", "qwen3.7-plus", "qwen3-vl-plus"] {
             list.selectModel(name)
             #expect(state.providerSpec == "bailian:" + name)

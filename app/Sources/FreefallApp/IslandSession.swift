@@ -101,7 +101,6 @@ final class IslandSession: ObservableObject {
     let state: AppState
     @Published private(set) var phase: IslandPhase = .hidden
     @Published private(set) var content: IslandContent?
-    @Published private(set) var transcript = ""
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
@@ -310,22 +309,9 @@ final class IslandSession: ObservableObject {
             self.cancelWait()
             self.schedule()
         }
-        state.onVoiceDraftCaptured = { [weak self] _ in
-            guard let self else { return }
-            self.presented = true
-            self.invitation = false
-            self.editing = true
-            self.refresh()
-        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
-        model.$bubble.sink { [weak self] bubble in
-            if let bubble, bubble.style == .transcript {
-                self?.transcript = bubble.text
-                self?.schedule()
-            }
-        }.store(in: &observations)
         // DrawingStore also publishes a 60 Hz clock. Only real board changes
         // are relevant to the island. Placement and erasure stay in the store.
         state.overlay.drawing.store.$board.sink { [weak self] board in
@@ -480,11 +466,11 @@ final class IslandSession: ObservableObject {
 
     /// Unified voice toggle (Left Shift + Z or mic button):
     /// - idle/hidden -> summon island & open mic
-    /// - active voice -> mute mic only (keeps running task; idle mid-sentence preserves draft)
+    /// - active voice -> mute mic only (keeps running task; discards unfinished idle audio)
     /// - muted -> unmute mic only (never interrupts or restarts a running task)
     func wakeOrToggleVoice() {
         if state.live || state.awaitingLiveStart {
-            state.pauseListening(keepTask: true, preserveDraft: !state.hasActiveTask)
+            state.pauseListening(keepTask: true)
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true
@@ -525,7 +511,6 @@ final class IslandSession: ObservableObject {
         invitation = false
         finishEditing()
         cancelWait()
-        transcript = ""
         completion = ""
         latestAnswer = nil
         lastProblem = nil
@@ -712,13 +697,13 @@ final class IslandSession: ObservableObject {
         if let error, !error.isEmpty { set(.problem, .text(error)); return }
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
-                set(.processing, current.map { .text($0.title) })
+                set(.processing)
             } else if let step = current?.steps.last(where: { $0.status != .todo }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))
             } else {
-                set(running ? .working : .processing, current.map { .text($0.title) })
+                set(running ? .working : .processing)
             }
             return
         }
